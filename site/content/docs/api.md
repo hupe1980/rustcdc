@@ -566,13 +566,26 @@ both the durable checkpoint and the source-side confirmation. For PostgreSQL:
 - every earlier event resumes from where the stream stood at the transaction's BEGIN,
   including one released before the connector read the COMMIT message because the transaction
   outgrew `transaction_buffer_bytes`. A transaction larger than one batch is checkpointed
-  part-way through, and a crash then replays all of it rather than skipping its rest.
+  part-way through, and a crash must not skip its rest.
 
-*Limit:* the handle remembers the last 100 000 unconfirmed transactions; past that an event
-falls back to its own change position. A handle that wraps another stream, such as the
-incremental-snapshot driver, must forward the method. MySQL and SQL Server need no override:
-binlog `log_pos` is already the next event's position, and the SQL Server window query already
-increments the LSN.
+MySQL and MariaDB need the same: every event of a binlog transaction carries the coordinate
+after its commit, which skips the whole transaction on a restart. Their handle answers the
+transaction's start for every event but its last.
+
+`StreamHandle::resume_within` completes the position. For an event that is not its
+transaction's last it returns a `checkpoint::TransactionResume`: how many of the transaction's
+data events were delivered through it, the transaction id where the source has a stable one
+(a PostgreSQL xid; a MySQL transaction id is a counter of the session), and a fingerprint of
+the capture filter. The runtime stores it in the `PostgresOffset` or `MysqlOffset`, and a
+restart decodes the transaction again and drops that many — so a split transaction arrives
+once, under every delivery contract. The default returns `None`: the transaction replays
+whole, which is what SQL Server does (its checkpoint is the transaction's commit LSN, read
+inclusively).
+
+*Limit:* the PostgreSQL and MySQL handles remember the last 100 000 unconfirmed transactions;
+past that an event falls back to its own position. The commit barrier bounds how many can be
+in flight, so the cap matters only if a consumer stops acknowledging. A handle that wraps
+another stream, such as the incremental-snapshot driver, must forward both methods.
 
 A custom source whose per-event offset is itself a resumable boundary can leave the default
 alone. One that overrides it gets the same treatment as the built-in connectors: the runtime
@@ -912,11 +925,9 @@ transaction whose remaining events have not arrived yet is **withheld** rather t
 delivered partially — including when the rest is simply still in flight from the source,
 which for a streaming connector is the normal case rather than the exception.
 
-
-A source buffer keeps the transaction whole too: under `PreserveTransactions` the runtime tells
-its source, through `Source::set_transaction_release`, not to release a transaction before its
-commit, and a PostgreSQL transaction larger than `transaction_buffer_bytes` stops the stream
-with a terminal error instead.
+A source that releases a large transaction before its commit (PostgreSQL past
+`transaction_buffer_bytes`) gives no total until its last event, so the runtime withholds it
+until then, up to `max_buffer_size`.
 
 **The one case this cannot honour:** a single transaction larger than `max_buffer_size` does not
 fit in any batch. Trimming it would produce an empty batch forever — a silent permanent stall,

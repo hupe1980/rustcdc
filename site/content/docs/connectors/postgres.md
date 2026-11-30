@@ -189,30 +189,42 @@ pipeline with the I/O error; nothing is dropped.
 the connector decodes it and holds its events until it reads the COMMIT message, which is when
 the transaction's size is known: every event then carries it as `total_events`. That is
 bounded by `transaction_buffer_bytes` (256 MiB, measured as the events' estimated serialized
-size, not their larger size in memory). A transaction that outgrows it is handled by how the
-pipeline commits:
+size, not their larger size in memory). A transaction that outgrows it is released as it
+comes, under every delivery contract and transaction-boundary policy:
 
-- **at-least-once, batches may split transactions** (the default): its events are released
-  as they come, with `total_events: null` (`0` in Avro and Protobuf), all but the newest. The
-  events still held at the COMMIT message carry the total, and the transaction's last event is
-  always among them. The newest event is held even when it alone is larger than the limit, so
-  one row bounds the memory, not the limit. Every event released before the COMMIT
-  message resumes from where the stream stood at the transaction's BEGIN, so a crash part-way
-  replays the whole transaction: duplicates, never a gap.
-- **`delivery_contract = "effectively_once"`, or `transaction_boundary =
-  "preserve_transactions"`**: a part of the transaction cannot be delivered without delivering
-  it twice after a crash, so the stream stops with a terminal error naming the transaction and
-  `transaction_buffer_bytes`. Raise the limit above the transaction; the restart replays it.
-- **`wal_transport = "sql_peek"`, in every mode**: a peek returns whole transactions, so one
-  cannot be released in parts. The limit applies to a transaction's raw messages as the peek
-  is read, and one past it stops the stream with a terminal error naming the limit and
+- Its events are released with `total_events: null` (`0` in Avro and Protobuf), all but the
+  newest. The events still held at the COMMIT message carry the total, and the transaction's
+  last event is always among them. The newest event is held even when it alone is larger
+  than the limit, so one row bounds the memory, not the limit.
+- `transaction_boundary = "preserve_transactions"` keeps working as documented: it withholds
+  a transaction until its last event arrives, and delivers one larger than `max_buffer_size`
+  split, with a WARN.
+- **`wal_transport = "sql_peek"`** is the exception: a peek returns whole transactions, so
+  one cannot be released in parts. The limit applies to a transaction's raw messages as the
+  peek is read, and one past it stops the stream with a terminal error naming the limit and
   `streaming_replication`, before the rest of it is fetched.
+
+**A restart inside a transaction resumes inside it.** A transaction is delivered in as many
+batches as it takes, and the checkpoint after each of them sits inside it. That checkpoint
+records where the stream stood before the transaction's BEGIN and how many of its data events
+(rows, truncates, transactional messages) were delivered. A restart decodes the transaction
+again from its start and drops exactly that many, so nothing is delivered twice: under
+`effectively_once`, a transaction larger than a batch arrives once like any other.
+
+Three guards make the count safe to trust. The first transaction decoded after the restart
+must carry the recorded transaction id, or the stream stops with a terminal error naming both.
+A count larger than the transaction stops it too. And the count is taken under a capture
+filter (`table_include_list`, `table_exclude_list`, `publication_name`,
+`capture_logical_messages`): if any of those changed while the transaction was part-way
+delivered, the transaction is replayed whole and a WARN says why — duplicates, never a gap.
 
 *Limits:* the release is decided by bytes, so changing `transaction_buffer_bytes` while a
 transaction is in flight changes which of its events carry `total_events`, and with it their
-idempotency fingerprint. And PostgreSQL cannot stream a transaction while a row's TOASTed
-value is only partly decoded: a transaction whose rows carry TOASTed values is mostly spilled
-on the primary, as under v1.
+idempotency fingerprint. A schema-change event inside a transaction is emitted only when the
+session saw the table with another shape first, so a restart may number the rest of that
+transaction's events one lower than the first delivery did. And PostgreSQL cannot stream a
+transaction while a row's TOASTed value is only partly decoded: a transaction whose rows carry
+TOASTed values is mostly spilled on the primary, as under v1.
 
 **What you see meanwhile.** `/status` names the transaction under `source.open_transaction` —
 changes so far, bytes, on disk or not, since when — and the [console](@/docs/console.md) says
@@ -696,7 +708,7 @@ mode = "plaintext"    # plaintext | tls
 | `stream_in_progress_transactions` | `true` | Stream large transactions while they run (pgoutput v2, PostgreSQL 14+). Rows are still released at the commit — see [Large transactions](#large-transactions) |
 | `stream_buffer_memory_bytes` | `67108864` | Memory for streamed transactions not yet committed; past it a transaction spills to disk |
 | `stream_spill_directory` | system temp dir | Where streamed transactions spill; must be writable |
-| `transaction_buffer_bytes` | `268435456` | One transaction's events held until its COMMIT message. Past it the events are released early, or the stream stops when transactions must stay whole, and always under `sql_peek` — see [Large transactions](#large-transactions). Must be > 0 |
+| `transaction_buffer_bytes` | `268435456` | One transaction's events held until its COMMIT message. Past it the events are released early; under `sql_peek` the stream stops instead — see [Large transactions](#large-transactions). Must be > 0 |
 | `conn_timeout_secs` | `30` | Connection timeout in seconds |
 | `stream_poll_interval_ms` | `50` | Stream poll interval; under `streaming_replication` the server pushes, so this bounds the idle backstop rather than delivery latency |
 | `max_events_per_poll` | `1000` | Maximum events yielded per poll cycle |
