@@ -123,6 +123,9 @@ path = "/docs/config-reference/"
 title = "Schema evolution"
 path = "/docs/schema-evolution/"
 [[extra.nav.pages]]
+title = "Debezium-compatible JSON"
+path = "/docs/debezium-json/"
+[[extra.nav.pages]]
 title = "Feature flags"
 path = "/docs/feature-policy/"
 
