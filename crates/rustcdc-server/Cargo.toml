@@ -124,7 +124,7 @@ sha2 = { workspace = true }
 # `hmac` 0.12 pairs with `sha2` 0.10 and will not compose with it.
 hmac = "0.13"
 hex = "0.4"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 async-trait = "0.1"
 dashmap = "6"
 bytes = { workspace = true }
