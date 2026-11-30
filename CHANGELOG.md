@@ -26,6 +26,31 @@ the remainder silently.
   100-row batch, restarts: **200 rows never arrived** on 0.23.2, on MySQL and MariaDB alike; now
   each arrives once. Planted with the fix removed, it fails with the same 200 missing.
 
+### Fixed: a Snowflake sink dropped new rows after a restart
+
+On reopen the sink matched Snowflake's committed offset token against each replayed event's
+`source.offset` and skipped events until one matched, for up to `resume_scan_max_events`
+(1 000 000). After an ordinary restart the checkpoint is already past that event, so it is never
+replayed: the new rows in that window were skipped. And `source.offset` is not unique (a MySQL
+transaction's events, a PostgreSQL COPY's rows), so a crash replay could append committed rows
+again.
+
+- The token is now `<checkpoint>:<n>:<digest>`: the `n`th event the sink received after the
+  durable checkpoint with that committed count. On reopen, a token naming an older checkpoint
+  skips nothing; the same checkpoint skips exactly `n`; a newer one stops delivery naming both.
+- *Breaking:* `sink.snowflake.resume_scan_max_events` is removed.
+  `rustcdc_sink_snowflake_resume_scan_exhausted_total` is now
+  `rustcdc_sink_snowflake_resume_boundary_mismatches_total`.
+- *Migrating:* a channel holding a token written by 0.23 fails preflight, naming
+  `sink.snowflake.channel`. Use a new channel, or drop the old one.
+- *Limit:* the position relies on the replay reproducing the events after the checkpoint.
+  SQL Server replays a split transaction whole (duplicates, counted as a boundary mismatch); a
+  transform that drops events non-deterministically can make rows arrive twice or not at all.
+- *Evidence:* against the Snowpipe Streaming fake, an ordinary restart delivered **0 of 2** new
+  rows on 0.23.2, and three committed rows sharing one offset were appended twice; both now
+  hold (`snowflake_contract`, 7 tests new or rewritten). Five plants each fail a test. No live
+  Snowflake account: the request shapes are pinned against the published reference only.
+
 ### Changed: a restart inside a transaction resumes inside it (#49)
 
 A checkpoint inside a transaction now records how many of its data events were delivered

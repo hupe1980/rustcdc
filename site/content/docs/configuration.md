@@ -1041,9 +1041,12 @@ reopen the sink compares Snowflake's token with the checkpoint it resumes from:
   ordinary case: nothing is skipped;
 - **the same checkpoint** — Snowflake is ahead by the `n` events whose checkpoint write did
   not land: exactly those are skipped, and the last one's source offset is checked against
-  the digest. A mismatch is logged and counted; it means the replay did not reproduce what
-  Snowflake saw (a transform that drops events non-deterministically, or a source that
-  replays from before the checkpoint), and rows near that point may arrive twice;
+  the digest. A mismatch is logged and counted, and means the replay did not reproduce what
+  Snowflake saw. A source that replays from before the checkpoint — SQL Server, which
+  replays a split transaction from its start — makes rows near that point arrive twice. A
+  transform that drops events non-deterministically can make them arrive twice **or not at
+  all**: if the replay holds fewer events than the first delivery, the skip reaches past what
+  Snowflake has. Under `effectively_once`, keep transforms deterministic;
 - **a newer checkpoint** — the checkpoint store was reset or restored, or another pipeline
   writes the channel: delivery stops with an error naming both. Restore the checkpoint, or
   use a new `channel`;
