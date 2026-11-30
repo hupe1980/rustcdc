@@ -766,3 +766,34 @@ exclude_ops = ["schema_change"]
     );
     load(&path).expect("a filter keeps every row's shape");
 }
+
+/// The type mappings are Debezium's PostgreSQL connector's; a MySQL row would be mistyped.
+#[test]
+#[cfg(feature = "mysql")]
+fn debezium_json_rejects_a_source_other_than_postgresql() {
+    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "mysql-secret")]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cdc.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+api_version = "v1"
+
+[source.mysql]
+host = "db.internal"
+user = "cdc_user"
+password = {{ env = "CDC_TEST_SOURCE_PASSWORD" }}
+database = "mydb"
+server_id = 101
+{DEBEZIUM_SINK}
+[state]
+dir = "{}"
+"#,
+            dir.path().join("state").display()
+        ),
+    )
+    .expect("write config");
+    let error = load(&path).expect_err("must be rejected").to_string();
+    assert!(error.contains("requires a PostgreSQL source"), "{error}");
+}
