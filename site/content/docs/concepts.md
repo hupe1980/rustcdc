@@ -209,7 +209,9 @@ Two mechanisms reach this contract, and a pipeline may use either.
 - `state.offset.backend = "kafka_topic"`, on the **same** Kafka cluster as the sink
 
 **A destination-side offset token** — `sink.type = "snowflake"`, which needs no Kafka at
-all and places no requirement on the state backend. See
+all and places no requirement on the state backend. Each batch's token names its last row
+as "the `n`th event after durable checkpoint `K`", so after a crash the sink skips exactly
+the rows Snowflake committed past the checkpoint, and nothing after an ordinary restart. See
 [the Snowflake sink](@/docs/configuration.md#snowflake-type-snowflake).
 
 Whichever mechanism you use, the contract is a property of the **whole pipeline**, so the

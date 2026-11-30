@@ -20,20 +20,46 @@ mod schema_history;
 // RuntimeState can be passed to CdcRuntime without generic type parameters.
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub(crate) struct CheckpointBox(pub(crate) Box<dyn Checkpoint>);
+pub(crate) struct CheckpointBox {
+    pub(crate) inner: Box<dyn Checkpoint>,
+    durable: DurableCheckpoint,
+}
 
 #[async_trait]
 impl Checkpoint for CheckpointBox {
     async fn save(&mut self, offset: &dyn Offset, committed_event_count: u64) -> RtResult<()> {
-        self.0.save(offset, committed_event_count).await
+        self.inner.save(offset, committed_event_count).await?;
+        self.durable.set(committed_event_count);
+        Ok(())
     }
 
     async fn load(&self) -> RtResult<Option<Box<dyn Offset>>> {
-        self.0.load().await
+        self.inner.load().await
     }
 
     async fn get_committed_count(&self) -> RtResult<u64> {
-        self.0.get_committed_count().await
+        self.inner.get_committed_count().await
+    }
+}
+
+/// The committed event count of the checkpoint the state backend last made durable.
+///
+/// The count is monotone across restarts — the runtime seeds it from the store — so it
+/// names one durable checkpoint. A sink whose destination keeps its own position (the
+/// Snowflake offset token) records its progress relative to it: "`n` events after
+/// checkpoint `K`" is a position a restart from `K` reproduces exactly, which an event's own
+/// source offset is not.
+#[derive(Debug, Clone, Default)]
+pub struct DurableCheckpoint(Arc<std::sync::atomic::AtomicU64>);
+
+impl DurableCheckpoint {
+    pub fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set(&self, committed_event_count: u64) {
+        self.0
+            .store(committed_event_count, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -170,19 +196,72 @@ impl CheckpointAgeSource {
 /// `kafka_topic` offset backend uses it to write each checkpoint *inside* the transaction
 /// that carries the batch's data, which is what makes `effectively_once` exactly-once
 /// end to end rather than only at the sink. Every other backend ignores it.
+///
+/// `durable` is the sinks' view of the durable checkpoint, seeded here from the store and
+/// moved by every save.
 pub(crate) async fn build(
     config: &StateConfig,
     sink_transaction: Option<crate::sink::KafkaTransactionHandle>,
+    durable: DurableCheckpoint,
 ) -> Result<RuntimeState, AppError> {
     let (checkpoint, checkpoint_age_source, state_lease) =
         offset::build(&config.offset.backend, &config.offset.dir, sink_transaction).await?;
     let schema_history =
         schema_history::build(&config.schema_history.backend, &config.schema_history.dir).await?;
+    durable.set(
+        checkpoint
+            .get_committed_count()
+            .await
+            .map_err(AppError::from)?,
+    );
 
     Ok(RuntimeState {
-        checkpoint: CheckpointBox(checkpoint),
+        checkpoint: CheckpointBox {
+            inner: checkpoint,
+            durable,
+        },
         schema_history: SchemaHistoryBox(schema_history),
         checkpoint_age_source,
         state_lease,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DurableCheckpoint, build};
+    use crate::config::schema::StateConfig;
+    use rustcdc::checkpoint::{Checkpoint, PostgresOffset};
+
+    fn local_state(dir: &std::path::Path) -> StateConfig {
+        let mut config = StateConfig::default();
+        config.offset.dir = dir.to_path_buf();
+        config.schema_history.dir = dir.to_path_buf();
+        config
+    }
+
+    /// The sinks' view of the durable checkpoint is seeded from the store at startup and
+    /// moved by every save, so a destination-side position written relative to it names the
+    /// checkpoint a restart resumes from.
+    #[tokio::test]
+    async fn the_durable_checkpoint_follows_the_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = local_state(dir.path());
+
+        let durable = DurableCheckpoint::default();
+        let mut state = build(&config, None, durable.clone()).await.expect("state");
+        assert_eq!(durable.get(), 0, "a fresh store has committed nothing");
+        state
+            .checkpoint
+            .save(&PostgresOffset::new(42, "slot"), 7)
+            .await
+            .expect("save");
+        assert_eq!(durable.get(), 7, "a save moves it");
+        drop(state);
+
+        let restarted = DurableCheckpoint::default();
+        let _state = build(&config, None, restarted.clone())
+            .await
+            .expect("state");
+        assert_eq!(restarted.get(), 7, "a restart seeds it from the store");
+    }
 }

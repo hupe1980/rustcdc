@@ -129,10 +129,10 @@ pub struct SinkDeliveryMetrics {
     /// This is the sink's dominant latency and it is *deliberate*: returning before the
     /// commit would let the checkpoint advance past rows a channel reopen discards.
     pub snowflake_commit_wait_ms_total: u64,
-    /// Times the bounded resume scan gave up without finding the committed offset token.
+    /// Resumes whose replay did not reproduce the event Snowflake committed last.
     ///
-    /// Each one is a window delivered at-least-once. Alert on any increase.
-    pub snowflake_resume_scan_exhausted_total: u64,
+    /// Rows near that resume point may be duplicated. Alert on any increase.
+    pub snowflake_resume_boundary_mismatches_total: u64,
     /// Records queued to a Zerobus ingest stream.
     pub zerobus_records_ingested_total: u64,
     /// Total time `flush` spent waiting for Databricks to acknowledge durability.
@@ -300,8 +300,8 @@ impl SinkDeliveryMetrics {
             other.snowflake_commit_wait_ms_total,
         );
         add(
-            &mut self.snowflake_resume_scan_exhausted_total,
-            other.snowflake_resume_scan_exhausted_total,
+            &mut self.snowflake_resume_boundary_mismatches_total,
+            other.snowflake_resume_boundary_mismatches_total,
         );
         add(
             &mut self.zerobus_records_ingested_total,
@@ -412,6 +412,10 @@ pub struct SinkBuildContext {
     ///
     /// Empty is legitimate and common: a stream-only pipeline names no tables up front.
     pub known_tables: Vec<crate::topic::QualifiedTable>,
+
+    /// The durable checkpoint, for a sink whose destination records its own position
+    /// relative to it (Snowflake). A context built outside a pipeline gets a fresh one at 0.
+    pub durable_checkpoint: crate::state::DurableCheckpoint,
 }
 
 impl SinkBuildContext {
@@ -420,7 +424,13 @@ impl SinkBuildContext {
         Self {
             max_event_bytes,
             known_tables: Vec::new(),
+            durable_checkpoint: crate::state::DurableCheckpoint::default(),
         }
+    }
+
+    pub fn with_durable_checkpoint(mut self, durable: crate::state::DurableCheckpoint) -> Self {
+        self.durable_checkpoint = durable;
+        self
     }
 
     pub fn with_known_tables(mut self, tables: Vec<crate::topic::QualifiedTable>) -> Self {
@@ -502,7 +512,9 @@ fn build<'a>(
                 Ok(BuiltSink::Http(Box::new(sink)))
             }
             SinkConfig::Snowflake(cfg) => {
-                let sink = SnowflakeSink::new(cfg, ctx.max_event_bytes).await?;
+                let sink =
+                    SnowflakeSink::new(cfg, ctx.max_event_bytes, ctx.durable_checkpoint.clone())
+                        .await?;
                 Ok(BuiltSink::Snowflake(Box::new(sink)))
             }
             SinkConfig::Zerobus(cfg) => {
@@ -932,7 +944,7 @@ impl BuiltSink {
             BuiltSink::Http(sink) => sink.flush().await,
             BuiltSink::Kafka(sink) => sink.flush().await,
             BuiltSink::Iceberg(sink) => sink.flush().await,
-            BuiltSink::Snowflake(sink) => sink.flush_pending().await,
+            BuiltSink::Snowflake(sink) => sink.flush().await,
             BuiltSink::Zerobus(sink) => sink.flush_pending().await,
             BuiltSink::Fan(sink, _) => Box::pin(sink.flush()).await,
         }
@@ -1017,7 +1029,7 @@ impl BuiltSink {
                     snowflake_rows_skipped_on_resume_total: 0,
                     snowflake_channel_reopens_total: 0,
                     snowflake_commit_wait_ms_total: 0,
-                    snowflake_resume_scan_exhausted_total: 0,
+                    snowflake_resume_boundary_mismatches_total: 0,
                     zerobus_records_ingested_total: 0,
                     zerobus_ack_wait_ms_total: 0,
                     zerobus_stream_opens_total: 0,
@@ -1038,7 +1050,8 @@ impl BuiltSink {
                     snowflake_rows_skipped_on_resume_total: accounting.rows_skipped_on_resume,
                     snowflake_channel_reopens_total: accounting.channel_reopens,
                     snowflake_commit_wait_ms_total: accounting.commit_wait_ms_total,
-                    snowflake_resume_scan_exhausted_total: accounting.resume_scan_exhausted,
+                    snowflake_resume_boundary_mismatches_total: accounting
+                        .resume_boundary_mismatches,
                     retries_total: accounting.retries,
                     ..SinkDeliveryMetrics::default()
                 }

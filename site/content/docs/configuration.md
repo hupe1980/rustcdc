@@ -1030,6 +1030,30 @@ pipeline checkpoint past rows that vanish on the next restart. So `flush` append
 waits for the channel's committed offset token to reach the batch, bounded by
 `commit_timeout_ms`. Exceeding that bound fails the flush; it does not advance anything.
 
+**What the offset token says.** It names a position relative to the checkpoint:
+`<checkpoint>:<n>:<digest>` is the `n`th event this sink received after the durable
+checkpoint whose committed event count is `<checkpoint>`, and `<digest>` is a short hash of
+that event's source offset. A restart resumes from the checkpoint and replays the events
+after it in the same order, so the token names the same event before and after a crash. On
+reopen the sink compares Snowflake's token with the checkpoint it resumes from:
+
+- **an older checkpoint** — the checkpoint was written after Snowflake committed, the
+  ordinary case: nothing is skipped;
+- **the same checkpoint** — Snowflake is ahead by the `n` events whose checkpoint write did
+  not land: exactly those are skipped, and the last one's source offset is checked against
+  the digest. A mismatch is logged and counted; it means the replay did not reproduce what
+  Snowflake saw (a transform that drops events non-deterministically, or a source that
+  replays from before the checkpoint), and rows near that point may arrive twice;
+- **a newer checkpoint** — the checkpoint store was reset or restored, or another pipeline
+  writes the channel: delivery stops with an error naming both. Restore the checkpoint, or
+  use a new `channel`;
+- **a token in another shape** — not written by this sink: preflight fails. Use a new
+  `channel`, or drop this one if its rows are to be delivered again.
+
+An event's own source offset is not the token because it is not unique — a MySQL
+transaction's events share its commit position, a PostgreSQL multi-insert's rows share one
+change LSN — and it says nothing about where a restart starts.
+
 **Setup on the Snowflake side.** Create the pipe and grant the service user on it, then
 register the public key:
 
@@ -1056,14 +1080,13 @@ openssl rsa -pubin -in rsa_key.pub -outform DER \
 | `account` / `user` | — | Upper-cased into the JWT `iss`/`sub`. A lower-cased value fails with "JWT token is invalid" and names neither |
 | `auth` | — | `key_pair`, `programmatic_access_token` or `workload_identity`. See above |
 | `channel` | `"rustcdc"` | Give each pipeline its own. Two writers on one channel fence each other in a loop |
-| `commit_timeout_ms` | `60000` | A durability bound, not a latency knob |
-| `resume_scan_max_events` | `1000000` | Events scanned while skipping past an already-committed token on resume. Exhausting it is at-least-once for that window, logged and counted |
+| `commit_timeout_ms` | `45000` | A durability bound, not a latency knob. Kept below `runtime.sink_flush_timeout_ms` |
 
 **Metrics.** `rustcdc_sink_snowflake_rows_appended_total`,
 `…_rows_skipped_on_resume_total` (non-zero after a crash between commit and checkpoint —
 that is the window this design exists for), `…_channel_reopens_total` (climbing means a
 second writer shares the channel name), `…_commit_wait_ms_total`, and
-`…_resume_scan_exhausted_total` (alert on any increase).
+`…_resume_boundary_mismatches_total` (alert on any increase).
 
 **Coverage.** The sink's contract — the commit wait, the stale-sequencer recovery, resume
 filtering, NDJSON framing — is asserted against a local fake of the API in
