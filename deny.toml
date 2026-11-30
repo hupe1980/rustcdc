@@ -151,11 +151,6 @@ skip = [
     # reqwest: iceberg 0.11 pins 0.12; opendal-core 0.58 and schemreg 0.7 are on 0.13.
     # All are configured rustls-only by their parents. Resolves when iceberg follows.
     { name = "reqwest" },
-    # wasm-encoder / logos*: wasmtime 50's own tooling crates (wasm-compose, wast) and
-    # protox sit on different minors. Compile-time and module-validation only.
-    { name = "logos" },
-    { name = "logos-codegen" },
-    { name = "logos-derive" },
     # petgraph / fixedbitset: wasm-compose (a wasmtime 50 tooling crate) pins petgraph
     # 0.6, which brings fixedbitset 0.4; the rest of the tree is on petgraph 0.8. Graph
     # data structures used at module-composition time only.

@@ -155,7 +155,7 @@ schemreg = { version = "0.7.0", default-features = false, features = ["confluent
 [build-dependencies]
 # Pure-Rust protobuf compiler: builds the descriptor set for Confluent Protobuf framing
 # without requiring `protoc` on the building machine.
-protox = { version = "0.9", optional = true }
+protox = { version = "0.10", optional = true }
 prost = { version = "0.14", optional = true }
 
 [dev-dependencies]
