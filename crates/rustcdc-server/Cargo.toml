@@ -61,6 +61,7 @@ rustcdc = { workspace = true, features = [
     "protobuf",
     "wasm",
     "cloudevents",
+    "debezium-json",
     "glue",
     "encryption",
     "outbox",

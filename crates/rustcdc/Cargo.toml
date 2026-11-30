@@ -77,6 +77,9 @@ metrics = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp
 test-harnesses = []
 # Enable CloudEvents 1.0 structured JSON encoding (no additional dependencies).
 cloudevents = []
+# Enable the experimental Debezium-compatible JSON codec for PostgreSQL rows. Outside the 1.0
+# compatibility promise: it tracks another project's format.
+debezium-json = ["dep:base64"]
 # Enable Protocol Buffer binary encoding via prost.
 protobuf = ["dep:prost"]
 # Enable Apache Avro binary encoding via apache-avro.
