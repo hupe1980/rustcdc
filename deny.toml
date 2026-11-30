@@ -26,9 +26,10 @@ targets = [
 version = 2
 db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = [
-    # RUSTSEC-2024-0436: paste 1.x — proc-macro soundness issue, no safe upgrade available.
-    # Risk: compile-time only; no runtime code executed from paste macros in our codebase.
-    # Blocked until upstream paste releases a fixed version.
+    # RUSTSEC-2024-0436: paste is unmaintained (informational; no patched version). A
+    # proc-macro, so compile-time only. Reached only through parquet 58 — the server's
+    # direct dependency and iceberg 0.11's (`cargo tree -i paste -e normal,build`); rustcdc
+    # does not use it. Remove when parquet moves off it.
     { id = "RUSTSEC-2024-0436" },
 
     # RUSTSEC-2023-0071: rsa 0.9.x — Marvin timing side-channel on private-key operations;
