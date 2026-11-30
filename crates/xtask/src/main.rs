@@ -130,10 +130,19 @@ fn usage() {
 /// `server` is the whole server test command CI runs, not `--lib`: integration-free targets
 /// such as `tests/architecture.rs` fail pull requests too, and the container suites skip
 /// without their environment variable.
-const GATE: &[(&str, &[&str])] = &[
-    ("fmt", &["cargo", "fmt", "--all", "--check"]),
+///
+/// Each step is a name, environment variables, and the command.
+type GateStep = (
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static [&'static str],
+);
+
+const GATE: &[GateStep] = &[
+    ("fmt", &[], &["cargo", "fmt", "--all", "--check"]),
     (
         "clippy",
+        &[],
         &[
             "cargo",
             "clippy",
@@ -145,12 +154,45 @@ const GATE: &[(&str, &[&str])] = &[
             "warnings",
         ],
     ),
+    // `--all-features` turns every gate on, so it cannot see dead code that only a build
+    // without a connector has; and `cargo test` never runs rustdoc's lints, which reject a
+    // public doc linking a private item. CI's feature-subset and doc jobs catch both; these
+    // two steps are their cheapest local stand-ins.
+    (
+        "lib-subset",
+        &[],
+        &[
+            "cargo",
+            "clippy",
+            "-p",
+            "rustcdc",
+            "--lib",
+            "--no-default-features",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    ),
+    (
+        "doc",
+        &[("RUSTDOCFLAGS", "-D warnings")],
+        &[
+            "cargo",
+            "doc",
+            "-p",
+            "rustcdc",
+            "--all-features",
+            "--no-deps",
+        ],
+    ),
     (
         "lib",
+        &[],
         &["cargo", "test", "-p", "rustcdc", "--lib", "--all-features"],
     ),
     (
         "server",
+        &[],
         &[
             "cargo",
             "test",
@@ -160,7 +202,7 @@ const GATE: &[(&str, &[&str])] = &[
             "--locked",
         ],
     ),
-    ("policy-gate", &["bash", "scripts/ci-policy-gate.sh"]),
+    ("policy-gate", &[], &["bash", "scripts/ci-policy-gate.sh"]),
 ];
 
 /// Run the gate, stop at the first failing step, and end with one line per step.
@@ -168,11 +210,12 @@ fn gate() -> Result<(), String> {
     let root = workspace_root()?;
     let started = Instant::now();
     let mut ran: Vec<(&str, bool, Duration)> = Vec::new();
-    for (name, argv) in GATE {
+    for (name, env, argv) in GATE {
         eprintln!("\n== gate: {name}  ({})", argv.join(" "));
         let step = Instant::now();
         let ok = Command::new(argv[0])
             .args(&argv[1..])
+            .envs(env.iter().copied())
             .current_dir(&root)
             .status()
             .map_err(|error| format!("could not run {}: {error}", argv[0]))?
@@ -195,7 +238,7 @@ fn gate() -> Result<(), String> {
 
 fn print_gate(ran: &[(&str, bool, Duration)]) {
     eprintln!();
-    for (name, _) in GATE {
+    for (name, ..) in GATE {
         let line = match ran.iter().find(|(ran_name, ..)| ran_name == name) {
             Some((_, true, took)) => format!("ok      {:>7}", human(*took)),
             Some((_, false, took)) => format!("FAILED  {:>7}", human(*took)),
