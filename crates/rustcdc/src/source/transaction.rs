@@ -69,6 +69,7 @@ impl TransactionBuffer {
     }
 
     /// Events held for the open transaction.
+    #[cfg(any(feature = "postgres", test))]
     pub(crate) fn len(&self) -> usize {
         self.events.len()
     }

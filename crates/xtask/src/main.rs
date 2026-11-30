@@ -173,6 +173,25 @@ const GATE: &[GateStep] = &[
             "warnings",
         ],
     ),
+    // A connector alone: code shared by two connectors and used by only one of them is dead
+    // here and nowhere else. MySQL, because it shares the transaction buffer with PostgreSQL.
+    (
+        "lib-mysql",
+        &[],
+        &[
+            "cargo",
+            "clippy",
+            "-p",
+            "rustcdc",
+            "--lib",
+            "--no-default-features",
+            "--features",
+            "mysql",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    ),
     (
         "doc",
         &[("RUSTDOCFLAGS", "-D warnings")],

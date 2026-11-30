@@ -3,7 +3,7 @@
 //! [`DebeziumJsonCodec`] writes what Debezium's PostgreSQL connector writes with
 //! `key.converter.schemas.enable=false` and `value.converter.schemas.enable=false`, so
 //! consumers written against Debezium read rustcdc's records unchanged. It types every value
-//! from the row's own [`RowShape`](crate::RowShape): no catalogue lookup, no schema event.
+//! from the row's own [`RowShape`]: no catalogue lookup, no schema event.
 //!
 //! The compatibility target is **Debezium 3.6.0.Final**. Every mapping below is pinned by a
 //! record of a golden corpus captured from that release and from rustcdc on the same
