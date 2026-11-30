@@ -656,6 +656,7 @@ are compiled into the binary.
 | `protobuf_confluent` | Confluent header + message-index path + protobuf | required |
 | `glue_avro` | AWS Glue 18-byte header + Avro | AWS Glue |
 | `cloud_events` | CloudEvents 1.0 JSON envelope | — |
+| `debezium_json` | Debezium's change-event JSON, PostgreSQL only — **experimental**; see [Debezium-compatible JSON](@/docs/debezium-json.md) | — |
 
 Prefer `avro_confluent` over bare `avro` whenever a registry is available. Avro
 binary is positional and untagged, so a reader resolving the wrong schema does

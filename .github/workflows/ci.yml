@@ -345,6 +345,10 @@ jobs:
         run: bash scripts/ci-pull-relational-images.sh --relational-smoke
       - name: contract compatibility smoke
         run: cargo test -p rustcdc --test compatibility_contract --all-features
+      # The corpus is `#[cfg(feature = "debezium-json")]`: without the feature it compiles to
+      # nothing and passes, so it is named here with the feature rather than in a matrix.
+      - name: debezium_json against the Debezium Server corpus
+        run: cargo test -p rustcdc --test debezium_json_corpus --features debezium-json
       - name: postgres checkpoint durability smoke
         run: cargo test -p rustcdc --test checkpoint_file_integration --features postgres
       - name: postgres process-crash replay smoke

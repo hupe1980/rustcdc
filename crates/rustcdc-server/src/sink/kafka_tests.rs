@@ -277,7 +277,7 @@ async fn broker_degradation_fails_closed() {
                 .send_encoded(
                     &sample_event(),
                     &cfg.topic,
-                    bytes::Bytes::new(),
+                    Some(bytes::Bytes::new()),
                     bytes::Bytes::from(json),
                 )
                 .await
@@ -405,11 +405,11 @@ async fn live_kafka_send_and_flush_when_env_is_set() {
         (bytes::Bytes::new(), bytes::Bytes::from(json))
     };
     let (k, v) = send(&first);
-    sink.send_encoded(&sample_event(), &cfg.topic, k, v)
+    sink.send_encoded(&sample_event(), &cfg.topic, Some(k), v)
         .await
         .expect("first send should succeed");
     let (k, v) = send(&second);
-    sink.send_encoded(&sample_event(), &cfg.topic, k, v)
+    sink.send_encoded(&sample_event(), &cfg.topic, Some(k), v)
         .await
         .expect("second send should succeed");
     sink.flush().await.expect("flush should succeed");
@@ -439,7 +439,7 @@ async fn live_kafka_recovers_after_external_churn_when_env_is_set() {
     sink.send_encoded(
         &sample_event(),
         &cfg.topic,
-        bytes::Bytes::new(),
+        Some(bytes::Bytes::new()),
         bytes::Bytes::from(bl_json),
     )
     .await
@@ -467,7 +467,7 @@ async fn live_kafka_recovers_after_external_churn_when_env_is_set() {
             .send_encoded(
                 &sample_event(),
                 &cfg.topic,
-                bytes::Bytes::new(),
+                Some(bytes::Bytes::new()),
                 bytes::Bytes::from(ev_json),
             )
             .await
@@ -521,7 +521,7 @@ async fn live_kafka_consumer_group_commit_survives_rebalance_and_restart() {
         sink.send_encoded(
             &sample_event(),
             &cfg.topic,
-            bytes::Bytes::new(),
+            Some(bytes::Bytes::new()),
             bytes::Bytes::from(json),
         )
         .await
@@ -617,7 +617,7 @@ async fn live_kafka_consumer_group_commit_survives_rebalance_and_restart() {
         sink.send_encoded(
             &sample_event(),
             &cfg.topic,
-            bytes::Bytes::new(),
+            Some(bytes::Bytes::new()),
             bytes::Bytes::from(json),
         )
         .await
@@ -697,7 +697,7 @@ async fn fake_broker_sink_delivers_all_records_durably() {
         sink.send_encoded(
             &sample_event(),
             &cfg.topic,
-            bytes::Bytes::from(format!("key-{i}")),
+            Some(bytes::Bytes::from(format!("key-{i}"))),
             bytes::Bytes::from(format!("value-{i}")),
         )
         .await
@@ -824,7 +824,7 @@ async fn pipelined_sends_reach_the_partition_in_submission_order() {
         sink.send_encoded(
             &sample_event(),
             &cfg.topic,
-            bytes::Bytes::from_static(b"same-key"),
+            Some(bytes::Bytes::from_static(b"same-key")),
             bytes::Bytes::from(value.clone()),
         )
         .await
@@ -862,7 +862,7 @@ async fn flush_collects_every_outstanding_acknowledgement() {
         sink.send_encoded(
             &sample_event(),
             &cfg.topic,
-            bytes::Bytes::from(format!("k{i}")),
+            Some(bytes::Bytes::from(format!("k{i}"))),
             bytes::Bytes::from(format!("v{i}")),
         )
         .await
@@ -904,7 +904,7 @@ async fn the_pipeline_window_is_bounded_by_its_configured_depth() {
         sink.send_encoded(
             &sample_event(),
             &cfg.topic,
-            bytes::Bytes::from(format!("k{i}")),
+            Some(bytes::Bytes::from(format!("k{i}"))),
             bytes::Bytes::from(format!("v{i}")),
         )
         .await
@@ -940,7 +940,7 @@ async fn pipelining_outperforms_one_round_trip_per_record() {
             sink.send_encoded(
                 &sample_event(),
                 &cfg.topic,
-                bytes::Bytes::from(format!("k{i}")),
+                Some(bytes::Bytes::from(format!("k{i}"))),
                 bytes::Bytes::from(format!("v{i}")),
             )
             .await
@@ -1029,7 +1029,7 @@ async fn fake_broker_committed_barrier_advances_last_stable_offset() {
         sink.send_encoded(
             &sample_event(),
             &cfg.topic,
-            bytes::Bytes::from(format!("key-{i}")),
+            Some(bytes::Bytes::from(format!("key-{i}"))),
             bytes::Bytes::from(format!("value-{i}")),
         )
         .await
@@ -1105,7 +1105,7 @@ async fn a_transaction_commits_atomically_across_the_topics_a_template_renders()
         sink.send_encoded(
             &sample_event(),
             &topic,
-            bytes::Bytes::from_static(b"k1"),
+            Some(bytes::Bytes::from_static(b"k1")),
             bytes::Bytes::from_static(b"v"),
         )
         .await
@@ -1167,7 +1167,7 @@ async fn fake_broker_aborted_barrier_leaves_an_abort_marker() {
     sink.send_encoded(
         &sample_event(),
         &cfg.topic,
-        bytes::Bytes::from("key-doomed"),
+        Some(bytes::Bytes::from("key-doomed")),
         bytes::Bytes::from("value-doomed"),
     )
     .await
@@ -1229,7 +1229,7 @@ async fn aborting_before_the_window_drains_publishes_nothing() {
         sink.send_encoded(
             &sample_event(),
             &cfg.topic,
-            bytes::Bytes::from(format!("k{i}")),
+            Some(bytes::Bytes::from(format!("k{i}"))),
             bytes::Bytes::from(format!("doomed-{i}")),
         )
         .await
@@ -1388,7 +1388,7 @@ async fn an_empty_barrier_commits_without_a_kafka_transaction() {
     sink.send_encoded(
         &sample_event(),
         &cfg.topic,
-        bytes::Bytes::from("key"),
+        Some(bytes::Bytes::from("key")),
         bytes::Bytes::from("value"),
     )
     .await
@@ -1474,7 +1474,7 @@ async fn linger_is_not_charged_per_record_at_the_default() {
         sink.send_encoded(
             &sample_event(),
             &cfg.topic,
-            bytes::Bytes::from(format!("k{i}")),
+            Some(bytes::Bytes::from(format!("k{i}"))),
             bytes::Bytes::from("v"),
         )
         .await
@@ -2608,5 +2608,101 @@ async fn fake_broker_message_keys_use_pk_json_with_table_name_fallback() {
         "keyless event must fall back to the qualified table name key"
     );
     consumer.close().await.expect("consumer close");
+    binding.close().await.expect("binding close");
+}
+
+/// What `debezium_json` asks of the sink, through `SinkBinding` against a broker: a keyless
+/// row and a truncate go out with no key, a schema change goes out not at all, and an update
+/// that changes the primary key goes out as delete, tombstone, create — Debezium's records.
+#[tokio::test]
+async fn debezium_json_delivers_keyless_events_unkeyed_and_splits_key_changes() {
+    use rustcdc::{RowShape, ShapeColumn};
+
+    let broker = krafka::testing::FakeBroker::start()
+        .await
+        .expect("fake broker");
+    broker.create_topic("cdc.fake.debezium", 1);
+    let mut cfg = sample_kafka_config(&broker.bootstrap_servers(), "cdc.fake.debezium");
+    cfg.codec = Some(crate::config::codec::CodecConfig::DebeziumJson(
+        crate::config::codec::DebeziumJsonCodecConfig {
+            name: "dbz".to_string(),
+            database: Some("postgres".to_string()),
+            decimal_handling_mode: Default::default(),
+            unavailable_value_placeholder: "__debezium_unavailable_value".to_string(),
+        },
+    ));
+    let mut binding = crate::sink::build_binding(
+        &crate::config::schema::SinkConfig::Kafka(cfg),
+        &crate::sink::SinkBuildContext::new(usize::MAX),
+    )
+    .await
+    .expect("sink binding");
+
+    let shape = std::sync::Arc::new(
+        RowShape::new(
+            "public",
+            "users",
+            vec![
+                ShapeColumn::new("id", "integer", false),
+                ShapeColumn::new("name", "text", true),
+            ],
+            vec!["id".to_string()],
+        )
+        .expect("columns"),
+    );
+    let row = |op, primary_key: Option<&str>| {
+        let mut event = Event::builder("users", op)
+            .schema("public")
+            .source(SourceMetadata::new("postgres", "0/16B6A71", 1))
+            .shape(shape.clone())
+            .build();
+        event.primary_key = primary_key.map(|key| vec![key.to_string()]);
+        event
+    };
+    let mut keyless = row(Operation::Insert, None);
+    keyless.after = Some(json!({"id": "1", "name": "a"}));
+    let truncate = row(Operation::Truncate, None);
+    let schema_change = row(Operation::SchemaChange, None);
+    let mut key_change = row(Operation::Update, Some("id"));
+    key_change.before = rustcdc::BeforeImage::KeyOnly {
+        key: json!({"id": "1"}),
+    };
+    key_change.after = Some(json!({"id": "2", "name": "a"}));
+
+    for event in [&keyless, &truncate, &schema_change, &key_change] {
+        binding.send_event(event).await.expect("send");
+    }
+    use rustcdc::sink::SinkAdapter as _;
+    binding.flush().await.expect("flush");
+
+    let records = read_raw(&broker, "cdc.fake.debezium").await;
+    let seen: Vec<(Option<String>, Option<String>)> = records
+        .iter()
+        .map(|record| {
+            let key = record
+                .key
+                .as_ref()
+                .map(|key| String::from_utf8_lossy(key).into_owned());
+            let op = record.value.as_ref().map(|value| {
+                serde_json::from_slice::<serde_json::Value>(value).expect("json")["op"]
+                    .as_str()
+                    .expect("op")
+                    .to_string()
+            });
+            (key, op)
+        })
+        .collect();
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(
+        seen,
+        [
+            (None, some("c")),
+            (None, some("t")),
+            (some(r#"{"id":1}"#), some("d")),
+            (some(r#"{"id":1}"#), None),
+            (some(r#"{"id":2}"#), some("c")),
+        ],
+        "keyless events unkeyed, no schema-change record, a key change split"
+    );
     binding.close().await.expect("binding close");
 }

@@ -106,6 +106,31 @@ measurement and for #48, which this release adopts.
 - MySQL and MariaDB still hold an open transaction in memory until its XID; bounding it is the
   next step.
 
+### Added: an experimental `debezium_json` codec (#38)
+
+`[sink.codec] type = "debezium_json"` (library: `DebeziumJsonCodec`, feature `debezium-json`)
+writes Debezium 3.6's PostgreSQL change-event JSON with schemas disabled, typing each value from
+the row's shape, so consumers written against Debezium need no change. Thanks to @vu2jpr for the
+proposal and the side-by-side comparison.
+
+- Keyless rows and truncates go out with a null key, a primary-key change as delete +
+  tombstone + create, and schema changes not at all — the format's own rules, stated by the
+  codec (`Codec::delivery`) rather than a sink setting.
+- `decimal_handling_mode` is `string` (default) or `double`; any other value or mode key is
+  rejected at load. So are a non-PostgreSQL source, `row_shape = "id"`, the WASM transform
+  runtime and any transform other than filter or route. A value the codec does not reproduce
+  fails the event (dead-lettered when a DLQ is configured) rather than going out as text.
+- Experimental: outside the 1.0 promise, since it tracks another project's format.
+- *Breaking (library):* `Codec` and `AsyncCodec` gain a defaulted `delivery()` returning
+  `CodecDelivery`. `BuiltSink::send_encoded` and `KafkaSink::send_encoded` take `Option<Bytes>`
+  keys.
+- *Evidence:* `tests/debezium_json_corpus.rs` compares every record against a corpus recorded
+  from Debezium Server 3.6.0.Final on the same statements, in both decimal modes; each of about
+  40 mappings is planted wrong and fails it. Where the corpus contradicted the proposal's table
+  (key changes, message keys, NaN spellings, infinite dates, `interval` months), the codec
+  follows the corpus. Not reproduced, and documented: Debezium's key-change headers, the
+  snapshot `first`/`last` markers, sub-millisecond commit times, typed domains.
+
 ### Changed: the local gate sees what CI's feature-subset jobs see
 
 `cargo xtask gate` adds `lib-subset` (clippy on the library without default features) and `doc`

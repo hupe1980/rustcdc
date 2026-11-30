@@ -36,7 +36,7 @@ with configurable delivery semantics, a pluggable WASM transform pipeline, and a
 | 🔌 **Four sources, seven sinks** | PostgreSQL · MySQL · MariaDB · SQL Server → stdout · JSONL · HTTP · Kafka · Iceberg · Snowflake · Databricks, plus fan-out to several at once. [Not all are equally proven](#connector-maturity) |
 | 🎯 **Explicit delivery contracts** | `at_least_once`, or `effectively_once`: a batch's records and its checkpoint commit together (Kafka transaction or Snowflake offset token). Configurations that cannot deliver it are rejected at startup. Optional `preserve_transactions` so a sink never commits half a source transaction |
 | 🌊 **Non-blocking backfill** | DBLog watermark incremental snapshots interleave with the live stream and resume mid-chunk after a restart; tables can be added to a running pipeline |
-| 🧩 **Transforms and codecs** | Masking (redact / HMAC / AES-GCM), field mapping, outbox, routing, sandboxed WASM; JSON, CloudEvents, Avro and Protobuf, with Confluent, Apicurio or AWS Glue registry framing |
+| 🧩 **Transforms and codecs** | Masking (redact / HMAC / AES-GCM), field mapping, outbox, routing, sandboxed WASM; JSON, CloudEvents, Avro, Protobuf and Debezium-compatible JSON, with Confluent, Apicurio or AWS Glue registry framing |
 | ☠️ **Dead-letter queue** | Opt-in. A poison record is quarantined to a file, a Kafka topic or Amazon SQS with its source offset and cause; an environmental failure (a revoked ACL) halts instead of draining the stream into the DLQ |
 | 🔭 **Operable** | An operator [console](https://hupe1980.github.io/rustcdc/docs/console/) at `/ui`, Prometheus and OTLP, a health verdict that tells a quiet database from a dead socket and names who can fix a stall, a signed audit trail, and a distroless multi-arch image with SLSA provenance and SBOM |
 
@@ -327,6 +327,7 @@ Set per sink under `[sink.codec]`.
 | `protobuf_confluent` | Confluent header + message-index path + protobuf | ✅ |
 | `glue_avro` | AWS Glue 18-byte header + Avro | AWS Glue |
 | `cloud_events` | CloudEvents 1.0 JSON envelope | — |
+| `debezium_json` | Debezium's change-event JSON for PostgreSQL rows — experimental, [proven against Debezium Server](https://hupe1980.github.io/rustcdc/docs/debezium-json/) | — |
 
 Registry-backed codecs speak the **Confluent Schema Registry** API (Confluent
 Platform/Cloud, Karapace, Redpanda) or **Apicurio Registry v3**'s native API —

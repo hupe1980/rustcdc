@@ -442,6 +442,12 @@ fn quoted_list(topics: &[String]) -> String {
         .join(", ")
 }
 
+/// What one produce carries: a record, keyed or not, or a tombstone, which always has a key.
+enum Payload {
+    Record { key: Option<Bytes>, value: Bytes },
+    Tombstone { key: Bytes },
+}
+
 pub struct KafkaSink {
     producer: KafkaProducerClient,
     /// Resolves each event's topic from `sink.kafka.topic` — a constant for a literal
@@ -949,23 +955,24 @@ impl KafkaSink {
     async fn build_send(
         producer: KafkaProducerClient,
         topic: String,
-        key: Bytes,
-        value: Option<Bytes>,
+        payload: Payload,
         headers: Vec<(String, Option<Bytes>)>,
     ) -> krafka::error::Result<InFlightSend> {
-        // `with_key` unconditionally, including for an empty key. An empty key and an
-        // absent key partition differently — murmur2("") pins one partition, absent
-        // round-robins — and the original path always passed `Some(key)`. Changing that
-        // here would silently repartition an existing topic.
+        // A present key is set even when empty: an empty key and an absent key partition
+        // differently — murmur2("") pins one partition, absent round-robins. An absent key
+        // is only ever the codec's choice (`CodecDelivery`), never a default.
         //
-        // `None` is a **tombstone**: Kafka's null value, a `-1` length prefix on the
-        // wire, which marks the key for deletion on a `cleanup.policy=compact` topic.
-        // `Some(Bytes::new())` would be a zero-length value — an ordinary record that
-        // compaction preserves — which is why this is `Option` rather than an empty
-        // `Bytes` by convention.
-        let mut record = match value {
-            Some(value) => Record::new(topic, value).key(key),
-            None => Record::tombstone(topic, key),
+        // A tombstone is Kafka's null value, a `-1` length prefix on the wire, which marks
+        // the key for deletion on a `cleanup.policy=compact` topic. A zero-length value
+        // would be an ordinary record that compaction preserves, which is why it is a
+        // variant of its own, and why it cannot be built without a key.
+        let mut record = match payload {
+            Payload::Record {
+                key: Some(key),
+                value,
+            } => Record::new(topic, value).key(key),
+            Payload::Record { key: None, value } => Record::new(topic, value),
+            Payload::Tombstone { key } => Record::tombstone(topic, key),
         };
         record.headers = headers;
         let handle = match producer {
@@ -1043,11 +1050,12 @@ impl KafkaSink {
         &mut self,
         event: &rustcdc::Event,
         topic: &str,
-        key: Bytes,
+        key: Option<Bytes>,
         value: Bytes,
     ) -> rustcdc::core::Result<()> {
         let headers = self.headers_for(event);
-        self.enqueue(topic, key, Some(value), headers).await
+        self.enqueue(topic, Payload::Record { key, value }, headers)
+            .await
     }
 
     /// The configured headers for one event, or nothing when `headers = "none"`.
@@ -1081,10 +1089,11 @@ impl KafkaSink {
         // On a topic-per-table layout the topic name recovers the table; on a single
         // topic nothing does, and a Debezium tombstone is opaque for exactly this reason.
         let headers = self.headers_for(event);
-        self.enqueue(topic, key, None, headers).await
+        self.enqueue(topic, Payload::Tombstone { key }, headers)
+            .await
     }
 
-    /// The one path into the send window. `None` is a tombstone; see [`build_send`].
+    /// The one path into the send window, for records and tombstones; see [`build_send`].
     ///
     /// Records and tombstones share it deliberately. Two entry points into the producer
     /// would be two orderings, and the invariant that a tombstone follows its delete
@@ -1099,8 +1108,7 @@ impl KafkaSink {
     async fn enqueue(
         &mut self,
         topic: &str,
-        key: Bytes,
-        value: Option<Bytes>,
+        payload: Payload,
         headers: Vec<(String, Option<Bytes>)>,
     ) -> rustcdc::core::Result<()> {
         if self.closed {
@@ -1131,8 +1139,7 @@ impl KafkaSink {
         let mut send = match Self::build_send(
             self.producer.clone(),
             topic.to_string(),
-            key,
-            value,
+            payload,
             headers,
         )
         .await
