@@ -226,6 +226,9 @@ source, which for a streaming connector is the normal case. A transaction larger
 `max_buffer_size` is still delivered split, with a WARN naming the transaction id, because a
 permanent silent stall would be worse.
 
+A checkpoint inside a split transaction records how much of it was delivered, so on PostgreSQL,
+MySQL and MariaDB a restart resumes inside the transaction rather than repeating it.
+
 ## What's in the box
 
 | | |

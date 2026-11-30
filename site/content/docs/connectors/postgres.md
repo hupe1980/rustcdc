@@ -196,8 +196,8 @@ comes, under every delivery contract and transaction-boundary policy:
   newest. The events still held at the COMMIT message carry the total, and the transaction's
   last event is always among them. The newest event is held even when it alone is larger
   than the limit, so one row bounds the memory, not the limit.
-- `transaction_boundary = "preserve_transactions"` keeps working as documented: it withholds
-  a transaction until its last event arrives, and delivers one larger than `max_buffer_size`
+- Under `transaction_boundary = "preserve_transactions"` the runtime withholds such a
+  transaction until its last event arrives, and delivers one larger than `max_buffer_size`
   split, with a WARN.
 - **`wal_transport = "sql_peek"`** is the exception: a peek returns whole transactions, so
   one cannot be released in parts. The limit applies to a transaction's raw messages as the

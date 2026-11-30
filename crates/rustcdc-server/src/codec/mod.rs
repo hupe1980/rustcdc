@@ -54,7 +54,7 @@ type DynRegistry = Arc<dyn DynSchemaRegistryClient>;
 
 /// The codec used by [`crate::sink::SinkBinding`].
 ///
-/// One type for all eight codecs. The synchronous ones (JSON, CloudEvents, Avro,
+/// One type for every codec. The synchronous ones (JSON, CloudEvents, Avro,
 /// Confluent Avro) reach it through rustcdc's blanket `impl<T: Codec> AsyncCodec for T`;
 /// the two that resolve subjects lazily — Confluent JSON Schema and Protobuf, whose
 /// first encode per subject is a registry round-trip — implement `AsyncCodec` directly.

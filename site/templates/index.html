@@ -281,8 +281,9 @@
         <h3>Large transactions, streamed</h3>
         <p>
           On PostgreSQL 14+ a large transaction streams while it runs instead of spilling to the
-          primary's disk. rustcdc holds it in bounded memory, then a spill file, and releases it
-          only at the commit: a rollback reaches no sink.
+          primary's disk, and nothing reaches a sink before its commit. Memory stays bounded
+          however large it is, and a restart part-way through resumes inside it: no row lost,
+          none repeated.
         </p>
         <a href="{{ get_url(path='/docs/connectors/postgres/') }}#large-transactions">Large transactions →</a>
       </article>

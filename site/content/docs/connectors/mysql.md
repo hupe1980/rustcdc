@@ -111,7 +111,7 @@ restart reads the transaction again and drops exactly those: no row lost, none r
 changed in between, the transaction is replayed whole and a WARN says why.
 
 *Limit:* the connector holds an open transaction's events in memory until its XID, however large
-it is. PostgreSQL bounds this with `transaction_buffer_bytes`; MySQL and MariaDB do not yet.
+it is. PostgreSQL bounds this with `transaction_buffer_bytes`; MySQL and MariaDB do not.
 
 ## 3. Setting up MySQL
 

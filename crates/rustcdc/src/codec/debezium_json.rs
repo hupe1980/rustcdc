@@ -1,35 +1,13 @@
 //! Debezium-compatible change-event JSON for PostgreSQL rows (**experimental**).
 //!
-//! [`DebeziumJsonCodec`] writes what Debezium's PostgreSQL connector writes with
-//! `key.converter.schemas.enable=false` and `value.converter.schemas.enable=false`, so
-//! consumers written against Debezium read rustcdc's records unchanged. It types every value
-//! from the row's own [`RowShape`]: no catalogue lookup, no schema event.
+//! [`DebeziumJsonCodec`] writes what Debezium's PostgreSQL connector writes with schemas
+//! disabled, typing every value from the row's own [`RowShape`], so consumers written against
+//! Debezium read rustcdc's records unchanged. The target is **Debezium 3.6.0.Final**, pinned by
+//! a golden corpus in `fixtures/debezium_json/`.
 //!
-//! The compatibility target is **Debezium 3.6.0.Final**. Every mapping below is pinned by a
-//! record of a golden corpus captured from that release and from rustcdc on the same
-//! statements; see `fixtures/debezium_json/` in the crate and the `debezium-json` page of the
-//! documentation.
-//!
-//! **Experimental:** behind the `debezium-json` feature and outside the 1.0 compatibility
-//! promise. It tracks another project's format, which can change under it.
-//!
-//! # What differs from Debezium, on purpose
-//!
-//! - `source.version` names rustcdc, not a Debezium release.
-//! - `decimal.handling.mode` defaults to `string`: Debezium's own default, `precise`, is
-//!   base64 bytes that need the schema this format omits. `double` is the other mode.
-//! - `source.ts_us` and `ts_ns` are the commit time in milliseconds, scaled: rustcdc's event
-//!   carries milliseconds. `source.sequence` and `xmin` are `null`.
-//! - A snapshot row's `source.snapshot` is `"true"`; Debezium's `first`/`last` markers are
-//!   not reproduced, and its `lsn` and `txId` are `null`.
-//!
-//! # What it refuses
-//!
-//! A row without a shape, a value whose text does not parse as its declared type, and a
-//! column of a type whose Debezium form this codec does not reproduce (geometric types,
-//! `hstore`, bit strings, arrays of anything but text, integers, `numeric`, `boolean`, `date`
-//! and `uuid`) fail the event: emitting text where a consumer reads a typed value is the
-//! failure this codec exists to avoid.
+//! Behind the `debezium-json` feature and outside the 1.0 compatibility promise: it tracks
+//! another project's format. What it maps, what differs from Debezium and what it refuses is on
+//! the [Debezium-compatible JSON](https://hupe1980.github.io/rustcdc/docs/debezium-json/) page.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;

@@ -822,19 +822,13 @@ pub struct PostgresSourceConfig {
     /// Default: unset, the system temporary directory.
     #[serde(default)]
     pub stream_spill_directory: Option<std::path::PathBuf>,
-    /// Bytes of one open transaction's decoded events held until its commit, measured as
-    /// their estimated serialized size.
+    /// Bytes of one open transaction's decoded events held until its commit, by their
+    /// estimated JSON size (their size in memory is several times larger).
     ///
-    /// A transaction's events are released together at its commit, which is when its size
-    /// is known. Past this limit they are released as they come, with `total_events: None`;
-    /// the transaction's last event still carries the total. A checkpoint taken inside the
-    /// transaction records how much of it was delivered, so a restart drops that part rather
-    /// than delivering it again — under every delivery contract.
-    ///
-    /// It is the estimated size of the events as JSON, not their size in memory, which is
-    /// several times larger. Under `wal_transport = "sql_peek"` it bounds one transaction's
-    /// raw messages instead, and a transaction past it fails the stream: a peek returns whole
-    /// transactions and cannot release one in parts.
+    /// Past it, events are released as they come with `total_events: None`; the last carries
+    /// the total, and a checkpoint inside the transaction records how much was delivered.
+    /// Under `wal_transport = "sql_peek"` it bounds one transaction's raw messages, and a
+    /// transaction past it fails the stream: a peek cannot release one in parts.
     ///
     /// Default: 256 MiB.
     #[serde(default = "PostgresSourceConfig::default_transaction_buffer_bytes")]

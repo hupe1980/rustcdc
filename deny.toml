@@ -32,14 +32,11 @@ ignore = [
     # does not use it. Remove when parquet moves off it.
     { id = "RUSTSEC-2024-0436" },
 
-    # RUSTSEC-2023-0071: rsa 0.9.x — Marvin timing side-channel on private-key operations;
-    # patched in rsa 0.10. Paths (`cargo tree -i rsa -e normal`, 2026-11-30): reqsign-core
-    # 3.3, reqsign-google 3.4 and reqsign-azure-storage 3.3 (opendal 0.58's GCS and Azure
-    # request signing, and iceberg-storage-opendal 0.11), and rustcdc-server itself, for the
-    # Snowflake key-pair JWT (`sink/snowflake.rs`, RS256 signing). No path decrypts, and
-    # every signature is over a request the process built, not attacker-chosen input.
-    # rustcdc-server stays on 0.9 because moving alone would duplicate `rsa` without clearing
-    # the advisory. Remove when reqsign releases against rsa >= 0.10, and move with it.
+    # RUSTSEC-2023-0071: rsa 0.9 — Marvin timing side-channel; fixed in 0.10. Reached through
+    # reqsign (opendal 0.58's request signing) and the server's Snowflake JWT
+    # (`cargo tree -i rsa -e normal`, 2026-11-30). Every path signs a request the process
+    # built; none decrypts. Moving the server alone would duplicate `rsa` and clear nothing.
+    # Remove when reqsign moves to rsa 0.10, and move with it.
     { id = "RUSTSEC-2023-0071" },
 
     # RUSTSEC-2026-0440: astral-tokio-tar is unmaintained (2026-11-03). Reached only through

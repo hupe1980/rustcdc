@@ -7,185 +7,136 @@ what breaks and what to do about it.
 
 ## 0.24.0
 
-A transaction larger than a batch is delivered once and loses nothing across a restart, on
-PostgreSQL, MySQL and MariaDB; a PostgreSQL transaction larger than memory is captured with bounded
-memory under every delivery contract. **Upgrade now if you capture MySQL or MariaDB**: 0.23 and
-earlier lose the rest of a transaction that is stopped after its first batch.
+A transaction larger than a batch arrives once and loses nothing across a restart, on PostgreSQL,
+MySQL and MariaDB; a PostgreSQL transaction larger than memory is captured with bounded memory.
+**Upgrade now if you capture MySQL or MariaDB, or write to Snowflake**: 0.23 can lose rows on a
+restart in both.
 
 ### Fixed: MySQL and MariaDB lost the rest of a transaction split across batches
 
-The runtime cuts batches at `max_buffer_size` (10 000 by default), which knows nothing about
-transactions. Every event of a binlog transaction carried the coordinate after its commit, and the
-checkpoint after the first batch was that coordinate: a restart then skipped the rest of the
-transaction. A pipeline stopped (crash, deploy, OOM) between two batches of one transaction lost
-the remainder silently.
+Batches are cut at `max_buffer_size` (10 000 by default), whatever the transaction. Every event of
+a binlog transaction carried the coordinate after its commit, so the checkpoint after its first
+batch skipped the rest of it on a restart. Every event but a transaction's last now resumes from
+before the transaction (its coordinate, and the GTID set before its GTID).
 
-- Every event of a transaction but its last now resumes from where the stream stood before the
-  transaction: the coordinate, and the GTID set before its GTID.
-- *Evidence*: `mysql_split_transaction_integration` commits a 300-row transaction, acknowledges a
-  100-row batch, restarts: **200 rows never arrived** on 0.23.2, on MySQL and MariaDB alike; now
-  each arrives once. Planted with the fix removed, it fails with the same 200 missing.
+- *Evidence*: `mysql_split_transaction_integration` commits 300 rows, acknowledges 100, restarts:
+  **200 rows never arrived** on 0.23.2, on MySQL and MariaDB; now each arrives once. Planted with
+  the fix removed, the same 200 are missing.
 
 ### Fixed: a Snowflake sink dropped new rows after a restart
 
-On reopen the sink matched Snowflake's committed offset token against each replayed event's
-`source.offset` and skipped events until one matched, for up to `resume_scan_max_events`
-(1 000 000). After an ordinary restart the checkpoint is already past that event, so it is never
-replayed: the new rows in that window were skipped. And `source.offset` is not unique (a MySQL
-transaction's events, a PostgreSQL COPY's rows), so a crash replay could append committed rows
-again.
+On reopen the sink skipped replayed events until one's `source.offset` matched Snowflake's
+committed token, for up to 1 000 000 events. After an ordinary restart that event is never
+replayed, so new rows were skipped; and `source.offset` is not unique, so a crash replay could
+append committed rows again. The token is now `<checkpoint>:<n>:<digest>`, the `n`th event after
+a durable checkpoint: a token naming an older checkpoint skips nothing, the same one skips exactly
+`n`, a newer one stops delivery naming both.
 
-- The token is now `<checkpoint>:<n>:<digest>`: the `n`th event the sink received after the
-  durable checkpoint with that committed count. On reopen, a token naming an older checkpoint
-  skips nothing; the same checkpoint skips exactly `n`; a newer one stops delivery naming both.
-- *Breaking:* `sink.snowflake.resume_scan_max_events` is removed.
-  `rustcdc_sink_snowflake_resume_scan_exhausted_total` is now
-  `rustcdc_sink_snowflake_resume_boundary_mismatches_total`.
-- *Migrating:* a channel holding a token written by 0.23 fails preflight, naming
-  `sink.snowflake.channel`. Use a new channel, or drop the old one.
-- *Limit:* the position relies on the replay reproducing the events after the checkpoint.
-  SQL Server replays a split transaction whole (duplicates, counted as a boundary mismatch); a
-  transform that drops events non-deterministically can make rows arrive twice or not at all.
-- *Evidence:* against the Snowpipe Streaming fake, an ordinary restart delivered **0 of 2** new
-  rows on 0.23.2, and three committed rows sharing one offset were appended twice; both now
-  hold (`snowflake_contract`, 7 tests new or rewritten). Five plants each fail a test. No live
-  Snowflake account: the request shapes are pinned against the published reference only.
+- *Limit*: it relies on the replay reproducing the events after the checkpoint. SQL Server replays
+  a split transaction whole (duplicates, counted); a non-deterministic transform can make rows
+  arrive twice or not at all.
+- *Evidence*: against the Snowpipe Streaming fake, an ordinary restart delivered **0 of 2** new
+  rows on 0.23.2, and rows sharing an offset were appended twice; `snowflake_contract` now pins
+  both, and five plants each fail a test. No live Snowflake account was used.
 
 ### Changed: a restart inside a transaction resumes inside it (#49)
 
-A checkpoint inside a transaction now records how many of its data events were delivered
-(`checkpoint::TransactionResume`, on `PostgresOffset` and `MysqlOffset`). A restart reads the
-transaction again from its start and drops exactly that many, so a transaction delivered across
-several batches arrives **once** — under `effectively_once` too, whose table stated the opposite
-until now. SQL Server is unchanged: it replays a split transaction whole.
+A checkpoint inside a transaction records how many of its data events were delivered
+(`checkpoint::TransactionResume`). A restart reads the transaction again and drops exactly those,
+so a split transaction arrives once, under `effectively_once` too. SQL Server still replays it
+whole.
 
 - Schema-change events are not counted: PostgreSQL emits one inside a transaction only when the
-  session saw the table with another shape first, so a replay need not reproduce it.
-- The count is trusted only when it describes the stream: on PostgreSQL the first transaction
-  after the restart must carry the recorded xid, and a count past the transaction's end fails,
-  each with a terminal error. If the capture filter changed in between (include/exclude lists;
-  on PostgreSQL also the publication and logical-message capture), the transaction is replayed
-  whole and a WARN says why.
-- *Evidence*: a round trip at every cut point of a six-row transaction delivers each row once
-  (`a_restart_inside_a_transaction_delivers_each_row_once`). The PostgreSQL crash worker,
-  killed after acknowledging 256 rows of a 3 000-row transaction, is followed by exactly the
-  2 744 others in all three variants (checkpoint seeded, early-released, no checkpoint); with
-  `resume_within` planted out of the worker, 3 000 arrive. Each guard is planted and fails its test.
+  session saw another shape first.
+- A wrong xid (PostgreSQL) or a count past the transaction's end stops the stream with a terminal
+  error. A changed capture filter replays the transaction whole, with a WARN.
+- *Evidence*: a round trip at every cut point delivers each row once. The PostgreSQL crash worker,
+  killed after acknowledging 256 of 3 000 rows, is followed by exactly the other 2 744 in all
+  three variants; with `resume_within` planted out, 3 000 arrive. Each guard is planted.
 
 ### Changed: a large PostgreSQL transaction is bounded in memory (#35, adopting #48)
 
-The decoder held every event of a transaction until its COMMIT message, and a transaction larger
-than the process's memory got it OOM-killed on every restart. Thanks to @vu2jpr for the
-measurement and for #48, which this release adopts.
+The decoder held a transaction's events until its COMMIT message, and one larger than memory got
+the process OOM-killed on every restart. `transaction_buffer_bytes` (default 256 MiB of estimated
+serialized size) now bounds it: past it, events are released as they come with
+`total_events: null` (`0` in Avro and Protobuf), and the last one carries the total. Under
+`sql_peek`, which reads whole transactions, the stream stops at the limit with an error naming it.
+Thanks to @vu2jpr for the measurement and for #48.
 
-- `transaction_buffer_bytes` (default 256 MiB, the events' estimated serialized size) bounds it.
-  Past it events are released as they come, with `total_events: null` (`0` in Avro and
-  Protobuf); the transaction's last event carries the total.
-- Under every delivery contract and boundary policy: with the in-transaction resume, a release
-  in parts never delivers a part twice. `preserve_transactions` keeps its documented behaviour.
-- `wal_transport = "sql_peek"` fails past the limit with a terminal error naming it and
-  `streaming_replication`: a peek returns whole transactions.
 - *Evidence*: a 3 000-row transaction against a 16 KiB buffer is delivered under
-  `preserve_transactions` and fails cleanly under `sql_peek` (container suite); unit tests pin
-  early release, numbering and totals.
+  `preserve_transactions` and stops cleanly under `sql_peek` (container suite).
 
-### Breaking
+### Added: PostgreSQL 19, with no server restart
 
-- `PostgresOffset` and `MysqlOffset` have a new public field, `transaction`. Struct literals add
-  `transaction: None`, or use `PostgresOffset::new` / `MysqlOffset::new`.
-- `StreamHandle` gains `resume_within` (defaulted). A handle that wraps another must forward it,
-  as it forwards `resume_offset_for`.
-- `PostgresSourceConfig` has a new public field, `transaction_buffer_bytes`.
+The full suites run on PostgreSQL 19.0; 15–18 stay tested. On 19 the default
+`wal_level = replica` is enough: the server enables logical decoding when the connector creates
+its slot, so the guides drop the `wal_level` step and its restart.
 
-### Upgrading
-
-- A checkpoint written by 0.23 has no in-transaction position and resumes as before.
-- A PostgreSQL pipeline under `sql_peek` that sees a transaction larger than 256 MiB of events now
-  stops with an error naming `transaction_buffer_bytes`, where it used to grow memory. Raise it,
-  or move to `streaming_replication`.
-- MySQL and MariaDB still hold an open transaction in memory until its XID; bounding it is the
-  next step.
+- *Evidence*: `postgres_default_wal_level_integration` captures from a stock `postgres:19` on
+  both WAL transports, and fails its precondition when `wal_level=logical` is planted.
 
 ### Added: an experimental `debezium_json` codec (#38)
 
 `[sink.codec] type = "debezium_json"` (library: `DebeziumJsonCodec`, feature `debezium-json`)
-writes Debezium 3.6's PostgreSQL change-event JSON with schemas disabled, typing each value from
-the row's shape, so consumers written against Debezium need no change. Thanks to @vu2jpr for the
-proposal and the side-by-side comparison.
+writes Debezium 3.6's PostgreSQL change-event JSON, typed from each row's shape, so consumers
+written against Debezium need no change. Outside the 1.0 promise, since it tracks another
+project's format. Thanks to @vu2jpr for the proposal.
 
-- Keyless rows and truncates go out with a null key, a primary-key change as delete +
-  tombstone + create, and schema changes not at all — the format's own rules, stated by the
-  codec (`Codec::delivery`) rather than a sink setting.
-- `decimal_handling_mode` is `string` (default) or `double`; any other value or mode key is
-  rejected at load. So are a non-PostgreSQL source, `row_shape = "id"`, the WASM transform
-  runtime and any transform other than filter or route. A value the codec does not reproduce
-  fails the event (dead-lettered when a DLQ is configured) rather than going out as text.
-- Experimental: outside the 1.0 promise, since it tracks another project's format.
-- *Breaking (library):* `Codec` and `AsyncCodec` gain a defaulted `delivery()` returning
-  `CodecDelivery`. `BuiltSink::send_encoded` and `KafkaSink::send_encoded` take `Option<Bytes>`
-  keys.
-- *Evidence:* `tests/debezium_json_corpus.rs` compares every record against a corpus recorded
-  from Debezium Server 3.6.0.Final on the same statements, in both decimal modes; each of about
-  40 mappings is planted wrong and fails it. Where the corpus contradicted the proposal's table
-  (key changes, message keys, NaN spellings, infinite dates, `interval` months), the codec
-  follows the corpus. Not reproduced, and documented: Debezium's key-change headers, the
-  snapshot `first`/`last` markers, sub-millisecond commit times, typed domains.
-
-### Added: PostgreSQL 19, with no server restart
-
-PostgreSQL 19.0 (2026-11-19) is now the version the full suites run on; 15–18 stay tested.
-On 19 rustcdc needs **no `wal_level` change and no restart**: under the default
-`wal_level = replica` the server enables logical decoding itself when the connector creates its
-slot. The getting-started guide and the PostgreSQL guide say so.
-
-- *Evidence*: `postgres_default_wal_level_integration` runs both WAL transports against a stock
-  `postgres:19` started with no options, asserts the server reports `wal_level = replica`, and
-  receives the insert; with `wal_level=logical` planted it fails on that precondition. The full
-  PostgreSQL suites run on 19.
+- Keyless rows and truncates get a null key, a primary-key change becomes delete + tombstone +
+  create, schema changes are not sent: the format's rules, stated by the codec
+  (`Codec::delivery`).
+- Rejected at load: a non-PostgreSQL source, `row_shape = "id"`, WASM transforms, transforms
+  other than filter and route, and `decimal_handling_mode` other than `string` or `double`. A value
+  it does not reproduce fails the event instead of going out as text.
+- *Evidence*: `tests/debezium_json_corpus.rs` matches a corpus recorded from Debezium Server
+  3.6.0.Final record for record; each of about 40 mappings, planted wrong, fails it.
 
 ### Security: dependency advisories
 
-`cargo deny check` failed on 11 advisories when this release was cut; it passes now.
+- **wasmtime 50.0.3** fixes RUSTSEC-2026-0566 to -0573, among them a WASM guest able to abort the
+  process that holds the replication connection.
+- **url**, **libz-sys** and **parquet** fix RUSTSEC-2026-0592, -0544 and -0595;
+  **curve25519-dalek 5.1**, through **ed25519-dalek 3**, fixes RUSTSEC-2026-0620.
+- **chrono** (unmaintained, RUSTSEC-2026-0543) is no longer used by the server; it remains only
+  under the Iceberg sink's Arrow and Parquet. **rsa 0.9** (RUSTSEC-2023-0071) remains under
+  opendal's request signing and the Snowflake JWT, neither of which decrypts.
 
-- **wasmtime 50.0.3** fixes RUSTSEC-2026-0566 to -0573, among them a WASM guest able to abort
-  the host process. That matters here because the WASM transform runtime runs inside the process
-  that holds the replication connection.
-- **url 2.5.9**, **libz-sys 1.1.33** and **parquet 58.4.2** fix RUSTSEC-2026-0592, -0544 and
-  -0595. **curve25519-dalek 5.1** (through **ed25519-dalek 3**, which signs webhooks and verifies
-  admin token manifests) fixes RUSTSEC-2026-0620.
-- **chrono** is unmaintained (RUSTSEC-2026-0543) and the server no longer uses it. It remains in
-  the graph only through the Iceberg sink's Arrow and Parquet stack.
-- **rsa 0.9** (RUSTSEC-2023-0071) remains, through opendal's request signing and the Snowflake
-  key-pair JWT, until reqsign moves to rsa 0.10. No path decrypts.
+### Changed: jiff replaces chrono in the server
 
-### Changed: chrono replaced by jiff in the server
+Admin API timestamps, the audit chain and the token-manifest signing payload are byte-identical,
+so manifests signed by earlier releases still verify. `not_before` and `expires_at` now refuse
+more than nine fraction digits and read a leap second `:60` as `:59`.
 
-The admin API's timestamps are unchanged on the wire: RFC 3339 in UTC with `Z` and a 0-, 3-, 6-
-or 9-digit fraction; CloudEvents `time` keeps `+00:00`. The audit chain's canonical form and the
-token-manifest signing payload are byte-identical, so manifests signed by earlier releases still
-verify. `not_before` and `expires_at` accept RFC 3339 with any offset, as before; jiff also accepts
-a few more forms (`+02`, minutes without seconds), refuses more than nine fraction digits, and
-reads a leap second `:60` as `:59`.
+- *Evidence*: `admin_timestamps_keep_their_wire_format` drives the real handlers; it caught
+  `/status` emitting `.12Z` instead of `.120Z` before release.
 
-- *Evidence*: `admin_timestamps_keep_their_wire_format` drives the real handlers and pins every
-  field. It caught `/status` emitting `.12Z` instead of `.120Z` during the migration, before it
-  shipped. chrono and jiff were compared on 55 instants, pre-1970 included.
+### Changed: dependencies and the local gate
 
-### Changed: dependency majors
+- opentelemetry 0.33, tracing-opentelemetry 0.34, protox 0.10 (one duplicate crate fewer),
+  testcontainers 0.28. Majors that would duplicate a crate, or that `iceberg` 0.11 pins, stay.
+- `cargo xtask gate` adds `lib-subset`, `lib-mysql` and `doc`: #48 passed the gate and failed 25
+  CI jobs on exactly those errors. `every_library_container_suite_is_run_by_ci` fails when no
+  workflow or script runs a library container suite, since such a suite skips and reports `ok`.
 
-opentelemetry 0.33 and tracing-opentelemetry 0.34; protox 0.10, which removes a duplicate
-`logos`; testcontainers 0.28 for the container suites. Declined, each for a stated reason in
-`deny.toml` or the commit: tower-http 0.7, toml 1.x, rsa 0.10, mysql_common 0.38 and the
-Zerobus SDK 3.x (each would duplicate a crate or needs a matching upstream release), and every
-crate `iceberg` 0.11 pins.
+### Breaking
 
-### Changed: the local gate sees what CI's feature-subset jobs see
+- `PostgresOffset` and `MysqlOffset` gain a public field, `transaction`; struct literals add
+  `transaction: None`, or use `::new`. `PostgresSourceConfig` gains `transaction_buffer_bytes`.
+- `StreamHandle` gains `resume_within` (defaulted); a handle that wraps another must forward it.
+- `Codec` and `AsyncCodec` gain a defaulted `delivery()`; `BuiltSink::send_encoded` and
+  `KafkaSink::send_encoded` take `Option<Bytes>` keys.
+- `sink.snowflake.resume_scan_max_events` is removed;
+  `rustcdc_sink_snowflake_resume_scan_exhausted_total` is now
+  `rustcdc_sink_snowflake_resume_boundary_mismatches_total`.
 
-`cargo xtask gate` adds `lib-subset` and `lib-mysql` (clippy on the library without default features, and with MySQL alone) and `doc`
-(rustdoc with `-D warnings`). #48 passed the gate and failed 25 CI jobs on exactly those two
-errors; each is planted and caught. A new architecture test,
-`every_library_container_suite_is_run_by_ci`, fails when a library container suite is named by
-neither the workflow nor a script: such a suite skips and reports `ok`.
+### Upgrading
+
+- A checkpoint written by 0.23 has no in-transaction position and resumes as before.
+- A Snowflake channel holding a 0.23 token fails preflight, naming `sink.snowflake.channel`: use a
+  new channel, or drop the old one.
+- Under `sql_peek`, a transaction over 256 MiB of events now stops the stream instead of growing
+  memory: raise `transaction_buffer_bytes`, or use `streaming_replication`.
+- MySQL and MariaDB still hold an open transaction in memory until its XID.
 
 ## 0.23.2
 
