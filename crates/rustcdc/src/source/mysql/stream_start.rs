@@ -9,6 +9,8 @@ pub(super) struct MysqlStreamStartPosition {
     pub(super) binlog_file: String,
     pub(super) binlog_pos: u32,
     pub(super) gtid: String,
+    /// The checkpoint's in-transaction position, if it falls inside one.
+    pub(super) transaction: Option<crate::checkpoint::TransactionResume>,
 }
 
 pub(super) async fn resolve_stream_start_position(
@@ -56,8 +58,10 @@ pub(super) async fn resolve_stream_start_position(
             .unwrap_or_default()
     };
 
+    let mut transaction = None;
     if let Some(offset) = resume_from {
         let resumed = decode_stream_resume_position(source_type, offset)?;
+        transaction = resumed.transaction.clone();
 
         // Before resuming, verify the server has not purged binlogs we still need.
         //
@@ -86,6 +90,7 @@ pub(super) async fn resolve_stream_start_position(
         binlog_file,
         binlog_pos,
         gtid,
+        transaction,
     })
 }
 

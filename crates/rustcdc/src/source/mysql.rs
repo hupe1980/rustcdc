@@ -798,6 +798,21 @@ impl MysqlBinlogProvider for LiveMysqlBinlogProvider {
     }
 }
 
+/// Transactions remembered for `resume_offset_for`; the commit barrier bounds how many can be
+/// in flight, so the cap only matters if a consumer stops acknowledging.
+const MAX_TRACKED_TRANSACTIONS: usize = 100_000;
+
+/// A committed transaction whose events may still be checkpointed.
+#[derive(Debug)]
+struct MysqlTxBoundary {
+    tx_id: u64,
+    /// Before the transaction: every event of it but its last resumes here.
+    start: String,
+    /// After its commit: its last event resumes here.
+    end: String,
+    layout: crate::source::transaction::TransactionLayout,
+}
+
 /// Live binlog stream. Obtain via `MysqlConnection::start_stream`.
 pub struct MysqlStreamHandle {
     source_name: String,
@@ -805,7 +820,22 @@ pub struct MysqlStreamHandle {
     provider: Box<dyn MysqlBinlogProvider>,
     current_tx_id: Option<u64>,
     current_commit_ts: u64,
-    partial_tx_events: Vec<Event>,
+    /// The open transaction's events. Unbounded on MySQL: an event released before its
+    /// commit would need a position of its own, and every MySQL event carries its
+    /// transaction's commit position, which is not known before the commit.
+    tx_buffer: crate::source::transaction::TransactionBuffer,
+    /// The GTID set before the open transaction's GTID was merged into it.
+    gtid_before_tx: Option<String>,
+    /// Where the stream stood before the open transaction: every event of it but its last
+    /// resumes here.
+    tx_start: String,
+    /// Boundaries of committed transactions whose events may still be checkpointed.
+    tx_boundaries: VecDeque<MysqlTxBoundary>,
+    /// The checkpoint's in-transaction position, applied to the first transaction decoded.
+    pending_resume: Option<crate::checkpoint::TransactionResume>,
+    /// Fingerprint of the table filter; see
+    /// [`TransactionResume::filter`](crate::checkpoint::TransactionResume::filter).
+    capture_filter: String,
     requeued_events: VecDeque<Event>,
     events_polled: u64,
     max_events_per_poll: usize,
@@ -837,7 +867,15 @@ impl MysqlStreamHandle {
             provider,
             current_tx_id: None,
             current_commit_ts: 0,
-            partial_tx_events: Vec::new(),
+            tx_buffer: crate::source::transaction::TransactionBuffer::new(u64::MAX),
+            gtid_before_tx: None,
+            tx_start: String::new(),
+            tx_boundaries: VecDeque::new(),
+            pending_resume: None,
+            capture_filter: crate::source::transaction::capture_filter_fingerprint(&[
+                &table_include_list,
+                &table_exclude_list,
+            ]),
             requeued_events: VecDeque::new(),
             events_polled: 0,
             max_events_per_poll: max_events_per_poll.max(1),
@@ -1457,6 +1495,7 @@ impl Source for MysqlConnection {
         };
 
         let start = resolve_stream_start_position(&pool, self.source_type(), resume_from).await?;
+        let resume_within = start.transaction.clone();
 
         // Two catalog reads, once per stream start. The binlog decode path is synchronous
         // and has no SQL connection, so the declared types of a table cannot be fetched
@@ -1511,6 +1550,7 @@ impl Source for MysqlConnection {
             catalog_columns,
             catalog_primary_keys,
         );
+        handle.pending_resume = resume_within;
         // Re-reads after a DDL statement go through the connector's own connections, so an
         // `AwsIamToken` stream mints a fresh token per read like every other query.
         handle
@@ -1667,7 +1707,7 @@ impl StreamHandle for MysqlStreamHandle {
                 .poll_events(self.max_events_per_poll, deadline)
                 .await?;
             if !messages.is_empty() {
-                let events = self.process_messages(messages).await;
+                let events = self.process_messages(messages).await?;
                 if !events.is_empty() {
                     tracing::debug!(
                         target: "rustcdc::source::mysql",
@@ -1726,6 +1766,56 @@ impl StreamHandle for MysqlStreamHandle {
 
     async fn confirm_lsn(&mut self, _lsn: u64) -> Result<()> {
         Ok(())
+    }
+
+    fn resume_offset_for(&self, event: &Event) -> Option<String> {
+        // Every event of a transaction carries its commit position, which skips the whole
+        // transaction on a restart. A transaction is delivered in as many batches as it
+        // takes, so only its last event may resume from there; every other resumes from
+        // before it, and `resume_within` says how much of it to drop.
+        let tx = event.transaction.as_ref()?;
+        match self.tx_boundary(tx.tx_id) {
+            Some(boundary) => Some(if is_last_of_transaction(event) {
+                boundary.end.clone()
+            } else {
+                boundary.start.clone()
+            }),
+            None => (self.current_tx_id == Some(tx.tx_id)).then(|| self.tx_start.clone()),
+        }
+    }
+
+    fn resume_within(&self, event: &Event) -> Option<crate::checkpoint::TransactionResume> {
+        let tx = event.transaction.as_ref()?;
+        let layout = match self.tx_boundary(tx.tx_id) {
+            Some(_) if is_last_of_transaction(event) => return None,
+            Some(boundary) => boundary.layout.clone(),
+            None if self.current_tx_id == Some(tx.tx_id) => self.tx_buffer.layout(),
+            None => return None,
+        };
+        // MySQL's transaction id is a counter of this session, not a property of the
+        // transaction; the resume position (just before it) is what identifies it.
+        crate::source::transaction::resume_within(
+            None,
+            &layout,
+            tx.event_index,
+            &self.capture_filter,
+        )
+    }
+}
+
+fn is_last_of_transaction(event: &Event) -> bool {
+    event.transaction.as_ref().is_some_and(|tx| {
+        tx.total_events
+            .is_some_and(|total| tx.event_index.saturating_add(1) >= total)
+    })
+}
+
+impl MysqlStreamHandle {
+    fn tx_boundary(&self, tx_id: u64) -> Option<&MysqlTxBoundary> {
+        self.tx_boundaries
+            .iter()
+            .rev()
+            .find(|boundary| boundary.tx_id == tx_id)
     }
 }
 
@@ -3316,6 +3406,7 @@ mod tests {
             binlog_pos: 777,
             source_flavor: "mysql".into(),
             incremental_snapshot: None,
+            transaction: None,
         };
         let restored = super::parser::decode_stream_resume_position("mysql", &offset).unwrap();
         assert_eq!(restored.binlog_file, "mysql-bin.000010");
@@ -3687,6 +3778,7 @@ mod tests {
             source_flavor: "mysql".into(),
             gtid: String::new(),
             incremental_snapshot: None,
+            transaction: None,
         };
         let mut conn = make_connection_with_watermarks(wm.clone(), wm.clone());
         let result = conn
@@ -3706,6 +3798,7 @@ mod tests {
             source_flavor: "mysql".into(),
             gtid: String::new(),
             incremental_snapshot: None,
+            transaction: None,
         };
         let stream_wm = MysqlOffset {
             binlog_file: "mysql-bin.000001".into(),
@@ -3713,6 +3806,7 @@ mod tests {
             source_flavor: "mysql".into(),
             gtid: String::new(),
             incremental_snapshot: None,
+            transaction: None,
         };
         let mut conn = make_connection_with_watermarks(snapshot_wm, stream_wm);
         let result = conn
@@ -3731,6 +3825,7 @@ mod tests {
             source_flavor: "mysql".into(),
             gtid: String::new(),
             incremental_snapshot: None,
+            transaction: None,
         };
         let stream_wm = MysqlOffset {
             binlog_file: "mysql-bin.000001".into(),
@@ -3738,6 +3833,7 @@ mod tests {
             source_flavor: "mysql".into(),
             gtid: String::new(),
             incremental_snapshot: None,
+            transaction: None,
         };
         let mut conn = make_connection_with_watermarks(snapshot_wm, stream_wm);
         let err = conn
@@ -3756,6 +3852,7 @@ mod tests {
             source_flavor: "mysql".into(),
             gtid: String::new(),
             incremental_snapshot: None,
+            transaction: None,
         };
         let stream_wm = MysqlOffset {
             binlog_file: "mysql-bin.000002".into(),
@@ -3763,6 +3860,7 @@ mod tests {
             source_flavor: "mysql".into(),
             gtid: String::new(),
             incremental_snapshot: None,
+            transaction: None,
         };
         let mut conn = make_connection_with_watermarks(snapshot_wm, stream_wm);
         let err = conn
@@ -3796,6 +3894,7 @@ mod tests {
             source_flavor: "mysql".into(),
             gtid: String::new(),
             incremental_snapshot: None,
+            transaction: None,
         });
         let err = conn
             .perform_handoff(&mut AlreadyDoneSnapshotHandle, &mut NoOpStreamHandle)
@@ -3812,6 +3911,7 @@ mod tests {
             source_flavor: "mysql".into(),
             gtid: String::new(),
             incremental_snapshot: None,
+            transaction: None,
         };
         let stream_wm = MysqlOffset {
             binlog_file: "mysql-bin.000001".into(),
@@ -3819,6 +3919,7 @@ mod tests {
             source_flavor: "mysql".into(),
             gtid: String::new(),
             incremental_snapshot: None,
+            transaction: None,
         };
         let mut conn = make_connection_with_watermarks(snapshot_wm, stream_wm);
         let result = conn
@@ -3837,6 +3938,7 @@ mod tests {
             source_flavor: "mysql".into(),
             gtid: String::new(),
             incremental_snapshot: None,
+            transaction: None,
         };
         let stream_wm = MysqlOffset {
             binlog_file: "mysql-bin.000001".into(),
@@ -3844,6 +3946,7 @@ mod tests {
             source_flavor: "mysql".into(),
             gtid: String::new(),
             incremental_snapshot: None,
+            transaction: None,
         };
         let mut conn = make_connection_with_watermarks(snapshot_wm, stream_wm);
 

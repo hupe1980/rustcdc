@@ -562,11 +562,10 @@ impl PostgresStreamHandle {
     }
 
     /// Hold an event of the open transaction, releasing what the buffer gives back.
-    fn hold(&mut self, event: Event, released: &mut Vec<Event>) -> Result<()> {
-        let early = self.tx_buffer.push(event)?;
+    fn hold(&mut self, event: Event, released: &mut Vec<Event>) {
+        let early = self.tx_buffer.push(event);
         self.events_polled = self.events_polled.saturating_add(early.len() as u64);
         released.extend(early);
-        Ok(())
     }
 
     pub(super) async fn process_messages(
@@ -591,24 +590,42 @@ impl PostgresStreamHandle {
                     self.current_xid = Some(begin.xid);
                     self.current_commit_ts = pg_timestamp_to_millis(begin.commit_timestamp_us);
                     self.current_tx_start = self.resume_floor;
-                    self.tx_buffer.begin();
+                    // The checkpoint's in-transaction position belongs to the first
+                    // transaction decoded: the stream resumed from just before it.
+                    let skip = match self.pending_resume.take() {
+                        Some(resume) => match crate::source::transaction::decide_resume(
+                            &resume,
+                            Some(u64::from(begin.xid)),
+                            &self.capture_filter,
+                            "postgres",
+                        )? {
+                            crate::source::transaction::ResumeDecision::Skip(n) => n,
+                            crate::source::transaction::ResumeDecision::ReplayWhole => 0,
+                        },
+                        None => 0,
+                    };
+                    self.tx_buffer.begin(skip);
                 }
                 PgOutputMessage::Commit(commit) => {
                     self.stream.lsn_position = commit.end_lsn;
                     self.resume_floor = self.resume_floor.max(commit.end_lsn);
                     // Remember where this transaction starts and ends: its events resume from
                     // the start until its last one. See `PostgresStreamHandle::resume_offset_for`.
+                    let label = self
+                        .current_xid
+                        .map_or_else(|| "unknown".to_string(), |xid| xid.to_string());
+                    let (mut held, layout) = self.tx_buffer.commit(&label)?;
                     if let Some(xid) = self.current_xid {
-                        self.committed_tx_ends.push_back((
-                            u64::from(xid),
-                            self.current_tx_start,
-                            commit.end_lsn,
-                        ));
+                        self.committed_tx_ends.push_back(super::TxBoundary {
+                            xid: u64::from(xid),
+                            start_lsn: self.current_tx_start,
+                            end_lsn: commit.end_lsn,
+                            layout,
+                        });
                         while self.committed_tx_ends.len() > super::MAX_TRACKED_TX_ENDS {
                             self.committed_tx_ends.pop_front();
                         }
                     }
-                    let mut held = self.tx_buffer.commit();
                     let total = held.len();
                     self.events_polled += total as u64;
                     tracing::trace!(
@@ -724,7 +741,7 @@ impl PostgresStreamHandle {
                             self.build_relation_schema_change_event(&rel, table_schema, item.lsn);
                         if self.current_xid.is_some() {
                             schema_event.transaction = self.tx_meta();
-                            self.hold(schema_event, &mut committed)?;
+                            self.hold(schema_event, &mut committed);
                         } else {
                             self.events_polled = self.events_polled.saturating_add(1);
                             self.raise_resume_floor_to(&schema_event);
@@ -751,7 +768,7 @@ impl PostgresStreamHandle {
                         // outside any transaction's fate, so holding it until a commit
                         // that may never come would strand it.
                         if message.transactional && self.current_xid.is_some() {
-                            self.hold(event, &mut committed)?;
+                            self.hold(event, &mut committed);
                         } else {
                             self.events_polled = self.events_polled.saturating_add(1);
                             self.raise_resume_floor_to(&event);
@@ -770,7 +787,7 @@ impl PostgresStreamHandle {
                     ) {
                         {
                             let event = self.build_insert_event(&insert, item.lsn)?;
-                            self.hold(event, &mut committed)?;
+                            self.hold(event, &mut committed);
                         }
                     }
                 }
@@ -785,7 +802,7 @@ impl PostgresStreamHandle {
                     ) {
                         {
                             let event = self.build_update_event(&update, item.lsn)?;
-                            self.hold(event, &mut committed)?;
+                            self.hold(event, &mut committed);
                         }
                     }
                 }
@@ -800,7 +817,7 @@ impl PostgresStreamHandle {
                     ) {
                         {
                             let event = self.build_delete_event(&delete, item.lsn)?;
-                            self.hold(event, &mut committed)?;
+                            self.hold(event, &mut committed);
                         }
                     }
                 }
@@ -813,7 +830,7 @@ impl PostgresStreamHandle {
                             &self.table_include_list,
                             &self.table_exclude_list,
                         ) {
-                            self.hold(event, &mut committed)?;
+                            self.hold(event, &mut committed);
                         }
                     }
                 }

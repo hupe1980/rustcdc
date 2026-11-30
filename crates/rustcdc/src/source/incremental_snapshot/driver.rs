@@ -1550,6 +1550,10 @@ impl<B: IncrementalSnapshotBackend + 'static> StreamHandle for IncrementalSnapsh
     fn resume_offset_for(&self, event: &Event) -> Option<String> {
         self.inner.resume_offset_for(event)
     }
+
+    fn resume_within(&self, event: &Event) -> Option<crate::checkpoint::TransactionResume> {
+        self.inner.resume_within(event)
+    }
 }
 
 #[cfg(test)]

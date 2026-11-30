@@ -114,6 +114,20 @@ impl PostgresSourceConfig {
         64 * 1024 * 1024
     }
 
+    /// Fingerprint of what this source captures: an in-transaction checkpoint position counts
+    /// events under it. See [`crate::checkpoint::TransactionResume::filter`].
+    pub(crate) fn capture_filter_fingerprint(&self) -> String {
+        let flags = vec![
+            self.publication_name.clone(),
+            self.capture_logical_messages.to_string(),
+        ];
+        crate::source::transaction::capture_filter_fingerprint(&[
+            &self.table_include_list,
+            &self.table_exclude_list,
+            &flags,
+        ])
+    }
+
     /// 256 MiB of one open transaction's events held before its commit.
     pub const fn default_transaction_buffer_bytes() -> u64 {
         256 * 1024 * 1024

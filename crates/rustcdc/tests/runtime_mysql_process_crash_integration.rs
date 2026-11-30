@@ -364,6 +364,7 @@ async fn run_mysql_process_kill_replay_scenario(
                 binlog_pos: baseline_pos,
                 source_flavor: "mysql".into(),
                 incremental_snapshot: None,
+                transaction: None,
             },
             0,
         )

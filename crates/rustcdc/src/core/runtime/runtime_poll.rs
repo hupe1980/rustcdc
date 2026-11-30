@@ -912,6 +912,15 @@ impl CdcRuntime {
             .unwrap_or_else(|| event.source.offset.clone())
     }
 
+    /// How far into its transaction the checkpoint at `event` is; see
+    /// [`StreamHandle::resume_within`].
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    fn resume_within(&self, event: &Event) -> Option<crate::checkpoint::TransactionResume> {
+        self.stream
+            .as_ref()
+            .and_then(|stream| stream.resume_within(event))
+    }
+
     fn build_checkpoint_offset(&self, event: &Event) -> Result<GenericOffset> {
         let source_type = self
             .config
@@ -934,8 +943,9 @@ impl CdcRuntime {
             // `START_REPLICATION` replay that whole transaction on every restart.
             let lsn = parse_postgres_lsn(&self.resume_offset_for(event))?;
             let slot_name = config.replication_slot_name.clone();
-            let offset =
-                PostgresOffset::new(lsn, slot_name).with_incremental_snapshot(incremental_snapshot);
+            let offset = PostgresOffset::new(lsn, slot_name)
+                .with_incremental_snapshot(incremental_snapshot)
+                .with_transaction(self.resume_within(event));
             return Ok(GenericOffset::new(
                 "postgres",
                 offset
@@ -967,7 +977,8 @@ impl CdcRuntime {
                 .unwrap_or("mysql")
                 .to_string();
             let offset = MysqlOffset::new(flavor, binlog_file, binlog_pos, gtid)
-                .with_incremental_snapshot(incremental_snapshot);
+                .with_incremental_snapshot(incremental_snapshot)
+                .with_transaction(self.resume_within(event));
             return Ok(GenericOffset::new(
                 source_type.to_string(),
                 offset

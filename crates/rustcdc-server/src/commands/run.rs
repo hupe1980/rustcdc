@@ -142,11 +142,6 @@ async fn run_pipeline(
 /// The runtime's options, as the configuration asks for them.
 fn runtime_options(app_config: &AppConfig) -> Result<RuntimeOptions, AppError> {
     let options = RuntimeOptions::default()
-        // Each batch's records and checkpoint become durable together, so a source must
-        // not deliver part of a transaction: a crash would replay that part.
-        .with_checkpoint_commits_with_batch(
-            app_config.delivery_contract == DeliveryContract::EffectivelyOnce,
-        )
         .with_max_buffer_size(app_config.runtime.max_buffer_size)
         .with_max_poll_wait_ms(app_config.runtime.max_poll_wait_ms)
         .with_checkpoint_interval(std::time::Duration::from_millis(
@@ -973,46 +968,6 @@ pub(crate) mod tests {
             metrics.contains(
                 "rustcdc_sink_transactional_checkpoint_barrier_capable{sink=\"kafka\"} 0"
             )
-        );
-    }
-
-    /// Under `effectively_once` a batch's records and its checkpoint become durable
-    /// together, so a large transaction must not reach the sink in parts: a crash would
-    /// replay the part already committed. The runtime keeps it whole.
-    #[test]
-    fn effectively_once_keeps_transactions_whole() {
-        use crate::config::schema::{DeliveryContract, RuntimeTransactionBoundaryPolicy};
-        use rustcdc::TransactionRelease;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let release = |contract, boundary| {
-            let mut config = minimal_config(dir.path().to_path_buf(), StateBackend::LocalFs);
-            config.delivery_contract = contract;
-            config.runtime.transaction_boundary = boundary;
-            super::runtime_options(&config)
-                .expect("options")
-                .transaction_release()
-        };
-        assert_eq!(
-            release(
-                DeliveryContract::AtLeastOnce,
-                RuntimeTransactionBoundaryPolicy::Split
-            ),
-            TransactionRelease::Early
-        );
-        assert_eq!(
-            release(
-                DeliveryContract::EffectivelyOnce,
-                RuntimeTransactionBoundaryPolicy::Split
-            ),
-            TransactionRelease::Whole
-        );
-        assert_eq!(
-            release(
-                DeliveryContract::AtLeastOnce,
-                RuntimeTransactionBoundaryPolicy::PreserveTransactions
-            ),
-            TransactionRelease::Whole
         );
     }
 

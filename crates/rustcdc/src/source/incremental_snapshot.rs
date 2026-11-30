@@ -233,6 +233,7 @@ mod tests {
             lsn: 9_001,
             slot_name: "slot".into(),
             incremental_snapshot: Some(state()),
+            transaction: None,
         };
 
         let recovered = state_from_offset(Some(&offset)).expect("state should survive the offset");
@@ -250,6 +251,7 @@ mod tests {
             lsn: 9_001,
             slot_name: "slot".into(),
             incremental_snapshot: None,
+            transaction: None,
         };
         assert!(state_from_offset(Some(&offset)).is_none());
         assert!(state_from_offset(None).is_none());

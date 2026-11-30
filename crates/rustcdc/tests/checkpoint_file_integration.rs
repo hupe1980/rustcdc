@@ -10,6 +10,7 @@ async fn file_checkpoint_survives_checkpoint_store_restart() {
         lsn: 9001,
         slot_name: "phase1_slot".to_string(),
         incremental_snapshot: None,
+        transaction: None,
     };
 
     writer.save(&offset, 128).await.expect("save checkpoint");

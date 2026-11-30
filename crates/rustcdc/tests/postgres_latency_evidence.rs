@@ -102,6 +102,7 @@ async fn postgres_connector_latency_evidence_stream_commit_percentiles() -> rust
         lsn: baseline_lsn,
         slot_name: "cdc_latency_evidence_slot".to_string(),
         incremental_snapshot: None,
+        transaction: None,
     };
     seed_checkpoint.save(&seed_offset, 0).await?;
     // Release the seeding handle before the runtime takes ownership of the directory.

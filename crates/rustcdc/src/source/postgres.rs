@@ -72,6 +72,17 @@ const DEFAULT_POLL_BACKSTOP_MS: u64 = 30_000;
 /// entirely; past it the oldest entries are dropped and those events fall back to their own
 /// change LSN, which costs a replay of their transaction rather than losing anything.
 const MAX_TRACKED_TX_ENDS: usize = 100_000;
+
+/// A transaction released to the consumer and not yet confirmed: where its events resume.
+#[derive(Debug)]
+struct TxBoundary {
+    xid: u64,
+    /// The last committed end read before its BEGIN: every event but its last resumes here.
+    start_lsn: u64,
+    /// The pgoutput COMMIT's end position: its last event resumes here.
+    end_lsn: u64,
+    layout: crate::source::transaction::TransactionLayout,
+}
 /// Slot-lag sampling cadence when idle advance is disabled.
 const DEFAULT_SLOT_LAG_SAMPLE_INTERVAL_MS: u64 = 15_000;
 /// Live pgoutput stream over a logical replication slot.
@@ -113,7 +124,7 @@ pub struct PostgresStreamHandle {
     current_xid: Option<u32>,
     current_commit_ts: u64,
     /// The open transaction's events not yet released.
-    tx_buffer: crate::source::transaction_buffer::TransactionBuffer,
+    tx_buffer: crate::source::transaction::TransactionBuffer,
     /// The last committed end read before the open transaction's BEGIN: where a restart
     /// resumes from while that transaction has not been delivered whole.
     current_tx_start: u64,
@@ -125,8 +136,7 @@ pub struct PostgresStreamHandle {
     /// released only after its commit record — so resuming from it replays such a
     /// transaction, and since it only rises, no resume position falls behind an earlier one.
     resume_floor: u64,
-    /// `(tx_id, start_lsn, end_lsn)` for transactions released to the consumer but not yet
-    /// confirmed.
+    /// Boundaries of transactions released to the consumer but not yet confirmed.
     ///
     /// `end_lsn` is the pgoutput COMMIT message's end position — the LSN **after** the
     /// commit record — and only the transaction's last event may resume from it.
@@ -135,7 +145,12 @@ pub struct PostgresStreamHandle {
     ///
     /// Bounded by the in-flight window: entries are dropped as `confirm_lsn` moves past
     /// them, and defensively capped at [`MAX_TRACKED_TX_ENDS`].
-    committed_tx_ends: std::collections::VecDeque<(u64, u64, u64)>,
+    committed_tx_ends: std::collections::VecDeque<TxBoundary>,
+    /// The checkpoint's in-transaction position, applied to the first transaction decoded.
+    pending_resume: Option<crate::checkpoint::TransactionResume>,
+    /// Fingerprint of what this stream captures; see
+    /// [`TransactionResume::filter`](crate::checkpoint::TransactionResume::filter).
+    capture_filter: String,
     events_polled: u64,
     max_events_per_poll: usize,
     /// Changes requested from the next peek.
@@ -227,13 +242,14 @@ impl PostgresStreamHandle {
             warned_unknown_messages: std::collections::HashSet::new(),
             current_xid: None,
             current_commit_ts: 0,
-            tx_buffer: crate::source::transaction_buffer::TransactionBuffer::new(
+            tx_buffer: crate::source::transaction::TransactionBuffer::new(
                 PostgresSourceConfig::default_transaction_buffer_bytes(),
-                crate::source::TransactionRelease::Whole,
             ),
             current_tx_start: 0,
             resume_floor,
             committed_tx_ends: std::collections::VecDeque::new(),
+            pending_resume: None,
+            capture_filter: String::new(),
             events_polled: 0,
             max_events_per_poll: max_events_per_poll.max(1),
             peek_window: max_events_per_poll.max(1),
@@ -262,14 +278,28 @@ impl PostgresStreamHandle {
         self
     }
 
-    fn with_transaction_buffer(
-        mut self,
-        limit_bytes: u64,
-        release: crate::source::TransactionRelease,
-    ) -> Self {
-        self.tx_buffer =
-            crate::source::transaction_buffer::TransactionBuffer::new(limit_bytes, release);
+    fn with_transaction_buffer(mut self, limit_bytes: u64) -> Self {
+        self.tx_buffer = crate::source::transaction::TransactionBuffer::new(limit_bytes);
         self
+    }
+
+    /// Resume inside a transaction: the checkpoint's position, and the filter this stream
+    /// captures under.
+    fn with_resume_within(
+        mut self,
+        resume: Option<crate::checkpoint::TransactionResume>,
+        capture_filter: String,
+    ) -> Self {
+        self.pending_resume = resume;
+        self.capture_filter = capture_filter;
+        self
+    }
+
+    fn tx_boundary(&self, xid: u64) -> Option<&TxBoundary> {
+        self.committed_tx_ends
+            .iter()
+            .rev()
+            .find(|boundary| boundary.xid == xid)
     }
 
     fn with_slot_state_sample_interval_ms(mut self, interval_ms: Option<u64>) -> Self {
@@ -796,9 +826,15 @@ pub struct PostgresSourceConfig {
     /// their estimated serialized size.
     ///
     /// A transaction's events are released together at its commit, which is when its size
-    /// is known. Past this limit, a stream that may deliver a transaction in parts releases
-    /// its events as they come, with `total_events: None`; one that must keep it whole
-    /// fails instead of growing without bound. See [`crate::source::TransactionRelease`].
+    /// is known. Past this limit they are released as they come, with `total_events: None`;
+    /// the transaction's last event still carries the total. A checkpoint taken inside the
+    /// transaction records how much of it was delivered, so a restart drops that part rather
+    /// than delivering it again — under every delivery contract.
+    ///
+    /// It is the estimated size of the events as JSON, not their size in memory, which is
+    /// several times larger. Under `wal_transport = "sql_peek"` it bounds one transaction's
+    /// raw messages instead, and a transaction past it fails the stream: a peek returns whole
+    /// transactions and cannot release one in parts.
     ///
     /// Default: 256 MiB.
     #[serde(default = "PostgresSourceConfig::default_transaction_buffer_bytes")]
@@ -852,8 +888,6 @@ pub enum WalTransport {
 /// PostgreSQL connector lifecycle manager.
 pub struct PostgresConnection {
     config: PostgresSourceConfig,
-    /// Set by the runtime before each stream start; see [`Source::set_transaction_release`].
-    transaction_release: crate::source::TransactionRelease,
     logger: StructuredLogger,
     state: Arc<Mutex<ConnectionState>>,
     stream_poll_interval_ms: u64,
@@ -869,19 +903,12 @@ impl PostgresConnection {
         let slot_idle_advance_interval_ms = config.slot_idle_advance_interval_ms;
         Self {
             config,
-            transaction_release: crate::source::TransactionRelease::Whole,
             logger: StructuredLogger::new("postgres"),
             state: Arc::new(Mutex::new(ConnectionState::default())),
             stream_poll_interval_ms,
             max_events_per_poll,
             slot_idle_advance_interval_ms,
         }
-    }
-
-    /// The transaction release the runtime last gave this source.
-    #[cfg(test)]
-    pub(crate) fn transaction_release(&self) -> crate::source::TransactionRelease {
-        self.transaction_release
     }
 
     /// Build a connection with a caller-supplied structured logger.
@@ -891,7 +918,6 @@ impl PostgresConnection {
         let slot_idle_advance_interval_ms = config.slot_idle_advance_interval_ms;
         Self {
             config,
-            transaction_release: crate::source::TransactionRelease::Whole,
             logger,
             state: Arc::new(Mutex::new(ConnectionState::default())),
             stream_poll_interval_ms,
@@ -1115,10 +1141,6 @@ impl Source for PostgresConnection {
 
     fn source_type(&self) -> &str {
         PostgresSourceConfig::source_type()
-    }
-
-    fn set_transaction_release(&mut self, release: crate::source::TransactionRelease) {
-        self.transaction_release = release;
     }
 
     fn capabilities(&self) -> ConnectorCapabilities {
@@ -1385,18 +1407,13 @@ impl StreamHandle for PostgresStreamHandle {
         // still in memory, and a crash before they were delivered would lose them for good.
         // Every other event resumes from `resume_floor` as it stood at the BEGIN: the
         // highest position already checkpointable, and before the commit record, so a restart
-        // replays the whole transaction.
+        // decodes the transaction again and `resume_within` says how much of it to drop.
         //
         // An event of a transaction still open — released before its commit because the
         // transaction outgrew the buffer — resumes from that same start: it cannot be the
         // last, which is held until the commit.
         let tx = event.transaction.as_ref()?;
-        let Some((start_lsn, end_lsn)) = self
-            .committed_tx_ends
-            .iter()
-            .rev()
-            .find_map(|&(id, start, end)| (id == tx.tx_id).then_some((start, end)))
-        else {
+        let Some(boundary) = self.tx_boundary(tx.tx_id) else {
             return (self.current_xid.map(u64::from) == Some(tx.tx_id))
                 .then(|| parser::format_pg_lsn(self.current_tx_start));
         };
@@ -1404,10 +1421,34 @@ impl StreamHandle for PostgresStreamHandle {
             .total_events
             .is_some_and(|total| tx.event_index.saturating_add(1) >= total);
         Some(parser::format_pg_lsn(if last_of_transaction {
-            end_lsn
+            boundary.end_lsn
         } else {
-            start_lsn
+            boundary.start_lsn
         }))
+    }
+
+    fn resume_within(&self, event: &Event) -> Option<crate::checkpoint::TransactionResume> {
+        let tx = event.transaction.as_ref()?;
+        let layout = match self.tx_boundary(tx.tx_id) {
+            Some(boundary) => {
+                // The last event resumes after the commit; nothing to drop.
+                if tx
+                    .total_events
+                    .is_some_and(|total| tx.event_index.saturating_add(1) >= total)
+                {
+                    return None;
+                }
+                boundary.layout.clone()
+            }
+            None if self.current_xid.map(u64::from) == Some(tx.tx_id) => self.tx_buffer.layout(),
+            None => return None,
+        };
+        crate::source::transaction::resume_within(
+            Some(tx.tx_id),
+            &layout,
+            tx.event_index,
+            &self.capture_filter,
+        )
     }
 
     async fn confirm_lsn(&mut self, lsn: u64) -> Result<()> {
@@ -1415,7 +1456,7 @@ impl StreamHandle for PostgresStreamHandle {
         // Everything at or below the confirmed position is settled; the consumer can never
         // ask to resume before it again.
         self.committed_tx_ends
-            .retain(|&(_, _, end_lsn)| end_lsn > lsn);
+            .retain(|boundary| boundary.end_lsn > lsn);
         Ok(())
     }
 
@@ -1486,7 +1527,7 @@ fn decode_stream_resume_lsn(
     source_type: &str,
     configured_slot_name: &str,
     resume_from: &dyn Offset,
-) -> Result<u64> {
+) -> Result<(u64, Option<crate::checkpoint::TransactionResume>)> {
     parser::decode_stream_resume_lsn(source_type, configured_slot_name, resume_from)
 }
 
@@ -2096,22 +2137,23 @@ mod tests {
         );
     }
 
-    /// The bounded transaction buffer: what an open transaction larger than
-    /// `transaction_buffer_bytes` does, under each [`crate::source::TransactionRelease`].
+    /// The bounded transaction buffer and the in-transaction resume: what an open
+    /// transaction larger than `transaction_buffer_bytes` does, and where a restart inside one
+    /// picks up.
     mod transaction_buffer_tests {
         use super::*;
-        use crate::source::TransactionRelease;
 
         const OID: u32 = 16384;
         /// About two of these tests' events: each estimates at roughly 160 bytes.
         const SMALL_LIMIT: u64 = 400;
 
-        /// BEGIN and six inserts of transaction 7, with no COMMIT yet.
-        fn open_transaction() -> Vec<PgOutputXLogData> {
-            let mut frames = vec![
-                xlog(100, build_relation(OID, "public", "t", &[("id", true)])),
-                xlog(200, build_begin(900, 0, 7)),
-            ];
+        fn relation() -> PgOutputXLogData {
+            xlog(100, build_relation(OID, "public", "t", &[("id", true)]))
+        }
+
+        /// BEGIN and six inserts of transaction `xid`, with no COMMIT yet.
+        fn open_transaction_of(xid: u32) -> Vec<PgOutputXLogData> {
+            let mut frames = vec![relation(), xlog(200, build_begin(900, 0, xid))];
             for id in 1..=6u64 {
                 let value = id.to_string();
                 frames.push(xlog(
@@ -2122,6 +2164,14 @@ mod tests {
             frames
         }
 
+        fn open_transaction() -> Vec<PgOutputXLogData> {
+            open_transaction_of(7)
+        }
+
+        fn commit() -> Vec<PgOutputXLogData> {
+            vec![xlog(900, build_commit(900, 950, 0))]
+        }
+
         fn ids(events: &[crate::core::Event]) -> Vec<String> {
             events
                 .iter()
@@ -2129,12 +2179,19 @@ mod tests {
                 .collect()
         }
 
-        fn handle(
-            batches: Vec<Vec<PgOutputXLogData>>,
-            release: TransactionRelease,
-        ) -> PostgresStreamHandle {
+        fn handle(batches: Vec<Vec<PgOutputXLogData>>, limit: u64) -> PostgresStreamHandle {
             make_stream_handle(50, MockPgOutputProvider::new(batches))
-                .with_transaction_buffer(SMALL_LIMIT, release)
+                .with_transaction_buffer(limit)
+                .with_resume_within(None, "filter".to_string())
+        }
+
+        /// Drain a handle until its batches are spent.
+        async fn drain(handle: &mut PostgresStreamHandle) -> Vec<crate::core::Event> {
+            let mut events = Vec::new();
+            for _ in 0..4 {
+                events.extend(rows_only(handle.next_events(100).await.unwrap()));
+            }
+            events
         }
 
         /// Past the limit, an open transaction's events are released before its commit,
@@ -2144,7 +2201,7 @@ mod tests {
         /// large enough one gets the process killed, and the slot resends it on restart.
         #[tokio::test]
         async fn an_open_transaction_past_the_limit_is_released_before_its_commit() {
-            let mut handle = handle(vec![open_transaction()], TransactionRelease::Early);
+            let mut handle = handle(vec![open_transaction()], SMALL_LIMIT);
             let released = rows_only(handle.next_events(100).await.unwrap());
 
             assert!(
@@ -2170,13 +2227,7 @@ mod tests {
         /// numbered without a gap, and only the last carries the total.
         #[tokio::test]
         async fn a_transaction_released_in_parts_is_numbered_once_and_ends_with_its_total() {
-            let mut handle = handle(
-                vec![
-                    open_transaction(),
-                    vec![xlog(900, build_commit(900, 950, 0))],
-                ],
-                TransactionRelease::Early,
-            );
+            let mut handle = handle(vec![open_transaction(), commit()], SMALL_LIMIT);
             let mut events = rows_only(handle.next_events(100).await.unwrap());
             let early = events.len();
             events.extend(rows_only(handle.next_events(100).await.unwrap()));
@@ -2210,114 +2261,159 @@ mod tests {
         }
 
         /// An event released before its transaction commits resumes from before the
-        /// transaction's BEGIN, so a restart replays the whole transaction.
+        /// transaction's BEGIN, and says how much of it was delivered.
         ///
-        /// Without this, the runtime falls back to the event's own change position, which
-        /// can sit behind an earlier transaction's commit: the checkpoint would move back.
+        /// Without the stream position, the runtime falls back to the event's own change
+        /// position, which can sit behind an earlier transaction's commit: the checkpoint
+        /// would move back. Without the count, a restart delivers the first part again.
         #[tokio::test]
-        async fn an_event_released_before_its_commit_resumes_from_before_the_begin() {
-            let mut handle = handle(
-                vec![
-                    open_transaction(),
-                    vec![xlog(900, build_commit(900, 950, 0))],
-                ],
-                TransactionRelease::Early,
-            );
+        async fn an_event_released_before_its_commit_resumes_inside_its_transaction() {
+            let mut handle = handle(vec![open_transaction(), commit()], SMALL_LIMIT);
             let early = rows_only(handle.next_events(100).await.unwrap());
             assert!(!early.is_empty());
             let lsn = |value: u64| super::super::parser::format_pg_lsn(value);
-            for event in &early {
-                assert_eq!(
-                    handle.resume_offset_for(event),
-                    Some(lsn(50)),
-                    "an open transaction's event resumes from before its BEGIN"
-                );
+            for (n, event) in early.iter().enumerate() {
+                assert_eq!(handle.resume_offset_for(event), Some(lsn(50)));
+                let within = handle.resume_within(event).expect("inside the transaction");
+                assert_eq!(within.tx_id, Some(7));
+                assert_eq!(within.delivered, n as u32 + 1);
             }
 
             let rest = rows_only(handle.next_events(100).await.unwrap());
-            for event in &early {
+            for (n, event) in early.iter().enumerate() {
                 assert_eq!(handle.resume_offset_for(event), Some(lsn(50)));
+                assert_eq!(
+                    handle.resume_within(event).map(|w| w.delivered),
+                    Some(n as u32 + 1),
+                    "the position is the same once the transaction committed"
+                );
             }
+            let last = rest.last().expect("the last event");
             assert_eq!(
-                handle.resume_offset_for(rest.last().expect("the last event")),
+                handle.resume_offset_for(last),
                 Some(lsn(950)),
                 "only the last event resumes from the commit"
             );
+            assert_eq!(handle.resume_within(last), None, "nothing to drop after it");
         }
 
-        /// A stream that must keep transactions whole fails at the limit, naming it, rather
-        /// than growing without bound.
+        /// **The round trip.** A checkpoint taken inside a transaction, handed to a new
+        /// stream that decodes the transaction again, delivers exactly what the first did
+        /// not: every row once.
         #[tokio::test]
-        async fn a_whole_transaction_past_the_limit_fails_the_stream() {
-            let mut handle = handle(vec![open_transaction()], TransactionRelease::Whole);
+        async fn a_restart_inside_a_transaction_delivers_each_row_once() {
+            for cut in 1..6usize {
+                let mut first = handle(vec![open_transaction(), commit()], u64::MAX);
+                let all = drain(&mut first).await;
+                let checkpoint = first
+                    .resume_within(&all[cut - 1])
+                    .expect("a checkpoint inside the transaction");
+
+                let mut second = make_stream_handle(
+                    50,
+                    MockPgOutputProvider::new(vec![open_transaction(), commit()]),
+                )
+                .with_resume_within(Some(checkpoint), "filter".to_string());
+                let rest = drain(&mut second).await;
+
+                let mut seen = ids(&all[..cut]);
+                seen.extend(ids(&rest));
+                assert_eq!(
+                    seen,
+                    ["\"1\"", "\"2\"", "\"3\"", "\"4\"", "\"5\"", "\"6\""],
+                    "cut after {cut} rows"
+                );
+                assert_eq!(
+                    rest.first()
+                        .unwrap()
+                        .transaction
+                        .as_ref()
+                        .unwrap()
+                        .event_index,
+                    cut as u32,
+                    "the replay keeps the original numbering"
+                );
+            }
+        }
+
+        /// A checkpoint inside one transaction applied to another would drop that
+        /// transaction's rows. The xid is checked, and a mismatch is a terminal error.
+        #[tokio::test]
+        async fn a_resume_into_a_different_transaction_fails() {
+            let resume = crate::checkpoint::TransactionResume {
+                tx_id: Some(7),
+                delivered: 2,
+                filter: "filter".into(),
+            };
+            let mut handle = make_stream_handle(
+                50,
+                MockPgOutputProvider::new(vec![open_transaction_of(8), commit()]),
+            )
+            .with_resume_within(Some(resume), "filter".to_string());
             let error = handle
                 .next_events(100)
                 .await
-                .expect_err("a transaction that must stay whole cannot outgrow the buffer");
-            let message = error.to_string();
-            assert!(
-                matches!(error, crate::core::Error::Unrecoverable(_)),
-                "retrying replays the same transaction into the same limit: {error:?}"
-            );
-            assert!(message.contains("transaction_buffer_bytes"), "{message}");
-            assert!(
-                message.contains('7'),
-                "the error names the transaction: {message}"
-            );
-        }
-
-        /// One row larger than the limit is past it too: a stream that must keep
-        /// transactions whole fails on it, whatever else the transaction holds.
-        #[tokio::test]
-        async fn a_whole_transaction_of_one_oversized_row_fails_the_stream() {
-            let big = "x".repeat(2_000);
-            let mut handle = handle(
-                vec![vec![
-                    xlog(100, build_relation(OID, "public", "t", &[("id", true)])),
-                    xlog(110, build_relation(OID + 1, "public", "u", &[("id", true)])),
-                    xlog(200, build_begin(900, 0, 7)),
-                    // Rows of an excluded table are never held, so the oversized row is the
-                    // only event the buffer sees.
-                    xlog(210, build_insert(OID + 1, &[Some("1")])),
-                    xlog(220, build_insert(OID, &[Some(big.as_str())])),
-                    xlog(230, build_insert(OID + 1, &[Some("2")])),
-                    xlog(900, build_commit(900, 950, 0)),
-                ]],
-                TransactionRelease::Whole,
-            );
-            handle.table_exclude_list = vec!["public.u".to_string()];
-            let error = handle
-                .next_events(100)
-                .await
-                .expect_err("a single row past the limit is past it");
+                .expect_err("wrong transaction");
             assert!(
                 matches!(error, crate::core::Error::Unrecoverable(_)),
                 "{error:?}"
             );
+            assert!(error.to_string().contains("7") && error.to_string().contains("8"));
+        }
+
+        /// Under another capture filter the recorded count means nothing: the
+        /// transaction is replayed whole rather than skipping rows on a guess.
+        #[tokio::test]
+        async fn a_resume_under_a_changed_filter_replays_the_transaction_whole() {
+            let resume = crate::checkpoint::TransactionResume {
+                tx_id: Some(7),
+                delivered: 2,
+                filter: "the old filter".into(),
+            };
+            let mut handle = make_stream_handle(
+                50,
+                MockPgOutputProvider::new(vec![open_transaction(), commit()]),
+            )
+            .with_resume_within(Some(resume), "filter".to_string());
+            assert_eq!(drain(&mut handle).await.len(), 6);
+        }
+
+        /// The position applies to the first transaction only.
+        #[tokio::test]
+        async fn a_resume_position_is_spent_on_the_first_transaction() {
+            let resume = crate::checkpoint::TransactionResume {
+                tx_id: Some(7),
+                delivered: 2,
+                filter: "filter".into(),
+            };
+            let mut second = open_transaction_of(9);
+            second.remove(0);
+            let mut handle = make_stream_handle(
+                50,
+                MockPgOutputProvider::new(vec![
+                    open_transaction(),
+                    commit(),
+                    second,
+                    vec![xlog(1900, build_commit(1900, 1950, 0))],
+                ]),
+            )
+            .with_resume_within(Some(resume), "filter".to_string());
+            assert_eq!(drain(&mut handle).await.len(), 4 + 6);
         }
 
         /// Under the limit, a transaction comes out exactly as before: whole, at its commit.
         #[tokio::test]
         async fn a_transaction_under_the_limit_is_released_whole_at_its_commit() {
-            for release in [TransactionRelease::Early, TransactionRelease::Whole] {
-                let mut handle = make_stream_handle(
-                    50,
-                    MockPgOutputProvider::new(vec![
-                        open_transaction(),
-                        vec![xlog(900, build_commit(900, 950, 0))],
-                    ]),
-                )
-                .with_transaction_buffer(1 << 20, release);
-                // Nothing is released for the open transaction, so the poll runs on to its
-                // commit and returns the transaction whole.
-                let events = rows_only(handle.next_events(100).await.unwrap());
-                assert_eq!(events.len(), 6);
-                assert!(
-                    events
-                        .iter()
-                        .all(|event| event.transaction.as_ref().unwrap().total_events == Some(6))
-                );
-            }
+            let mut handle = handle(vec![open_transaction(), commit()], 1 << 20);
+            // Nothing is released for the open transaction, so the poll runs on to its
+            // commit and returns the transaction whole.
+            let events = rows_only(handle.next_events(100).await.unwrap());
+            assert_eq!(events.len(), 6);
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.transaction.as_ref().unwrap().total_events == Some(6))
+            );
         }
 
         /// A TRUNCATE of several tables numbers each of its events.
@@ -3926,8 +4022,9 @@ mod tests {
             lsn: 4242,
             slot_name: "slot".into(),
             incremental_snapshot: None,
+            transaction: None,
         };
-        let lsn = super::decode_stream_resume_lsn("postgres", "slot", &offset).unwrap();
+        let (lsn, _) = super::decode_stream_resume_lsn("postgres", "slot", &offset).unwrap();
         assert_eq!(lsn, 4242);
     }
 

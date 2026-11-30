@@ -440,6 +440,7 @@ async fn a_non_snowflake_offset_is_refused_rather_than_reinterpreted() {
         lsn: 42,
         slot_name: "slot".into(),
         incremental_snapshot: None,
+        transaction: None,
     };
     let error = match source.start_stream(Some(&foreign)).await {
         Err(error) => error,

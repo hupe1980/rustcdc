@@ -349,6 +349,7 @@ async fn run_postgres_process_kill_replay_scenario(
                 lsn: baseline_lsn,
                 slot_name: "rustcdc_runtime_crash_slot".to_string(),
                 incremental_snapshot: None,
+                transaction: None,
             },
             0,
         )
@@ -584,6 +585,7 @@ async fn runtime_postgres_process_kill_mid_stream_loses_no_committed_row() -> ru
             lsn: parse_pg_lsn(&lsn_text)?,
             slot_name: "mid_stream_slot".to_string(),
             incremental_snapshot: None,
+            transaction: None,
         },
         0,
     )
@@ -675,12 +677,14 @@ async fn runtime_postgres_process_kill_mid_stream_loses_no_committed_row() -> ru
     Ok(())
 }
 
-/// A crash after the first batch of a transaction larger than one batch loses none of it.
+/// A crash after the first batch of a transaction larger than one batch loses none of it,
+/// and delivers none of it twice.
 ///
 /// The worker acknowledges its first batch, 256 events of a 3,000-row transaction, and is
 /// killed. That acknowledgement checkpoints and confirms the slot, so the position it
 /// writes decides what a restart can still read: at the transaction's end, the remaining
-/// 2,744 rows are gone for good; before its BEGIN, PostgreSQL resends all of it.
+/// 2,744 rows are gone for good; before its BEGIN, PostgreSQL resends all of it, and the
+/// checkpoint's in-transaction position says how much of it to drop.
 #[tokio::test]
 async fn runtime_postgres_process_kill_after_the_first_batch_of_a_large_transaction_loses_no_row()
 -> rustcdc::Result<()> {
@@ -688,8 +692,8 @@ async fn runtime_postgres_process_kill_after_the_first_batch_of_a_large_transact
 }
 
 /// The same, with the transaction larger than the decoder's buffer: its first events are
-/// released before the decoder reads its commit, and acknowledging them checkpoints from
-/// where the transaction began. A restart, which releases early as well, resends all of it.
+/// released before the decoder reads its commit, and acknowledging them checkpoints inside
+/// the open transaction. A restart, which releases early as well, delivers only the rest.
 #[tokio::test]
 async fn runtime_postgres_process_kill_after_an_early_released_batch_of_a_large_transaction_loses_no_row()
 -> rustcdc::Result<()> {
@@ -777,6 +781,7 @@ async fn kill_after_the_first_batch_of_a_large_transaction(
                 lsn: parse_pg_lsn(&lsn_text)?,
                 slot_name: "large_tx_slot".to_string(),
                 incremental_snapshot: None,
+                transaction: None,
             },
             0,
         )
@@ -853,9 +858,9 @@ async fn kill_after_the_first_batch_of_a_large_transaction(
     )?;
     runtime.start().await?;
 
-    let mut ids = std::collections::BTreeSet::new();
+    let mut ids = Vec::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while (ids.len() as i64) < ROWS && std::time::Instant::now() < deadline {
+    while (ids.len() as i64) < ROWS - acked as i64 && std::time::Instant::now() < deadline {
         let batch = runtime.poll_event_batch().await?;
         ids.extend(
             batch
@@ -874,26 +879,46 @@ async fn kill_after_the_first_batch_of_a_large_transaction(
         );
         runtime.commit_ack(batch.ack_mode()).await?;
     }
-    let delivered = ids.len() as i64;
+    // Let a duplicate that would follow have the chance to arrive.
+    for _ in 0..5 {
+        let batch = runtime.poll_event_batch().await?;
+        ids.extend(batch.events().iter().filter_map(|event| {
+            event
+                .after
+                .as_ref()?
+                .get("id")?
+                .as_str()?
+                .parse::<i64>()
+                .ok()
+        }));
+        runtime.commit_ack(batch.ack_mode()).await?;
+    }
+    // The worker acknowledged rows 1..=acked, in order: the restart owes exactly the rest.
+    let expected: Vec<i64> = (acked as i64 + 1..=ROWS).collect();
+    let missing = expected.iter().filter(|id| !ids.contains(id)).count();
     assert_eq!(
-        delivered,
-        ROWS,
-        "after the restart, {} of the transaction's {ROWS} rows never arrived; the first \
-         batch's acknowledgement moved the checkpoint past them",
-        ROWS - delivered
+        missing, 0,
+        "after the restart, {missing} of the transaction's rows never arrived; the first \
+         batch's acknowledgement moved the checkpoint past them"
+    );
+    assert_eq!(
+        ids,
+        expected,
+        "the restart must deliver each row the worker did not acknowledge, once, and none it \
+         did: {} deliveries for {} rows",
+        ids.len(),
+        expected.len()
     );
     Ok(())
 }
 
-/// A pipeline that must keep transactions whole fails at the buffer limit, naming it,
-/// rather than holding the transaction until memory runs out.
-///
-/// `PreserveTransactions` stands in for every such pipeline: the runtime derives the same
-/// mode from a sink that commits records with the checkpoint.
+/// `PreserveTransactions` does not turn the buffer limit into a failure: the transaction is
+/// released early and delivered, split where it outgrows `max_buffer_size` as that policy
+/// documents.
 #[tokio::test]
-async fn runtime_postgres_whole_transaction_past_the_buffer_limit_fails_with_the_limit_named()
+async fn runtime_postgres_preserve_transactions_past_the_buffer_limit_delivers_the_transaction()
 -> rustcdc::Result<()> {
-    let Some(message) = transaction_past_the_buffer_limit(
+    let Some(outcome) = transaction_past_the_buffer_limit(
         rustcdc::WalTransport::StreamingReplication,
         rustcdc::TransactionBoundaryPolicy::PreserveTransactions,
     )
@@ -901,7 +926,11 @@ async fn runtime_postgres_whole_transaction_past_the_buffer_limit_fails_with_the
     else {
         return Ok(());
     };
-    assert!(message.contains("transaction_buffer_bytes"), "{message}");
+    assert_eq!(
+        outcome,
+        Ok(3_000),
+        "every row of the transaction is delivered"
+    );
     Ok(())
 }
 
@@ -912,7 +941,7 @@ async fn runtime_postgres_whole_transaction_past_the_buffer_limit_fails_with_the
 #[tokio::test]
 async fn runtime_postgres_sql_peek_transaction_past_the_buffer_limit_fails_with_the_limit_named()
 -> rustcdc::Result<()> {
-    let Some(message) = transaction_past_the_buffer_limit(
+    let Some(outcome) = transaction_past_the_buffer_limit(
         rustcdc::WalTransport::SqlPeek,
         rustcdc::TransactionBoundaryPolicy::Split,
     )
@@ -920,6 +949,7 @@ async fn runtime_postgres_sql_peek_transaction_past_the_buffer_limit_fails_with_
     else {
         return Ok(());
     };
+    let message = outcome.expect_err("a peek cannot release a transaction in parts");
     assert!(message.contains("transaction_buffer_bytes"), "{message}");
     assert!(message.contains("streaming_replication"), "{message}");
     Ok(())
@@ -1039,12 +1069,13 @@ async fn runtime_postgres_sql_peek_standalone_messages_do_not_count_as_one_trans
     Ok(())
 }
 
-/// Run a 3,000-row transaction against a 16 KiB buffer and return the terminal error the
-/// stream stops with, or `None` when container tests are off. No row may be released first.
+/// Run a 3,000-row transaction against a 16 KiB buffer. Returns the rows delivered, or the
+/// terminal error the stream stopped with before releasing any row; `None` when container
+/// tests are off.
 async fn transaction_past_the_buffer_limit(
     wal_transport: rustcdc::WalTransport,
     boundary: rustcdc::TransactionBoundaryPolicy,
-) -> rustcdc::Result<Option<String>> {
+) -> rustcdc::Result<Option<std::result::Result<usize, String>>> {
     if std::env::var("CDC_RS_RUN_DOCKER_TESTS").as_deref() != Ok("1") {
         eprintln!(
             "skipping postgres transaction-buffer limit test (set CDC_RS_RUN_DOCKER_TESTS=1)"
@@ -1119,31 +1150,39 @@ async fn transaction_past_the_buffer_limit(
     runtime.start().await?;
 
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    let failure = loop {
+    let mut rows = 0usize;
+    loop {
         match runtime.poll_event_batch().await {
-            Err(failure) => break failure,
-            Ok(batch) => {
-                assert!(
-                    batch
-                        .events()
-                        .iter()
-                        .all(|event| event.op != Operation::Insert),
-                    "no part of the transaction may be released"
+            Err(failure) => {
+                let message = failure.to_string();
+                assert_eq!(
+                    rows, 0,
+                    "no row may be released before a failure: {message}"
                 );
+                assert_eq!(
+                    failure.kind(),
+                    rustcdc::core::ErrorKind::Terminal,
+                    "{message}"
+                );
+                return Ok(Some(Err(message)));
+            }
+            Ok(batch) => {
+                rows += batch
+                    .events()
+                    .iter()
+                    .filter(|event| event.op == Operation::Insert)
+                    .count();
+                runtime.commit_ack(batch.ack_mode()).await?;
+                if rows >= 3_000 {
+                    return Ok(Some(Ok(rows)));
+                }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "the stream never reached the limit"
+                    "the stream neither failed nor delivered the transaction: {rows} rows"
                 );
             }
         }
-    };
-    let message = failure.to_string();
-    assert_eq!(
-        failure.kind(),
-        rustcdc::core::ErrorKind::Terminal,
-        "{message}"
-    );
-    Ok(Some(message))
+    }
 }
 
 /// Block until PostgreSQL has released `slot`, or fail with a message that says why.
