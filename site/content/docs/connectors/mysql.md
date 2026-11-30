@@ -100,6 +100,19 @@ server must have `gtid_mode = ON` / `enforce_gtid_consistency = ON`). With
 | GTID | `3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5` | Automatic (GTID set is server-global) |
 
 
+### Transactions larger than a batch
+
+A transaction's events are released together at its XID, each carrying the transaction's commit
+coordinate as `source.offset` and its size as `total_events`. The runtime then delivers it in as
+many batches as `max_buffer_size` takes. A checkpoint after one of them resumes from the
+coordinate *before* the transaction and records how many of its rows were delivered, so a
+restart reads the transaction again and drops exactly those: no row lost, none repeated, under
+`effectively_once` as under `at_least_once`. If `table_include_list` or `table_exclude_list`
+changed in between, the transaction is replayed whole and a WARN says why.
+
+*Limit:* the connector holds an open transaction's events in memory until its XID, however large
+it is. PostgreSQL bounds this with `transaction_buffer_bytes`; MySQL and MariaDB do not yet.
+
 ## 3. Setting up MySQL
 
 ### Step 1 — configure `my.cnf`

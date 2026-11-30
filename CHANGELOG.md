@@ -5,6 +5,90 @@ All notable changes to this project are documented here.
 The project is pre-1.0. Minor version bumps may contain breaking changes; each one lists
 what breaks and what to do about it.
 
+## 0.24.0
+
+A transaction larger than a batch is delivered once and loses nothing across a restart, on
+PostgreSQL, MySQL and MariaDB; a PostgreSQL transaction larger than memory is captured with bounded
+memory under every delivery contract. **Upgrade now if you capture MySQL or MariaDB**: 0.23 and
+earlier lose the rest of a transaction that is stopped after its first batch.
+
+### Fixed: MySQL and MariaDB lost the rest of a transaction split across batches
+
+The runtime cuts batches at `max_buffer_size` (10 000 by default), which knows nothing about
+transactions. Every event of a binlog transaction carried the coordinate after its commit, and the
+checkpoint after the first batch was that coordinate: a restart then skipped the rest of the
+transaction. A pipeline stopped (crash, deploy, OOM) between two batches of one transaction lost
+the remainder silently.
+
+- Every event of a transaction but its last now resumes from where the stream stood before the
+  transaction: the coordinate, and the GTID set before its GTID.
+- *Evidence*: `mysql_split_transaction_integration` commits a 300-row transaction, acknowledges a
+  100-row batch, restarts: **200 rows never arrived** on 0.23.2, on MySQL and MariaDB alike; now
+  each arrives once. Planted with the fix removed, it fails with the same 200 missing.
+
+### Changed: a restart inside a transaction resumes inside it (#49)
+
+A checkpoint inside a transaction now records how many of its data events were delivered
+(`checkpoint::TransactionResume`, on `PostgresOffset` and `MysqlOffset`). A restart reads the
+transaction again from its start and drops exactly that many, so a transaction delivered across
+several batches arrives **once** — under `effectively_once` too, whose table stated the opposite
+until now. SQL Server is unchanged: it replays a split transaction whole.
+
+- Schema-change events are not counted: PostgreSQL emits one inside a transaction only when the
+  session saw the table with another shape first, so a replay need not reproduce it.
+- The count is trusted only when it describes the stream: on PostgreSQL the first transaction
+  after the restart must carry the recorded xid, and a count past the transaction's end fails,
+  each with a terminal error. If the capture filter changed in between (include/exclude lists;
+  on PostgreSQL also the publication and logical-message capture), the transaction is replayed
+  whole and a WARN says why.
+- *Evidence*: a round trip at every cut point of a six-row transaction delivers each row once
+  (`a_restart_inside_a_transaction_delivers_each_row_once`). The PostgreSQL crash worker,
+  killed after acknowledging 256 rows of a 3 000-row transaction, is followed by exactly the
+  2 744 others in all three variants (checkpoint seeded, early-released, no checkpoint); with
+  `resume_within` planted out of the worker, 3 000 arrive. Each guard is planted and fails its test.
+
+### Changed: a large PostgreSQL transaction is bounded in memory (#35, adopting #48)
+
+The decoder held every event of a transaction until its COMMIT message, and a transaction larger
+than the process's memory got it OOM-killed on every restart. Thanks to @vu2jpr for the
+measurement and for #48, which this release adopts.
+
+- `transaction_buffer_bytes` (default 256 MiB, the events' estimated serialized size) bounds it.
+  Past it events are released as they come, with `total_events: null` (`0` in Avro and
+  Protobuf); the transaction's last event carries the total.
+- Under every delivery contract and boundary policy: with the in-transaction resume, a release
+  in parts never delivers a part twice. `preserve_transactions` keeps its documented behaviour.
+- `wal_transport = "sql_peek"` fails past the limit with a terminal error naming it and
+  `streaming_replication`: a peek returns whole transactions.
+- *Evidence*: a 3 000-row transaction against a 16 KiB buffer is delivered under
+  `preserve_transactions` and fails cleanly under `sql_peek` (container suite); unit tests pin
+  early release, numbering and totals.
+
+### Breaking
+
+- `PostgresOffset` and `MysqlOffset` have a new public field, `transaction`. Struct literals add
+  `transaction: None`, or use `PostgresOffset::new` / `MysqlOffset::new`.
+- `StreamHandle` gains `resume_within` (defaulted). A handle that wraps another must forward it,
+  as it forwards `resume_offset_for`.
+- `PostgresSourceConfig` has a new public field, `transaction_buffer_bytes`.
+
+### Upgrading
+
+- A checkpoint written by 0.23 has no in-transaction position and resumes as before.
+- A PostgreSQL pipeline under `sql_peek` that sees a transaction larger than 256 MiB of events now
+  stops with an error naming `transaction_buffer_bytes`, where it used to grow memory. Raise it,
+  or move to `streaming_replication`.
+- MySQL and MariaDB still hold an open transaction in memory until its XID; bounding it is the
+  next step.
+
+### Changed: the local gate sees what CI's feature-subset jobs see
+
+`cargo xtask gate` adds `lib-subset` (clippy on the library without default features) and `doc`
+(rustdoc with `-D warnings`). #48 passed the gate and failed 25 CI jobs on exactly those two
+errors; each is planted and caught. A new architecture test,
+`every_library_container_suite_is_run_by_ci`, fails when a library container suite is named by
+neither the workflow nor a script: such a suite skips and reports `ok`.
+
 ## 0.23.2
 
 A crashed owner of a state directory is replaced at once, and a running one is refused, in the
