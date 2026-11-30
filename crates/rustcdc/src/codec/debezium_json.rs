@@ -288,10 +288,7 @@ impl DebeziumJsonCodec {
         typed.map_err(|reason| {
             encode_error(
                 event,
-                format!(
-                    "column `{}` ({}) value {text:?}: {reason}",
-                    column.name, column.data_type
-                ),
+                format!("column `{}` ({}): {reason}", column.name, column.data_type),
             )
         })
     }
@@ -660,7 +657,8 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 /// `YYYY-MM-DD` (DateStyle ISO), returning (days since epoch, rest of the text).
 fn parse_date(text: &str) -> std::result::Result<(i64, &str), String> {
     let bad = || "not an ISO date".to_string();
-    if text.len() < 10 || text.ends_with(" BC") {
+    // Only ASCII is sliced by byte index; anything else is not this format.
+    if !text.is_ascii() || text.len() < 10 || text.ends_with(" BC") {
         return Err(bad());
     }
     let year: i64 = text[..4].parse().map_err(|_| bad())?;
@@ -687,7 +685,7 @@ fn date_days(text: &str) -> std::result::Result<i64, String> {
 /// `HH:MM:SS[.ffffff]` → microseconds since midnight, and the rest of the text.
 fn parse_time(text: &str) -> std::result::Result<(i64, &str), String> {
     let bad = || "not an ISO time".to_string();
-    if text.len() < 8 || &text[2..3] != ":" || &text[5..6] != ":" {
+    if !text.is_ascii() || text.len() < 8 || &text[2..3] != ":" || &text[5..6] != ":" {
         return Err(bad());
     }
     let hours: i64 = text[..2].parse().map_err(|_| bad())?;
@@ -713,7 +711,7 @@ fn parse_time(text: &str) -> std::result::Result<(i64, &str), String> {
 
 /// `+HH[:MM[:SS]]` → seconds east of UTC.
 fn parse_offset(text: &str) -> std::result::Result<i64, String> {
-    let bad = || format!("not a UTC offset: {text:?}");
+    let bad = || "not a UTC offset".to_string();
     let (sign, rest) = match text.as_bytes().first() {
         Some(b'+') => (1, &text[1..]),
         Some(b'-') => (-1, &text[1..]),
@@ -864,8 +862,8 @@ fn bytea(text: &str) -> std::result::Result<Vec<u8>, String> {
     let hex = text
         .strip_prefix("\\x")
         .ok_or("bytea is read only in the `hex` output format")?;
-    if hex.len() % 2 != 0 {
-        return Err("odd number of hex digits".to_string());
+    if !hex.is_ascii() || hex.len() % 2 != 0 {
+        return Err("not an even run of hex digits".to_string());
     }
     (0..hex.len())
         .step_by(2)
@@ -1053,6 +1051,49 @@ mod tests {
             .encode(&event)
             .unwrap_err();
         assert!(error.to_string().contains("no shape"), "{error}");
+    }
+
+    /// pgoutput sends ASCII for these types, but a custom source or a transform can send
+    /// anything: multibyte text must fail the event, not panic on a byte-index slice.
+    #[test]
+    fn multibyte_text_in_a_parsed_column_fails_rather_than_panics() {
+        for (ty, text) in [
+            ("date", "2026-ü1-02xx"),
+            ("timestamp without time zone", "2026-01-02 1ü:00:00"),
+            ("timestamp with time zone", "20ü6-01-02 10:00:00+00"),
+            ("time without time zone", "1ü:00:00"),
+            ("time with time zone", "10:00:0ü+00"),
+            ("interval", "1 day 1ü:00:00"),
+            ("bytea", "\\xü0"),
+        ] {
+            let event = shaped(Operation::Insert, &[("id", "integer"), ("v", ty)])
+                .after(json!({ "id": "1", "v": text }))
+                .build();
+            let result = std::panic::catch_unwind(|| {
+                DebeziumJsonCodec::new("n", "db").encode(&event).map(|_| ())
+            });
+            assert!(
+                matches!(result, Ok(Err(_))),
+                "{ty} {text:?} must fail the event without panicking"
+            );
+        }
+    }
+
+    /// Errors reach the process log; a row's content must not.
+    #[test]
+    fn an_encode_error_names_the_column_but_not_its_value() {
+        let secret = "4111-1111-1111-1111";
+        let event = shaped(Operation::Insert, &[("id", "integer"), ("card", "date")])
+            .after(json!({ "id": "1", "card": secret }))
+            .build();
+        let error = DebeziumJsonCodec::new("n", "db")
+            .encode(&event)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`card` (date)"), "{error}");
+        assert!(!error.contains(secret), "the value leaked: {error}");
+        let offset = timetz("10:00:00+0x:secret").unwrap_err();
+        assert!(!offset.contains("secret"), "{offset}");
     }
 
     #[test]

@@ -199,6 +199,10 @@ pub use crate::codec::{
 };
 #[cfg(feature = "cloudevents")]
 pub use crate::codec::{CloudEventsEncoder, row_shape_dataschema};
+#[cfg(feature = "debezium-json")]
+pub use crate::codec::{
+    DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER, DebeziumJsonCodec, DecimalHandlingMode,
+};
 #[cfg(feature = "glue")]
 pub use crate::codec::{GlueAvroConfig, GlueAvroDecoder, GlueAvroEncoder};
 #[cfg(feature = "protobuf")]
