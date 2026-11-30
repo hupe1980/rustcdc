@@ -1084,9 +1084,9 @@ fn accepts_non_loopback_admin_with_token_manifest_and_tls() {
             scopes: vec!["read".to_string(), "write".to_string()],
             not_before: None,
             expires_at: Some(
-                chrono::DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z")
-                    .expect("parse expires_at")
-                    .with_timezone(&chrono::Utc),
+                "2099-01-01T00:00:00Z"
+                    .parse::<jiff::Timestamp>()
+                    .expect("parse expires_at"),
             ),
             revoked: false,
         }],

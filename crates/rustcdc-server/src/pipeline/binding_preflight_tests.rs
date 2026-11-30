@@ -232,3 +232,24 @@ name = "columns-only"
         "{message}"
     );
 }
+
+/// The `debezium_json` codec has no record for a schema change, so its sink never publishes
+/// one and must not be failed over that topic: a pipeline replacing Debezium has none.
+#[tokio::test]
+async fn a_codec_without_schema_change_records_is_not_asked_for_their_topic() {
+    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
+    let broker = krafka::testing::FakeBroker::start()
+        .await
+        .expect("fake broker");
+    broker.create_topic("cdc.public.orders", 1);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sink = format!(
+        "{}\n[sink.codec]\ntype = \"debezium_json\"\n",
+        kafka_sink("[sink]", &broker.bootstrap_servers())
+    );
+    let config_path = pipeline_config(dir.path(), &sink, "");
+    preflight(&config_path)
+        .await
+        .expect("schema events are never sent, so their topic is not required");
+}

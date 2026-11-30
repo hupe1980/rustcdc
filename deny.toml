@@ -26,23 +26,32 @@ targets = [
 version = 2
 db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = [
-    # RUSTSEC-2024-0436: paste 1.x — proc-macro soundness issue, no safe upgrade available.
-    # Risk: compile-time only; no runtime code executed from paste macros in our codebase.
-    # Blocked until upstream paste releases a fixed version.
+    # RUSTSEC-2024-0436: paste is unmaintained (informational; no patched version). A
+    # proc-macro, so compile-time only. Reached only through parquet 58 — the server's
+    # direct dependency and iceberg 0.11's (`cargo tree -i paste -e normal,build`); rustcdc
+    # does not use it. Remove when parquet moves off it.
     { id = "RUSTSEC-2024-0436" },
 
-    # RUSTSEC-2023-0071: rsa 0.9.x — Marvin timing side-channel in PKCS#1 v1.5 decryption.
-    # No safe upgrade available. Affected path: rsa <- reqsign-azure-storage <-
-    # opendal-service-azblob <- opendal, i.e. only Azure request signing. Nothing here
-    # performs RSA decryption. Remove when reqsign releases against rsa >= 0.10.
+    # RUSTSEC-2023-0071: rsa 0.9 — Marvin timing side-channel; fixed in 0.10. Reached through
+    # reqsign (opendal 0.58's request signing) and the server's Snowflake JWT
+    # (`cargo tree -i rsa -e normal`, 2026-11-30). Every path signs a request the process
+    # built; none decrypts. Moving the server alone would duplicate `rsa` and clear nothing.
+    # Remove when reqsign moves to rsa 0.10, and move with it.
     { id = "RUSTSEC-2023-0071" },
 
     # RUSTSEC-2026-0440: astral-tokio-tar is unmaintained (2026-11-03). Reached only through
     # testcontainers, a dev-dependency of rustcdc (`cargo tree -i astral-tokio-tar -e all`),
-    # so it is in no published crate and no image. testcontainers 0.27 (current) and 0.28 both
-# depend on it.
-    # Remove when testcontainers moves off it.
+    # so it is in no published crate and no image. testcontainers 0.28 (current, the latest)
+    # still depends on it. Remove when testcontainers moves off it.
     { id = "RUSTSEC-2026-0440" },
+
+    # RUSTSEC-2026-0543: chrono is unmaintained (2026-09-14). rustcdc does not use it: the
+    # server moved to jiff, and the library never depended on it. It is reached only
+    # through the Iceberg sink's Arrow stack — arrow-arith, arrow-array and arrow-cast 58,
+    # parquet 58, iceberg 0.11 and iceberg-catalog-rest 0.11
+    # (`cargo tree -i chrono -e normal --depth 1`). Informational; no advisory against its
+    # code. Remove when arrow and iceberg move off it.
+    { id = "RUSTSEC-2026-0543" },
 ]
 
 # ── Licenses ──────────────────────────────────────────────────────────────────
@@ -106,6 +115,11 @@ skip = [
     #   - spin 0.9 vs 0.10: lazy_static <- num-bigint-dig <- rsa 0.9 <- reqsign-azure-storage,
     #       vs crc-fast <- opendal-service-s3. Inside opendal 0.58; resolves with rsa 0.10
     #       (the same trigger as RUSTSEC-2023-0071 above).
+    #   - jiff / jiff-core 0.2 vs 1.0: opendal-core 0.58 depends on jiff 0.2 directly while
+    #       its own reqsign-core 3.3.4 moved to 1.0; rustcdc-server is on 1.0. opendal is held
+    #       at 0.58 by iceberg-storage-opendal 0.11. Resolves when opendal-core moves to 1.0.
+    { name = "jiff" },
+    { name = "jiff-core" },
     { name = "zstd" },
     { name = "zstd-safe" },
     { name = "strum" },
@@ -134,11 +148,6 @@ skip = [
     # reqwest: iceberg 0.11 pins 0.12; opendal-core 0.58 and schemreg 0.7 are on 0.13.
     # All are configured rustls-only by their parents. Resolves when iceberg follows.
     { name = "reqwest" },
-    # wasm-encoder / logos*: wasmtime 50's own tooling crates (wasm-compose, wast) and
-    # protox sit on different minors. Compile-time and module-validation only.
-    { name = "logos" },
-    { name = "logos-codegen" },
-    { name = "logos-derive" },
     # petgraph / fixedbitset: wasm-compose (a wasmtime 50 tooling crate) pins petgraph
     # 0.6, which brings fixedbitset 0.4; the rest of the tree is on petgraph 0.8. Graph
     # data structures used at module-composition time only.
@@ -175,6 +184,13 @@ skip = [
     { name = "rand_chacha" },
     { name = "rand_core" },
     { name = "sha2" },
+    # signature 2 vs 3, pbkdf2 0.12 vs 0.13: the same RustCrypto generation change.
+    # rsa 0.9 (reqsign, and the server's Snowflake JWT) is on signature 2 and, through
+    # pkcs8 -> pkcs5, pbkdf2 0.12; ed25519-dalek 3 (rustcdc-server, required for
+    # curve25519-dalek >= 5.1, RUSTSEC-2026-0620) is on signature 3, and krafka 0.32.1's
+    # SCRAM on pbkdf2 0.13. Resolves with rsa 0.10, the trigger of RUSTSEC-2023-0071 above.
+    { name = "signature" },
+    { name = "pbkdf2" },
     { name = "webpki-roots" },
     # Miscellaneous minor version diamonds in shared utilities.
     # Root causes:

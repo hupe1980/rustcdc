@@ -4,7 +4,7 @@
 # Override one engine for a local run: RUSTCDC_TEST_POSTGRES=17-alpine cargo test ...
 #
 # engine    full suites             every tested tag
-postgres    18-alpine               15-alpine 16-alpine 17-alpine 18-alpine
+postgres    19-alpine               15-alpine 16-alpine 17-alpine 18-alpine 19-alpine
 mysql       9.7                     8.4 9.7
 mariadb     12.3                    10.11 11.4 11.8 12.3
 sqlserver   2025-CU10-ubuntu-24.04  2017-CU31-ubuntu-18.04 2019-CU32-ubuntu-20.04 2022-CU27-ubuntu-22.04 2025-CU10-ubuntu-24.04

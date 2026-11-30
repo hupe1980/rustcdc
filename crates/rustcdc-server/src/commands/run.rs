@@ -112,6 +112,7 @@ async fn run_pipeline(
     let crate::pipeline::binding::BuiltRouter {
         router: mut sink,
         transaction_handle,
+        durable_checkpoint,
         sink_metrics,
     } = crate::pipeline::binding::build_router(&app_config).await?;
     let transform_pipeline = transform::TransformPipeline::from_config(
@@ -124,7 +125,8 @@ async fn run_pipeline(
     ));
 
     // ── Backend dispatch ──────────────────────────────────────────────────
-    let state = crate::state::build(&app_config.state, transaction_handle).await?;
+    let state =
+        crate::state::build(&app_config.state, transaction_handle, durable_checkpoint).await?;
     run_with_runtime_state(
         app_config,
         admin_state,
@@ -139,31 +141,8 @@ async fn run_pipeline(
     .await
 }
 
-#[allow(clippy::too_many_arguments)] // internal wiring of long-lived pipeline components
-async fn run_with_runtime_state(
-    app_config: AppConfig,
-    admin_state: AdminState,
-    transform_pipeline: &transform::TransformPipeline,
-    sink: &mut crate::pipeline::router::TableRouter,
-    admin_exit_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
-    recovered_marker: Option<RecoveredMarkerInfo>,
-    state: crate::state::RuntimeState,
-    sink_metrics: &crate::sink::SinkMetricsRegistry,
-    checkpoint_parity_mode: CheckpointParityMode,
-) -> Result<(), AppError> {
-    let crate::state::RuntimeState {
-        checkpoint,
-        schema_history,
-        checkpoint_age_source,
-        state_lease,
-    } = state;
-
-    if let Some(recovery) = recovered_marker.as_ref() {
-        record_post_recovery_checkpoint_proof(&admin_state, &checkpoint_age_source, recovery).await;
-    }
-
-    let source_config = config::resolve_runtime_source_config(&app_config)?;
-
+/// The runtime's options, as the configuration asks for them.
+fn runtime_options(app_config: &AppConfig) -> Result<RuntimeOptions, AppError> {
     let options = RuntimeOptions::default()
         .with_max_buffer_size(app_config.runtime.max_buffer_size)
         .with_max_poll_wait_ms(app_config.runtime.max_poll_wait_ms)
@@ -254,6 +233,36 @@ async fn run_with_runtime_state(
         options.connection_retry = None;
         options
     };
+
+    Ok(options)
+}
+
+#[allow(clippy::too_many_arguments)] // internal wiring of long-lived pipeline components
+async fn run_with_runtime_state(
+    app_config: AppConfig,
+    admin_state: AdminState,
+    transform_pipeline: &transform::TransformPipeline,
+    sink: &mut crate::pipeline::router::TableRouter,
+    admin_exit_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    recovered_marker: Option<RecoveredMarkerInfo>,
+    state: crate::state::RuntimeState,
+    sink_metrics: &crate::sink::SinkMetricsRegistry,
+    checkpoint_parity_mode: CheckpointParityMode,
+) -> Result<(), AppError> {
+    let crate::state::RuntimeState {
+        checkpoint,
+        schema_history,
+        checkpoint_age_source,
+        state_lease,
+    } = state;
+
+    if let Some(recovery) = recovered_marker.as_ref() {
+        record_post_recovery_checkpoint_proof(&admin_state, &checkpoint_age_source, recovery).await;
+    }
+
+    let source_config = config::resolve_runtime_source_config(&app_config)?;
+
+    let options = runtime_options(&app_config)?;
 
     let runtime_config =
         RuntimeConfig::new(source_config, checkpoint, schema_history).with_options(options);
@@ -997,6 +1006,8 @@ pub(crate) mod tests {
             stream_buffer_memory_bytes:
                 rustcdc::PostgresSourceConfig::default_stream_buffer_memory_bytes(),
             stream_spill_directory: None,
+            transaction_buffer_bytes:
+                rustcdc::PostgresSourceConfig::default_transaction_buffer_bytes(),
         };
         AppConfig {
             api_version: AppConfig::SUPPORTED_API_VERSION.to_string(),

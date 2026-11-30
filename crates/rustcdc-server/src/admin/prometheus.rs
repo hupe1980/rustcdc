@@ -32,7 +32,7 @@ pub(crate) fn slo_prometheus(data: &AdminStateData, signal_worker_alive: bool) -
     let cold_start_to_ready_ms = elapsed_ms(data.started_at, data.first_ready_at).unwrap_or(0);
     let cold_start_to_checkpoint_advance_ms =
         elapsed_ms(data.started_at, data.first_checkpoint_advanced_at).unwrap_or(0);
-    let signal_health = signal_notification_health(data, Utc::now());
+    let signal_health = signal_notification_health(data, Timestamp::now());
 
     let mut metrics = format!(
         concat!(

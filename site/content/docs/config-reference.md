@@ -377,6 +377,9 @@ transaction whose remaining events have not arrived yet is **withheld** rather t
 delivered partially — including when the rest is simply still in flight from the source,
 which for a streaming connector is the normal case rather than the exception.
 
+A source that releases a large transaction before its commit (PostgreSQL past
+`transaction_buffer_bytes`) gives no total until its last event, so the runtime withholds it
+until then, up to `max_buffer_size`.
 
 **The one case it cannot honour.** A single transaction larger than `max_buffer_size` does not
 fit in any batch. Trimming it would produce an empty batch forever — a silent, permanent stall,
@@ -532,6 +535,7 @@ it is a catch-all, not a no-op.
 | `capture_logical_messages` | `bool` | `false` | Capture `pg_logical_emit_message()` output — the table-free transactional outbox; see below. |
 | `stream_in_progress_transactions` | `bool` | `true` | Stream large transactions while they run (pgoutput v2, PostgreSQL 14+, `StreamingReplication` only). Rows are released at the commit. See [Large transactions](@/docs/connectors/postgres.md#large-transactions). |
 | `stream_buffer_memory_bytes` | `u64` | 67 108 864 | Memory for streamed, not yet committed transactions; past it one spills. Must be > 0. |
+| `transaction_buffer_bytes` | `u64` | 268 435 456 | One committed transaction's events held until its COMMIT message, by estimated serialized size. Past it they are released with `total_events: None`, under every delivery contract; a checkpoint inside the transaction records how much was delivered, so a restart does not repeat it. Under `sql_peek`, which fetches whole transactions, it applies to a transaction's raw messages and the stream fails past it. Must be > 0. See [Large transactions](@/docs/connectors/postgres.md#large-transactions). |
 | `stream_spill_directory` | `Option<PathBuf>` | system temp dir | Where streamed transactions spill. Checked writable when the stream opens. |
 
 **`create_replication_slot_if_missing` is not a convenience flag.** A slot that vanishes

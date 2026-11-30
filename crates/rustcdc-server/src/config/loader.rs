@@ -77,6 +77,7 @@ pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
     }
 
     resolve_registry_refs(&mut config)?;
+    resolve_debezium_json_database(&mut config);
     validate(&config)?;
     Ok(config)
 }
@@ -281,6 +282,109 @@ fn reject_removed_delivery_contracts(raw: &serde_json::Value) -> Result<(), Conf
              and deduplicate in the sink on a key you control."
                 .to_string(),
         ));
+    }
+    Ok(())
+}
+
+/// Every `debezium_json` codec in the configuration, with the sink path an error names.
+fn debezium_json_codecs(
+    config: &mut AppConfig,
+) -> Vec<(String, &mut super::codec::DebeziumJsonCodecConfig)> {
+    fn collect<'a>(
+        path: String,
+        sink: &'a mut SinkConfig,
+        out: &mut Vec<(String, &'a mut super::codec::DebeziumJsonCodecConfig)>,
+    ) {
+        let codec = match sink {
+            SinkConfig::Fan(fan) => {
+                for (i, child) in fan.sinks.iter_mut().enumerate() {
+                    collect(format!("{path}.sinks[{i}]"), child, out);
+                }
+                return;
+            }
+            SinkConfig::Kafka(kafka) => kafka.codec.as_mut(),
+            SinkConfig::Http(http) => http.codec.as_mut(),
+            _ => None,
+        };
+        if let Some(super::codec::CodecConfig::DebeziumJson(codec)) = codec {
+            out.push((path, codec));
+        }
+    }
+    let mut out = Vec::new();
+    collect("sink".to_string(), &mut config.sink, &mut out);
+    for named in &mut config.sinks {
+        collect(format!("sinks.{}", named.name), &mut named.sink, &mut out);
+    }
+    out
+}
+
+/// `source.db` defaults to the database the PostgreSQL source reads.
+fn resolve_debezium_json_database(config: &mut AppConfig) {
+    #[cfg(feature = "postgres")]
+    let database = match &config.source.driver {
+        super::source::SourceDriver::Postgres(postgres) => Some(postgres.database.clone()),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    };
+    #[cfg(not(feature = "postgres"))]
+    let database: Option<String> = None;
+    for (_, codec) in debezium_json_codecs(config) {
+        if codec.database.is_none() {
+            codec.database.clone_from(&database);
+        }
+    }
+}
+
+/// The `debezium_json` codec types every value from the row's shape, and its type mappings
+/// are PostgreSQL's. A configuration that removes the shape, or reads another database,
+/// would fail every event at encode time; it fails here instead, naming the setting.
+fn validate_debezium_json(config: &AppConfig) -> Result<(), ConfigError> {
+    let mut probe = config.clone();
+    let Some((path, _)) = debezium_json_codecs(&mut probe).into_iter().next() else {
+        return Ok(());
+    };
+    #[cfg(feature = "postgres")]
+    let postgres = matches!(
+        config.source.driver,
+        super::source::SourceDriver::Postgres(_)
+    );
+    #[cfg(not(feature = "postgres"))]
+    let postgres = false;
+    if !postgres {
+        return Err(ConfigError::Invalid(format!(
+            "{path}.codec.type = \"debezium_json\" requires a PostgreSQL source: its type \
+             mappings are Debezium's PostgreSQL connector's"
+        )));
+    }
+    if config.runtime.row_shape == super::schema::RowShapeDelivery::Id {
+        return Err(ConfigError::Invalid(format!(
+            "{path}.codec.type = \"debezium_json\" cannot be used with runtime.row_shape = \
+             \"id\": the codec types each value from the row's full shape. Remove \
+             runtime.row_shape, or choose another codec"
+        )));
+    }
+    if config.pipeline.transform_runtime.mode == super::pipeline::TransformRuntimeMode::Wasm {
+        return Err(ConfigError::Invalid(format!(
+            "{path}.codec.type = \"debezium_json\" cannot be used with \
+             pipeline.transform_runtime.mode = \"wasm\": a WASM module removes the row's \
+             shape, which the codec types every value from"
+        )));
+    }
+    for rule in &config.pipeline.transforms {
+        for action in &rule.actions {
+            use super::pipeline::TransformActionConfig as Action;
+            // A filter drops whole events and a route renames the table; neither changes
+            // a row, so both keep its shape. Every other action can.
+            if matches!(action, Action::Filter { .. } | Action::Route { .. }) {
+                continue;
+            }
+            return Err(ConfigError::Invalid(format!(
+                "{path}.codec.type = \"debezium_json\" cannot be used with the transform \
+                 \"{}\": it rewrites rows, which removes the shape the codec types every \
+                 value from. Only `filter` and `route` actions keep it",
+                rule.name
+            )));
+        }
     }
     Ok(())
 }
@@ -611,6 +715,7 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
     }
 
     validate_source_config(config)?;
+    validate_debezium_json(config)?;
 
     // State dir must be a non-empty path.
     if config.state.offset.dir.as_os_str().is_empty() {

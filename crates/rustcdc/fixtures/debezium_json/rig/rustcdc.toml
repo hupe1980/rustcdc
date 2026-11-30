@@ -1,0 +1,24 @@
+api_version = "v1"
+snapshot_tables = ["public.types", "public.composite"]
+
+[source.postgres]
+host = "127.0.0.1"
+port = 55432
+user = "postgres"
+password = { env = "POSTGRES_PASSWORD" }
+database = "postgres"
+publication_name = "cdc_pub"
+replication_slot_name = "rustcdc_slot"
+table_include_list = ["*__messages", "public.types", "public.more_types", "public.toasty", "public.toasty_full", "public.nokey", "public.composite"]
+create_replication_slot_if_missing = true
+capture_logical_messages = true
+stream_poll_interval_ms = 100
+
+[source.postgres.transport]
+mode = "plaintext"
+
+[sink]
+type = "stdout"
+
+[state]
+dir = "STATE_DIR"

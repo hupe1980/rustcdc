@@ -46,9 +46,12 @@ pub(super) async fn start_postgres_stream(
         replication_status: StreamState::Starting,
     };
 
+    let mut resume_within = None;
     if let Some(offset) = resume_from {
-        stream.lsn_position =
+        let (lsn, within) =
             decode_stream_resume_lsn(connection.source_type(), &stream.slot_name, offset)?;
+        stream.lsn_position = lsn;
+        resume_within = within;
 
         // Reconciling a checkpoint that sits ahead of the slot's `confirmed_flush_lsn` is a
         // SQL-peek concern only, and doing it under streaming replication is both
@@ -155,6 +158,7 @@ pub(super) async fn start_postgres_stream(
                     publication_name: stream.publication_name.clone(),
                     confirmed_lsn: initial_confirmed_lsn,
                     capture_logical_messages: connection.config.capture_logical_messages,
+                    transaction_buffer_bytes: connection.config.transaction_buffer_bytes,
                 })
             }
         };
@@ -173,6 +177,11 @@ pub(super) async fn start_postgres_stream(
             reselect_client,
         )
         .with_resume_floor(resume_floor)
+        .with_transaction_buffer(connection.config.transaction_buffer_bytes)
+        .with_resume_within(
+            resume_within,
+            connection.config.capture_filter_fingerprint(),
+        )
         .with_slot_state_sample_interval_ms(connection.config.slot_state_sample_interval_ms)
         .with_relation_catalog(Box::new(relation_catalog)),
     ))

@@ -122,6 +122,31 @@ pub struct PostgresOffset {
     /// this the snapshot restarts from row zero on every process restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incremental_snapshot: Option<crate::source::IncrementalSnapshotState>,
+    /// Set when the checkpoint falls inside a transaction: `lsn` is where the stream stood
+    /// before it, and this says how much of it was delivered. See [`TransactionResume`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction: Option<TransactionResume>,
+}
+
+/// How far into a transaction a checkpoint is, when it is not at a transaction boundary.
+///
+/// A transaction is delivered in as many batches as it takes, and the runtime checkpoints
+/// after each. The offset's stream position is then where the stream stood **before** the
+/// transaction, so a restart decodes it again from its start; this says how many of its data
+/// events (rows, truncates, transactional logical messages — schema-change events excluded)
+/// to drop, so nothing is delivered twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TransactionResume {
+    /// The source's id for the transaction, where it is stable across restarts (a
+    /// PostgreSQL xid). The first transaction decoded after resuming must carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<u64>,
+    /// Data events of the transaction already delivered.
+    pub delivered: u32,
+    /// Fingerprint of the capture filter the count was taken under. Under another filter the
+    /// count means nothing, and the transaction is replayed whole.
+    pub filter: String,
 }
 
 impl PostgresOffset {
@@ -136,6 +161,7 @@ impl PostgresOffset {
             lsn,
             slot_name: slot_name.into(),
             incremental_snapshot: None,
+            transaction: None,
         }
     }
 
@@ -146,6 +172,13 @@ impl PostgresOffset {
         state: Option<crate::source::IncrementalSnapshotState>,
     ) -> Self {
         self.incremental_snapshot = state;
+        self
+    }
+
+    /// Attach the in-transaction position; see [`TransactionResume`].
+    #[must_use]
+    pub fn with_transaction(mut self, transaction: Option<TransactionResume>) -> Self {
+        self.transaction = transaction;
         self
     }
 }
@@ -189,6 +222,10 @@ pub struct MysqlOffset {
     /// stream position instead of in a separate record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incremental_snapshot: Option<crate::source::IncrementalSnapshotState>,
+    /// Set when the checkpoint falls inside a transaction: the coordinate and GTID set are
+    /// where the stream stood before it. See [`TransactionResume`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction: Option<TransactionResume>,
 }
 
 impl MysqlOffset {
@@ -214,6 +251,7 @@ impl MysqlOffset {
             binlog_pos,
             source_flavor: source_flavor.into(),
             incremental_snapshot: None,
+            transaction: None,
         }
     }
 
@@ -224,6 +262,13 @@ impl MysqlOffset {
         state: Option<crate::source::IncrementalSnapshotState>,
     ) -> Self {
         self.incremental_snapshot = state;
+        self
+    }
+
+    /// Attach the in-transaction position; see [`TransactionResume`].
+    #[must_use]
+    pub fn with_transaction(mut self, transaction: Option<TransactionResume>) -> Self {
+        self.transaction = transaction;
         self
     }
 }
@@ -1624,6 +1669,7 @@ mod tests {
             lsn: 42,
             slot_name: "slot-a".into(),
             incremental_snapshot: None,
+            transaction: None,
         };
 
         checkpoint.save(&offset, 7).await.unwrap();
@@ -1640,6 +1686,7 @@ mod tests {
             binlog_pos: 8,
             source_flavor: "mysql".into(),
             incremental_snapshot: None,
+            transaction: None,
         };
         let encoded = crate::core::Offset::encode(&offset).unwrap();
         let decoded = MysqlOffset::from_bytes(&encoded).unwrap();
@@ -1654,6 +1701,7 @@ mod tests {
             lsn: 99,
             slot_name: "slot-a".into(),
             incremental_snapshot: None,
+            transaction: None,
         };
 
         checkpoint.save(&offset, 11).await.unwrap();
@@ -1681,6 +1729,7 @@ mod tests {
                     lsn: 5,
                     slot_name: "slot".into(),
                     incremental_snapshot: None,
+                    transaction: None,
                 },
                 1,
             )
@@ -1738,6 +1787,7 @@ mod tests {
             binlog_pos: 4,
             source_flavor: "mysql".into(),
             incremental_snapshot: None,
+            transaction: None,
         };
 
         let error = checkpoint.save(&offset, 1).await.unwrap_err();
@@ -1769,6 +1819,7 @@ mod tests {
                     lsn: 1,
                     slot_name: "slot-a".into(),
                     incremental_snapshot: None,
+                    transaction: None,
                 },
                 1,
             )
@@ -1783,6 +1834,7 @@ mod tests {
                     binlog_pos: 4,
                     source_flavor: "mysql".into(),
                     incremental_snapshot: None,
+                    transaction: None,
                 },
                 2,
             )
@@ -1810,6 +1862,7 @@ mod tests {
                     lsn: 4_294_967_296,
                     slot_name: "slot-a".into(),
                     incremental_snapshot: None,
+                    transaction: None,
                 },
                 7,
             )
@@ -1884,6 +1937,7 @@ mod tests {
                     lsn: 99,
                     slot_name: "slot-a".into(),
                     incremental_snapshot: None,
+                    transaction: None,
                 },
                 3,
             )
@@ -1956,6 +2010,7 @@ mod tests {
             lsn: 123,
             slot_name: "slot-a".into(),
             incremental_snapshot: None,
+            transaction: None,
         };
 
         checkpoint.save(&offset, 3).await.unwrap();
@@ -2024,6 +2079,7 @@ mod tests {
                     lsn: 200,
                     slot_name: "slot-a".into(),
                     incremental_snapshot: None,
+                    transaction: None,
                 },
                 10,
             )
@@ -2036,6 +2092,7 @@ mod tests {
                     lsn: 150,
                     slot_name: "slot-a".into(),
                     incremental_snapshot: None,
+                    transaction: None,
                 },
                 9,
             )
@@ -2092,6 +2149,7 @@ mod tests {
                         lsn,
                         slot_name: "slot-a".into(),
                         incremental_snapshot: None,
+                        transaction: None,
                     },
                     count,
                 )
@@ -2217,6 +2275,7 @@ mod tests {
                     lsn: 300,
                     slot_name: "slot-a".into(),
                     incremental_snapshot: None,
+                    transaction: None,
                 },
                 21,
             )
@@ -2229,6 +2288,7 @@ mod tests {
                     lsn: 301,
                     slot_name: "slot-a".into(),
                     incremental_snapshot: None,
+                    transaction: None,
                 },
                 21,
             )

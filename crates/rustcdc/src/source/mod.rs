@@ -19,6 +19,8 @@ pub mod snapshot_tracker;
 pub mod snapshot_validator;
 #[cfg(feature = "snowflake")]
 pub mod snowflake;
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) mod transaction;
 
 pub use incremental_snapshot::{
     BracketPosition, ChunkRow, IncrementalSnapshotBackend, IncrementalSnapshotDriver, SnapshotTable,
@@ -645,8 +647,10 @@ pub trait StreamHandle: Send + Sync {
     /// not yet delivered, which a crash then loses. The PostgreSQL handle returns `end_lsn`
     /// for the last event and, for every other, the highest position the stream had reached
     /// at the transaction's BEGIN (its start, a committed end, or a standalone event's own
-    /// offset) — so a restart part-way through replays the whole transaction. A handle that
-    /// wraps another stream must forward this.
+    /// offset) — including an event released before the handle read the COMMIT, because the
+    /// transaction outgrew its buffer — so a restart part-way through decodes the transaction
+    /// again, and [`resume_within`](Self::resume_within) says how much of it to drop. A
+    /// handle that wraps another stream must forward this.
     ///
     /// *Limit:* the PostgreSQL handle remembers the boundaries of the last 100,000
     /// transactions not yet confirmed. Past that it returns `None` for an evicted transaction's
@@ -658,6 +662,18 @@ pub trait StreamHandle: Send + Sync {
     /// confirmation, so a connector implementing it fixes replication-slot retention and
     /// restart duplicates together.
     fn resume_offset_for(&self, _event: &Event) -> Option<String> {
+        None
+    }
+
+    /// How far into its transaction `event` is, when a checkpoint at it falls inside one.
+    ///
+    /// [`resume_offset_for`](Self::resume_offset_for) answers where the stream restarts —
+    /// before the transaction, for every event but its last — and this answers how many of
+    /// the transaction's data events to drop when it is decoded again, so a restart neither
+    /// skips nor repeats any. `None` at a transaction boundary, and from a connector that
+    /// replays a split transaction whole, which is the default. A handle that wraps another
+    /// stream must forward this.
+    fn resume_within(&self, _event: &Event) -> Option<crate::checkpoint::TransactionResume> {
         None
     }
 

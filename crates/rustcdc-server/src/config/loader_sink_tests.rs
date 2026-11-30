@@ -667,3 +667,133 @@ previous_keys = [{ env = "CDC_TEST_WEBHOOK_PREVIOUS" }]
     // The scheme is topology, not a secret, and an operator reading `/status` needs it.
     assert!(rendered.contains("ed25519"), "{rendered}");
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The debezium_json codec
+// ─────────────────────────────────────────────────────────────────────────────
+
+const DEBEZIUM_SINK: &str = r#"
+[sink]
+type = "kafka"
+brokers = "localhost:9092"
+topic = "dbz.${schema}.${table}"
+
+[sink.codec]
+type = "debezium_json"
+"#;
+
+fn debezium_error(sink: &str, extra: &str) -> String {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = topic_fixture_with(dir.path(), sink, extra);
+    load(&path)
+        .expect_err("the configuration must be rejected")
+        .to_string()
+}
+
+#[test]
+fn debezium_json_loads_with_debeziums_defaults_and_the_sources_database() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = load(&topic_fixture(dir.path(), DEBEZIUM_SINK)).expect("loads");
+    let crate::config::schema::SinkConfig::Kafka(kafka) = &cfg.sink else {
+        panic!("expected a kafka sink");
+    };
+    let Some(crate::config::codec::CodecConfig::DebeziumJson(codec)) = &kafka.codec else {
+        panic!("expected the debezium_json codec");
+    };
+    assert_eq!(codec.database.as_deref(), Some("mydb"), "source.db");
+    assert_eq!(codec.name, "rustcdc");
+    assert_eq!(
+        codec.decimal_handling_mode,
+        crate::config::codec::DebeziumDecimalHandlingMode::String
+    );
+}
+
+/// Debezium's own default, `precise`, needs the schema this format omits.
+#[test]
+fn debezium_json_rejects_a_decimal_mode_it_does_not_reproduce() {
+    let error = debezium_error(
+        &format!("{DEBEZIUM_SINK}decimal_handling_mode = \"precise\"\n"),
+        "",
+    );
+    assert!(error.contains("precise"), "{error}");
+}
+
+/// The other modes are fixed to Debezium's defaults; setting one is an error, not ignored.
+#[test]
+fn debezium_json_rejects_a_mode_it_does_not_offer() {
+    let error = debezium_error(
+        &format!("{DEBEZIUM_SINK}time_precision_mode = \"connect\"\n"),
+        "",
+    );
+    assert!(error.contains("time_precision_mode"), "{error}");
+}
+
+#[test]
+fn debezium_json_rejects_row_shapes_delivered_as_ids() {
+    let error = debezium_error(DEBEZIUM_SINK, "\n[runtime]\nrow_shape = \"id\"\n");
+    assert!(error.contains("runtime.row_shape"), "{error}");
+}
+
+#[test]
+fn debezium_json_rejects_a_transform_that_rewrites_rows() {
+    let error = debezium_error(
+        DEBEZIUM_SINK,
+        r#"
+[[pipeline.transforms]]
+name = "lift"
+[[pipeline.transforms.actions]]
+type = "unwrap"
+field = "payload"
+"#,
+    );
+    assert!(error.contains("\"lift\""), "{error}");
+}
+
+/// A filter only drops whole events, so the rows that remain keep their shape.
+#[test]
+fn debezium_json_accepts_a_filter() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = topic_fixture_with(
+        dir.path(),
+        DEBEZIUM_SINK,
+        r#"
+[[pipeline.transforms]]
+name = "no-ddl"
+[[pipeline.transforms.actions]]
+type = "filter"
+exclude_ops = ["schema_change"]
+"#,
+    );
+    load(&path).expect("a filter keeps every row's shape");
+}
+
+/// The type mappings are Debezium's PostgreSQL connector's; a MySQL row would be mistyped.
+#[test]
+#[cfg(feature = "mysql")]
+fn debezium_json_rejects_a_source_other_than_postgresql() {
+    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "mysql-secret")]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cdc.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+api_version = "v1"
+
+[source.mysql]
+host = "db.internal"
+user = "cdc_user"
+password = {{ env = "CDC_TEST_SOURCE_PASSWORD" }}
+database = "mydb"
+server_id = 101
+{DEBEZIUM_SINK}
+[state]
+dir = "{}"
+"#,
+            dir.path().join("state").display()
+        ),
+    )
+    .expect("write config");
+    let error = load(&path).expect_err("must be rejected").to_string();
+    assert!(error.contains("requires a PostgreSQL source"), "{error}");
+}

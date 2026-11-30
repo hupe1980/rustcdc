@@ -14,7 +14,8 @@ use super::*;
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct ControlNotification {
     pub(super) id: u64,
-    pub(super) at: DateTime<Utc>,
+    #[serde(with = "crate::rfc3339::serde_auto_si")]
+    pub(super) at: Timestamp,
     pub(super) signal_id: String,
     pub(super) correlation_id: String,
     pub(super) action_type: String,
@@ -238,7 +239,7 @@ pub(super) fn normalize_optional_id(value: Option<&str>) -> Option<String> {
 }
 
 pub(super) fn generated_signal_id() -> String {
-    format!("signal-{}", Utc::now().timestamp_micros())
+    format!("signal-{}", Timestamp::now().as_microsecond())
 }
 
 pub(super) fn is_control_lifecycle_state(state: &str) -> bool {
@@ -344,7 +345,7 @@ pub(super) fn notification_to_cloudevent_with_source(
     );
     event.insert(
         "time".to_string(),
-        serde_json::Value::String(notification.at.to_rfc3339()),
+        serde_json::Value::String(crate::rfc3339::auto_si_offset(notification.at)),
     );
     event.insert(
         "datacontenttype".to_string(),
@@ -419,11 +420,11 @@ pub(super) fn parse_signal_lifecycle_detail(detail: &str) -> Option<(String, Str
 
 /// Lifecycle aggregate per `(signal_id, action_type)`: earliest STARTED
 /// timestamp (if any) and count of terminal-state entries.
-type SignalLifecycleAggregate = (Option<DateTime<Utc>>, u64);
+type SignalLifecycleAggregate = (Option<Timestamp>, u64);
 
 pub(super) fn signal_notification_health(
     data: &AdminStateData,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> SignalNotificationHealth {
     let mut lifecycle_by_signal: HashMap<(String, String), SignalLifecycleAggregate> =
         HashMap::new();
@@ -453,7 +454,7 @@ pub(super) fn signal_notification_health(
         if signal_terminal_state(&state) {
             lifecycle.1 = lifecycle.1.saturating_add(1);
             if let Some(started_at) = lifecycle.0 {
-                let lag = (entry.at - started_at).num_milliseconds().max(0) as f64 / 1000.0;
+                let lag = entry.at.duration_since(started_at).as_millis().max(0) as f64 / 1000.0;
                 lag_samples.push(lag);
             }
         }
@@ -463,7 +464,7 @@ pub(super) fn signal_notification_health(
         .values()
         .filter(|(started_at, terminal_count)| {
             started_at
-                .map(|ts| (now - ts).num_seconds() > SIGNAL_TERMINAL_TIMEOUT_SECONDS)
+                .map(|ts| now.duration_since(ts).as_secs() > SIGNAL_TERMINAL_TIMEOUT_SECONDS)
                 .unwrap_or(false)
                 && *terminal_count == 0
         })

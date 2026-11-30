@@ -61,6 +61,7 @@ rustcdc = { workspace = true, features = [
     "protobuf",
     "wasm",
     "cloudevents",
+    "debezium-json",
     "glue",
     "encryption",
     "outbox",
@@ -110,20 +111,22 @@ opentelemetry-otlp = { workspace = true, default-features = false, features = [
     "internal-logs",
 ] }
 opentelemetry_sdk = { workspace = true, features = ["rt-tokio", "metrics"] }
-tracing-opentelemetry = "0.33"
+tracing-opentelemetry = "0.34"
 
 # Error handling
 thiserror = "2"
 
 # Utilities
-chrono = { version = "0.4", features = ["serde"] }
+# Timestamps. The admin API's wire format is fixed by `src/rfc3339.rs`, not by jiff's
+# `Display`, which prints the shortest fraction.
+jiff = { version = "1.0", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 sha2 = { workspace = true }
 # Standard Webhooks `v1` signatures. Version-locked to `sha2` 0.11 through `digest` 0.11;
 # `hmac` 0.12 pairs with `sha2` 0.10 and will not compose with it.
 hmac = "0.13"
 hex = "0.4"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 async-trait = "0.1"
 dashmap = "6"
 bytes = { workspace = true }

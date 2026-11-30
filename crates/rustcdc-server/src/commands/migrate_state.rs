@@ -1,4 +1,4 @@
-use chrono::Utc;
+use jiff::Timestamp;
 use rustcdc::checkpoint::{Checkpoint, FileCheckpoint};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -114,7 +114,7 @@ async fn run_local_fs(args: MigrateStateArgs) -> Result<(), AppError> {
     }
 
     let report = MigrationReport {
-        generated_at: Utc::now().to_rfc3339(),
+        generated_at: crate::rfc3339::auto_si_offset(Timestamp::now()),
         source_backend: "local_fs".to_string(),
         target_backend: "local_fs".to_string(),
         source_dir: source_dir.display().to_string(),
@@ -277,7 +277,7 @@ async fn run_kafka_to_local_fs(args: MigrateStateArgs) -> Result<(), AppError> {
     }
 
     let report = MigrationReport {
-        generated_at: Utc::now().to_rfc3339(),
+        generated_at: crate::rfc3339::auto_si_offset(Timestamp::now()),
         source_backend: "kafka".to_string(),
         target_backend: "local_fs".to_string(),
         source_dir: format!("kafka://{topic}"),

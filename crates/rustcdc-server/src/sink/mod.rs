@@ -129,10 +129,10 @@ pub struct SinkDeliveryMetrics {
     /// This is the sink's dominant latency and it is *deliberate*: returning before the
     /// commit would let the checkpoint advance past rows a channel reopen discards.
     pub snowflake_commit_wait_ms_total: u64,
-    /// Times the bounded resume scan gave up without finding the committed offset token.
+    /// Resumes whose replay did not reproduce the event Snowflake committed last.
     ///
-    /// Each one is a window delivered at-least-once. Alert on any increase.
-    pub snowflake_resume_scan_exhausted_total: u64,
+    /// Rows near that resume point may be duplicated. Alert on any increase.
+    pub snowflake_resume_boundary_mismatches_total: u64,
     /// Records queued to a Zerobus ingest stream.
     pub zerobus_records_ingested_total: u64,
     /// Total time `flush` spent waiting for Databricks to acknowledge durability.
@@ -300,8 +300,8 @@ impl SinkDeliveryMetrics {
             other.snowflake_commit_wait_ms_total,
         );
         add(
-            &mut self.snowflake_resume_scan_exhausted_total,
-            other.snowflake_resume_scan_exhausted_total,
+            &mut self.snowflake_resume_boundary_mismatches_total,
+            other.snowflake_resume_boundary_mismatches_total,
         );
         add(
             &mut self.zerobus_records_ingested_total,
@@ -412,6 +412,10 @@ pub struct SinkBuildContext {
     ///
     /// Empty is legitimate and common: a stream-only pipeline names no tables up front.
     pub known_tables: Vec<crate::topic::QualifiedTable>,
+
+    /// The durable checkpoint, for a sink whose destination records its own position
+    /// relative to it (Snowflake). A context built outside a pipeline gets a fresh one at 0.
+    pub durable_checkpoint: crate::state::DurableCheckpoint,
 }
 
 impl SinkBuildContext {
@@ -420,7 +424,13 @@ impl SinkBuildContext {
         Self {
             max_event_bytes,
             known_tables: Vec::new(),
+            durable_checkpoint: crate::state::DurableCheckpoint::default(),
         }
+    }
+
+    pub fn with_durable_checkpoint(mut self, durable: crate::state::DurableCheckpoint) -> Self {
+        self.durable_checkpoint = durable;
+        self
     }
 
     pub fn with_known_tables(mut self, tables: Vec<crate::topic::QualifiedTable>) -> Self {
@@ -502,7 +512,9 @@ fn build<'a>(
                 Ok(BuiltSink::Http(Box::new(sink)))
             }
             SinkConfig::Snowflake(cfg) => {
-                let sink = SnowflakeSink::new(cfg, ctx.max_event_bytes).await?;
+                let sink =
+                    SnowflakeSink::new(cfg, ctx.max_event_bytes, ctx.durable_checkpoint.clone())
+                        .await?;
                 Ok(BuiltSink::Snowflake(Box::new(sink)))
             }
             SinkConfig::Zerobus(cfg) => {
@@ -610,41 +622,17 @@ impl SinkBinding {
     ///   encode that is thrown away.
     pub async fn send_event(&mut self, event: &Event) -> Result<(), AppError> {
         if self.transport.takes_encoded_bytes() {
-            let output = self
-                .codec
-                .encode_async(event)
-                .await
-                .map_err(AppError::Runtime)?;
-            // Kept separate from the message key below, because they answer different
-            // questions. `row_key` is "does this event name a row?" — `None` for a
-            // truncate, a schema change, or any table without a primary key. The message
-            // key is "which partition?", which every event needs an answer to.
-            let row_key = output.key.map(Bytes::from);
-            let key = match &row_key {
-                Some(key) => key.clone(),
-                // Keyless events (table without a primary key): partition by the
-                // qualified table name so per-table ordering survives. The previous
-                // `unwrap_or_default()` produced an *empty* key, which Kafka
-                // partitioners hash like any other key (Java semantics) — pinning
-                // every keyless event across all tables to one murmur2("") partition.
-                None => Bytes::from(event.qualified_table_name().into_bytes()),
-            };
-            let value = Bytes::from(output.value);
-            // Exact: these are the bytes going on the wire, and measuring them costs
-            // nothing because they already exist.
-            enforce_size_limit(key.len() + value.len(), self.max_event_bytes)?;
-            self.transport
-                .send_encoded(event, key, value)
-                .await
-                .map_err(AppError::Runtime)?;
-            // After the delete, never before: the tombstone shares the delete's key and
-            // therefore its partition, so submission order is delivery order and a
-            // consumer can never see the key removed before it sees why.
-            return self
-                .transport
-                .send_delete_tombstone(event, row_key.as_ref())
-                .await
-                .map_err(AppError::Runtime);
+            let delivery = self.codec.delivery();
+            if delivery.skip_schema_changes && event.op == rustcdc::Operation::SchemaChange {
+                return Ok(());
+            }
+            if delivery.split_key_changes
+                && let Some((delete, insert)) = rustcdc::codec::split_key_change(event)
+            {
+                self.send_encoded_event(&delete, delivery).await?;
+                return self.send_encoded_event(&insert, delivery).await;
+            }
+            return self.send_encoded_event(event, delivery).await;
         }
 
         if !self.transport.enforces_own_size_limit() {
@@ -659,6 +647,52 @@ impl SinkBinding {
         }
         self.transport
             .send_event_direct(event)
+            .await
+            .map_err(AppError::Runtime)
+    }
+
+    /// Encode one event with the codec and hand the bytes to the transport.
+    async fn send_encoded_event(
+        &mut self,
+        event: &Event,
+        delivery: rustcdc::codec::CodecDelivery,
+    ) -> Result<(), AppError> {
+        let output = self
+            .codec
+            .encode_async(event)
+            .await
+            .map_err(AppError::Runtime)?;
+        // Kept separate from the message key below, because they answer different
+        // questions. `row_key` is "does this event name a row?" — `None` for a
+        // truncate, a schema change, or any table without a primary key. The message
+        // key is "which partition?", which every event needs an answer to — unless the
+        // format says a keyless event goes out unkeyed.
+        let row_key = output.key.map(Bytes::from);
+        let key = match &row_key {
+            Some(key) => Some(key.clone()),
+            None if delivery.unkeyed_when_keyless => None,
+            // Keyless events (table without a primary key): partition by the qualified
+            // table name so per-table ordering survives. An *empty* key would be hashed
+            // like any other key (Java semantics), pinning every keyless event across
+            // all tables to one murmur2("") partition.
+            None => Some(Bytes::from(event.qualified_table_name().into_bytes())),
+        };
+        let value = Bytes::from(output.value);
+        // Exact: these are the bytes going on the wire, and measuring them costs
+        // nothing because they already exist.
+        enforce_size_limit(
+            key.as_ref().map_or(0, Bytes::len) + value.len(),
+            self.max_event_bytes,
+        )?;
+        self.transport
+            .send_encoded(event, key, value)
+            .await
+            .map_err(AppError::Runtime)?;
+        // After the delete, never before: the tombstone shares the delete's key and
+        // therefore its partition, so submission order is delivery order and a
+        // consumer can never see the key removed before it sees why.
+        self.transport
+            .send_delete_tombstone(event, row_key.as_ref())
             .await
             .map_err(AppError::Runtime)
     }
@@ -871,7 +905,7 @@ impl BuiltSink {
     pub async fn send_encoded(
         &mut self,
         event: &Event,
-        key: Bytes,
+        key: Option<Bytes>,
         value: Bytes,
     ) -> rustcdc::core::Result<()> {
         match self {
@@ -932,7 +966,7 @@ impl BuiltSink {
             BuiltSink::Http(sink) => sink.flush().await,
             BuiltSink::Kafka(sink) => sink.flush().await,
             BuiltSink::Iceberg(sink) => sink.flush().await,
-            BuiltSink::Snowflake(sink) => sink.flush_pending().await,
+            BuiltSink::Snowflake(sink) => sink.flush().await,
             BuiltSink::Zerobus(sink) => sink.flush_pending().await,
             BuiltSink::Fan(sink, _) => Box::pin(sink.flush()).await,
         }
@@ -1017,7 +1051,7 @@ impl BuiltSink {
                     snowflake_rows_skipped_on_resume_total: 0,
                     snowflake_channel_reopens_total: 0,
                     snowflake_commit_wait_ms_total: 0,
-                    snowflake_resume_scan_exhausted_total: 0,
+                    snowflake_resume_boundary_mismatches_total: 0,
                     zerobus_records_ingested_total: 0,
                     zerobus_ack_wait_ms_total: 0,
                     zerobus_stream_opens_total: 0,
@@ -1038,7 +1072,8 @@ impl BuiltSink {
                     snowflake_rows_skipped_on_resume_total: accounting.rows_skipped_on_resume,
                     snowflake_channel_reopens_total: accounting.channel_reopens,
                     snowflake_commit_wait_ms_total: accounting.commit_wait_ms_total,
-                    snowflake_resume_scan_exhausted_total: accounting.resume_scan_exhausted,
+                    snowflake_resume_boundary_mismatches_total: accounting
+                        .resume_boundary_mismatches,
                     retries_total: accounting.retries,
                     ..SinkDeliveryMetrics::default()
                 }

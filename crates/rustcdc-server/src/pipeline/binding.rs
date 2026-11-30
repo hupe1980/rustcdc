@@ -21,6 +21,9 @@ pub struct BuiltRouter {
     /// atomicity across them; the configuration loader rejects that combination for
     /// `effectively_once` rather than letting this silently pick one.
     pub transaction_handle: Option<KafkaTransactionHandle>,
+    /// The durable checkpoint every sink built here reads; hand it to `state::build`, which
+    /// seeds it from the store and moves it on every save.
+    pub durable_checkpoint: crate::state::DurableCheckpoint,
     /// Read handles onto every binding's extended delivery counters.
     ///
     /// Collected here for the same reason as `transaction_handle`: `TableRouter` boxes its
@@ -64,15 +67,24 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
         &config.pipeline.transforms,
         &known,
     );
-    known.extend(schema_events);
+    known.extend(schema_events.iter().cloned());
     let assignment = assign_known_tables(known, &config.pipeline.routes);
-    let context_for = |tables: Vec<crate::topic::QualifiedTable>| {
-        sink::SinkBuildContext::new(config.runtime.max_event_bytes).with_known_tables(tables)
+    let durable_checkpoint = crate::state::DurableCheckpoint::default();
+    // A sink whose codec has no record for a schema change never publishes one, so it must
+    // not demand a topic for them.
+    let context_for = |sink_config: &crate::config::sink::SinkConfig,
+                       mut tables: Vec<crate::topic::QualifiedTable>| {
+        if sink_config.codec_skips_schema_changes() {
+            tables.retain(|table| !schema_events.contains(table));
+        }
+        sink::SinkBuildContext::new(config.runtime.max_event_bytes)
+            .with_known_tables(tables)
+            .with_durable_checkpoint(durable_checkpoint.clone())
     };
 
     // Always build the default sink binding.
     let default_binding =
-        sink::build_binding(&config.sink, &context_for(assignment.default)).await?;
+        sink::build_binding(&config.sink, &context_for(&config.sink, assignment.default)).await?;
     let mut sink_metrics = SinkMetricsRegistry::default();
     sink_metrics.register(default_binding.metrics_handle());
 
@@ -81,6 +93,7 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
         return Ok(BuiltRouter {
             router: router::single(default_binding),
             transaction_handle,
+            durable_checkpoint,
             sink_metrics,
         });
     }
@@ -123,7 +136,7 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
             )));
         }
         let tables = assignment.per_route.get(index).cloned().unwrap_or_default();
-        let binding = sink::build_binding(sink_config, &context_for(tables)).await?;
+        let binding = sink::build_binding(sink_config, &context_for(sink_config, tables)).await?;
         sink_metrics.register(binding.metrics_handle());
         routes.push((route.table_pattern.clone(), binding));
     }
@@ -141,6 +154,7 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
     Ok(BuiltRouter {
         router: router::with_routes(default_binding, routes)?,
         transaction_handle,
+        durable_checkpoint,
         sink_metrics,
     })
 }

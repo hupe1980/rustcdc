@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -21,10 +21,10 @@ pub struct TokenManifestToken {
     pub id: String,
     pub token_sha256_hex: String,
     pub scopes: Vec<String>,
-    #[serde(default)]
-    pub not_before: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::rfc3339::serde_auto_si::option")]
+    pub not_before: Option<Timestamp>,
+    #[serde(default, with = "crate::rfc3339::serde_auto_si::option")]
+    pub expires_at: Option<Timestamp>,
     #[serde(default)]
     pub revoked: bool,
 }
@@ -216,10 +216,16 @@ pub fn canonical_signing_payload(
             let mut m: BTreeMap<&str, Value> = BTreeMap::new();
             m.insert("id", Value::String(t.id.clone()));
             if let Some(nb) = t.not_before {
-                m.insert("not_before", Value::String(nb.to_rfc3339()));
+                m.insert(
+                    "not_before",
+                    Value::String(crate::rfc3339::auto_si_offset(nb)),
+                );
             }
             if let Some(ea) = t.expires_at {
-                m.insert("expires_at", Value::String(ea.to_rfc3339()));
+                m.insert(
+                    "expires_at",
+                    Value::String(crate::rfc3339::auto_si_offset(ea)),
+                );
             }
             m.insert("revoked", Value::Bool(t.revoked));
             m.insert(
@@ -312,4 +318,69 @@ fn validate_manifest_tokens(path: &Path, tokens: &[TokenManifestToken]) -> Resul
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token_with(not_before: &str, expires_at: &str) -> serde_json::Result<TokenManifestToken> {
+        serde_json::from_value(serde_json::json!({
+            "id": "ops",
+            "token_sha256_hex": "a".repeat(64),
+            "scopes": ["read"],
+            "not_before": not_before,
+            "expires_at": expires_at,
+        }))
+    }
+
+    /// Operators write these by hand, with whatever offset their clock shows. Every form
+    /// the server accepted before the move to jiff must still parse to the same instant.
+    #[test]
+    fn manifest_validity_window_accepts_rfc3339_with_any_offset() {
+        let token = token_with("2026-01-01T02:00:00+02:00", "2026-06-30T18:30:00.5-05:30")
+            .expect("offsets parse");
+        assert_eq!(
+            token.not_before,
+            Some("2026-01-01T00:00:00Z".parse().unwrap())
+        );
+        assert_eq!(
+            token.expires_at,
+            Some("2026-07-01T00:00:00.5Z".parse().unwrap())
+        );
+
+        let token = token_with("2026-01-01T00:00:00Z", "2026-01-01t00:00:00z").expect("Z parses");
+        assert_eq!(token.not_before, token.expires_at);
+
+        let absent: TokenManifestToken = serde_json::from_value(serde_json::json!({
+            "id": "ops",
+            "token_sha256_hex": "a".repeat(64),
+            "scopes": ["read"],
+        }))
+        .expect("window is optional");
+        assert_eq!((absent.not_before, absent.expires_at), (None, None));
+
+        // An instant with no offset is ambiguous; it was rejected, and still is.
+        assert!(token_with("2026-01-01T00:00:00", "2026-01-01T00:00:00Z").is_err());
+        assert!(token_with("2026-01-01", "2026-01-01T00:00:00Z").is_err());
+    }
+
+    /// The signature covers these bytes, so a manifest signed by an earlier release must
+    /// still verify: the window is rendered in UTC as `+00:00`, with a 0/3/6/9-digit fraction.
+    #[test]
+    fn signing_payload_renders_the_window_as_earlier_releases_did() {
+        let token =
+            token_with("2026-01-01T02:00:00+02:00", "2026-06-30T18:30:00.5-05:30").expect("token");
+        let payload = canonical_signing_payload(&TokenManifestUnsigned {
+            tokens: vec![token],
+        })
+        .expect("payload");
+        assert_eq!(
+            String::from_utf8(payload).unwrap(),
+            format!(
+                r#"{{"tokens":[{{"expires_at":"2026-07-01T00:00:00.500+00:00","id":"ops","not_before":"2026-01-01T00:00:00+00:00","revoked":false,"scopes":["read"],"token_sha256_hex":"{}"}}]}}"#,
+                "a".repeat(64)
+            )
+        );
+    }
 }

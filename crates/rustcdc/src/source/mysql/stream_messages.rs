@@ -15,7 +15,7 @@ impl MysqlStreamHandle {
         self.current_tx_id.map(|tx_id| TransactionMetadata {
             tx_id,
             total_events: None,
-            event_index: self.partial_tx_events.len() as u32,
+            event_index: self.tx_buffer.next_index(),
         })
     }
 
@@ -86,37 +86,56 @@ impl MysqlStreamHandle {
         binlog_file: String,
         binlog_pos: u32,
         gtid: Option<String>,
-    ) -> Vec<Event> {
+    ) -> crate::core::Result<Vec<Event>> {
         self.current_commit_ts = timestamp_ms;
         self.current_tx_id = Some(tx_id);
         let effective_gtid = gtid.clone().unwrap_or_else(|| self.stream.gtid.clone());
-        let total = self.partial_tx_events.len() as u32;
-        for (index, event) in self.partial_tx_events.iter_mut().enumerate() {
-            if let Some(tx) = event.transaction.as_mut() {
-                tx.total_events = Some(total);
-                tx.event_index = index as u32;
+        let end = format_mysql_source_offset(&binlog_file, binlog_pos, &effective_gtid);
+        let (mut events, layout) = self.tx_buffer.commit(&format!(
+            "starting at {}",
+            if self.tx_start.is_empty() {
+                "the stream start"
+            } else {
+                self.tx_start.as_str()
             }
+        ))?;
+        for event in &mut events {
             event.ts = timestamp_ms;
             event.source.timestamp = timestamp_ms;
-            event.source.offset =
-                format_mysql_source_offset(&binlog_file, binlog_pos, &effective_gtid);
+            event.source.offset.clone_from(&end);
+        }
+        self.tx_boundaries.push_back(super::MysqlTxBoundary {
+            tx_id,
+            start: std::mem::take(&mut self.tx_start),
+            end,
+            layout,
+        });
+        while self.tx_boundaries.len() > super::MAX_TRACKED_TRANSACTIONS {
+            self.tx_boundaries.pop_front();
         }
 
         self.stream.binlog_file = binlog_file;
         self.stream.binlog_pos = binlog_pos;
         self.stream.gtid = effective_gtid;
 
-        self.events_polled = self.events_polled.saturating_add(u64::from(total));
+        self.events_polled = self.events_polled.saturating_add(events.len() as u64);
         self.current_tx_id = None;
         self.current_commit_ts = 0;
 
-        std::mem::take(&mut self.partial_tx_events)
+        Ok(events)
+    }
+
+    /// Hold an event of the open transaction.
+    fn hold(&mut self, event: Event) {
+        // Unbounded on MySQL (see `tx_buffer`), so nothing is ever released here.
+        let released = self.tx_buffer.push(event);
+        debug_assert!(released.is_empty());
     }
 
     pub(super) async fn process_messages(
         &mut self,
         messages: Vec<MysqlBinlogMessage>,
-    ) -> Vec<Event> {
+    ) -> crate::core::Result<Vec<Event>> {
         self.shapes.start_batch();
         let mut committed = Vec::new();
         for message in messages {
@@ -127,7 +146,26 @@ impl MysqlStreamHandle {
                 } => {
                     self.current_tx_id = Some(tx_id);
                     self.current_commit_ts = timestamp_ms;
-                    self.partial_tx_events.clear();
+                    self.tx_start = format_mysql_source_offset(
+                        &self.stream.binlog_file,
+                        self.stream.binlog_pos,
+                        self.gtid_before_tx.as_deref().unwrap_or(&self.stream.gtid),
+                    );
+                    // The checkpoint's in-transaction position belongs to the first
+                    // transaction decoded: the stream resumed from just before it.
+                    let skip = match self.pending_resume.take() {
+                        Some(resume) => match crate::source::transaction::decide_resume(
+                            &resume,
+                            None,
+                            &self.capture_filter,
+                            "mysql",
+                        )? {
+                            crate::source::transaction::ResumeDecision::Skip(n) => n,
+                            crate::source::transaction::ResumeDecision::ReplayWhole => 0,
+                        },
+                        None => 0,
+                    };
+                    self.tx_buffer.begin(skip);
                 }
                 MysqlBinlogMessage::WriteRows(change) => {
                     if table_is_allowed(
@@ -137,11 +175,8 @@ impl MysqlStreamHandle {
                         &self.table_exclude_list,
                     ) {
                         let shape = self.row_shape(&change).await;
-                        self.partial_tx_events.push(self.build_event(
-                            Operation::Insert,
-                            change,
-                            shape,
-                        ));
+                        let event = self.build_event(Operation::Insert, change, shape);
+                        self.hold(event);
                     }
                 }
                 MysqlBinlogMessage::UpdateRows(change) => {
@@ -152,11 +187,8 @@ impl MysqlStreamHandle {
                         &self.table_exclude_list,
                     ) {
                         let shape = self.row_shape(&change).await;
-                        self.partial_tx_events.push(self.build_event(
-                            Operation::Update,
-                            change,
-                            shape,
-                        ));
+                        let event = self.build_event(Operation::Update, change, shape);
+                        self.hold(event);
                     }
                 }
                 MysqlBinlogMessage::DeleteRows(change) => {
@@ -167,11 +199,8 @@ impl MysqlStreamHandle {
                         &self.table_exclude_list,
                     ) {
                         let shape = self.row_shape(&change).await;
-                        self.partial_tx_events.push(self.build_event(
-                            Operation::Delete,
-                            change,
-                            shape,
-                        ));
+                        let event = self.build_event(Operation::Delete, change, shape);
+                        self.hold(event);
                     }
                 }
                 MysqlBinlogMessage::Xid {
@@ -187,7 +216,7 @@ impl MysqlStreamHandle {
                         binlog_file,
                         binlog_pos,
                         gtid,
-                    ));
+                    )?);
                 }
                 MysqlBinlogMessage::Rotate {
                     binlog_file,
@@ -201,6 +230,7 @@ impl MysqlStreamHandle {
                     // executed set with a single GTID makes the checkpoint claim the
                     // replica has executed only that one transaction, so resuming from
                     // it replays everything before it.
+                    self.gtid_before_tx = Some(self.stream.gtid.clone());
                     self.stream.gtid = merge_gtid_into_set(&self.stream.gtid, &gtid);
                 }
                 MysqlBinlogMessage::Ddl {
@@ -209,7 +239,7 @@ impl MysqlStreamHandle {
                     binlog_file,
                     binlog_pos,
                 } => {
-                    if !self.partial_tx_events.is_empty() {
+                    if self.tx_buffer.next_index() > 0 {
                         if let Some(tx_id) = self.current_tx_id {
                             committed.extend(self.commit_current_transaction(
                                 tx_id,
@@ -217,9 +247,9 @@ impl MysqlStreamHandle {
                                 binlog_file.clone(),
                                 binlog_pos,
                                 None,
-                            ));
+                            )?);
                         } else {
-                            self.partial_tx_events.clear();
+                            self.tx_buffer.begin(0);
                         }
                     }
 
@@ -260,7 +290,7 @@ impl MysqlStreamHandle {
                     binlog_pos,
                 } => {
                     // TRUNCATE is a DDL statement — it implicitly commits any open tx first.
-                    if !self.partial_tx_events.is_empty() {
+                    if self.tx_buffer.next_index() > 0 {
                         if let Some(tx_id) = self.current_tx_id {
                             committed.extend(self.commit_current_transaction(
                                 tx_id,
@@ -268,9 +298,9 @@ impl MysqlStreamHandle {
                                 binlog_file.clone(),
                                 binlog_pos,
                                 None,
-                            ));
+                            )?);
                         } else {
-                            self.partial_tx_events.clear();
+                            self.tx_buffer.begin(0);
                         }
                     }
 
@@ -305,6 +335,6 @@ impl MysqlStreamHandle {
                 MysqlBinlogMessage::Heartbeat => {}
             }
         }
-        committed
+        Ok(committed)
     }
 }

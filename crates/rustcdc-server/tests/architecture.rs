@@ -1477,6 +1477,68 @@ fn every_configuration_setting_is_read_by_something() {
 // CI must actually run the integration suite
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// `haystack` contains `word` with no identifier character on either side, so
+/// `mysql_stream_integration` is not found inside `mysql_stream_integration_v2`.
+fn names_as_a_word(haystack: &str, word: &str) -> bool {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    haystack.match_indices(word).any(|(at, _)| {
+        let before = haystack[..at].chars().next_back();
+        let after = haystack[at + word.len()..].chars().next();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
+}
+
+/// Every container-backed suite of the library must be run by CI or by a script CI runs.
+///
+/// They skip unless `CDC_RS_RUN_DOCKER_TESTS=1` and report `ok` in 0.00s, so a suite nothing
+/// names is green and proves nothing — the same trap as the server's `integration_*`
+/// suites below, in the crate that owns correctness. Discovery: every
+/// `crates/rustcdc/tests/*.rs` that reads the variable and defines a test.
+#[test]
+fn every_library_container_suite_is_run_by_ci() {
+    let mut named = read_repo(".github/workflows/ci.yml");
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    for entry in fs::read_dir(&scripts)
+        .expect("scripts/ must be readable")
+        .flatten()
+    {
+        if entry.path().extension().is_some_and(|ext| ext == "sh") {
+            named.push_str(&fs::read_to_string(entry.path()).unwrap_or_default());
+        }
+    }
+
+    let tests_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rustcdc/tests");
+    let mut suites: Vec<String> = fs::read_dir(&tests_dir)
+        .expect("crates/rustcdc/tests must be readable")
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let stem = path.file_stem()?.to_string_lossy().into_owned();
+            let source = fs::read_to_string(&path).ok()?;
+            (path.extension().is_some_and(|ext| ext == "rs")
+                && source.contains("CDC_RS_RUN_DOCKER_TESTS")
+                && source.contains("#[tokio::test"))
+            .then_some(stem)
+        })
+        .collect();
+    suites.sort();
+    assert!(
+        suites.len() > 10,
+        "found only {suites:?}; this guard's discovery has drifted from the tree"
+    );
+
+    let unreferenced: Vec<&String> = suites
+        .iter()
+        .filter(|suite| !names_as_a_word(&named, suite))
+        .collect();
+    assert!(
+        unreferenced.is_empty(),
+        "these container suites exist and neither CI nor a script runs them: \
+         {unreferenced:?}\n\nThey skip without CDC_RS_RUN_DOCKER_TESTS, so an unreferenced \
+         suite reports success. Add it to a matrix in .github/workflows/ci.yml."
+    );
+}
+
 /// **Every** integration suite must be run by CI, not just the first one written.
 ///
 /// These suites skip unless `RUSTCDC_INTEGRATION=1`, so CI setting that variable *and*

@@ -59,6 +59,8 @@
 pub mod avro;
 #[cfg(feature = "cloudevents")]
 pub mod cloudevents;
+#[cfg(feature = "debezium-json")]
+pub mod debezium_json;
 pub mod json;
 #[cfg(feature = "protobuf")]
 pub mod protobuf;
@@ -69,6 +71,10 @@ pub mod schema_registry;
 pub use avro::{AVRO_SCHEMA, AvroDecoder, AvroEncoder, avro_value_to_event};
 #[cfg(feature = "cloudevents")]
 pub use cloudevents::{CloudEventsEncoder, row_shape_dataschema};
+#[cfg(feature = "debezium-json")]
+pub use debezium_json::{
+    DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER, DebeziumJsonCodec, DecimalHandlingMode,
+};
 pub use json::{JsonCodec, JsonEncoder, JsonPrettyEncoder};
 #[cfg(feature = "protobuf")]
 pub use protobuf::{ProtoEventKey, ProtobufEncoder};
@@ -248,6 +254,56 @@ impl CodecOutput {
     }
 }
 
+/// What a format asks of the sink that delivers it, beyond the bytes.
+///
+/// A format owns the meaning of its key and of which events it has a record for, so the
+/// codec states them; a sink setting could be configured to disagree with the format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct CodecDelivery {
+    /// Publish an event the codec gives no key with no message key at all. When `false`,
+    /// a keyed sink substitutes the qualified table name, keeping per-table ordering.
+    pub unkeyed_when_keyless: bool,
+    /// Deliver an update that changes the primary key as a delete under the old key (and
+    /// its tombstone, where the sink writes them) followed by an insert under the new one,
+    /// so a compacted topic drops the old key.
+    pub split_key_changes: bool,
+    /// The format has no record for a schema-change event; the sink skips it.
+    pub skip_schema_changes: bool,
+}
+
+/// An update that changes the primary key, as the delete and insert a format with
+/// [`CodecDelivery::split_key_changes`] delivers it as; `None` for any other event.
+///
+/// The key counts as changed only when both images carry every key column and one differs:
+/// an image that does not carry the key cannot say it moved.
+pub fn split_key_change(event: &Event) -> Option<(Event, Event)> {
+    if event.op != crate::core::Operation::Update {
+        return None;
+    }
+    let keys = event
+        .primary_key
+        .as_deref()
+        .filter(|keys| !keys.is_empty())?;
+    let before = event.before.row()?.as_object()?;
+    let after = event.after.as_ref()?.as_object()?;
+    let mut changed = false;
+    for key in keys {
+        changed |= before.get(key)? != after.get(key)?;
+    }
+    if !changed {
+        return None;
+    }
+    let mut delete = event.clone();
+    delete.op = crate::core::Operation::Delete;
+    delete.after = None;
+    delete.unavailable_columns.clear();
+    let mut insert = event.clone();
+    insert.op = crate::core::Operation::Insert;
+    insert.before = crate::core::BeforeImage::Unavailable;
+    Some((delete, insert))
+}
+
 /// Higher-level encoding abstraction that produces both a key and a value.
 ///
 /// This is the right abstraction for Kafka / Pulsar producers and any pipeline
@@ -284,6 +340,12 @@ pub trait Codec: Send + Sync {
 
     /// The MIME content type for every successful `value` byte sequence.
     fn content_type(&self) -> &'static str;
+
+    /// How a sink must deliver what this codec encodes. The default suits every codec
+    /// whose format has a record for each event and a key for each row.
+    fn delivery(&self) -> CodecDelivery {
+        CodecDelivery::default()
+    }
 
     /// Wrap `self` in a [`BoxedCodec`], erasing the concrete type.
     ///
@@ -397,6 +459,10 @@ impl Codec for BoxedCodec {
     fn content_type(&self) -> &'static str {
         self.0.content_type()
     }
+
+    fn delivery(&self) -> CodecDelivery {
+        self.0.delivery()
+    }
 }
 
 // ─── AsyncCodec ───────────────────────────────────────────────────────────────
@@ -468,6 +534,11 @@ pub trait AsyncCodec: Send + Sync {
     /// The MIME content type for every successful `value` byte sequence.
     fn content_type(&self) -> &'static str;
 
+    /// How a sink must deliver what this codec encodes; see [`Codec::delivery`].
+    fn delivery(&self) -> CodecDelivery {
+        CodecDelivery::default()
+    }
+
     /// Wrap `self` in a [`BoxedAsyncCodec`], erasing the concrete type.
     fn boxed_async(self) -> BoxedAsyncCodec
     where
@@ -485,6 +556,10 @@ impl<T: Codec> AsyncCodec for T {
 
     fn content_type(&self) -> &'static str {
         Codec::content_type(self)
+    }
+
+    fn delivery(&self) -> CodecDelivery {
+        Codec::delivery(self)
     }
 }
 
@@ -527,6 +602,10 @@ impl AsyncCodec for BoxedAsyncCodec {
 
     fn content_type(&self) -> &'static str {
         self.0.content_type()
+    }
+
+    fn delivery(&self) -> CodecDelivery {
+        self.0.delivery()
     }
 }
 

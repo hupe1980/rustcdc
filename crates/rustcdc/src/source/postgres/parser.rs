@@ -162,7 +162,7 @@ pub(super) fn decode_stream_resume_lsn(
     source_type: &str,
     configured_slot_name: &str,
     resume_from: &dyn Offset,
-) -> Result<u64> {
+) -> Result<(u64, Option<crate::checkpoint::TransactionResume>)> {
     if resume_from.source_type() != source_type {
         return Err(Error::CheckpointError(format!(
             "cannot resume postgres stream from offset source '{}'",
@@ -184,7 +184,7 @@ pub(super) fn decode_stream_resume_lsn(
         )));
     }
 
-    Ok(saved.lsn)
+    Ok((saved.lsn, saved.transaction))
 }
 
 /// Test helper: verifies the divergence-detection logic in isolation.

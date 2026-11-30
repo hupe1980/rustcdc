@@ -34,7 +34,7 @@ services:
 
   # ── PostgreSQL source ───────────────────────────────────────────────────────
   postgres:
-    image: postgres:18
+    image: postgres:19
     environment:
       POSTGRES_DB:       demo
       POSTGRES_USER:     postgres
@@ -102,7 +102,7 @@ services:
 
   # ── Seeder: generates continuous INSERT / UPDATE / DELETE events ────────────
   seeder:
-    image: postgres:18
+    image: postgres:19
     depends_on:
       postgres:
         condition: service_healthy

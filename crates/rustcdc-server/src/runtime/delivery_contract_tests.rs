@@ -347,9 +347,13 @@ impl Pipeline {
         let sink_metrics = built.sink_metrics;
         let admin_state = AdminState::new(&app_config).await.expect("admin state");
         // The harness uses a `file_jsonl` sink, which has no transaction to share.
-        let state = crate::state::build(&app_config.state, built.transaction_handle)
-            .await
-            .expect("state");
+        let state = crate::state::build(
+            &app_config.state,
+            built.transaction_handle,
+            built.durable_checkpoint,
+        )
+        .await
+        .expect("state");
 
         let mut checkpoint = FaultInjectingCheckpoint::new(state.checkpoint);
         for fault in faults {

@@ -13,6 +13,7 @@
 //! | `protobuf_confluent` | Confluent header + message-index path + protobuf | required |
 //! | `glue_avro` | Glue 18-byte header + Avro | AWS Glue (`glue` feature) |
 //! | `cloud_events` | CloudEvents 1.0 JSON envelope | — |
+//! | `debezium_json` | Debezium change-event JSON, PostgreSQL (experimental) | — |
 //!
 //! Confluent-framed codecs speak either the Confluent Schema Registry API or Apicurio
 //! Registry's native v3 API (`registry.flavor`); both emit Confluent framing, so a
@@ -34,6 +35,7 @@ use rustcdc::{
     SchemaRegistryConfig, SchemaType, SubjectNameStrategy, preflight_schema_registry,
 };
 
+use crate::config::codec::DebeziumDecimalHandlingMode;
 pub use crate::config::codec::{CodecConfig, JsonSchemaCodecConfig, RegistryCodecConfig};
 use crate::config::registry::{
     ConfluentRegistryConfig, RegistryFlavor, ResolvedRegistryAuth,
@@ -52,7 +54,7 @@ type DynRegistry = Arc<dyn DynSchemaRegistryClient>;
 
 /// The codec used by [`crate::sink::SinkBinding`].
 ///
-/// One type for all eight codecs. The synchronous ones (JSON, CloudEvents, Avro,
+/// One type for every codec. The synchronous ones (JSON, CloudEvents, Avro,
 /// Confluent Avro) reach it through rustcdc's blanket `impl<T: Codec> AsyncCodec for T`;
 /// the two that resolve subjects lazily — Confluent JSON Schema and Protobuf, whose
 /// first encode per subject is a registry round-trip — implement `AsyncCodec` directly.
@@ -94,6 +96,20 @@ pub async fn build(config: Option<&CodecConfig>, topic: &str) -> Result<BuiltCod
             build_confluent_protobuf_codec(cfg.binding.resolved()?, topic).await
         }
         Some(CodecConfig::GlueAvro(cfg)) => build_glue_avro_codec(cfg).await,
+        Some(CodecConfig::DebeziumJson(cfg)) => {
+            let decimal = match cfg.decimal_handling_mode {
+                DebeziumDecimalHandlingMode::String => rustcdc::codec::DecimalHandlingMode::String,
+                DebeziumDecimalHandlingMode::Double => rustcdc::codec::DecimalHandlingMode::Double,
+            };
+            // The loader fills `database` from the PostgreSQL source.
+            let database = cfg.database.clone().unwrap_or_default();
+            Ok(
+                rustcdc::codec::DebeziumJsonCodec::new(cfg.name.clone(), database)
+                    .with_decimal_handling_mode(decimal)
+                    .with_unavailable_value_placeholder(cfg.unavailable_value_placeholder.clone())
+                    .boxed_async(),
+            )
+        }
     }
 }
 
@@ -489,6 +505,33 @@ mod tests {
         match parsed {
             CodecConfig::JsonSchemaConfluent(cfg) => assert!(cfg.validate),
             other => panic!("unexpected variant: {}", other.label()),
+        }
+    }
+
+    /// Startup preflight reads from the configuration whether a sink's codec skips schema
+    /// changes; delivery asks the built codec. The two answers must agree for every codec
+    /// that builds without a registry.
+    #[tokio::test]
+    async fn the_configured_and_the_built_codec_agree_on_skipping_schema_changes() {
+        for source in [
+            "type = \"json\"",
+            "type = \"json_pretty\"",
+            "type = \"avro\"",
+            "type = \"protobuf\"",
+            "type = \"cloud_events\"",
+            "type = \"debezium_json\"",
+        ] {
+            let codec: CodecConfig = toml::from_str(source).expect("parse");
+            let built = build(Some(&codec), "").await.expect("builds");
+            let kafka: crate::config::sink::KafkaSinkConfig = toml::from_str(&format!(
+                "brokers = \"localhost:9092\"\ntopic = \"t\"\n[codec]\n{source}\n"
+            ))
+            .expect("parse kafka sink");
+            assert_eq!(
+                crate::config::sink::SinkConfig::Kafka(kafka).codec_skips_schema_changes(),
+                built.delivery().skip_schema_changes,
+                "{source}"
+            );
         }
     }
 }

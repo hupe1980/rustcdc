@@ -330,6 +330,7 @@ async fn run_mariadb_process_kill_replay_scenario(
         binlog_pos: baseline_pos,
         source_flavor: "mysql".into(),
         incremental_snapshot: None,
+        transaction: None,
     };
     let baseline_bytes = serde_json::to_vec(&baseline_offset)
         .map_err(|error| rustcdc::Error::CheckpointError(error.to_string()))?;
