@@ -143,6 +143,42 @@ slot. The getting-started guide and the PostgreSQL guide say so.
   receives the insert; with `wal_level=logical` planted it fails on that precondition. The full
   PostgreSQL suites run on 19.
 
+### Security: dependency advisories
+
+`cargo deny check` failed on 11 advisories when this release was cut; it passes now.
+
+- **wasmtime 50.0.3** fixes RUSTSEC-2026-0566 to -0573, among them a WASM guest able to abort
+  the host process. That matters here because the WASM transform runtime runs inside the process
+  that holds the replication connection.
+- **url 2.5.9**, **libz-sys 1.1.33** and **parquet 58.4.2** fix RUSTSEC-2026-0592, -0544 and
+  -0595. **curve25519-dalek 5.1** (through **ed25519-dalek 3**, which signs webhooks and verifies
+  admin token manifests) fixes RUSTSEC-2026-0620.
+- **chrono** is unmaintained (RUSTSEC-2026-0543) and the server no longer uses it. It remains in
+  the graph only through the Iceberg sink's Arrow and Parquet stack.
+- **rsa 0.9** (RUSTSEC-2023-0071) remains, through opendal's request signing and the Snowflake
+  key-pair JWT, until reqsign moves to rsa 0.10. No path decrypts.
+
+### Changed: chrono replaced by jiff in the server
+
+The admin API's timestamps are unchanged on the wire: RFC 3339 in UTC with `Z` and a 0-, 3-, 6-
+or 9-digit fraction; CloudEvents `time` keeps `+00:00`. The audit chain's canonical form and the
+token-manifest signing payload are byte-identical, so manifests signed by earlier releases still
+verify. `not_before` and `expires_at` accept RFC 3339 with any offset, as before; jiff also accepts
+a few more forms (`+02`, minutes without seconds), refuses more than nine fraction digits, and
+reads a leap second `:60` as `:59`.
+
+- *Evidence*: `admin_timestamps_keep_their_wire_format` drives the real handlers and pins every
+  field. It caught `/status` emitting `.12Z` instead of `.120Z` during the migration, before it
+  shipped. chrono and jiff were compared on 55 instants, pre-1970 included.
+
+### Changed: dependency majors
+
+opentelemetry 0.33 and tracing-opentelemetry 0.34; protox 0.10, which removes a duplicate
+`logos`; testcontainers 0.28 for the container suites. Declined, each for a stated reason in
+`deny.toml` or the commit: tower-http 0.7, toml 1.x, rsa 0.10, mysql_common 0.38 and the
+Zerobus SDK 3.x (each would duplicate a crate or needs a matching upstream release), and every
+crate `iceberg` 0.11 pins.
+
 ### Changed: the local gate sees what CI's feature-subset jobs see
 
 `cargo xtask gate` adds `lib-subset` and `lib-mysql` (clippy on the library without default features, and with MySQL alone) and `doc`
