@@ -111,7 +111,7 @@ opentelemetry-otlp = { workspace = true, default-features = false, features = [
     "internal-logs",
 ] }
 opentelemetry_sdk = { workspace = true, features = ["rt-tokio", "metrics"] }
-tracing-opentelemetry = "0.33"
+tracing-opentelemetry = "0.34"
 
 # Error handling
 thiserror = "2"

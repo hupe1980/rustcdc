@@ -58,9 +58,9 @@ bytes = "1"
 # turns defaults *off* when the workspace entry leaves them on, so the workspace states
 # the narrower position and whoever wants the defaults asks for them.
 criterion = { version = "0.8", default-features = false }
-opentelemetry = "0.32"
-opentelemetry-otlp = { version = "0.32", default-features = false }
-opentelemetry_sdk = "0.32"
+opentelemetry = "0.33"
+opentelemetry-otlp = { version = "0.33", default-features = false }
+opentelemetry_sdk = "0.33"
 sha2 = "0.11"
 
 [workspace.lints.rust]
