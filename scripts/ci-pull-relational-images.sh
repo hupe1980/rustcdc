@@ -45,6 +45,24 @@ pull_with_retry() {
   done
 }
 
+# Pull a Docker library image (`postgres:19-alpine`) and tag it with that bare name, which is
+# what testcontainers looks up. Public ECR first; when it refuses with "Data limit exceeded" — a
+# per-IP quota that retrying does not clear — fall through to Google's Docker Hub mirror, then
+# Docker Hub itself.
+pull_library_image() {
+  local image="$1" source
+  for source in public.ecr.aws/docker/library mirror.gcr.io/library docker.io/library; do
+    if CI_PULL_MAX_ATTEMPTS="${CI_PULL_ATTEMPTS_PER_SOURCE:-2}" pull_with_retry "${source}/${image}"; then
+      docker tag "${source}/${image}" "$image"
+      echo "prepared ${image} from ${source}"
+      return 0
+    fi
+    echo "falling back from ${source} for ${image}" >&2
+  done
+  echo "failed to pull ${image} from every source" >&2
+  return 1
+}
+
 if [[ "$#" -eq 0 ]]; then
   echo "usage: $0 postgres full|tested | --relational-smoke | --sqlserver-soft [full|tested]" >&2
   exit 2
@@ -55,12 +73,7 @@ if [[ "${1:-}" == "--relational-smoke" ]]; then
   for tag in $(matrix_tags mysql tested); do images+=("mysql:${tag}"); done
   for tag in $(matrix_tags mariadb tested); do images+=("mariadb:${tag}"); done
   for image in "${images[@]}"; do
-    # Pull from the ECR public mirror (no Docker Hub rate-limits / auth required)
-    # and re-tag to the bare name so testcontainers finds it in the local cache.
-    ecr_image="public.ecr.aws/docker/library/${image}"
-    pull_with_retry "$ecr_image"
-    docker tag "$ecr_image" "$image"
-    echo "prepared ${image} from ${ecr_image}"
+    pull_library_image "$image"
   done
   exit 0
 fi
@@ -87,8 +100,5 @@ if [[ "${1:-}" != "postgres" || ( "${2:-}" != "full" && "${2:-}" != "tested" ) ]
 fi
 
 for tag in $(matrix_tags postgres "$2"); do
-  image="public.ecr.aws/docker/library/postgres:${tag}"
-  pull_with_retry "$image"
-  docker tag "$image" "postgres:${tag}"
-  echo "prepared postgres:${tag} from ${image}"
+  pull_library_image "postgres:${tag}"
 done
