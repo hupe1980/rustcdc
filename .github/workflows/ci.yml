@@ -596,6 +596,10 @@ jobs:
           # the ROTATE event's file name, which corrupted the checkpoint and both broke
           # file+position resume and silently disabled the rewind guard.
           - mysql_restart_resume_integration
+          # A transaction split across batches, stopped after the first: no row lost, none
+          # repeated. Every event of a binlog transaction carries its commit coordinate, and
+          # checkpointing that after the first batch lost the rest of the transaction.
+          - mysql_split_transaction_integration
           - runtime_mysql_process_crash_integration
     steps:
       - uses: actions/checkout@v4
@@ -608,12 +612,12 @@ jobs:
       - name: pre-pull mysql/mariadb images
         run: bash scripts/ci-pull-relational-images.sh --relational-smoke
       - name: cargo test -p rustcdc --test ${{ matrix.suite }}
-        if: matrix.suite != 'runtime_mysql_process_crash_integration' && matrix.suite != 'mysql_restart_resume_integration'
+        if: matrix.suite != 'runtime_mysql_process_crash_integration' && matrix.suite != 'mysql_restart_resume_integration' && matrix.suite != 'mysql_split_transaction_integration'
         run: cargo test -p rustcdc --test ${{ matrix.suite }} --features mysql
-      # Covers MySQL and MariaDB in one suite, so it needs both features.
-      - name: cargo test -p rustcdc --test mysql_restart_resume_integration (mysql + mariadb)
-        if: matrix.suite == 'mysql_restart_resume_integration'
-        run: cargo test -p rustcdc --test mysql_restart_resume_integration --features mysql,mariadb -- --test-threads=1
+      # These cover MySQL and MariaDB in one suite, so they need both features.
+      - name: cargo test -p rustcdc --test ${{ matrix.suite }} (mysql + mariadb)
+        if: matrix.suite == 'mysql_restart_resume_integration' || matrix.suite == 'mysql_split_transaction_integration'
+        run: cargo test -p rustcdc --test ${{ matrix.suite }} --features mysql,mariadb -- --test-threads=1
       - name: cargo test -p rustcdc --test runtime_mysql_process_crash_integration (with bins)
         if: matrix.suite == 'runtime_mysql_process_crash_integration'
         run: cargo test -p rustcdc --test runtime_mysql_process_crash_integration --features mysql --bins
