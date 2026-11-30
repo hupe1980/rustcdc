@@ -451,6 +451,9 @@ jobs:
           # checkpointing a change's own LSN replays its whole transaction on every restart.
           - postgres_restart_resume_integration
           - postgres_query_integration
+          # PostgreSQL 19 captures under the default wal_level, with no restart: the test
+          # asserts the server really runs `replica`, so it cannot pass on a tuned image.
+          - postgres_default_wal_level_integration
           # Smoke-tests the shipped example end to end. An example that no longer runs is a
           # broken first impression, and nothing else compiles-and-runs it.
           - example_pg_to_stdout

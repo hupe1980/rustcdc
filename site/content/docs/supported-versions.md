@@ -10,7 +10,7 @@ other version runs connect, capture and close.
 
 | Engine | Full suites | Also tested | Vendor support window, read 2026-11-12 |
 |---|---|---|---|
-| PostgreSQL | 18 | 15, 16, 17 | [Five years per major](https://www.postgresql.org/support/versioning/): 15 to 2027-11-11 … 18 to 2030-11-14 |
+| PostgreSQL | 19 | 15, 16, 17, 18 | [Five years per major](https://www.postgresql.org/support/versioning/): 15 to 2027-11-11 … 19 to 2031-11-19 (read 2026-11-30) |
 | MySQL | 9.7 LTS | 8.4 LTS | [LTS releases](https://dev.mysql.com/doc/refman/9.7/en/mysql-releases.html): 8.4 to 2032-04-30, 9.7 to 2034-04-30 |
 | MariaDB | 12.3 | 10.11, 11.4, 11.8 | [Long-term releases](https://mariadb.org/about/#maintenance-policy): 10.11 to 2028-02-16 … 12.3 to 2029-06-12 |
 | SQL Server | 2025 | 2017, 2019, 2022 | [Fixed lifecycle](https://learn.microsoft.com/lifecycle/products/?terms=sql%20server), extended support: 2017 to 2027-10-12 … 2025 to 2036-01-06 |

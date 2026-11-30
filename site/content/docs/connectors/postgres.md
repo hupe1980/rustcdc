@@ -36,7 +36,7 @@ additional installation required).
 | Requirement | Minimum |
 |---|---|
 | PostgreSQL | 12 |
-| `wal_level` | `logical` |
+| `wal_level` | `logical` before PostgreSQL 19; the default `replica` on 19 and later |
 | User privilege | `REPLICATION` + `SELECT` on target tables |
 
 
@@ -346,7 +346,12 @@ absent. Cost and limits in full:
 
 ### Step 1 — enable logical replication
 
-Add to `postgresql.conf` (requires a server restart if changing from a lower level):
+**On PostgreSQL 19 and later, skip this step.** Under the default `wal_level = replica` the
+server enables logical decoding itself when rustcdc creates its slot — no configuration change
+and no restart (`effective_wal_level` then reads `logical`). Raise `max_replication_slots` and
+`max_wal_senders` only if other replication already uses the defaults (10 each).
+
+Before 19, add to `postgresql.conf` (requires a server restart if changing from a lower level):
 
 ```ini
 # postgresql.conf

@@ -131,6 +131,18 @@ proposal and the side-by-side comparison.
   follows the corpus. Not reproduced, and documented: Debezium's key-change headers, the
   snapshot `first`/`last` markers, sub-millisecond commit times, typed domains.
 
+### Added: PostgreSQL 19, with no server restart
+
+PostgreSQL 19.0 (2026-11-19) is now the version the full suites run on; 15–18 stay tested.
+On 19 rustcdc needs **no `wal_level` change and no restart**: under the default
+`wal_level = replica` the server enables logical decoding itself when the connector creates its
+slot. The getting-started guide and the PostgreSQL guide say so.
+
+- *Evidence*: `postgres_default_wal_level_integration` runs both WAL transports against a stock
+  `postgres:19` started with no options, asserts the server reports `wal_level = replica`, and
+  receives the insert; with `wal_level=logical` planted it fails on that precondition. The full
+  PostgreSQL suites run on 19.
+
 ### Changed: the local gate sees what CI's feature-subset jobs see
 
 `cargo xtask gate` adds `lib-subset` and `lib-mysql` (clippy on the library without default features, and with MySQL alone) and `doc`

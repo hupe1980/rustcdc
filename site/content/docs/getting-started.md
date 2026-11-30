@@ -94,12 +94,14 @@ docker run --rm ghcr.io/hupe1980/rustcdc-server:latest --version
 
 ## Prepare PostgreSQL
 
-rustcdc reads from the PostgreSQL logical replication stream. You need
-`wal_level = logical` and a replication user.
+rustcdc reads from the PostgreSQL logical replication stream. You need a replication user,
+and — before PostgreSQL 19 — `wal_level = logical`. **On 19 and later, skip step 1**: the default
+`wal_level = replica` is enough, and the server enables logical decoding itself when rustcdc
+creates its slot, without a restart.
 
 ```sql
--- 1. Enable logical replication (requires superuser; needs a server restart
---    if wal_level was not already "logical")
+-- 1. PostgreSQL 18 and earlier only: enable logical replication (requires
+--    superuser; needs a server restart if wal_level was not already "logical")
 ALTER SYSTEM SET wal_level = logical;
 SELECT pg_reload_conf();   -- confirm with: SHOW wal_level;
 
@@ -202,7 +204,7 @@ docker run --rm \
 # compose.yml
 services:
   postgres:
-    image: postgres:18
+    image: postgres:19
     environment:
       POSTGRES_PASSWORD: changeme
       POSTGRES_DB: mydb

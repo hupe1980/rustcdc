@@ -28,7 +28,7 @@ A throwaway server for this walkthrough:
 ```bash
 docker run --rm -d --name rustcdc-pg -p 5432:5432 \
   -e POSTGRES_PASSWORD=postgres \
-  postgres:18 -c wal_level=logical
+  postgres:19 -c wal_level=logical
 ```
 
 The `postgres` superuser already has `REPLICATION`. Note this container has TLS off, so the
