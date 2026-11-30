@@ -133,7 +133,7 @@ proposal and the side-by-side comparison.
 
 ### Changed: the local gate sees what CI's feature-subset jobs see
 
-`cargo xtask gate` adds `lib-subset` (clippy on the library without default features) and `doc`
+`cargo xtask gate` adds `lib-subset` and `lib-mysql` (clippy on the library without default features, and with MySQL alone) and `doc`
 (rustdoc with `-D warnings`). #48 passed the gate and failed 25 CI jobs on exactly those two
 errors; each is planted and caught. A new architecture test,
 `every_library_container_suite_is_run_by_ci`, fails when a library container suite is named by
