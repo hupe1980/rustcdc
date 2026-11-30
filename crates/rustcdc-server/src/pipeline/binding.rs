@@ -21,6 +21,9 @@ pub struct BuiltRouter {
     /// atomicity across them; the configuration loader rejects that combination for
     /// `effectively_once` rather than letting this silently pick one.
     pub transaction_handle: Option<KafkaTransactionHandle>,
+    /// The durable checkpoint every sink built here reads; hand it to `state::build`, which
+    /// seeds it from the store and moves it on every save.
+    pub durable_checkpoint: crate::state::DurableCheckpoint,
     /// Read handles onto every binding's extended delivery counters.
     ///
     /// Collected here for the same reason as `transaction_handle`: `TableRouter` boxes its
@@ -66,8 +69,11 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
     );
     known.extend(schema_events);
     let assignment = assign_known_tables(known, &config.pipeline.routes);
+    let durable_checkpoint = crate::state::DurableCheckpoint::default();
     let context_for = |tables: Vec<crate::topic::QualifiedTable>| {
-        sink::SinkBuildContext::new(config.runtime.max_event_bytes).with_known_tables(tables)
+        sink::SinkBuildContext::new(config.runtime.max_event_bytes)
+            .with_known_tables(tables)
+            .with_durable_checkpoint(durable_checkpoint.clone())
     };
 
     // Always build the default sink binding.
@@ -81,6 +87,7 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
         return Ok(BuiltRouter {
             router: router::single(default_binding),
             transaction_handle,
+            durable_checkpoint,
             sink_metrics,
         });
     }
@@ -141,6 +148,7 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
     Ok(BuiltRouter {
         router: router::with_routes(default_binding, routes)?,
         transaction_handle,
+        durable_checkpoint,
         sink_metrics,
     })
 }

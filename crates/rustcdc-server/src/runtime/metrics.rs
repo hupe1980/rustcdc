@@ -552,7 +552,7 @@ pub(crate) struct SinkMetricsSnapshot {
     sink_snowflake_rows_skipped_on_resume_total: u64,
     sink_snowflake_channel_reopens_total: u64,
     sink_snowflake_commit_wait_ms_total: u64,
-    sink_snowflake_resume_scan_exhausted_total: u64,
+    sink_snowflake_resume_boundary_mismatches_total: u64,
     sink_zerobus_records_ingested_total: u64,
     sink_zerobus_ack_wait_ms_total: u64,
     sink_zerobus_stream_opens_total: u64,
@@ -1164,10 +1164,10 @@ impl SinkMetricsSnapshot {
                 self.sink_zerobus_stream_opens_total,
             ),
             (
-                "rustcdc_sink_snowflake_resume_scan_exhausted_total",
-                "Times the bounded resume scan gave up without matching the committed offset \
-                 token. Each one is a window delivered at-least-once — alert on any increase",
-                self.sink_snowflake_resume_scan_exhausted_total,
+                "rustcdc_sink_snowflake_resume_boundary_mismatches_total",
+                "Resumes whose replay did not reproduce the event Snowflake committed last. \
+                 Rows near that resume point may be duplicated — alert on any increase",
+                self.sink_snowflake_resume_boundary_mismatches_total,
             ),
         ] {
             encoder.counter(name, help, &sink_labels, value);
@@ -1580,7 +1580,7 @@ pub(crate) fn sink_metrics_snapshot(
         sink_snowflake_rows_skipped_on_resume_total: 0,
         sink_snowflake_channel_reopens_total: 0,
         sink_snowflake_commit_wait_ms_total: 0,
-        sink_snowflake_resume_scan_exhausted_total: 0,
+        sink_snowflake_resume_boundary_mismatches_total: 0,
         sink_zerobus_records_ingested_total: 0,
         sink_zerobus_ack_wait_ms_total: 0,
         sink_zerobus_stream_opens_total: 0,
@@ -1715,7 +1715,7 @@ pub(crate) struct RuntimeLoopMetricsAccumulator {
     sink_snowflake_rows_skipped_on_resume_total: u64,
     sink_snowflake_channel_reopens_total: u64,
     sink_snowflake_commit_wait_ms_total: u64,
-    sink_snowflake_resume_scan_exhausted_total: u64,
+    sink_snowflake_resume_boundary_mismatches_total: u64,
     sink_zerobus_records_ingested_total: u64,
     sink_zerobus_ack_wait_ms_total: u64,
     sink_zerobus_stream_opens_total: u64,
@@ -1836,7 +1836,7 @@ impl RuntimeLoopMetricsAccumulator {
             sink_snowflake_rows_skipped_on_resume_total: 0,
             sink_snowflake_channel_reopens_total: 0,
             sink_snowflake_commit_wait_ms_total: 0,
-            sink_snowflake_resume_scan_exhausted_total: 0,
+            sink_snowflake_resume_boundary_mismatches_total: 0,
             sink_zerobus_records_ingested_total: 0,
             sink_zerobus_ack_wait_ms_total: 0,
             sink_zerobus_stream_opens_total: 0,
@@ -2208,9 +2208,9 @@ impl RuntimeLoopMetricsAccumulator {
                 after.snowflake_commit_wait_ms_total,
             ),
             (
-                &mut self.sink_snowflake_resume_scan_exhausted_total,
-                before.snowflake_resume_scan_exhausted_total,
-                after.snowflake_resume_scan_exhausted_total,
+                &mut self.sink_snowflake_resume_boundary_mismatches_total,
+                before.snowflake_resume_boundary_mismatches_total,
+                after.snowflake_resume_boundary_mismatches_total,
             ),
             (
                 &mut self.sink_zerobus_records_ingested_total,
@@ -2396,8 +2396,8 @@ impl RuntimeLoopMetricsAccumulator {
         sink_metrics.sink_snowflake_channel_reopens_total =
             self.sink_snowflake_channel_reopens_total;
         sink_metrics.sink_snowflake_commit_wait_ms_total = self.sink_snowflake_commit_wait_ms_total;
-        sink_metrics.sink_snowflake_resume_scan_exhausted_total =
-            self.sink_snowflake_resume_scan_exhausted_total;
+        sink_metrics.sink_snowflake_resume_boundary_mismatches_total =
+            self.sink_snowflake_resume_boundary_mismatches_total;
         sink_metrics.sink_zerobus_records_ingested_total = self.sink_zerobus_records_ingested_total;
         sink_metrics.sink_zerobus_ack_wait_ms_total = self.sink_zerobus_ack_wait_ms_total;
         sink_metrics.sink_zerobus_stream_opens_total = self.sink_zerobus_stream_opens_total;

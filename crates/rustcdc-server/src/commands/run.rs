@@ -112,6 +112,7 @@ async fn run_pipeline(
     let crate::pipeline::binding::BuiltRouter {
         router: mut sink,
         transaction_handle,
+        durable_checkpoint,
         sink_metrics,
     } = crate::pipeline::binding::build_router(&app_config).await?;
     let transform_pipeline = transform::TransformPipeline::from_config(
@@ -124,7 +125,8 @@ async fn run_pipeline(
     ));
 
     // ── Backend dispatch ──────────────────────────────────────────────────
-    let state = crate::state::build(&app_config.state, transaction_handle).await?;
+    let state =
+        crate::state::build(&app_config.state, transaction_handle, durable_checkpoint).await?;
     run_with_runtime_state(
         app_config,
         admin_state,

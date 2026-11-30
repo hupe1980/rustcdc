@@ -283,15 +283,6 @@ pub struct SnowflakeSinkConfig {
     /// Retries for a *retryable* append failure before the flush is reported as failed.
     #[serde(default = "default_snowflake_max_retries")]
     pub max_retries: u32,
-
-    /// Events scanned while skipping past an already-committed offset token on resume.
-    ///
-    /// Bounded on purpose. The window only has to cover the one batch that was appended and
-    /// committed but whose checkpoint write did not land, so the default is generous. If it
-    /// is exhausted without finding the token the sink logs loudly, counts it, and resumes
-    /// delivering — at-least-once for that window, said out loud rather than hidden.
-    #[serde(default = "default_snowflake_resume_scan_max_events")]
-    pub resume_scan_max_events: u64,
 }
 
 fn default_snowflake_channel() -> String {
@@ -320,9 +311,6 @@ fn default_snowflake_request_timeout_ms() -> u64 {
 }
 fn default_snowflake_max_retries() -> u32 {
     5
-}
-fn default_snowflake_resume_scan_max_events() -> u64 {
-    1_000_000
 }
 
 /// The API's hard limit on one `Append Rows` body.

@@ -118,21 +118,64 @@ struct ApiError {
 // Resume filter
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Skips events Snowflake already committed, after a crash between commit and checkpoint.
+/// A position this sink writes as Snowflake's offset token: the `n`th event it received
+/// after durable checkpoint `K`, plus a digest of that event's source offset.
 ///
-/// Matches by offset-string **equality**, not ordering: source offsets are opaque
-/// per-connector strings, and the runtime replays in order from at-or-before the committed
-/// token — so "skip until the token, then stream" needs no parser.
-#[derive(Debug)]
-pub(crate) enum ResumeFilter {
-    /// Nothing committed, or the resume window is finished.
-    Streaming,
-    /// Skipping until `token` is seen.
-    Skipping {
-        token: String,
-        scanned: u64,
-        limit: u64,
-    },
+/// An event's own source offset cannot be the token. It is not unique — a MySQL
+/// transaction's events all carry its commit position, PostgreSQL rows of one multi-insert
+/// share a change LSN — and it says nothing about where a restart starts. A restart resumes
+/// from the durable checkpoint and replays the events after it in order, so "`n` after `K`"
+/// names the same event before and after a crash, and two tokens compare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OffsetToken {
+    checkpoint: u64,
+    index: u64,
+    digest: String,
+}
+
+impl OffsetToken {
+    pub(crate) fn new(checkpoint: u64, index: u64, source_offset: &str) -> Self {
+        let hash = Sha256::digest(source_offset.as_bytes());
+        Self {
+            checkpoint,
+            index,
+            digest: hash[..8].iter().map(|byte| format!("{byte:02x}")).collect(),
+        }
+    }
+
+    pub(crate) fn encode(&self) -> String {
+        format!("{}:{}:{}", self.checkpoint, self.index, self.digest)
+    }
+
+    pub(crate) fn parse(token: &str) -> Option<Self> {
+        let mut parts = token.splitn(3, ':');
+        let checkpoint = parts.next()?.parse().ok()?;
+        let index = parts.next()?.parse().ok()?;
+        let digest = parts.next()?;
+        (digest.len() == 16 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Self {
+            checkpoint,
+            index,
+            digest: digest.to_string(),
+        })
+    }
+
+    /// Whether this committed position already includes `other`.
+    pub(crate) fn covers(&self, other: &Self) -> bool {
+        self.checkpoint > other.checkpoint
+            || (self.checkpoint == other.checkpoint && self.index >= other.index)
+    }
+}
+
+/// Skips the replayed events Snowflake already committed.
+///
+/// Snowflake can be ahead of the checkpoint, never behind it: `flush` waits for the commit
+/// before the runtime writes the checkpoint. Ahead means its token names the checkpoint the
+/// replay starts from, and the first `index` events after it are already in the table. A
+/// token naming an older checkpoint means the checkpoint landed after the commit, and
+/// nothing is skipped.
+#[derive(Debug, Default)]
+pub(crate) struct ResumeFilter {
+    committed: Option<OffsetToken>,
 }
 
 /// What [`ResumeFilter::admit`] decided about one event.
@@ -142,46 +185,45 @@ pub(crate) enum Admission {
     Deliver,
     /// Snowflake already has it.
     Skip,
-    /// The scan window was exhausted without matching. Deliver, and say so.
-    DeliverAfterExhaustedScan,
+    /// Snowflake already has it, and it is the last such event. `matches` says whether its
+    /// source offset is the one Snowflake recorded; a mismatch means the replay did not
+    /// reproduce the events Snowflake saw.
+    SkipLast { matches: bool },
 }
 
 impl ResumeFilter {
-    pub(crate) fn new(committed: Option<String>, limit: u64) -> Self {
-        match committed {
-            Some(token) if !token.is_empty() => Self::Skipping {
-                token,
-                scanned: 0,
-                limit,
-            },
-            _ => Self::Streaming,
-        }
+    pub(crate) fn new(committed: Option<OffsetToken>) -> Self {
+        Self { committed }
     }
 
-    pub(crate) fn admit(&mut self, offset: &str) -> Admission {
-        let Self::Skipping {
-            token,
-            scanned,
-            limit,
-        } = self
-        else {
-            return Admission::Deliver;
+    pub(crate) fn committed(&self) -> Option<&OffsetToken> {
+        self.committed.as_ref()
+    }
+
+    /// Decide about the event at `position`.
+    ///
+    /// # Errors
+    ///
+    /// Returns Snowflake's token when it names a checkpoint newer than the one this pipeline
+    /// resumes from: the checkpoint store was reset or restored, or another pipeline writes
+    /// the channel. No skip is correct then, so none is guessed.
+    pub(crate) fn admit(&mut self, position: &OffsetToken) -> Result<Admission, OffsetToken> {
+        let Some(committed) = self.committed.as_ref() else {
+            return Ok(Admission::Deliver);
         };
-
-        // The matching event is itself already committed, so it is skipped and everything
-        // after it is delivered.
-        if offset == token {
-            *self = Self::Streaming;
-            return Admission::Skip;
+        if committed.checkpoint > position.checkpoint {
+            return Err(committed.clone());
         }
-
-        *scanned += 1;
-        if *scanned >= *limit {
-            *self = Self::Streaming;
-            return Admission::DeliverAfterExhaustedScan;
+        if committed.checkpoint < position.checkpoint || position.index > committed.index {
+            self.committed = None;
+            return Ok(Admission::Deliver);
         }
-
-        Admission::Skip
+        if position.index < committed.index {
+            return Ok(Admission::Skip);
+        }
+        let matches = committed.digest == position.digest;
+        self.committed = None;
+        Ok(Admission::SkipLast { matches })
     }
 }
 
@@ -199,7 +241,7 @@ pub(crate) struct SnowflakeAccounting {
     pub(crate) commit_waits: u64,
     pub(crate) commit_wait_ms_total: u64,
     pub(crate) retries: u64,
-    pub(crate) resume_scan_exhausted: u64,
+    pub(crate) resume_boundary_mismatches: u64,
 }
 
 pub struct SnowflakeSink {
@@ -216,7 +258,17 @@ pub struct SnowflakeSink {
     scoped_token: Option<(String, Instant)>,
     continuation_token: Option<String>,
     resume: ResumeFilter,
-    /// Buffered NDJSON rows and the offset of the last one, which becomes the batch's
+    /// The durable checkpoint, moved by the state backend on every save.
+    durable: crate::state::DurableCheckpoint,
+    /// The durable checkpoint `received` counts from.
+    base: Option<u64>,
+    /// Events received since `base`: the index of the last one.
+    received: u64,
+    /// `received` when the runtime's last `flush` succeeded. A batch the runtime retries is
+    /// re-sent from at or before here, so resuming the count from it can only overcount —
+    /// which skips fewer rows, never one Snowflake lacks.
+    received_at_flush: u64,
+    /// Buffered NDJSON rows and the token of the last one, which becomes the batch's
     /// `endOffsetToken`.
     pending: Vec<u8>,
     pending_rows: usize,
@@ -236,6 +288,7 @@ impl SnowflakeSink {
     pub async fn new(
         config: &SnowflakeSinkConfig,
         max_event_bytes: usize,
+        durable: crate::state::DurableCheckpoint,
     ) -> Result<Self, crate::error::AppError> {
         config.validate().map_err(crate::error::AppError::Other)?;
 
@@ -268,7 +321,11 @@ impl SnowflakeSink {
             host,
             scoped_token: None,
             continuation_token: None,
-            resume: ResumeFilter::Streaming,
+            resume: ResumeFilter::default(),
+            durable,
+            base: None,
+            received: 0,
+            received_at_flush: 0,
             pending: Vec::new(),
             pending_rows: 0,
             pending_end_offset: None,
@@ -517,9 +574,45 @@ impl SnowflakeSink {
         );
 
         self.continuation_token = Some(opened.next_continuation_token);
-        self.resume = ResumeFilter::new(committed, self.config.resume_scan_max_events);
+        self.resume = ResumeFilter::new(self.parse_committed(committed)?);
         self.accounting.channel_reopens += 1;
         Ok(())
+    }
+
+    /// Snowflake's committed offset token, as a position this sink wrote.
+    ///
+    /// A token in any other form was written by something else — another tool, or a build
+    /// that tokened by source offset — and says nothing this sink can compare. Refusing is
+    /// the only answer that neither skips rows Snowflake lacks nor appends ones it has.
+    fn parse_committed(&self, committed: Option<String>) -> Result<Option<OffsetToken>, RtError> {
+        match committed.filter(|token| !token.is_empty()) {
+            None => Ok(None),
+            Some(token) => OffsetToken::parse(&token).map(Some).ok_or_else(|| {
+                RtError::StateError(format!(
+                    "Snowflake channel '{}' holds offset token '{token}', which this sink did \
+                     not write (it writes '<checkpoint>:<index>:<digest>'). It cannot tell which \
+                     rows the channel already has. Point sink.snowflake.channel at a new \
+                     channel, or drop this one if its rows are to be re-delivered.",
+                    self.config.channel
+                ))
+            }),
+        }
+    }
+
+    /// The position of the next event, counted from the durable checkpoint.
+    ///
+    /// The state backend saves only between batches, after the runtime acknowledged every
+    /// event this sink has received; so a new checkpoint covers all of them, and the count
+    /// restarts from it.
+    fn next_position(&mut self, source_offset: &str) -> OffsetToken {
+        let checkpoint = self.durable.get();
+        if self.base != Some(checkpoint) {
+            self.base = Some(checkpoint);
+            self.received = 0;
+            self.received_at_flush = 0;
+        }
+        self.received += 1;
+        OffsetToken::new(checkpoint, self.received, source_offset)
     }
 
     async fn channel_status(&mut self) -> Result<ChannelStatus, RtError> {
@@ -576,23 +669,41 @@ impl SnowflakeSink {
         // time would be too late: the rows would already be queued for a second append.
         self.reconcile_unconfirmed_append().await?;
 
-        match self.resume.admit(&event.source.offset) {
-            crate::sink::snowflake::Admission::Skip => {
+        let position = self.next_position(&event.source.offset);
+        match self.resume.admit(&position) {
+            Ok(Admission::Deliver) => {}
+            Ok(Admission::Skip) => {
                 self.accounting.rows_skipped_on_resume += 1;
                 return Ok(());
             }
-            crate::sink::snowflake::Admission::DeliverAfterExhaustedScan => {
-                self.accounting.resume_scan_exhausted += 1;
-                tracing::warn!(
-                    channel = %self.config.channel,
-                    scanned = self.config.resume_scan_max_events,
-                    "Snowflake resume scan was exhausted without matching the committed \
-                     offset token; delivering from here, so this window is at-least-once. \
-                     Raise sink.snowflake.resume_scan_max_events if the source replays more \
-                     than this after a crash."
-                );
+            Ok(Admission::SkipLast { matches }) => {
+                self.accounting.rows_skipped_on_resume += 1;
+                if !matches {
+                    self.accounting.resume_boundary_mismatches += 1;
+                    tracing::warn!(
+                        channel = %self.config.channel,
+                        position = %position.encode(),
+                        source_offset = %event.source.offset,
+                        "the replay did not reproduce the event Snowflake committed last: the \
+                         source replayed from before the checkpoint, or a transform dropped a \
+                         different set of events. Rows near the resume point may be duplicated."
+                    );
+                }
+                return Ok(());
             }
-            crate::sink::snowflake::Admission::Deliver => {}
+            Err(committed) => {
+                return Err(RtError::StateError(format!(
+                    "Snowflake channel '{}' has committed rows through checkpoint {} (offset \
+                     token '{}'), but this pipeline resumes from checkpoint {}: the checkpoint \
+                     store was reset or restored, or another pipeline writes this channel. \
+                     Resuming would skip or duplicate rows. Restore the checkpoint, or point \
+                     sink.snowflake.channel at a new channel.",
+                    self.config.channel,
+                    committed.checkpoint,
+                    committed.encode(),
+                    position.checkpoint,
+                )));
+            }
         }
 
         let mut row = serde_json::to_vec(event).map_err(|e| {
@@ -620,7 +731,7 @@ impl SnowflakeSink {
 
         self.pending.extend_from_slice(&row);
         self.pending_rows += 1;
-        self.pending_end_offset = Some(event.source.offset.clone());
+        self.pending_end_offset = Some(position.encode());
         self.pending_since.get_or_insert_with(Instant::now);
 
         if self.pending_rows >= self.config.batch_max_rows
@@ -650,8 +761,19 @@ impl SnowflakeSink {
             "reconciling a Snowflake append whose commit was never confirmed; rows already \
              committed will be skipped on the retry rather than appended twice"
         );
-        self.resume = ResumeFilter::new(committed, self.config.resume_scan_max_events);
+        self.resume = ResumeFilter::new(self.parse_committed(committed)?);
+        // The runtime re-sends the batch from its last acknowledgement, which is at or before
+        // the last successful flush.
+        self.received = self.received_at_flush;
         self.unconfirmed_end_offset = None;
+        Ok(())
+    }
+
+    /// The runtime's flush: append what is buffered, wait for the commit, and remember where
+    /// that left the count.
+    pub(crate) async fn flush(&mut self) -> Result<(), RtError> {
+        self.flush_pending().await?;
+        self.received_at_flush = self.received;
         Ok(())
     }
 
@@ -671,19 +793,26 @@ impl SnowflakeSink {
         self.pending_rows = 0;
         self.pending_since = None;
 
+        let end_token = OffsetToken::parse(&end_offset);
         let mut attempt = 0u32;
         loop {
             match self.append_once(&body, &end_offset).await {
                 Ok(()) => break,
                 Err(AppendFailure::Stale) => {
                     // Another writer took the channel, or ours lapsed. Reopening tells us
-                    // what is committed; if this batch is already in, the resume filter
-                    // will drop it on the retry rather than duplicating it.
+                    // what is committed; a batch already in is not appended again.
                     tracing::warn!(
                         channel = %self.config.channel,
                         "Snowflake continuation token went stale; reopening the channel"
                     );
                     self.open_channel().await?;
+                    if let (Some(committed), Some(end)) =
+                        (self.resume.committed(), end_token.as_ref())
+                        && committed.covers(end)
+                    {
+                        self.resume = ResumeFilter::default();
+                        return Ok(());
+                    }
                     self.accounting.retries += 1;
                     attempt += 1;
                     if attempt > self.config.max_retries {
@@ -1002,57 +1131,80 @@ pub(crate) mod test_support {
             commit_poll_ms: 10,
             request_timeout_ms: 5_000,
             max_retries: 3,
-            resume_scan_max_events: 1_000_000,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Admission, ResumeFilter};
+    use super::{Admission, OffsetToken, ResumeFilter};
 
-    /// The resume contract, stated as a test because it is the whole exactly-once story.
-    ///
-    /// Snowflake is ahead of the checkpoint by one committed batch; the runtime replays it;
-    /// everything up to and including the committed token must be dropped, and everything
-    /// after it delivered exactly once.
+    fn at(checkpoint: u64, index: u64) -> OffsetToken {
+        OffsetToken::new(checkpoint, index, &format!("0/{index}"))
+    }
+
+    /// Snowflake is ahead of checkpoint 40 by three events: the replay from 40 skips exactly
+    /// those and delivers the rest.
     #[test]
-    fn resume_skips_through_the_committed_token_and_streams_after_it() {
-        let mut filter = ResumeFilter::new(Some("0/300".to_string()), 100);
-        assert_eq!(filter.admit("0/100"), Admission::Skip);
-        assert_eq!(filter.admit("0/200"), Admission::Skip);
-        // The matching event is itself committed, so it is skipped too.
-        assert_eq!(filter.admit("0/300"), Admission::Skip);
-        assert_eq!(filter.admit("0/400"), Admission::Deliver);
-        assert_eq!(filter.admit("0/500"), Admission::Deliver);
+    fn a_replay_skips_what_snowflake_committed_after_the_checkpoint() {
+        let mut filter = ResumeFilter::new(Some(at(40, 3)));
+        assert_eq!(filter.admit(&at(40, 1)), Ok(Admission::Skip));
+        assert_eq!(filter.admit(&at(40, 2)), Ok(Admission::Skip));
+        assert_eq!(
+            filter.admit(&at(40, 3)),
+            Ok(Admission::SkipLast { matches: true })
+        );
+        assert_eq!(filter.admit(&at(40, 4)), Ok(Admission::Deliver));
+    }
+
+    /// The ordinary restart: the checkpoint landed after Snowflake's last commit, so the
+    /// token names an older checkpoint and nothing in the replay is in Snowflake yet.
+    #[test]
+    fn a_token_from_an_older_checkpoint_skips_nothing() {
+        let mut filter = ResumeFilter::new(Some(at(40, 3)));
+        assert_eq!(filter.admit(&at(43, 1)), Ok(Admission::Deliver));
+        assert_eq!(filter.admit(&at(43, 2)), Ok(Admission::Deliver));
     }
 
     #[test]
     fn a_channel_with_nothing_committed_delivers_from_the_first_event() {
-        for committed in [None, Some(String::new())] {
-            let mut filter = ResumeFilter::new(committed, 100);
-            assert_eq!(filter.admit("0/100"), Admission::Deliver);
-        }
+        let mut filter = ResumeFilter::new(None);
+        assert_eq!(filter.admit(&at(0, 1)), Ok(Admission::Deliver));
     }
 
-    /// The bound exists so a token that will never appear cannot silently discard the
-    /// entire stream. Exhausting it is at-least-once, and must be visible rather than
-    /// quiet — the caller counts it and logs.
+    /// Snowflake past a checkpoint newer than the pipeline's: no skip is right, so none is
+    /// guessed.
     #[test]
-    fn an_exhausted_resume_scan_starts_delivering_rather_than_dropping_everything() {
-        let mut filter = ResumeFilter::new(Some("never-appears".to_string()), 3);
-        assert_eq!(filter.admit("a"), Admission::Skip);
-        assert_eq!(filter.admit("b"), Admission::Skip);
+    fn a_token_from_a_newer_checkpoint_is_refused() {
+        let mut filter = ResumeFilter::new(Some(at(50, 3)));
+        assert_eq!(filter.admit(&at(40, 1)), Err(at(50, 3)));
+    }
+
+    /// The last skipped event is checked against the offset Snowflake recorded: a replay
+    /// that produced different events is reported, not trusted silently.
+    #[test]
+    fn a_replay_that_diverged_is_reported_at_the_boundary() {
+        let mut filter = ResumeFilter::new(Some(at(40, 2)));
+        assert_eq!(filter.admit(&at(40, 1)), Ok(Admission::Skip));
         assert_eq!(
-            filter.admit("c"),
-            Admission::DeliverAfterExhaustedScan,
-            "the third event exhausts the window and must be delivered"
+            filter.admit(&OffsetToken::new(40, 2, "0/elsewhere")),
+            Ok(Admission::SkipLast { matches: false })
         );
-        assert_eq!(
-            filter.admit("d"),
-            Admission::Deliver,
-            "and the filter must stay off afterwards rather than re-arming"
-        );
+    }
+
+    #[test]
+    fn a_token_round_trips_and_rejects_other_shapes() {
+        let token = OffsetToken::new(7, 12, "mysql-bin.000003:4711#gtid=3E11FA47:1-5");
+        assert_eq!(OffsetToken::parse(&token.encode()), Some(token));
+        for foreign in [
+            "0/0002",
+            "mysql-bin.000001:4",
+            "7:12",
+            "7:12:nothex!!nothex!!",
+            "",
+        ] {
+            assert_eq!(OffsetToken::parse(foreign), None, "{foreign:?}");
+        }
     }
 
     /// The fingerprint must equal what Snowflake's own documented `openssl` recipe
@@ -1169,7 +1321,11 @@ mod tests {
             host: "acct.snowflakecomputing.com".to_string(),
             scoped_token: None,
             continuation_token: None,
-            resume: ResumeFilter::Streaming,
+            resume: ResumeFilter::default(),
+            durable: crate::state::DurableCheckpoint::default(),
+            base: None,
+            received: 0,
+            received_at_flush: 0,
             pending: Vec::new(),
             pending_rows: 0,
             pending_end_offset: None,
@@ -1224,7 +1380,11 @@ mod tests {
             host: "acct.snowflakecomputing.com".to_string(),
             scoped_token: None,
             continuation_token: None,
-            resume: ResumeFilter::Streaming,
+            resume: ResumeFilter::default(),
+            durable: crate::state::DurableCheckpoint::default(),
+            base: None,
+            received: 0,
+            received_at_flush: 0,
             pending: Vec::new(),
             pending_rows: 0,
             pending_end_offset: None,
