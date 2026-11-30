@@ -29,6 +29,19 @@ pub enum SinkConfig {
     Fan(FanSinkConfig),
 }
 
+impl SinkConfig {
+    /// Whether this sink's codec has no record for a schema change, so the sink never
+    /// publishes one.
+    pub fn codec_skips_schema_changes(&self) -> bool {
+        let codec = match self {
+            SinkConfig::Kafka(kafka) => kafka.codec.as_ref(),
+            SinkConfig::Http(http) => http.codec.as_ref(),
+            _ => None,
+        };
+        matches!(codec, Some(super::codec::CodecConfig::DebeziumJson(_)))
+    }
+}
+
 /// How the sink authenticates to Snowflake.
 ///
 /// All four of Snowflake's REST authentication methods reduce to the same two things: an

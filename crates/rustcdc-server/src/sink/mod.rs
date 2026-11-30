@@ -610,41 +610,17 @@ impl SinkBinding {
     ///   encode that is thrown away.
     pub async fn send_event(&mut self, event: &Event) -> Result<(), AppError> {
         if self.transport.takes_encoded_bytes() {
-            let output = self
-                .codec
-                .encode_async(event)
-                .await
-                .map_err(AppError::Runtime)?;
-            // Kept separate from the message key below, because they answer different
-            // questions. `row_key` is "does this event name a row?" — `None` for a
-            // truncate, a schema change, or any table without a primary key. The message
-            // key is "which partition?", which every event needs an answer to.
-            let row_key = output.key.map(Bytes::from);
-            let key = match &row_key {
-                Some(key) => key.clone(),
-                // Keyless events (table without a primary key): partition by the
-                // qualified table name so per-table ordering survives. The previous
-                // `unwrap_or_default()` produced an *empty* key, which Kafka
-                // partitioners hash like any other key (Java semantics) — pinning
-                // every keyless event across all tables to one murmur2("") partition.
-                None => Bytes::from(event.qualified_table_name().into_bytes()),
-            };
-            let value = Bytes::from(output.value);
-            // Exact: these are the bytes going on the wire, and measuring them costs
-            // nothing because they already exist.
-            enforce_size_limit(key.len() + value.len(), self.max_event_bytes)?;
-            self.transport
-                .send_encoded(event, key, value)
-                .await
-                .map_err(AppError::Runtime)?;
-            // After the delete, never before: the tombstone shares the delete's key and
-            // therefore its partition, so submission order is delivery order and a
-            // consumer can never see the key removed before it sees why.
-            return self
-                .transport
-                .send_delete_tombstone(event, row_key.as_ref())
-                .await
-                .map_err(AppError::Runtime);
+            let delivery = self.codec.delivery();
+            if delivery.skip_schema_changes && event.op == rustcdc::Operation::SchemaChange {
+                return Ok(());
+            }
+            if delivery.split_key_changes
+                && let Some((delete, insert)) = rustcdc::codec::split_key_change(event)
+            {
+                self.send_encoded_event(&delete, delivery).await?;
+                return self.send_encoded_event(&insert, delivery).await;
+            }
+            return self.send_encoded_event(event, delivery).await;
         }
 
         if !self.transport.enforces_own_size_limit() {
@@ -659,6 +635,52 @@ impl SinkBinding {
         }
         self.transport
             .send_event_direct(event)
+            .await
+            .map_err(AppError::Runtime)
+    }
+
+    /// Encode one event with the codec and hand the bytes to the transport.
+    async fn send_encoded_event(
+        &mut self,
+        event: &Event,
+        delivery: rustcdc::codec::CodecDelivery,
+    ) -> Result<(), AppError> {
+        let output = self
+            .codec
+            .encode_async(event)
+            .await
+            .map_err(AppError::Runtime)?;
+        // Kept separate from the message key below, because they answer different
+        // questions. `row_key` is "does this event name a row?" — `None` for a
+        // truncate, a schema change, or any table without a primary key. The message
+        // key is "which partition?", which every event needs an answer to — unless the
+        // format says a keyless event goes out unkeyed.
+        let row_key = output.key.map(Bytes::from);
+        let key = match &row_key {
+            Some(key) => Some(key.clone()),
+            None if delivery.unkeyed_when_keyless => None,
+            // Keyless events (table without a primary key): partition by the qualified
+            // table name so per-table ordering survives. An *empty* key would be hashed
+            // like any other key (Java semantics), pinning every keyless event across
+            // all tables to one murmur2("") partition.
+            None => Some(Bytes::from(event.qualified_table_name().into_bytes())),
+        };
+        let value = Bytes::from(output.value);
+        // Exact: these are the bytes going on the wire, and measuring them costs
+        // nothing because they already exist.
+        enforce_size_limit(
+            key.as_ref().map_or(0, Bytes::len) + value.len(),
+            self.max_event_bytes,
+        )?;
+        self.transport
+            .send_encoded(event, key, value)
+            .await
+            .map_err(AppError::Runtime)?;
+        // After the delete, never before: the tombstone shares the delete's key and
+        // therefore its partition, so submission order is delivery order and a
+        // consumer can never see the key removed before it sees why.
+        self.transport
+            .send_delete_tombstone(event, row_key.as_ref())
             .await
             .map_err(AppError::Runtime)
     }
@@ -871,7 +893,7 @@ impl BuiltSink {
     pub async fn send_encoded(
         &mut self,
         event: &Event,
-        key: Bytes,
+        key: Option<Bytes>,
         value: Bytes,
     ) -> rustcdc::core::Result<()> {
         match self {

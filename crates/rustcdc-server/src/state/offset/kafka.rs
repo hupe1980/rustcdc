@@ -1340,7 +1340,7 @@ mod tests {
         sink.send_encoded(
             &eos_sample_event(),
             "eos.data.readback",
-            bytes::Bytes::from_static(b"k1"),
+            Some(bytes::Bytes::from_static(b"k1")),
             bytes::Bytes::from_static(b"doomed-row"),
         )
         .await
@@ -1385,7 +1385,7 @@ mod tests {
         sink.send_encoded(
             &eos_sample_event(),
             "eos.data.abort",
-            bytes::Bytes::from_static(b"k1"),
+            Some(bytes::Bytes::from_static(b"k1")),
             bytes::Bytes::from_static(b"doomed-row"),
         )
         .await
@@ -1437,7 +1437,7 @@ mod tests {
         sink.send_encoded(
             &eos_sample_event(),
             "eos.data.commit",
-            bytes::Bytes::from_static(b"k1"),
+            Some(bytes::Bytes::from_static(b"k1")),
             bytes::Bytes::from_static(b"row-1"),
         )
         .await

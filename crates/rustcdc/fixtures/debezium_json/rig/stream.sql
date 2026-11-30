@@ -29,7 +29,8 @@ VALUES (8, '-infinity', '2026-06-15 10:00:00.5+02', '1 day 00:00:00.000001');
 
 INSERT INTO more_types VALUES (1, '192.168.0.1/24', '10.0.0.0/8', '08:00:2b:01:02:03',
     '<a>b</a>', '(1.5,2)', '[1,10)', ARRAY['2026-01-02', NULL]::date[],
-    ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11']::uuid[], ARRAY[NULL]::text[], 1.5);
+    ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11']::uuid[], ARRAY[NULL]::text[], 1.5,
+    '13:14:15.123');
 
 -- Every column NULL but the key.
 INSERT INTO types (id) VALUES (6);

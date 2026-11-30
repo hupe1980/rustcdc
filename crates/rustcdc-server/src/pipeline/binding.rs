@@ -64,15 +64,21 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
         &config.pipeline.transforms,
         &known,
     );
-    known.extend(schema_events);
+    known.extend(schema_events.iter().cloned());
     let assignment = assign_known_tables(known, &config.pipeline.routes);
-    let context_for = |tables: Vec<crate::topic::QualifiedTable>| {
+    // A sink whose codec has no record for a schema change never publishes one, so it must
+    // not demand a topic for them.
+    let context_for = |sink_config: &crate::config::sink::SinkConfig,
+                       mut tables: Vec<crate::topic::QualifiedTable>| {
+        if sink_config.codec_skips_schema_changes() {
+            tables.retain(|table| !schema_events.contains(table));
+        }
         sink::SinkBuildContext::new(config.runtime.max_event_bytes).with_known_tables(tables)
     };
 
     // Always build the default sink binding.
     let default_binding =
-        sink::build_binding(&config.sink, &context_for(assignment.default)).await?;
+        sink::build_binding(&config.sink, &context_for(&config.sink, assignment.default)).await?;
     let mut sink_metrics = SinkMetricsRegistry::default();
     sink_metrics.register(default_binding.metrics_handle());
 
@@ -123,7 +129,7 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
             )));
         }
         let tables = assignment.per_route.get(index).cloned().unwrap_or_default();
-        let binding = sink::build_binding(sink_config, &context_for(tables)).await?;
+        let binding = sink::build_binding(sink_config, &context_for(sink_config, tables)).await?;
         sink_metrics.register(binding.metrics_handle());
         routes.push((route.table_pattern.clone(), binding));
     }

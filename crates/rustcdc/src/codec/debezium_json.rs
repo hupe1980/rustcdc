@@ -659,7 +659,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 
 /// `YYYY-MM-DD` (DateStyle ISO), returning (days since epoch, rest of the text).
 fn parse_date(text: &str) -> std::result::Result<(i64, &str), String> {
-    let bad = || format!("not an ISO date");
+    let bad = || "not an ISO date".to_string();
     if text.len() < 10 || text.ends_with(" BC") {
         return Err(bad());
     }
@@ -989,6 +989,70 @@ mod tests {
             DeclaredType::parse("character varying(20)").base,
             "character varying"
         );
+    }
+
+    fn shaped(op: Operation, columns: &[(&str, &str)]) -> crate::core::EventBuilder {
+        let shape = RowShape::new(
+            "public",
+            "t",
+            columns
+                .iter()
+                .map(|(name, ty)| ShapeColumn::new(*name, *ty, true))
+                .collect(),
+            vec!["id".to_string()],
+        )
+        .expect("columns");
+        Event::builder("t", op)
+            .schema("public")
+            .primary_key(["id"])
+            .shape(std::sync::Arc::new(shape))
+    }
+
+    fn after_of(event: &Event, field: &str) -> Value {
+        let value: Value = serde_json::from_slice(
+            &DebeziumJsonCodec::new("n", "db")
+                .encode(event)
+                .unwrap()
+                .value,
+        )
+        .unwrap();
+        value[field].clone()
+    }
+
+    /// A pre-image of the key alone is written with every other column `null`, as Debezium
+    /// writes a delete under `DEFAULT` identity. The corpus cannot reach this: rustcdc's
+    /// PostgreSQL pre-images already carry the nulls.
+    #[test]
+    fn a_key_only_before_image_writes_every_other_column_as_null() {
+        let event = shaped(Operation::Delete, &[("id", "integer"), ("name", "text")])
+            .before_key_only(json!({ "id": "7" }))
+            .build();
+        assert_eq!(after_of(&event, "before"), json!({ "id": 7, "name": null }));
+    }
+
+    #[test]
+    fn a_type_debezium_writes_otherwise_fails_the_event_naming_the_column() {
+        let event = shaped(
+            Operation::Insert,
+            &[("id", "integer"), ("shape", "polygon")],
+        )
+        .after(json!({ "id": "1", "shape": "((0,0),(1,1),(1,0))" }))
+        .build();
+        let error = DebeziumJsonCodec::new("n", "db")
+            .encode(&event)
+            .unwrap_err();
+        assert!(error.to_string().contains("`shape` (polygon)"), "{error}");
+    }
+
+    #[test]
+    fn a_row_without_a_shape_fails_rather_than_emitting_text() {
+        let event = Event::builder("t", Operation::Insert)
+            .after(json!({ "id": "1" }))
+            .build();
+        let error = DebeziumJsonCodec::new("n", "db")
+            .encode(&event)
+            .unwrap_err();
+        assert!(error.to_string().contains("no shape"), "{error}");
     }
 
     #[test]

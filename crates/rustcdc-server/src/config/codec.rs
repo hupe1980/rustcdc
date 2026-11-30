@@ -67,6 +67,71 @@ pub enum CodecConfig {
     /// Suitable for HTTP sinks targeting AWS EventBridge, Azure Event Grid,
     /// Google Cloud Eventarc, or Knative Eventing.
     CloudEvents,
+
+    /// Debezium-compatible change-event JSON (**experimental**, PostgreSQL only).
+    ///
+    /// What Debezium 3.6's PostgreSQL connector writes with schemas disabled, so consumers
+    /// written against Debezium read the records unchanged. Values are typed from each
+    /// row's shape, so a transform that reshapes rows, `runtime.row_shape = "id"` and any
+    /// other source are rejected at load.
+    DebeziumJson(DebeziumJsonCodecConfig),
+}
+
+/// Configuration for the `debezium_json` codec.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DebeziumJsonCodecConfig {
+    /// `source.name` in every record: Debezium's `topic.prefix` (default: `rustcdc`).
+    #[serde(default = "default_debezium_name")]
+    pub name: String,
+
+    /// `source.db` in every record (default: the PostgreSQL source's `database`).
+    #[serde(default)]
+    pub database: Option<String>,
+
+    /// Debezium's `decimal.handling.mode` for `numeric` and `money`: `string` (default,
+    /// exact) or `double`. Debezium's own default, `precise`, needs the schemas this
+    /// format leaves out, and is rejected.
+    #[serde(default)]
+    pub decimal_handling_mode: DebeziumDecimalHandlingMode,
+
+    /// Written for an unchanged TOASTed value (default: `__debezium_unavailable_value`).
+    #[serde(default = "default_debezium_placeholder")]
+    pub unavailable_value_placeholder: String,
+}
+
+/// `decimal_handling_mode` of the `debezium_json` codec.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DebeziumDecimalHandlingMode {
+    /// The exact decimal as a JSON string.
+    #[default]
+    String,
+    /// A JSON number.
+    Double,
+}
+
+fn default_debezium_name() -> String {
+    "rustcdc".to_string()
+}
+
+fn default_debezium_placeholder() -> String {
+    "__debezium_unavailable_value".to_string()
+}
+
+impl DebeziumJsonCodecConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("name must not be empty for the debezium_json codec".to_string());
+        }
+        if self.unavailable_value_placeholder.is_empty() {
+            return Err(
+                "unavailable_value_placeholder must not be empty for the debezium_json codec"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Configuration for the AWS Glue Schema Registry codec.
@@ -145,6 +210,7 @@ impl CodecConfig {
             | CodecConfig::Avro
             | CodecConfig::Protobuf
             | CodecConfig::CloudEvents => Ok(()),
+            CodecConfig::DebeziumJson(cfg) => cfg.validate(),
             CodecConfig::AvroConfluent(cfg) | CodecConfig::ProtobufConfluent(cfg) => cfg.validate(),
             CodecConfig::JsonSchemaConfluent(cfg) => cfg.validate(),
             CodecConfig::GlueAvro(cfg) => cfg.validate(),
@@ -163,6 +229,7 @@ impl CodecConfig {
             CodecConfig::ProtobufConfluent(_) => "protobuf_confluent",
             CodecConfig::GlueAvro(_) => "glue_avro",
             CodecConfig::CloudEvents => "cloud_events",
+            CodecConfig::DebeziumJson(_) => "debezium_json",
         }
     }
 

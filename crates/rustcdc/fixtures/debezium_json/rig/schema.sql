@@ -69,7 +69,8 @@ CREATE TABLE more_types (
     c_date_array date[],
     c_uuid_array uuid[],
     c_text_null_array text[],
-    c_numeric_scaled numeric(6, 2)
+    c_numeric_scaled numeric(6, 2),
+    c_time3      time(3)
 );
 
 CREATE TABLE nokey (a text, b integer);
