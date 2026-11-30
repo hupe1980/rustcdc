@@ -43,9 +43,8 @@ ignore = [
 
     # RUSTSEC-2026-0440: astral-tokio-tar is unmaintained (2026-11-03). Reached only through
     # testcontainers, a dev-dependency of rustcdc (`cargo tree -i astral-tokio-tar -e all`),
-    # so it is in no published crate and no image. testcontainers 0.27 (current) and 0.28 both
-    # depend on it.
-    # Remove when testcontainers moves off it.
+    # so it is in no published crate and no image. testcontainers 0.28 (current, the latest)
+    # still depends on it. Remove when testcontainers moves off it.
     { id = "RUSTSEC-2026-0440" },
 
     # RUSTSEC-2026-0543: chrono is unmaintained (2026-09-14). rustcdc does not use it: the
