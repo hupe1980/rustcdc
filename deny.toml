@@ -48,6 +48,13 @@ ignore = [
     # Remove when testcontainers moves off it.
     { id = "RUSTSEC-2026-0440" },
 
+    # RUSTSEC-2026-0543: chrono is unmaintained (2026-09-14). rustcdc does not use it: the
+    # server moved to jiff, and the library never depended on it. It is reached only
+    # through the Iceberg sink's Arrow stack — arrow-arith, arrow-array and arrow-cast 58,
+    # parquet 58, iceberg 0.11 and iceberg-catalog-rest 0.11
+    # (`cargo tree -i chrono -e normal --depth 1`). Informational; no advisory against its
+    # code. Remove when arrow and iceberg move off it.
+    { id = "RUSTSEC-2026-0543" },
 ]
 
 # ── Licenses ──────────────────────────────────────────────────────────────────

@@ -14,9 +14,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use axum::http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
-use chrono::Utc;
 use dashmap::DashMap;
 use ed25519_dalek::SigningKey;
+use jiff::{SignedDuration, Timestamp};
 use tempfile::tempdir;
 use tokio::sync::RwLock;
 
@@ -33,7 +33,7 @@ fn read_auth_requires_matching_bearer_when_token_configured() {
     let admin = AdminState {
         data: Arc::new(RwLock::new(AdminStateData {
             state: InstanceState::Starting,
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             first_ready_at: None,
             first_checkpoint_advanced_at: None,
             last_batch_at: None,
@@ -179,7 +179,7 @@ fn write_scope_fails_closed_when_only_read_tokens_are_configured() {
     let admin = AdminState {
         data: Arc::new(RwLock::new(AdminStateData {
             state: InstanceState::Starting,
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             first_ready_at: None,
             first_checkpoint_advanced_at: None,
             last_batch_at: None,
@@ -308,7 +308,7 @@ fn read_scope_fails_closed_when_no_read_tokens_are_configured() {
     let admin = AdminState {
         data: Arc::new(RwLock::new(AdminStateData {
             state: InstanceState::Starting,
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             first_ready_at: None,
             first_checkpoint_advanced_at: None,
             last_batch_at: None,
@@ -424,7 +424,7 @@ fn read_scope_fails_closed_when_no_read_tokens_are_configured() {
 
 #[test]
 fn token_lifecycle_enforces_expiry_and_revocation() {
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     let admin = AdminState {
         data: Arc::new(RwLock::new(AdminStateData {
@@ -523,7 +523,7 @@ fn token_lifecycle_enforces_expiry_and_revocation() {
                     id: "active".to_string(),
                     token_sha256_hex: token_sha256_hex("active-token"),
                     not_before: None,
-                    expires_at: Some(now + chrono::Duration::minutes(10)),
+                    expires_at: Some(now + SignedDuration::from_mins(10)),
                     revoked: false,
                 },
             ],
@@ -587,7 +587,7 @@ fn token_lifecycle_enforces_expiry_and_revocation() {
 
 #[test]
 fn stale_manifest_policy_blocks_authorization() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut headers = HeaderMap::new();
     headers.insert(
         AUTHORIZATION,
@@ -676,7 +676,7 @@ fn stale_manifest_policy_blocks_authorization() {
                 id: "active".to_string(),
                 token_sha256_hex: token_sha256_hex("active-token"),
                 not_before: None,
-                expires_at: Some(now + chrono::Duration::minutes(10)),
+                expires_at: Some(now + SignedDuration::from_mins(10)),
                 revoked: false,
             }],
             write_tokens: vec![],
@@ -910,7 +910,7 @@ fn readyz_auth_mode_can_allow_loopback_unauthenticated_probes() {
     let admin = AdminState {
         data: Arc::new(RwLock::new(AdminStateData {
             state: InstanceState::Starting,
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             first_ready_at: None,
             first_checkpoint_advanced_at: None,
             last_batch_at: None,

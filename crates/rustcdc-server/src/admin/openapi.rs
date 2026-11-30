@@ -705,7 +705,7 @@ mod tests {
             .collect();
         let sent = serde_json::to_value(super::super::signals::ControlNotification {
             id: 1,
-            at: chrono::Utc::now(),
+            at: jiff::Timestamp::now(),
             signal_id: "s".into(),
             correlation_id: "c".into(),
             action_type: "log_marker".into(),

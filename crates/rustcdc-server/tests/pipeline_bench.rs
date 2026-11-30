@@ -919,7 +919,7 @@ fn pipeline_bench() {
     );
     println!("\n{card}");
     let json = serde_json::json!({
-        "date": chrono::Utc::now().to_rfc3339(),
+        "date": rustcdc_server::rfc3339::auto_si_offset(jiff::Timestamp::now()),
         "machine": machine(),
         "rustcdc": env!("CARGO_PKG_VERSION"),
         "postgres": pg_version,
@@ -968,7 +968,7 @@ fn card(
         "rustcdc pipeline bench · {} · {} · rustcdc {}\n\
          PostgreSQL {pg} → rustcdc ({}) → Apache Kafka {} · {} rows, {} per transaction\n\n\
          {:<18}{:>10}{:>10}{:>10}{:>10}   write → broker\n",
-        chrono::Utc::now().format("%Y-%m-%d"),
+        jiff::Timestamp::now().strftime("%Y-%m-%d"),
         machine(),
         env!("CARGO_PKG_VERSION"),
         if smoke() {

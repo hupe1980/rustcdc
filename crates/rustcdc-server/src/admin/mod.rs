@@ -29,10 +29,10 @@ use axum::{
     http::{HeaderMap, HeaderValue, header::RETRY_AFTER},
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, SecondsFormat, Utc};
 use dashmap::DashMap;
 use ed25519_dalek::{Signer, SigningKey};
 use futures::FutureExt as _;
+use jiff::Timestamp;
 use krafka::Record;
 use krafka::consumer::{AutoOffsetReset, ConsumerRecord};
 use krafka::producer::{Acks, Producer};
@@ -85,10 +85,14 @@ const ADMIN_API_LATENCY_HISTOGRAM_BUCKETS_US: [u64; 10] = [
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminStateData {
     pub state: InstanceState,
-    pub started_at: DateTime<Utc>,
-    pub first_ready_at: Option<DateTime<Utc>>,
-    pub first_checkpoint_advanced_at: Option<DateTime<Utc>>,
-    pub last_batch_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::rfc3339::serde_auto_si")]
+    pub started_at: Timestamp,
+    #[serde(with = "crate::rfc3339::serde_auto_si::option")]
+    pub first_ready_at: Option<Timestamp>,
+    #[serde(with = "crate::rfc3339::serde_auto_si::option")]
+    pub first_checkpoint_advanced_at: Option<Timestamp>,
+    #[serde(with = "crate::rfc3339::serde_auto_si::option")]
+    pub last_batch_at: Option<Timestamp>,
     pub events_processed: u64,
     pub batches_processed: u64,
     pub readiness_checks_total: u64,
@@ -219,7 +223,8 @@ pub struct AdminStateData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditTrailEntry {
     pub sequence: u64,
-    pub at: DateTime<Utc>,
+    #[serde(with = "crate::rfc3339::serde_auto_si")]
+    pub at: Timestamp,
     pub action: String,
     pub result: String,
     pub detail: String,
@@ -692,7 +697,7 @@ impl AdminState {
         let state = Self {
             data: Arc::new(RwLock::new(AdminStateData {
                 state: InstanceState::Starting,
-                started_at: Utc::now(),
+                started_at: Timestamp::now(),
                 first_ready_at: None,
                 first_checkpoint_advanced_at: None,
                 last_batch_at: None,
@@ -2104,7 +2109,7 @@ impl AdminState {
         };
 
         let token_hash = token_sha256_hex(token);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         for candidate in &required_tokens {
             if !constant_time_eq_str(&candidate.token_sha256_hex, &token_hash) {
@@ -2251,7 +2256,7 @@ impl AdminState {
         checkpoint_age_seconds: Option<f64>,
     ) {
         let mut d = self.data.write().await;
-        d.last_batch_at = Some(Utc::now());
+        d.last_batch_at = Some(Timestamp::now());
         d.events_processed += event_count;
         d.batches_processed += 1;
         // Defer `render_prometheus()` to the first scrape after this batch —
@@ -2276,10 +2281,10 @@ impl AdminState {
         }
 
         if d.first_ready_at.is_none() {
-            let ready_at = Utc::now();
+            let ready_at = Timestamp::now();
             d.first_ready_at = Some(ready_at);
             d.restart_recovery_seconds =
-                Some((ready_at - d.started_at).num_milliseconds() as f64 / 1000.0);
+                Some(ready_at.duration_since(d.started_at).as_millis() as f64 / 1000.0);
         }
     }
 
@@ -2302,10 +2307,10 @@ impl AdminState {
             let mut d = self.data.write().await;
             let previous = d.state.clone();
             if matches!(state, InstanceState::Running) && d.first_ready_at.is_none() {
-                let ready_at = Utc::now();
+                let ready_at = Timestamp::now();
                 d.first_ready_at = Some(ready_at);
                 d.restart_recovery_seconds =
-                    Some((ready_at - d.started_at).num_milliseconds() as f64 / 1000.0);
+                    Some(ready_at.duration_since(d.started_at).as_millis() as f64 / 1000.0);
             }
 
             if matches!(previous, InstanceState::Stopping)
@@ -2829,7 +2834,7 @@ fn append_audit_entry(
     let detail: &str = &detail;
     data.audit_entries_total = data.audit_entries_total.saturating_add(1);
     let sequence = data.audit_entries_total;
-    let at = Utc::now();
+    let at = Timestamp::now();
     let prev_hash_hex = data
         .audit_recent_entries
         .last()
@@ -2850,7 +2855,7 @@ fn append_audit_entry(
     let canonical = format!(
         "{}|{}|{}|{}|{}|{}|{}|{}",
         sequence,
-        at.to_rfc3339_opts(SecondsFormat::Millis, true),
+        crate::rfc3339::millis_z(at),
         action,
         result,
         detail,
@@ -2985,13 +2990,13 @@ fn pseudonymise_ip(ip: &str, salt: &[u8; 16]) -> String {
     hex::encode(&hash[..8])
 }
 
-fn elapsed_ms(started_at: DateTime<Utc>, marker: Option<DateTime<Utc>>) -> Option<u64> {
-    marker.map(|ts| (ts - started_at).num_milliseconds().max(0) as u64)
+fn elapsed_ms(started_at: Timestamp, marker: Option<Timestamp>) -> Option<u64> {
+    marker.map(|ts| ts.duration_since(started_at).as_millis().max(0) as u64)
 }
 
 fn slo_reasons(data: &AdminStateData) -> Vec<String> {
     let mut reasons = Vec::new();
-    let signal_health = signal_notification_health(data, Utc::now());
+    let signal_health = signal_notification_health(data, Timestamp::now());
     match data.state {
         InstanceState::Starting => {
             reasons.push("pipeline starting; awaiting first ready batch".to_string())
@@ -3142,7 +3147,7 @@ pub(crate) fn slo_json(data: &AdminStateData) -> serde_json::Value {
     let cold_start_to_ready_ms = elapsed_ms(data.started_at, data.first_ready_at);
     let cold_start_to_checkpoint_advance_ms =
         elapsed_ms(data.started_at, data.first_checkpoint_advanced_at);
-    let signal_health = signal_notification_health(data, Utc::now());
+    let signal_health = signal_notification_health(data, Timestamp::now());
 
     serde_json::json!({
         "readiness_checks_total": data.readiness_checks_total,
@@ -3335,10 +3340,11 @@ async fn status_authed(
         // pair is the point — `state = "running"` covers a quiet database and a dead
         // socket equally.
         "health": health_json(&data),
-        "started_at": data.started_at,
-        "first_ready_at": data.first_ready_at,
-        "first_checkpoint_advanced_at": data.first_checkpoint_advanced_at,
-        "last_batch_at": data.last_batch_at,
+        // Through `rfc3339`, not `Timestamp`'s own `Serialize`: jiff drops trailing zeros.
+        "started_at": crate::rfc3339::auto_si_z(data.started_at),
+        "first_ready_at": data.first_ready_at.map(crate::rfc3339::auto_si_z),
+        "first_checkpoint_advanced_at": data.first_checkpoint_advanced_at.map(crate::rfc3339::auto_si_z),
+        "last_batch_at": data.last_batch_at.map(crate::rfc3339::auto_si_z),
         "events_processed": data.events_processed,
         "batches_processed": data.batches_processed,
         "slo": slo_json(&data),
@@ -3565,6 +3571,8 @@ mod metrics_tests;
 mod probe_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wire_format_tests;
 
 #[cfg(test)]
 mod kafka_tests;

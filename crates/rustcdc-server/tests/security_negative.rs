@@ -362,7 +362,7 @@ async fn a_revoked_token_is_rejected() {
 async fn an_expired_token_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut expired = manifest_token("reader", READ_TOKEN, &["read"]);
-    expired.expires_at = Some(chrono::Utc::now() - chrono::Duration::hours(1));
+    expired.expires_at = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1));
     let config = config_with_manifest(
         dir.path(),
         vec![expired, manifest_token("writer", WRITE_TOKEN, &["write"])],
@@ -377,7 +377,7 @@ async fn an_expired_token_is_rejected() {
 async fn a_token_that_is_not_yet_valid_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut future = manifest_token("reader", READ_TOKEN, &["read"]);
-    future.not_before = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+    future.not_before = Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1));
     let config = config_with_manifest(
         dir.path(),
         vec![future, manifest_token("writer", WRITE_TOKEN, &["write"])],

@@ -51,6 +51,8 @@ pub mod error;
 pub mod redaction;
 
 pub mod pipeline;
+/// The RFC 3339 renderings the admin API, audit chain and token manifests put on the wire.
+pub mod rfc3339;
 /// The capture pipeline's engine, extracted from `commands/`.
 pub mod runtime;
 pub mod sink;

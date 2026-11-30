@@ -17,9 +17,8 @@ use axum::{
     extract::{ConnectInfo, State},
     http::{HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION, header::RETRY_AFTER},
 };
-use chrono::Duration as ChronoDuration;
-use chrono::Utc;
 use ed25519_dalek::{Signer, SigningKey};
+use jiff::{SignedDuration, Timestamp};
 use krafka::consumer::{Consumer, ConsumerRecord};
 use tempfile::tempdir;
 use tokio::sync::mpsc;
@@ -1322,8 +1321,8 @@ async fn status_surface_exposes_slo_snapshot() {
         data.last_admin_api_latency_us = Some(12);
         data.restart_recovery_seconds = Some(2.5);
         let started_at = data.started_at;
-        data.first_ready_at = Some(started_at + ChronoDuration::milliseconds(900));
-        data.first_checkpoint_advanced_at = Some(started_at + ChronoDuration::milliseconds(2_100));
+        data.first_ready_at = Some(started_at + SignedDuration::from_millis(900));
+        data.first_checkpoint_advanced_at = Some(started_at + SignedDuration::from_millis(2_100));
     }
 
     let data = admin.data.read().await;
@@ -1610,7 +1609,7 @@ async fn collect_control_notifications_ignores_missing_or_unknown_action_type() 
         data.audit_recent_entries = vec![
             AuditTrailEntry {
                 sequence: 1,
-                at: Utc::now() - ChronoDuration::seconds(3),
+                at: Timestamp::now() - SignedDuration::from_secs(3),
                 action: "signal_log_marker_started".to_string(),
                 result: "accepted".to_string(),
                 detail: serde_json::json!({
@@ -1627,7 +1626,7 @@ async fn collect_control_notifications_ignores_missing_or_unknown_action_type() 
             },
             AuditTrailEntry {
                 sequence: 2,
-                at: Utc::now() - ChronoDuration::seconds(2),
+                at: Timestamp::now() - SignedDuration::from_secs(2),
                 action: "signal_log_marker_started".to_string(),
                 result: "accepted".to_string(),
                 detail: serde_json::json!({
@@ -1645,7 +1644,7 @@ async fn collect_control_notifications_ignores_missing_or_unknown_action_type() 
             },
             AuditTrailEntry {
                 sequence: 3,
-                at: Utc::now() - ChronoDuration::seconds(1),
+                at: Timestamp::now() - SignedDuration::from_secs(1),
                 action: "signal_log_marker_started".to_string(),
                 result: "accepted".to_string(),
                 detail: serde_json::json!({
@@ -1881,7 +1880,7 @@ async fn signal_notification_timeout_and_lag_metrics_surface_in_slo() {
 
     {
         let mut data = admin.data.write().await;
-        let stale_started_at = Utc::now() - ChronoDuration::seconds(90);
+        let stale_started_at = Timestamp::now() - SignedDuration::from_secs(90);
         data.notification_log_enabled = false;
         data.notification_kafka_enabled = false;
         data.audit_entries_total = 5;
@@ -1907,7 +1906,7 @@ async fn signal_notification_timeout_and_lag_metrics_surface_in_slo() {
             },
             AuditTrailEntry {
                 sequence: 2,
-                at: Utc::now() - ChronoDuration::seconds(40),
+                at: Timestamp::now() - SignedDuration::from_secs(40),
                 action: "signal_pause_snapshot_started".to_string(),
                 result: "accepted".to_string(),
                 detail: serde_json::json!({
@@ -1925,7 +1924,7 @@ async fn signal_notification_timeout_and_lag_metrics_surface_in_slo() {
             },
             AuditTrailEntry {
                 sequence: 3,
-                at: Utc::now() - ChronoDuration::seconds(37),
+                at: Timestamp::now() - SignedDuration::from_secs(37),
                 action: "signal_pause_snapshot_completed".to_string(),
                 result: "completed".to_string(),
                 detail: serde_json::json!({
@@ -1943,7 +1942,7 @@ async fn signal_notification_timeout_and_lag_metrics_surface_in_slo() {
             },
             AuditTrailEntry {
                 sequence: 4,
-                at: Utc::now() - ChronoDuration::seconds(34),
+                at: Timestamp::now() - SignedDuration::from_secs(34),
                 action: "signal_pause_snapshot_completed".to_string(),
                 result: "completed".to_string(),
                 detail: serde_json::json!({
@@ -2057,8 +2056,8 @@ async fn signal_notification_health_keeps_earliest_started_timestamp() {
 
     {
         let mut data = admin.data.write().await;
-        let early_started_at = Utc::now() - ChronoDuration::seconds(90);
-        let late_started_at = Utc::now() - ChronoDuration::seconds(10);
+        let early_started_at = Timestamp::now() - SignedDuration::from_secs(90);
+        let late_started_at = Timestamp::now() - SignedDuration::from_secs(10);
         data.notification_log_enabled = true;
         data.notification_kafka_enabled = true;
         data.audit_entries_total = 2;
@@ -2149,7 +2148,7 @@ async fn signal_notification_health_ignores_unknown_action_types() {
         data.audit_recent_entries = vec![
             AuditTrailEntry {
                 sequence: 1,
-                at: Utc::now() - ChronoDuration::seconds(40),
+                at: Timestamp::now() - SignedDuration::from_secs(40),
                 action: "signal_execute_snapshot_started".to_string(),
                 result: "accepted".to_string(),
                 detail: serde_json::json!({
@@ -2167,7 +2166,7 @@ async fn signal_notification_health_ignores_unknown_action_types() {
             },
             AuditTrailEntry {
                 sequence: 2,
-                at: Utc::now() - ChronoDuration::seconds(30),
+                at: Timestamp::now() - SignedDuration::from_secs(30),
                 action: "signal_execute_snapshot_completed".to_string(),
                 result: "completed".to_string(),
                 detail: serde_json::json!({
@@ -2185,7 +2184,7 @@ async fn signal_notification_health_ignores_unknown_action_types() {
             },
             AuditTrailEntry {
                 sequence: 3,
-                at: Utc::now() - ChronoDuration::seconds(50),
+                at: Timestamp::now() - SignedDuration::from_secs(50),
                 action: "signal_log_marker_started".to_string(),
                 result: "accepted".to_string(),
                 detail: serde_json::json!({
@@ -3327,7 +3326,7 @@ async fn paused_signal_is_treated_as_terminal_for_timeout_health() {
 
     {
         let mut data = admin.data.write().await;
-        let started_at = Utc::now() - ChronoDuration::seconds(40);
+        let started_at = Timestamp::now() - SignedDuration::from_secs(40);
         data.audit_entries_total = 3;
         data.audit_recent_entries = vec![
             AuditTrailEntry {
@@ -3350,7 +3349,7 @@ async fn paused_signal_is_treated_as_terminal_for_timeout_health() {
             },
             AuditTrailEntry {
                 sequence: 2,
-                at: Utc::now() - ChronoDuration::seconds(35),
+                at: Timestamp::now() - SignedDuration::from_secs(35),
                 action: "signal_pause_snapshot_paused".to_string(),
                 result: "paused".to_string(),
                 detail: serde_json::json!({

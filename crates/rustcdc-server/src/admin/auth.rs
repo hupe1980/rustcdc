@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION, header::RETRY_AFTER};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 
 use crate::config::schema::AppConfig;
@@ -28,8 +28,8 @@ pub(super) enum AdminScope {
 pub(super) struct AuthToken {
     pub(super) id: String,
     pub(super) token_sha256_hex: String,
-    pub(super) not_before: Option<DateTime<Utc>>,
-    pub(super) expires_at: Option<DateTime<Utc>>,
+    pub(super) not_before: Option<Timestamp>,
+    pub(super) expires_at: Option<Timestamp>,
     pub(super) revoked: bool,
 }
 

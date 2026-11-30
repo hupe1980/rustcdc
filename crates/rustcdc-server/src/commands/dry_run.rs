@@ -68,7 +68,7 @@ async fn dry_run_pipeline(
 
 fn synthetic_event(idx: usize) -> Event {
     let row_id = idx as i64 + 1;
-    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let now_ms = jiff::Timestamp::now().as_millisecond().max(0) as u64;
 
     Event::builder("dry_run_events", Operation::Insert)
         .after(json!({
