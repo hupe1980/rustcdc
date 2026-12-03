@@ -159,6 +159,9 @@ path = "/docs/operations/"
 title = "Console"
 path = "/docs/console/"
 [[extra.nav.pages]]
+title = "Lineage"
+path = "/docs/lineage/"
+[[extra.nav.pages]]
 title = "Incident runbook"
 path = "/docs/runbook/"
 [[extra.nav.pages]]
