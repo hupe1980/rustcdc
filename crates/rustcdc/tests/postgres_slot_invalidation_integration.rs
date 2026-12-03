@@ -151,7 +151,27 @@ fn runtime_for(
     checkpoint_dir: &std::path::Path,
     contexts: Arc<ErrorContexts>,
 ) -> rustcdc::Result<CdcRuntime> {
-    let source = PostgresSourceConfig {
+    runtime_with(
+        host,
+        port,
+        slot,
+        transport,
+        checkpoint_dir,
+        contexts,
+        |_| {},
+    )
+}
+
+fn runtime_with(
+    host: &str,
+    port: u16,
+    slot: &str,
+    transport: WalTransport,
+    checkpoint_dir: &std::path::Path,
+    contexts: Arc<ErrorContexts>,
+    adjust: impl FnOnce(&mut PostgresSourceConfig),
+) -> rustcdc::Result<CdcRuntime> {
+    let mut source = PostgresSourceConfig {
         host: host.to_string(),
         port,
         user: "postgres".into(),
@@ -168,6 +188,7 @@ fn runtime_for(
         slot_state_sample_interval_ms: Some(100),
         ..PostgresSourceConfig::default()
     };
+    adjust(&mut source);
     let mut config = RuntimeConfig::new(
         RuntimeSourceConfig::Postgres(source),
         FileCheckpoint::new(checkpoint_dir),
@@ -410,4 +431,83 @@ fn major(tag: &str) -> u32 {
         .next()
         .and_then(|major| major.parse().ok())
         .unwrap_or_else(|| panic!("no major version in PostgreSQL tag {tag}"))
+}
+
+/// A transaction larger than `logical_decoding_work_mem`, with streaming off, spills on the
+/// primary; the runtime reports the slot's counters, and on PostgreSQL 19 how often decoding
+/// outgrew the limit. Before 19 that count is absent, not zero.
+#[tokio::test]
+async fn postgres_slot_decoding_counters() -> rustcdc::Result<()> {
+    if !docker_enabled("postgres slot decoding counters test") {
+        return Ok(());
+    }
+    let tested = matrix::tested(matrix::Engine::Postgres);
+    let mut ends = vec![tested[0], *tested.last().unwrap()];
+    ends.dedup();
+    for tag in ends {
+        let container = start_postgres(tag, &["-c", "logical_decoding_work_mem=64kB"]).await?;
+        let (admin, host, port) = admin_client(&container).await?;
+        let slot = "spill_slot";
+        prepare(&admin, slot).await?;
+
+        let checkpoint_dir = tempfile::tempdir().map_err(source_error)?;
+        let mut runtime = runtime_with(
+            &host,
+            port,
+            slot,
+            WalTransport::StreamingReplication,
+            checkpoint_dir.path(),
+            Arc::new(ErrorContexts::default()),
+            |source| source.stream_in_progress_transactions = false,
+        )?;
+        runtime.start().await?;
+        assert!(runtime.poll_event_batch().await?.is_empty());
+
+        admin
+            .batch_execute(
+                "INSERT INTO public.captured \
+                 SELECT g, repeat('x', 200) FROM generate_series(1, 20000) g",
+            )
+            .await
+            .map_err(source_error)?;
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut delivered = 0usize;
+        let decoding = loop {
+            let batch = runtime.poll_event_batch().await?;
+            delivered += batch.len();
+            if !batch.is_empty() {
+                runtime.commit_ack(batch.ack_mode()).await?;
+            }
+            let decoding = runtime.admin_snapshot().replication_slot_decoding;
+            if delivered >= 20_000
+                && decoding.is_some_and(|stats| stats.spill_bytes.unwrap_or(0) > 0)
+            {
+                break decoding.unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "[{tag}] delivered {delivered}, counters {decoding:?}"
+            );
+        };
+        assert!(
+            decoding.spill_transactions.unwrap_or(0) >= 1,
+            "[{tag}] {decoding:?}"
+        );
+        assert_eq!(
+            decoding.stream_transactions,
+            Some(0),
+            "[{tag}] streaming was off"
+        );
+        if major(tag) >= 19 {
+            assert!(
+                decoding.memory_exceeded.unwrap_or(0) > 0,
+                "[{tag}] {decoding:?}"
+            );
+        } else {
+            assert_eq!(decoding.memory_exceeded, None, "[{tag}] absent, not zero");
+        }
+        let _ = runtime.force_stop().await;
+    }
+    Ok(())
 }

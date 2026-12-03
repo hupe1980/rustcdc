@@ -216,6 +216,8 @@ pub(super) struct SlotState {
     pub(super) safe_wal_size: Option<i64>,
     /// `invalidation_reason` (PostgreSQL 17+): `wal_removed`, `idle_timeout`, ….
     pub(super) invalidation_reason: Option<String>,
+    /// The slot's `pg_stat_replication_slots` row; `None` when the server returned none.
+    pub(super) decoding: Option<crate::core::SlotDecodingStats>,
 }
 
 impl SlotState {
@@ -283,6 +285,7 @@ mod tests {
             wal_status,
             safe_wal_size: None,
             invalidation_reason: reason.map(str::to_string),
+            decoding: None,
         }
     }
 

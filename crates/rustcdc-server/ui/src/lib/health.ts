@@ -1,7 +1,7 @@
 // The health verdict, in words. Who owns a stall and whether a restart helps come from the server
 // (`health.owner`, `health.restart_helps`, from the library's one routing table); this file only
 // says them. A cause it has no sentence for still gets one, and the runbook link.
-import type { Health, Status } from "./api";
+import type { Health, ReplicationSlot, Status } from "./api";
 import { bytes, compact, count, duration } from "./format";
 
 export type Tone = "healthy" | "attention" | "stalled";
@@ -98,4 +98,39 @@ export function read(status: Status | null, eventsPerSecond: number | null, reac
 export function rate(before: { at: number; events: number } | null, now: { at: number; events: number }): number | null {
   if (!before || now.at <= before.at || now.events < before.events) return null;
   return (now.events - before.events) / ((now.at - before.at) / 1000);
+}
+
+export type SlotFacts = { wal: string; tone: Tone; primary: string | null; fix: string | null };
+
+const transactions = (n: number) => `${count(n)} transaction${n === 1 ? "" : "s"}`;
+
+/** The replication slot in two sentences: how close it is to being lost, and what decoding costs the primary. */
+export function slotFacts(slot: ReplicationSlot): SlotFacts {
+  const headroom =
+    slot.safe_wal_size_bytes === null
+      ? "no WAL limit on the server"
+      : slot.safe_wal_size_bytes < 0
+        ? `${bytes(-slot.safe_wal_size_bytes)} past the limit`
+        : `${bytes(slot.safe_wal_size_bytes)} of headroom`;
+  const wal =
+    slot.wal_status === "lost"
+      ? "Lost — the server removed WAL the slot needed"
+      : slot.wal_status === "unreserved"
+        ? `Unreserved — ${headroom}; lost at the next checkpoint unless the pipeline catches up`
+        : `${slot.wal_status === "extended" ? "Extended" : "Reserved"} — ${headroom}`;
+  const tone: Tone = slot.wal_status === "unreserved" || slot.wal_status === "lost" ? "attention" : "healthy";
+
+  const d = slot.decoding;
+  if (!d) return { wal, tone, primary: null, fix: null };
+  const parts: string[] = [];
+  if (d.spill_bytes) parts.push(`spilled ${bytes(d.spill_bytes)} to its disk in ${transactions(d.spill_transactions ?? 0)}`);
+  if (d.stream_bytes) parts.push(`streamed ${bytes(d.stream_bytes)} in ${transactions(d.stream_transactions ?? 0)}`);
+  if (d.memory_exceeded) parts.push(`outgrew logical_decoding_work_mem ${count(d.memory_exceeded)} time${d.memory_exceeded === 1 ? "" : "s"}`);
+  const primary = parts.length
+    ? `The primary ${parts.join(", ")}.`
+    : "Nothing spilled: every transaction fit in logical_decoding_work_mem.";
+  const fix = d.spill_bytes
+    ? "Spilling is disk I/O on the primary. Keep stream_in_progress_transactions on (the default) and the streaming transport, or raise logical_decoding_work_mem."
+    : null;
+  return { wal, tone, primary, fix };
 }

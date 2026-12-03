@@ -1566,14 +1566,20 @@ let encoder =
     ConfluentAvroEncoder::new(registry.as_ref(), &apicurio.as_schema_registry_config()).await?;
 ```
 
+The schema id in each record is a `contentId` by default, as Apicurio 3's serializers write it.
+For consumers that read global ids (Apicurio 2's serializers), set
+`.with_id_kind(ApicurioIdKind::GlobalId)`: the two sequences diverge once any content is
+registered twice, so a mismatch resolves a different schema rather than failing.
+
 `as_schema_registry_config()` carries **every** field over — `auth`, both timeouts,
 `max_cache_entries`, `pool_max_idle_per_host`, `references` and `retry_policy` included. The
 conversion destructures `ApicurioRegistryConfig` exhaustively, so adding a field without
 deciding how it maps is a compile error rather than a setting that quietly stops taking
 effect.
 
-Two things do not carry over. `normalize_schemas` is a Confluent query parameter with no
-Apicurio v3 equivalent. And `url` is copied verbatim, which for this type is the Apicurio
+Three things do not carry over. `normalize_schemas` is a Confluent query parameter with no
+Apicurio v3 equivalent. `id_kind` is the native client's: through the compatibility API the
+registry chooses the id kind itself. And `url` is copied verbatim, which for this type is the Apicurio
 **server root** — so do not call `.build()` on the derived config; use
 `ApicurioRegistryConfig::build` for the client and the derived config only for the policy
 half of an encoder constructor.

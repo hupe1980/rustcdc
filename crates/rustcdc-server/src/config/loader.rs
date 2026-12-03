@@ -591,6 +591,18 @@ fn enforce_deferred_secret_literals(raw: &serde_json::Value) -> Result<(), Confi
         }
     }
 
+    if raw
+        .get("lineage")
+        .and_then(|lineage| lineage.get("api_key"))
+        .is_some_and(serde_json::Value::is_string)
+    {
+        return Err(ConfigError::Invalid(
+            "lineage.api_key must use a deferred secret reference (for example \
+             { env = \"OPENLINEAGE_API_KEY\" })"
+                .to_string(),
+        ));
+    }
+
     for (path, sink) in sink_documents(raw) {
         let sink_type = sink.get("type").and_then(serde_json::Value::as_str);
 
@@ -1132,6 +1144,10 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
         incremental.validate().map_err(ConfigError::Invalid)?;
     }
 
+    if let Some(lineage) = config.lineage.as_ref() {
+        lineage.validate().map_err(ConfigError::Invalid)?;
+    }
+
     // Both bootstrap the same tables by different means. Accepting both would read
     // every listed table twice — once blocking, once through the watermark window —
     // and the duplicate would look like genuine change data downstream.
@@ -1542,8 +1558,7 @@ pub(crate) fn validate_http_sink_url_policy(url: &str) -> Result<(), ConfigError
     match parsed.scheme() {
         "https" => Ok(()),
         "http" => {
-            let host = parsed.host_str().unwrap_or_default();
-            if matches!(host, "localhost" | "127.0.0.1" | "::1") {
+            if crate::config::net::is_loopback(&parsed) {
                 Ok(())
             } else {
                 Err(ConfigError::Invalid(
@@ -1573,3 +1588,7 @@ mod source_tests;
 #[cfg(test)]
 #[path = "loader_admin_tests.rs"]
 mod admin_tests;
+
+#[cfg(test)]
+#[path = "loader_lineage_tests.rs"]
+pub(crate) mod lineage_tests;

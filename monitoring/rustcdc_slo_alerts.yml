@@ -506,3 +506,19 @@ groups:
             returning an error.  The audit trail carries the panic message under
             action=signal_action_panicked with the signal id.  Treat it as a
             defect report, not an incident.
+
+      - alert: RUSTCDCLineageEventsLost
+        expr: increase(rustcdc_lineage_events_total{outcome=~"failed|dropped"}[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: >
+            OpenLineage events were refused by the backend or dropped from the queue.
+          description: >
+            The pipeline is unaffected: lineage is sent after commit and never
+            holds a batch.  The graph in the lineage backend is behind what was
+            delivered until the next event reaches it; every event is a complete
+            snapshot, so one that arrives repairs the gap.  Check the backend
+            and `[lineage] url`; GET /lineage shows the delivery counts and the
+            flows the backend should hold.

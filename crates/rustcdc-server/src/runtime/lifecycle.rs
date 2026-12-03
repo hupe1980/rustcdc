@@ -109,6 +109,12 @@ pub(crate) async fn finalize_runtime_shutdown(
     admin_state
         .set_terminal_reason_code(terminal_reason.as_str())
         .await;
+    if let Some(lineage) = admin_state.lineage() {
+        let error = terminal_error.as_ref().map(ToString::to_string);
+        lineage
+            .finish(terminal_reason.as_str(), error.as_deref())
+            .await;
+    }
 
     match terminal_error {
         None => {

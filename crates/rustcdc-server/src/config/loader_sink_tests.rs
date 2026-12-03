@@ -797,3 +797,86 @@ dir = "{}"
     let error = load(&path).expect_err("must be rejected").to_string();
     assert!(error.contains("requires a PostgreSQL source"), "{error}");
 }
+
+/// Loopback is loopback however it is spelled. `url` renders an IPv6 host with its
+/// brackets, so a check that compared the host string against `"::1"` refused
+/// `http://[::1]:8080` while accepting `http://127.0.0.1:8080`.
+#[test]
+fn an_ipv6_loopback_http_sink_url_is_accepted_like_the_ipv4_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for url in ["http://127.0.0.1:8080/cdc", "http://[::1]:8080/cdc"] {
+        let path = topic_fixture(
+            dir.path(),
+            &format!("[sink]\ntype = \"http\"\nurl = \"{url}\"\n"),
+        );
+        load(&path).unwrap_or_else(|e| panic!("{url} is loopback: {e}"));
+    }
+    let path = topic_fixture(
+        dir.path(),
+        "[sink]\ntype = \"http\"\nurl = \"http://example.com/cdc\"\n",
+    );
+    let error = load(&path)
+        .expect_err("plaintext to a remote host stays refused")
+        .to_string();
+    assert_eq!(
+        error.matches("invalid configuration").count(),
+        1,
+        "one prefix, not one per layer: {error}"
+    );
+}
+
+/// A named HTTP sink's URL error names the sink as the operator wrote it. The relabelling
+/// strips a `sink.http.` prefix, and the message used to arrive already wrapped in
+/// "invalid configuration: ", so it never matched and the error said `sink.http.url` — the
+/// default sink — while the offending URL was in `[[sinks]]`.
+#[test]
+fn a_named_http_sink_url_error_names_the_named_sink() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = topic_fixture_with(
+        dir.path(),
+        "[sink]\ntype = \"stdout\"\n",
+        r#"
+[[sinks]]
+name = "hooks"
+type = "http"
+url = "http://example.com/cdc"
+
+[[pipeline.routes]]
+table_pattern = "public.*"
+sink = "hooks"
+"#,
+    );
+    let error = load(&path)
+        .expect_err("plaintext to a remote host")
+        .to_string();
+    assert!(error.contains("sinks.hooks.http.url"), "{error}");
+}
+
+/// A Zerobus endpoint is loopback only when it parses as a URL naming loopback. A
+/// scheme-less `localhost:50051` used to pass as loopback and so reached the client with TLS
+/// off; it is refused now, with the scheme to write.
+#[test]
+fn a_zerobus_endpoint_is_loopback_only_as_a_url() {
+    let config = |endpoint: &str| -> crate::config::sink::ZerobusSinkConfig {
+        serde_json::from_value(serde_json::json!({
+            "endpoint": endpoint,
+            "unity_catalog_url": "http://127.0.0.1:8080",
+            "table": "main.cdc.events",
+            "auth": { "type": "no_auth" },
+        }))
+        .expect("zerobus config")
+    };
+    for endpoint in [
+        "http://127.0.0.1:50051",
+        "http://[::1]:50051",
+        "http://localhost:50051",
+    ] {
+        config(endpoint)
+            .validate()
+            .unwrap_or_else(|e| panic!("{endpoint} is loopback: {e}"));
+    }
+    for endpoint in ["localhost:50051", "http://zerobus.example.com"] {
+        let error = config(endpoint).validate().expect_err(endpoint);
+        assert!(error.contains("must use https://"), "{endpoint}: {error}");
+    }
+}

@@ -37,5 +37,6 @@
 pub mod router;
 
 pub use router::{
-    HeterogeneousTableRouter, TableRoute, TableRouter, TableRouterBuilder, table_matches,
+    HeterogeneousTableRouter, RouteTarget, TableRoute, TableRouter, TableRouterBuilder,
+    table_matches,
 };

@@ -2033,18 +2033,18 @@ where
 
     /// Decode a Confluent-framed Protobuf message to a CDC [`Event`].
     ///
+    /// Synchronous: the message type is rustcdc's own and the framing names it, so no registry
+    /// round-trip is made and an unregistered schema id is not detected here.
+    ///
     /// # Errors
     ///
-    /// - [`Error::SerializationError`] if the framing or payload is malformed. Permanent:
-    ///   the same bytes will never decode, so it classifies `Terminal` rather than inviting
-    ///   a retry loop.
-    /// - A classified source error when the registry is unreachable (`Transient`) or the
-    ///   schema id is not registered (`Terminal`).
-    pub async fn decode(&self, bytes: &[u8]) -> Result<Event> {
+    /// [`Error::SerializationError`] if the framing or payload is malformed. Permanent: the
+    /// same bytes will never decode, so it classifies `Terminal` rather than inviting a retry
+    /// loop.
+    pub fn decode(&self, bytes: &[u8]) -> Result<Event> {
         let message: crate::codec::protobuf::ProtoEvent = self
             .inner
             .decode(bytes::Bytes::copy_from_slice(bytes))
-            .await
             .map_err(|error| map_registry_error("confluent protobuf decode", error))?;
         message.into_event()
     }
@@ -2069,6 +2069,10 @@ where
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ApicurioRegistryConfig {
+    /// Which Apicurio identifier the numeric schema id on the wire names. Producer and
+    /// consumers must agree: the two sequences diverge once any content is registered twice,
+    /// and a consumer reading the other kind resolves a different schema.
+    pub id_kind: ApicurioIdKind,
     /// Apicurio server **root**, e.g. `http://apicurio:8080` — with any trailing slash
     /// trimmed.
     ///
@@ -2105,11 +2109,25 @@ pub struct ApicurioRegistryConfig {
     pub retry_policy: RetryPolicy,
 }
 
+/// Which Apicurio identifier the numeric schema id in a record names.
+#[cfg(feature = "apicurio")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ApicurioIdKind {
+    /// `contentId`: the default of Apicurio 3's own serializers and of its
+    /// Confluent-compatible API.
+    #[default]
+    ContentId,
+    /// `globalId`: the default of Apicurio 2's serializers (`apicurio.registry.use-id=globalId`).
+    GlobalId,
+}
+
 #[cfg(feature = "apicurio")]
 impl ApicurioRegistryConfig {
     /// Create a config with the given registry URL and Kafka topic.
     pub fn new(url: impl Into<String>, topic: impl Into<String>) -> Self {
         Self {
+            id_kind: ApicurioIdKind::ContentId,
             url: url.into().trim_end_matches('/').to_owned(),
             topic: topic.into(),
             strategy: SubjectNameStrategy::TopicName,
@@ -2128,6 +2146,13 @@ impl ApicurioRegistryConfig {
     #[must_use]
     pub fn with_strategy(mut self, strategy: SubjectNameStrategy) -> Self {
         self.strategy = strategy;
+        self
+    }
+
+    /// Set which Apicurio identifier the wire schema id names.
+    #[must_use]
+    pub fn with_id_kind(mut self, id_kind: ApicurioIdKind) -> Self {
+        self.id_kind = id_kind;
         self
     }
 
@@ -2200,6 +2225,7 @@ impl ApicurioRegistryConfig {
     pub fn build(&self) -> Result<CachedSchemaRegistry<::schemreg::ApicurioSchemaRegistry>> {
         // Exhaustive destructuring — see `SchemaRegistryConfig::build`.
         let Self {
+            id_kind,
             url,
             // Encoder-side, not transport.
             topic: _,
@@ -2214,7 +2240,12 @@ impl ApicurioRegistryConfig {
             retry_policy,
         } = self;
 
-        let mut builder = ::schemreg::ApicurioSchemaRegistry::builder().url(url);
+        let mut builder = ::schemreg::ApicurioSchemaRegistry::builder()
+            .url(url)
+            .id_kind(match id_kind {
+                ApicurioIdKind::ContentId => ::schemreg::ApicurioIdKind::ContentId,
+                ApicurioIdKind::GlobalId => ::schemreg::ApicurioIdKind::GlobalId,
+            });
 
         if let Some(auth) = auth {
             builder = match auth {
@@ -2281,6 +2312,9 @@ impl ApicurioRegistryConfig {
         // `ApicurioRegistryConfig` breaks the build here until it is mapped or explicitly
         // ignored with a reason.
         let Self {
+            // The Confluent-compatible API chooses its id kind on the server (`contentId` unless
+            // its legacy id mode is on); a client setting does not reach it.
+            id_kind: _,
             url,
             topic,
             strategy,
@@ -3691,6 +3725,24 @@ mod tests {
         assert_eq!(error.source_kind(), Some(SourceErrorKind::NetworkTransient));
     }
 
+    /// A registry outage that answers with a well-formed error body is still an outage:
+    /// the HTTP status decides, not the body's error code.
+    #[test]
+    fn a_server_error_with_an_error_body_is_transient() {
+        use crate::core::{ErrorKind, SourceErrorKind};
+
+        let error = map_registry_error(
+            "get_schema_by_id(7)",
+            ::schemreg::SchemaRegError::Api {
+                error_code: 50001,
+                message: "Error in the backend datastore".into(),
+                status: Some(503),
+            },
+        );
+        assert_eq!(error.kind(), ErrorKind::Transient);
+        assert_eq!(error.source_kind(), Some(SourceErrorKind::NetworkTransient));
+    }
+
     #[test]
     fn a_missing_schema_is_terminal_not_retryable() {
         use crate::core::{ErrorKind, SourceErrorKind};
@@ -3702,6 +3754,7 @@ mod tests {
             ::schemreg::SchemaRegError::Api {
                 error_code: 40403,
                 message: "Schema not found".into(),
+                status: Some(404),
             },
         );
         assert_eq!(error.kind(), ErrorKind::Terminal);

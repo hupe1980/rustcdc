@@ -373,8 +373,13 @@ pub(super) async fn query_slot_state(
 ) -> Result<Option<super::parser::SlotState>> {
     let row = client
         .query_opt(
-            "SELECT to_jsonb(s)::text FROM pg_catalog.pg_replication_slots s \
-             WHERE slot_name = $1",
+            // One statement, so the counters never describe a different moment than the slot.
+            // By `to_jsonb`, a column a release adds (19's `mem_exceeded_count`) needs no
+            // version check.
+            "SELECT to_jsonb(s)::text, \
+                    (SELECT to_jsonb(t)::text FROM pg_catalog.pg_stat_replication_slots t \
+                      WHERE t.slot_name = s.slot_name) \
+               FROM pg_catalog.pg_replication_slots s WHERE s.slot_name = $1",
             &[&slot_name],
         )
         .await
@@ -384,8 +389,29 @@ pub(super) async fn query_slot_state(
                 "failed reading the state of replication slot '{slot_name}': {error}"
             ))
         })?;
-    row.map(|row| parse_slot_state(&row.get::<usize, String>(0)))
-        .transpose()
+    row.map(|row| {
+        let mut state = parse_slot_state(&row.get::<usize, String>(0))?;
+        state.decoding = row
+            .get::<usize, Option<String>>(1)
+            .as_deref()
+            .and_then(parse_slot_stats);
+        Ok(state)
+    })
+    .transpose()
+}
+
+/// The slot's statistics row. Never an error: a row this crate cannot read costs the
+/// counters, not the sample that reports whether the slot is about to be lost.
+fn parse_slot_stats(row_json: &str) -> Option<crate::core::SlotDecodingStats> {
+    let row: serde_json::Value = serde_json::from_str(row_json).ok()?;
+    let count = |field: &str| row.get(field).and_then(serde_json::Value::as_u64);
+    Some(crate::core::SlotDecodingStats {
+        spill_transactions: count("spill_txns"),
+        spill_bytes: count("spill_bytes"),
+        stream_transactions: count("stream_txns"),
+        stream_bytes: count("stream_bytes"),
+        memory_exceeded: count("mem_exceeded_count"),
+    })
 }
 
 fn parse_slot_state(row_json: &str) -> Result<super::parser::SlotState> {
@@ -399,6 +425,7 @@ fn parse_slot_state(row_json: &str) -> Result<super::parser::SlotState> {
         wal_status: text("wal_status").and_then(crate::core::SlotWalStatus::from_pg),
         safe_wal_size: row.get("safe_wal_size").and_then(serde_json::Value::as_i64),
         invalidation_reason: text("invalidation_reason").map(str::to_string),
+        decoding: None,
     })
 }
 
@@ -554,6 +581,55 @@ mod tests {
         // A spelling this crate does not know is unknown, not a guess.
         let future = parse_slot_state(r#"{"wal_status":"someday"}"#).unwrap();
         assert_eq!(future.wal_status, None);
+    }
+
+    /// As PostgreSQL 19.0 returned it for a 6.9 MB transaction under a 64 kB
+    /// `logical_decoding_work_mem`.
+    const PG19_STATS: &str = r#"{"slot_name": "s", "spill_txns": 1, "total_txns": 1, "spill_bytes": 6880000, "spill_count": 105, "stats_reset": null, "stream_txns": 0, "total_bytes": 6880000, "stream_bytes": 0, "stream_count": 0, "mem_exceeded_count": 104, "slotsync_last_skip": null, "slotsync_skip_count": 0}"#;
+
+    #[test]
+    fn slot_state_parses_19_decoding_counters() {
+        let stats = parse_slot_stats(PG19_STATS).unwrap();
+        assert_eq!(
+            stats,
+            crate::core::SlotDecodingStats::new(
+                Some(1),
+                Some(6_880_000),
+                Some(0),
+                Some(0),
+                Some(104)
+            )
+        );
+    }
+
+    #[test]
+    fn slot_state_before_19_has_no_memory_exceeded() {
+        let pg15 = parse_slot_stats(
+            r#"{"slot_name":"s","spill_txns":2,"spill_bytes":4096,"stream_txns":3,"stream_bytes":8192}"#,
+        )
+        .unwrap();
+        assert_eq!(pg15.memory_exceeded, None, "absent, not zero");
+        assert_eq!(pg15.stream_bytes, Some(8192));
+    }
+
+    #[test]
+    fn a_missing_stats_row_still_reports_the_slot() {
+        use crate::core::SlotWalStatus;
+        let state = parse_slot_state(r#"{"wal_status":"unreserved","safe_wal_size":-1}"#).unwrap();
+        assert_eq!(state.wal_status, Some(SlotWalStatus::Unreserved));
+        assert_eq!(state.decoding, None);
+        assert_eq!(parse_slot_stats("not json"), None);
+    }
+
+    #[test]
+    fn a_malformed_stats_row_leaves_only_its_counter_unread() {
+        let stats = parse_slot_stats(
+            r#"{"spill_txns":1,"spill_bytes":"6880000","stream_txns":0,"stream_bytes":0,"mem_exceeded_count":-1}"#,
+        )
+        .unwrap();
+        assert_eq!(stats.spill_bytes, None);
+        assert_eq!(stats.memory_exceeded, None);
+        assert_eq!(stats.spill_transactions, Some(1));
     }
 
     // ── Mock ReconcileOps ─────────────────────────────────────────────────────

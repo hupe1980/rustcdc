@@ -74,6 +74,10 @@ pub struct AppConfig {
     /// Where undeliverable events are quarantined. Absent = halt instead.
     #[serde(default)]
     pub dlq: crate::config::dlq::DlqConfig,
+
+    /// OpenLineage reporting. Absent = off; see [`LineageConfig`](crate::config::lineage::LineageConfig).
+    #[serde(default)]
+    pub lineage: Option<crate::config::lineage::LineageConfig>,
 }
 
 /// Non-blocking backfill (DBLog watermark).

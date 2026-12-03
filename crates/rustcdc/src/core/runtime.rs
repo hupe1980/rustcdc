@@ -1160,6 +1160,47 @@ impl std::fmt::Display for SlotWalStatus {
     }
 }
 
+/// What decoding for this slot has cost the PostgreSQL primary, from
+/// `pg_stat_replication_slots`: cumulative since the server last reset the slot's statistics.
+///
+/// A transaction that outgrows `logical_decoding_work_mem` is either spilled to the primary's
+/// disk or, when the connector streams in-progress transactions, streamed. A counter the
+/// server's row lacks or spells in a way this crate does not read is `None`, never zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SlotDecodingStats {
+    /// Transactions spilled to the primary's disk (`spill_txns`).
+    pub spill_transactions: Option<u64>,
+    /// Bytes of decoded transactions spilled to the primary's disk (`spill_bytes`).
+    pub spill_bytes: Option<u64>,
+    /// In-progress transactions streamed to the connector (`stream_txns`).
+    pub stream_transactions: Option<u64>,
+    /// Bytes of in-progress transactions streamed (`stream_bytes`).
+    pub stream_bytes: Option<u64>,
+    /// Times decoding outgrew `logical_decoding_work_mem` (`mem_exceeded_count`,
+    /// PostgreSQL 19+). `None` before 19.
+    pub memory_exceeded: Option<u64>,
+}
+
+impl SlotDecodingStats {
+    /// Counters as a connector read them; for test doubles of a [`StreamHandle`](crate::source::StreamHandle).
+    pub fn new(
+        spill_transactions: Option<u64>,
+        spill_bytes: Option<u64>,
+        stream_transactions: Option<u64>,
+        stream_bytes: Option<u64>,
+        memory_exceeded: Option<u64>,
+    ) -> Self {
+        Self {
+            spill_transactions,
+            spill_bytes,
+            stream_transactions,
+            stream_bytes,
+            memory_exceeded,
+        }
+    }
+}
+
 /// A delivery failure the embedder reported, outstanding until the next commit.
 #[derive(Debug, Clone)]
 pub(crate) struct DeliveryFailure {
@@ -1391,6 +1432,10 @@ pub struct RuntimeAdminSnapshot {
     /// slot WAL (`max_slot_wal_keep_size = -1`) or nothing has been sampled.
     #[serde(default)]
     pub replication_slot_safe_wal_size_bytes: Option<i64>,
+    /// What decoding for the slot has cost the source server, from the last sample: see
+    /// [`SlotDecodingStats`]. Kept across a reconnect; `None` for sources without a slot.
+    #[serde(default)]
+    pub replication_slot_decoding: Option<SlotDecodingStats>,
     /// Transactions the source is receiving before their commit, when it streams them.
     ///
     /// `None` for a connector or protocol that does not stream in-progress transactions.
@@ -2226,6 +2271,7 @@ pub struct CdcRuntime {
     /// dropped exactly when the state matters.
     last_slot_wal_status: Option<SlotWalStatus>,
     last_slot_safe_wal_size_bytes: Option<i64>,
+    last_slot_decoding: Option<SlotDecodingStats>,
     total_events_polled: u64,
     total_events_committed: u64,
     total_events_deduplicated: u64,
@@ -2346,6 +2392,7 @@ impl CdcRuntime {
         if let Some(status) = stream.replication_slot_wal_status() {
             self.last_slot_wal_status = Some(status);
             self.last_slot_safe_wal_size_bytes = stream.replication_slot_safe_wal_size_bytes();
+            self.last_slot_decoding = stream.replication_slot_decoding();
         }
     }
 
@@ -2507,6 +2554,7 @@ impl CdcRuntime {
             source_position_lost: None,
             last_slot_wal_status: None,
             last_slot_safe_wal_size_bytes: None,
+            last_slot_decoding: None,
             total_events_polled: 0,
             total_events_committed: 0,
             total_events_deduplicated: 0,
@@ -2677,7 +2725,7 @@ mod tests {
 
     use super::{
         AckMode, CdcRuntime, ConnectionRetryPolicy, EventBatch, IdempotencyOptions, RuntimeConfig,
-        RuntimeObservability, RuntimeSourceConfig, RuntimeState, SlotWalStatus,
+        RuntimeObservability, RuntimeSourceConfig, RuntimeState, SlotDecodingStats, SlotWalStatus,
         TransformErrorPolicy,
     };
     use crate::core::Error;
@@ -6989,6 +7037,12 @@ mod tests {
         fn replication_slot_safe_wal_size_bytes(&self) -> Option<i64> {
             self.wal_status.map(|_| -4096)
         }
+
+        fn replication_slot_decoding(&self) -> Option<SlotDecodingStats> {
+            self.wal_status.map(|_| {
+                SlotDecodingStats::new(Some(1), Some(6_880_000), Some(2), Some(4096), Some(104))
+            })
+        }
     }
 
     /// A source whose `connect` and `start_stream` results are scripted per call. Once a
@@ -7311,6 +7365,50 @@ mod tests {
                 "rustcdc_replication_slot_safe_wal_size_bytes{source_type=\"unknown\"} -4096"
             ),
             "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_decoding_counters_reach_the_admin_snapshot_and_metrics() {
+        let source = SlotScriptSource::default().then_stream(
+            vec![Step::Events(Vec::new())],
+            Some(SlotWalStatus::Reserved),
+        );
+        let mut runtime = slot_runtime(source, 3);
+        runtime.start().await.unwrap();
+        assert!(runtime.poll_event_batch().await.unwrap().is_empty());
+
+        assert_eq!(
+            runtime.admin_snapshot().replication_slot_decoding,
+            Some(SlotDecodingStats::new(
+                Some(1),
+                Some(6_880_000),
+                Some(2),
+                Some(4096),
+                Some(104)
+            ))
+        );
+        let out = runtime.admin_metrics_prometheus();
+        for line in [
+            "rustcdc_replication_slot_spill_transactions_total{source_type=\"unknown\"} 1",
+            "rustcdc_replication_slot_spill_bytes_total{source_type=\"unknown\"} 6880000",
+            "rustcdc_replication_slot_stream_transactions_total{source_type=\"unknown\"} 2",
+            "rustcdc_replication_slot_stream_bytes_total{source_type=\"unknown\"} 4096",
+            "rustcdc_replication_slot_memory_exceeded_total{source_type=\"unknown\"} 104",
+        ] {
+            assert!(out.contains(line), "missing `{line}`:\n{out}");
+        }
+
+        // A source without a slot: no counters, and not a zero that reads as "never spilled".
+        let source = SlotScriptSource::default().then_stream(vec![Step::Events(Vec::new())], None);
+        let mut runtime = slot_runtime(source, 3);
+        runtime.start().await.unwrap();
+        assert!(runtime.poll_event_batch().await.unwrap().is_empty());
+        assert_eq!(runtime.admin_snapshot().replication_slot_decoding, None);
+        assert!(
+            !runtime
+                .admin_metrics_prometheus()
+                .contains("rustcdc_replication_slot_spill"),
         );
     }
 

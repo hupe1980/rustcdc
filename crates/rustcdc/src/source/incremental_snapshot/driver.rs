@@ -1540,6 +1540,10 @@ impl<B: IncrementalSnapshotBackend + 'static> StreamHandle for IncrementalSnapsh
         self.inner.replication_slot_safe_wal_size_bytes()
     }
 
+    fn replication_slot_decoding(&self) -> Option<crate::core::SlotDecodingStats> {
+        self.inner.replication_slot_decoding()
+    }
+
     fn streamed_transactions(&self) -> Option<crate::core::StreamedTransactions> {
         self.inner.streamed_transactions()
     }

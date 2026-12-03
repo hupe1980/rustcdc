@@ -3,8 +3,34 @@
 //! `record_batch` latches the verdict only after a batch commits, so while a batch is held
 //! for retry nothing else would publish one.
 
-use super::AdminState;
+use serde::Serialize;
+
+use super::{AdminState, AdminStateData};
 use crate::runtime::metrics::RuntimeMetricsSnapshot;
+
+/// What `/status` says about the replication slot: the runtime's last sample, unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct SlotStatus {
+    pub wal_status: Option<rustcdc::SlotWalStatus>,
+    pub safe_wal_size_bytes: Option<i64>,
+    pub decoding: Option<rustcdc::SlotDecodingStats>,
+}
+
+impl AdminStateData {
+    /// Everything the runtime's snapshot says about the source that `/status` and the probes
+    /// read. One function, so the batch path and the retry path cannot publish different
+    /// things.
+    pub(crate) fn record_source_state(&mut self, admin: &rustcdc::RuntimeAdminSnapshot) {
+        self.record_health_verdict(&admin.health);
+        self.streamed_transactions = admin.streamed_transactions.clone();
+        let slot = SlotStatus {
+            wal_status: admin.replication_slot_wal_status,
+            safe_wal_size_bytes: admin.replication_slot_safe_wal_size_bytes,
+            decoding: admin.replication_slot_decoding,
+        };
+        self.replication_slot = (slot != SlotStatus::default()).then_some(slot);
+    }
+}
 
 impl AdminState {
     /// Publish the runtime's verdict and metrics while a batch is being retried.
@@ -14,8 +40,7 @@ impl AdminState {
     /// latches the current one without counting a batch or resetting error state.
     pub(crate) async fn record_runtime_health(&self, runtime_metrics: RuntimeMetricsSnapshot) {
         let mut d = self.data.write().await;
-        d.record_health_verdict(&runtime_metrics.runtime_admin.health);
-        d.streamed_transactions = runtime_metrics.runtime_admin.streamed_transactions.clone();
+        d.record_source_state(&runtime_metrics.runtime_admin);
         d.runtime_metrics = runtime_metrics.render_prometheus();
     }
 }

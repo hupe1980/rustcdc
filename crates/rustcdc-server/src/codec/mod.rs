@@ -30,15 +30,16 @@ use rustcdc::codec::{
     AsyncCodec, BoxedAsyncCodec, CloudEventsEncoder, ConfluentProtobufEncoder, EncoderCodec,
 };
 use rustcdc::{
-    ApicurioRegistryConfig, AvroEncoder, ConfluentAvroEncoder, ConfluentJsonSchemaEncoder,
-    DynSchemaRegistryClient, ProtobufEncoder, RetryPolicy, SchemaReference, SchemaRegistryAuth,
-    SchemaRegistryConfig, SchemaType, SubjectNameStrategy, preflight_schema_registry,
+    ApicurioIdKind, ApicurioRegistryConfig, AvroEncoder, ConfluentAvroEncoder,
+    ConfluentJsonSchemaEncoder, DynSchemaRegistryClient, ProtobufEncoder, RetryPolicy,
+    SchemaReference, SchemaRegistryAuth, SchemaRegistryConfig, SchemaType, SubjectNameStrategy,
+    preflight_schema_registry,
 };
 
 use crate::config::codec::DebeziumDecimalHandlingMode;
 pub use crate::config::codec::{CodecConfig, JsonSchemaCodecConfig, RegistryCodecConfig};
 use crate::config::registry::{
-    ConfluentRegistryConfig, RegistryFlavor, ResolvedRegistryAuth,
+    ApicurioIdKindConfig, ConfluentRegistryConfig, RegistryFlavor, ResolvedRegistryAuth,
     SubjectNameStrategy as ConfigStrategy,
 };
 
@@ -175,7 +176,12 @@ fn apicurio_registry_config(
     let mut apicurio = ApicurioRegistryConfig::new(cfg.url.as_str(), topic)
         .with_strategy(subject_strategy(cfg))
         .with_auto_register(cfg.auto_register)
-        .with_retry_policy(retry_policy(cfg));
+        .with_references(schema_references(cfg))
+        .with_retry_policy(retry_policy(cfg))
+        .with_id_kind(match cfg.apicurio_id_kind.unwrap_or_default() {
+            ApicurioIdKindConfig::ContentId => ApicurioIdKind::ContentId,
+            ApicurioIdKindConfig::GlobalId => ApicurioIdKind::GlobalId,
+        });
 
     if let Some(auth) = registry_auth(cfg)? {
         apicurio = apicurio.with_auth(auth);
@@ -183,6 +189,7 @@ fn apicurio_registry_config(
     apicurio.request_timeout_ms = non_zero(cfg.request_timeout_ms);
     apicurio.connect_timeout_ms = non_zero(cfg.connect_timeout_ms);
     apicurio.max_cache_entries = non_zero_usize(cfg.max_cache_entries);
+    apicurio.pool_max_idle_per_host = non_zero_usize(cfg.pool_max_idle_per_host);
     Ok(apicurio)
 }
 
@@ -343,6 +350,7 @@ mod tests {
             pool_max_idle_per_host: 7,
             retry: RegistryRetryConfig::default(),
             preflight: true,
+            apicurio_id_kind: None,
             references: vec![SchemaReferenceConfig {
                 name: "com.example.Address".to_string(),
                 subject: "com.example.Address".to_string(),
@@ -368,6 +376,34 @@ mod tests {
         assert_eq!(sr.pool_max_idle_per_host, Some(7));
         assert_eq!(sr.references.len(), 1);
         assert!(matches!(sr.strategy, SubjectNameStrategy::TopicRecordName));
+    }
+
+    /// The Apicurio translation carries the same knobs: a field it drops silently keeps the
+    /// client default, and dropped `references` register a schema whose dependencies the
+    /// registry cannot resolve.
+    #[test]
+    fn apicurio_registry_config_is_carried_through_verbatim() {
+        let mut cfg = registry("http://apicurio:8080/");
+        cfg.flavor = RegistryFlavor::Apicurio;
+        let apicurio = apicurio_registry_config(&cfg, "cdc.orders").expect("build config");
+
+        assert_eq!(apicurio.url, "http://apicurio:8080");
+        assert_eq!(apicurio.topic, "cdc.orders");
+        assert!(!apicurio.auto_register);
+        assert_eq!(apicurio.request_timeout_ms, Some(15_000));
+        assert_eq!(apicurio.connect_timeout_ms, Some(2_000));
+        assert_eq!(apicurio.max_cache_entries, Some(42));
+        assert_eq!(apicurio.pool_max_idle_per_host, Some(7));
+        assert_eq!(apicurio.references.len(), 1);
+        assert!(matches!(
+            apicurio.strategy,
+            SubjectNameStrategy::TopicRecordName
+        ));
+        assert_eq!(apicurio.id_kind, ApicurioIdKind::ContentId);
+
+        cfg.apicurio_id_kind = Some(ApicurioIdKindConfig::GlobalId);
+        let apicurio = apicurio_registry_config(&cfg, "cdc.orders").expect("build config");
+        assert_eq!(apicurio.id_kind, ApicurioIdKind::GlobalId);
     }
 
     /// `0` means "use the client default", not "time out immediately".

@@ -545,7 +545,7 @@ async fn confluent_protobuf_round_trips_through_a_live_registry() -> rustcdc::Re
     );
 
     let decoder = ConfluentProtobufDecoder::new(Arc::clone(&registry))?;
-    let decoded = decoder.decode(&framed).await?;
+    let decoded = decoder.decode(&framed)?;
 
     assert_eq!(decoded.table, event.table);
     assert_eq!(decoded.op, event.op);
@@ -705,9 +705,7 @@ async fn a_protobuf_delete_round_trips_without_an_after_image() -> rustcdc::Resu
         .build();
 
     let framed = encoder.encode(&event).await?;
-    let decoded = ConfluentProtobufDecoder::new(Arc::clone(&registry))?
-        .decode(&framed)
-        .await?;
+    let decoded = ConfluentProtobufDecoder::new(Arc::clone(&registry))?.decode(&framed)?;
 
     assert_eq!(decoded.op, Operation::Delete);
     assert_eq!(decoded.before, event.before);

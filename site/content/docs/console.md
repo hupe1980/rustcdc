@@ -36,6 +36,12 @@ rows arrive when it commits ([Large transactions](@/docs/connectors/postgres.md#
   <img src="../../console/streaming-health-light.webp" alt="A transaction streaming in before its commit: 2.1M changes so far, open for 4 min, 1.3 GB held on disk" width="1280" height="800" loading="lazy">
 </picture>
 
+For a PostgreSQL source a **Replication slot** card says how close the slot is to being lost —
+*Reserved — 3.2 GB of headroom*, or *Unreserved … lost at the next checkpoint unless the pipeline
+catches up* — and what decoding has cost the primary: what it spilled to its disk, what it streamed,
+and on PostgreSQL 19 how often it outgrew `logical_decoding_work_mem`. A spill comes with its fix.
+It reads `/status` → `source.slot`.
+
 The owner and whether a restart helps come from the server (`/status` → `health.owner`,
 `health.restart_helps`), the same routing `/livez` acts on; the console only words it. The browser
 tab follows the verdict too — `● Healthy`, `▲ Stalled` — so it can be watched from another tab.
@@ -78,7 +84,19 @@ the CloudEvents `dataschema`): its columns, declared types, nullability and key.
   <img src="../../console/shapes-light.webp" alt="Shapes: the columns of public.orders with declared types and the key" width="1280" height="800" loading="lazy">
 </picture>
 
-`⌘K` goes anywhere; `⌘1`–`⌘4` switch places.
+## Lineage
+
+**Lineage** shows what the lineage backend is told: every source table, each destination its rows
+reached, and whether the columns arrived untouched. A column claim opens the column mapping and
+the reason behind it; **Copy event** copies the OpenLineage event last sent. Without a `[lineage]`
+section the page shows the two lines that turn it on. See [Lineage](@/docs/lineage.md).
+
+<picture>
+  <source srcset="../../console/lineage-dark.webp" media="(prefers-color-scheme: dark)">
+  <img src="../../console/lineage-light.webp" alt="Lineage: three source tables flowing to Kafka topics and an Iceberg table, with the column claim per flow" width="1280" height="800" loading="lazy">
+</picture>
+
+`⌘K` goes anywhere; `⌘1`–`⌘5` switch places.
 
 ## Access
 

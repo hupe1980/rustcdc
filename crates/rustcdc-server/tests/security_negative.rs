@@ -229,6 +229,66 @@ async fn a_delivered_id_resolves_and_an_unknown_one_is_404() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// `GET /lineage` names every captured table, its columns and the database host, so it
+/// takes the read token and `/status`'s budget. Off, it says so; on, it serves the run
+/// event, valid against the OpenLineage schema.
+#[tokio::test]
+async fn lineage_requires_the_read_token_and_serves_a_valid_event() {
+    let bearer = format!("Bearer {READ_TOKEN}");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = config_with_manifest(
+        dir.path(),
+        vec![
+            manifest_token("reader", READ_TOKEN, &["read"]),
+            manifest_token("writer", WRITE_TOKEN, &["write"]),
+        ],
+    );
+
+    let off = AdminState::new(&config).await.expect("admin state");
+    let (status, _) = probe(off.clone(), get("/lineage", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = probe(off, get("/lineage", Some(&bearer))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, r#"{"enabled":false}"#);
+
+    config.lineage = Some(toml::from_str("job = \"orders-cdc\"").expect("lineage section"));
+    let on = AdminState::new(&config).await.expect("admin state");
+    on.lineage().expect("configured").start();
+    let (status, body) = probe(on.clone(), get("/lineage", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        !body.contains("orders-cdc"),
+        "a refused read leaks the job: {body}"
+    );
+    let (status, body) = probe(on, get("/lineage", Some(&bearer))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["job"]["name"], "orders-cdc");
+    let event: rustlineage::Event =
+        serde_json::from_value(body["event"].clone()).expect("an OpenLineage event");
+    event
+        .validate()
+        .expect("valid against the OpenLineage schema");
+    assert_eq!(body["event"]["eventType"], "START");
+
+    config.admin.status_rate_limit_rps = 1;
+    config.admin.status_rate_limit_burst = 1;
+    let limited = AdminState::new(&config).await.expect("admin state");
+    let mut statuses = Vec::new();
+    for _ in 0..4 {
+        statuses.push(
+            probe(limited.clone(), get("/lineage", Some(&bearer)))
+                .await
+                .0,
+        );
+    }
+    assert!(
+        statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
+        "GET /lineage is not metered: {statuses:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_unauthenticated_request_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -240,6 +300,17 @@ async fn an_unauthenticated_request_is_rejected() {
         ],
     );
     let state = AdminState::new(&config).await.expect("admin state");
+    // A sampled slot, so a leak of `/status`'s body would show its counters.
+    state.data.write().await.replication_slot = Some(rustcdc_server::admin::SlotStatus {
+        decoding: Some(rustcdc::SlotDecodingStats::new(
+            Some(1),
+            Some(6_880_000),
+            None,
+            None,
+            None,
+        )),
+        ..Default::default()
+    });
 
     for path in ["/status", "/metrics", "/notifications"] {
         let (status, body) = probe(state.clone(), get(path, None)).await;
@@ -249,7 +320,9 @@ async fn an_unauthenticated_request_is_rejected() {
             "{path} must require a token"
         );
         assert!(
-            !body.contains("cdc_slot") && !body.contains("public.orders"),
+            !body.contains("cdc_slot")
+                && !body.contains("public.orders")
+                && !body.contains("spill_bytes"),
             "an unauthorised response must not leak configuration: {body}"
         );
     }

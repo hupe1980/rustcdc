@@ -177,6 +177,23 @@ the checkpoint never moves for a transaction that has not committed.
 | 300 000 updates, last row at Kafka ([measured](@/docs/performance.md)) | +8.5 s after the commit | +8.0 s |
 | `pg_stat_replication_slots` | `spill_txns`, `spill_bytes` grow | `stream_txns`, `stream_bytes` grow |
 
+**What it costs the primary, without asking the primary.** The connector reads the slot's
+`pg_stat_replication_slots` row with every slot sample and reports it as counters
+(`rustcdc_replication_slot_{spill,stream}_{transactions,bytes}_total`), under `source.slot.decoding`
+in `/status`, and on the console's Health view. On PostgreSQL 19 it adds `mem_exceeded_count` —
+how often decoding outgrew `logical_decoding_work_mem` — as
+`rustcdc_replication_slot_memory_exceeded_total`; before 19 that counter is absent, not zero. The
+values are the server's, cumulative since `pg_stat_reset_replication_slot`.
+
+Spilling is disk I/O on the primary, and with this connector's defaults it should be rare. It is
+expected when `stream_in_progress_transactions = false`, under `wal_transport = "sql_peek"` (which
+always negotiates v1), and for a transaction PostgreSQL cannot stream yet — one with an incomplete
+TOAST or speculative insert. To see whether it is happening now:
+
+```promql
+rate(rustcdc_replication_slot_spill_bytes_total[15m]) > 0
+```
+
 **Where it is held.** In memory up to `stream_buffer_memory_bytes` (64 MiB) across open
 transactions; a transaction that would cross that moves to a file in `stream_spill_directory`
 (the system temporary directory by default). The operating system deletes a spill file
@@ -524,11 +541,26 @@ primary. No special configuration is needed.
 
 ### Primary + replicas (streaming replication)
 
-Logical replication slots exist only on the **primary**. The connector must
-always connect to the primary. Physical standby servers do not have independent
-logical slots.
+The connector always connects to the **primary**; its slot lives there. On PostgreSQL 17+
+a slot created with `failover_slot = true` is also synchronized to standbys that run with
+`sync_replication_slots = on`, so the pipeline resumes from the promoted standby with no new
+slot and no re-snapshot.
 
-If the primary fails:
+Synchronization is asynchronous and can be skipped, and the primary cannot see that. Check it
+**on the standby** before relying on it:
+
+```sql
+-- On the standby (PostgreSQL 19+ for slotsync_skip_reason):
+SELECT slot_name, synced, slotsync_skip_reason, confirmed_flush_lsn
+  FROM pg_replication_slots WHERE failover;
+```
+
+`synced = true` and a null `slotsync_skip_reason` mean the slot is ready to take over. On the
+primary, list the standby's physical slot in `synchronized_standby_slots`: without it the connector
+can receive a change the standby has not, and after a promotion the pipeline has delivered a change
+the new primary never had.
+
+Without a failover slot, if the primary fails:
 
 1. Promote a standby to primary.
 2. Re-create the replication slot (`rustcdc init-state --drop-existing`).
@@ -733,6 +765,9 @@ metrics:
 | `rustcdc_runtime_stall_cause{cause=…}` | gauge | Present only while stalled: `source_position_lost` \| `unconfirmed_source_position` \| `delivery_failing` \| `poll_loop_not_turning` \| `consumer_not_acknowledging`. Route the page on this |
 | `rustcdc_replication_slot_wal_status{status=…}` | gauge | The slot's `wal_status`, one-hot. Page on `unreserved` |
 | `rustcdc_replication_slot_safe_wal_size_bytes` | gauge | The slot's `safe_wal_size`; negative once `unreserved` |
+| `rustcdc_replication_slot_spill_bytes_total`, `_spill_transactions_total` | counter | What decoding spilled to the primary's disk (`spill_bytes`, `spill_txns`). See [Large transactions](#large-transactions) |
+| `rustcdc_replication_slot_stream_bytes_total`, `_stream_transactions_total` | counter | What the primary streamed instead (`stream_bytes`, `stream_txns`) |
+| `rustcdc_replication_slot_memory_exceeded_total` | counter | Times decoding outgrew `logical_decoding_work_mem` (`mem_exceeded_count`). PostgreSQL 19+ only |
 | `rustcdc_runtime_poll_age_ms` | gauge | Milliseconds since the last poll returned, empty batches included — the poll loop's own liveness |
 | `rustcdc_runtime_delivery_age_ms` | gauge | Milliseconds since events last arrived. High on its own just means the source is quiet — do not alert on it |
 | `rustcdc_replication_slot_lag_bytes` | gauge | Slot WAL lag (`pg_current_wal_lsn - confirmed_flush_lsn`). Unbounded growth risks slot invalidation |

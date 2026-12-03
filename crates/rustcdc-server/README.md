@@ -38,6 +38,7 @@ with configurable delivery semantics, a pluggable WASM transform pipeline, and a
 | 🌊 **Non-blocking backfill** | DBLog watermark incremental snapshots interleave with the live stream and resume mid-chunk after a restart; tables can be added to a running pipeline |
 | 🧩 **Transforms and codecs** | Masking (redact / HMAC / AES-GCM), field mapping, outbox, routing, sandboxed WASM; JSON, CloudEvents, Avro, Protobuf and Debezium-compatible JSON, with Confluent, Apicurio or AWS Glue registry framing |
 | ☠️ **Dead-letter queue** | Opt-in. A poison record is quarantined to a file, a Kafka topic or Amazon SQS with its source offset and cause; an environmental failure (a revoked ACL) halts instead of draining the stream into the DLQ |
+| 🧭 **OpenLineage** | A `[lineage]` section with a job name and a backend URL reports every table read and every destination written to Marquez, DataHub, OpenMetadata or any OpenLineage backend, with column lineage where the columns provably arrived untouched. Sent off the commit path: a dead backend costs lineage events, never throughput. [Lineage](https://hupe1980.github.io/rustcdc/docs/lineage/) |
 | 🔭 **Operable** | An operator [console](https://hupe1980.github.io/rustcdc/docs/console/) at `/ui`, Prometheus and OTLP, a health verdict that tells a quiet database from a dead socket and names who can fix a stall, a signed audit trail, and a distroless multi-arch image with SLSA provenance and SBOM |
 
 ---
@@ -90,7 +91,8 @@ neither.
 | [🗄️ Supported versions](https://hupe1980.github.io/rustcdc/docs/supported-versions/) | The database releases every release is tested against |
 | [💡 Core concepts](https://hupe1980.github.io/rustcdc/docs/concepts/) | Event model, delivery contracts, circuit breaker |
 | [⚙️ Configuration reference](https://hupe1980.github.io/rustcdc/docs/configuration/) | Every TOML field, with examples |
-| [🖥️ Console](https://hupe1980.github.io/rustcdc/docs/console/) | Health, snapshots and activity in the browser |
+| [🖥️ Console](https://hupe1980.github.io/rustcdc/docs/console/) | Health, snapshots, activity, shapes and lineage in the browser |
+| [🧭 Lineage](https://hupe1980.github.io/rustcdc/docs/lineage/) | OpenLineage events: datasets, column lineage, backends |
 | [🛠️ Operations guide](https://hupe1980.github.io/rustcdc/docs/operations/) | CLI, health checks, replay, K8s deployment |
 | [📈 Performance](https://hupe1980.github.io/rustcdc/docs/performance/) | Measured rows/s and latency, PostgreSQL → Kafka, and how to reproduce it |
 | [🚨 Runbook](https://hupe1980.github.io/rustcdc/docs/runbook/) | Incident procedures, disaster recovery, upgrade and rollback |
@@ -483,7 +485,7 @@ Images are built on distroless/cc (no shell, no package manager), signed with SL
 | **OTLP traces** | `otlp_endpoint` in `[observability]` (gRPC or HTTP) |
 | **OTLP metrics** | Same or separate `otlp_metrics_endpoint` |
 | **Structured logs** | `log_format = "json"` → ships to any log aggregator |
-| **SLO alert rules** | [monitoring/rustcdc_slo_alerts.yml](../../monitoring/rustcdc_slo_alerts.yml) — 39 rules, `promtool`-validated |
+| **SLO alert rules** | [monitoring/rustcdc_slo_alerts.yml](../../monitoring/rustcdc_slo_alerts.yml) — 40 rules, `promtool`-validated |
 | **OpenAPI** | `GET /openapi.json` (unauthenticated) serves an OpenAPI 3.1 document of the admin API; a test fails the build if it and the router disagree |
 | **Kafka OAuth health** | `rustcdc_sink_kafka_oauth_token_fetch_failures_total` and `..._expiry_epoch_ms` — a failing OIDC refresh loop is otherwise indistinguishable from an unreachable broker |
 

@@ -124,8 +124,6 @@ pub struct ConfluentRegistryConfig {
     pub max_cache_entries: usize,
 
     /// Maximum idle keep-alive connections per host. `0` uses the `reqwest` default.
-    ///
-    /// Confluent flavour only; the Apicurio client does not expose it.
     #[serde(default)]
     pub pool_max_idle_per_host: usize,
 
@@ -156,6 +154,23 @@ pub struct ConfluentRegistryConfig {
     /// are shared rather than inlined; without them, registration fails to resolve.
     #[serde(default)]
     pub references: Vec<SchemaReferenceConfig>,
+
+    /// Which Apicurio identifier the schema id in each record names: `content_id` (the
+    /// default, as Apicurio 3's serializers write it) or `global_id` (Apicurio 2's
+    /// serializers). Consumers must read the same kind, or they resolve a different schema.
+    ///
+    /// `flavor = "apicurio"` only; through the Confluent-compatible API the registry decides.
+    #[serde(default)]
+    pub apicurio_id_kind: Option<ApicurioIdKindConfig>,
+}
+
+/// `registry.apicurio_id_kind`.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApicurioIdKindConfig {
+    #[default]
+    ContentId,
+    GlobalId,
 }
 
 /// One Confluent schema reference.
@@ -256,6 +271,13 @@ impl ConfluentRegistryConfig {
                     .to_string(),
             );
         }
+        if self.apicurio_id_kind.is_some() && self.flavor != RegistryFlavor::Apicurio {
+            return Err(
+                "registry.apicurio_id_kind is set but flavor is not \"apicurio\"; through the \
+                 Confluent-compatible API the registry chooses the id kind itself"
+                    .to_string(),
+            );
+        }
         if self.flavor == RegistryFlavor::Apicurio {
             // The Apicurio client appends `/apis/registry/v3` itself. A URL that already
             // carries it produces a doubled path and a 404 that reads like the registry
@@ -338,6 +360,7 @@ mod tests {
             pool_max_idle_per_host: 0,
             retry: RegistryRetryConfig::default(),
             preflight: true,
+            apicurio_id_kind: None,
             references: Vec::new(),
         }
     }
@@ -350,6 +373,21 @@ mod tests {
         cfg.password_env = Some("SR_PASS".to_string());
         let err = cfg.validate().expect_err("must reject");
         assert!(err.contains("mutually exclusive"), "unexpected: {err}");
+    }
+
+    /// Through the Confluent-compatible API the registry picks the id kind; a setting that
+    /// cannot take effect is refused rather than ignored.
+    #[test]
+    fn apicurio_id_kind_only_with_the_apicurio_flavor() {
+        let mut cfg = base();
+        cfg.apicurio_id_kind = Some(ApicurioIdKindConfig::GlobalId);
+        let err = cfg.validate().expect_err("confluent flavor");
+        assert!(
+            err.contains("registry.apicurio_id_kind"),
+            "unexpected: {err}"
+        );
+        cfg.flavor = RegistryFlavor::Apicurio;
+        cfg.validate().expect("apicurio flavor");
     }
 
     /// The Apicurio native client appends its own API path; a URL that already

@@ -30,7 +30,8 @@ use super::{AbuseLimitScope, AdminState, InstanceState};
 /// it cannot pass against a reconstruction that has drifted from what is served.
 #[tokio::test]
 async fn the_metrics_exposition_declares_each_family_once() {
-    let cfg = sample_config();
+    let mut cfg = sample_config();
+    cfg.lineage = Some(toml::from_str("job = \"j\"").expect("lineage section"));
     let admin = AdminState::new(&cfg).await.expect("admin state");
 
     // Populate the optional blocks, so families that only appear once something has
@@ -80,4 +81,29 @@ async fn the_metrics_exposition_declares_each_family_once() {
          the scrape malformed: {}",
         duplicated.join(", ")
     );
+}
+
+/// The lineage families exist exactly when `[lineage]` does: a zero from a reporter that
+/// is not there would read as one that is reporting and has nothing to say.
+#[tokio::test]
+async fn lineage_families_render_only_when_configured() {
+    const FAMILIES: [&str; 3] = [
+        "# TYPE rustcdc_lineage_events_total counter",
+        "# TYPE rustcdc_lineage_flows gauge",
+        "# TYPE rustcdc_lineage_flows_refused_total counter",
+    ];
+    let off = AdminState::new(&sample_config())
+        .await
+        .expect("admin state");
+    let exposition = off.metrics_exposition().await;
+    assert!(!exposition.contains("rustcdc_lineage_"), "{exposition}");
+
+    let mut cfg = sample_config();
+    cfg.lineage = Some(toml::from_str("job = \"j\"").expect("lineage section"));
+    let on = AdminState::new(&cfg).await.expect("admin state");
+    let exposition = on.metrics_exposition().await;
+    for family in FAMILIES {
+        assert_eq!(exposition.matches(family).count(), 1, "{family}");
+    }
+    assert!(exposition.contains("rustcdc_lineage_events_total{outcome=\"dropped\"} 0"));
 }

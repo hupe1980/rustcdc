@@ -378,21 +378,17 @@ fn validate_otlp_endpoint(endpoint: &str, allow_insecure: bool) -> Result<(), Ap
         return Ok(());
     };
 
-    if url.scheme() == "http" {
-        let host = url.host_str().unwrap_or("");
-        let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
-        if !is_loopback {
-            return Err(AppError::Other(format!(
-                "observability.otlp_endpoint '{}' is plaintext (http://) to a \
-                 non-loopback host, so traces and metrics would cross the network \
-                 unencrypted. Use https:// or a local collector sidecar, or set \
-                 `observability.otlp_allow_insecure = true` to override (development \
-                 only). Note this is \
-                 about the transport, not the OTLP protocol: `otlp_protocol = \"http\"` \
-                 against an https:// endpoint is fine.",
-                endpoint
-            )));
-        }
+    if url.scheme() == "http" && !crate::config::net::is_loopback(&url) {
+        return Err(AppError::Other(format!(
+            "observability.otlp_endpoint '{}' is plaintext (http://) to a \
+             non-loopback host, so traces and metrics would cross the network \
+             unencrypted. Use https:// or a local collector sidecar, or set \
+             `observability.otlp_allow_insecure = true` to override (development \
+             only). Note this is \
+             about the transport, not the OTLP protocol: `otlp_protocol = \"http\"` \
+             against an https:// endpoint is fine.",
+            endpoint
+        )));
     }
 
     Ok(())

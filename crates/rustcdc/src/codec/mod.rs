@@ -78,8 +78,6 @@ pub use debezium_json::{
 pub use json::{JsonCodec, JsonEncoder, JsonPrettyEncoder};
 #[cfg(feature = "protobuf")]
 pub use protobuf::{ProtoEventKey, ProtobufEncoder};
-#[cfg(feature = "apicurio")]
-pub use schema_registry::ApicurioRegistryConfig;
 #[cfg(feature = "glue")]
 pub use schema_registry::glue;
 #[cfg(feature = "glue")]
@@ -97,6 +95,8 @@ pub use schema_registry::{
     SchemaVersion, SubjectNameStrategy, WireFormatDecoder, decode_wire_format, detect_wire_format,
     encode_wire_format, preflight_schema_registry, warm_schema_cache,
 };
+#[cfg(feature = "apicurio")]
+pub use schema_registry::{ApicurioIdKind, ApicurioRegistryConfig};
 
 use crate::core::{Event, Result};
 

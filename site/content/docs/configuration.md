@@ -682,6 +682,7 @@ Repeating the block per sink is how two copies drift apart.
 [registries.prod]
 url    = "https://registry.example.com"
 flavor = "confluent"          # confluent | apicurio
+# apicurio_id_kind = "content_id"   # flavor = "apicurio" only: content_id | global_id
 
 # Basic auth (Confluent Cloud API key/secret) …
 username_env = "SCHEMA_REGISTRY_KEY"
@@ -711,10 +712,11 @@ max_backoff_ms  = 5000
 | `url` | — | For `confluent`, the API root that serves `/subjects`. For `apicurio`, the **server root** — the client appends `/apis/registry/v3` itself, and a URL that already carries an API path is rejected. |
 | `flavor` | `"confluent"` | `confluent` (Confluent Platform/Cloud, Karapace, Redpanda, or Apicurio's `/apis/ccompat/v7`) \| `apicurio` (native v3 API). Both emit Confluent framing, so consumers do not need to know which produced the message. |
 | `auto_register` | `true` | With `false`, the subject must already carry **rustcdc's** schema. The encoder compares the registered schema against what it will write and refuses to start if they differ — taking the id without checking is the silent-corruption path, and `auto_register = false` is the setting a careful operator picks. |
-| `normalize_schemas` | `false` | Ask the registry to normalise on registration, preventing schema-id churn from field-ordering differences. |
+| `apicurio_id_kind` | `"content_id"` | `flavor = "apicurio"` only: which Apicurio identifier the schema id in each record names. `content_id` is what Apicurio 3's serializers write; `global_id` is Apicurio 2's (`apicurio.registry.use-id=globalId`). Consumers must read the same kind: the two sequences diverge once any content is registered twice, and a consumer reading the other kind resolves a different schema. Refused with `flavor = "confluent"`, where the registry decides. |
+| `normalize_schemas` | `false` | Ask the registry to normalise on registration, preventing schema-id churn from field-ordering differences. Confluent flavour only. |
 | `preflight` | `true` | Verify reachability and schema compatibility at **startup**. Schema resolution sits on the encode path, so without this a registry problem surfaces as a failed event mid-pipeline rather than a failed start. Confluent flavour only. |
 | `retry.*` | on, 3 attempts | Jittered exponential back-off honouring `Retry-After`, for transient failures only (transport, 429, 5xx). Not-found, auth and invalid-schema fail immediately, so an outer loop cannot spin on them. |
-| `references` | `[]` | Confluent schema references (`name` / `subject` / `version`), for deployments that register rustcdc's envelope in a shared subject namespace. |
+| `references` | `[]` | Schema references (`name` / `subject` / `version`), for deployments that register rustcdc's envelope in a shared subject namespace; Apicurio registers them as artifact references. |
 
 ### AWS Glue Schema Registry (`type = "glue_avro"`)
 
@@ -1930,6 +1932,7 @@ cheap to refuse. A `429` therefore does not imply your credentials are wrong.
 | `GET` | `/notifications` | read | Recent CloudEvents notification log |
 | `GET` | `/notifications/stream` | read | Server-sent events stream (long-lived) |
 | `GET` | `/schemas/{id}` | read | A row shape this process delivered since it started; 404 when unknown, 400 for an id that is not 64 lowercase hex |
+| `GET` | `/lineage` | read | The OpenLineage event last sent and every source-to-destination flow; `{"enabled": false}` without [`[lineage]`](#8b-lineage-lineage) |
 | `GET` | `/ui` | none (its requests need the tokens) | The [operator console](@/docs/console.md); `admin.ui.enabled = false` removes it |
 
 #### `/config`
@@ -2224,6 +2227,32 @@ security-relevant switch outside the configuration file cannot be seen by
 `validate-config`, does not appear in `GET /config`, and is invisible to the review that
 reads the rest of these settings.
 
+
+## 8b. Lineage (`[lineage]`)
+
+Report which tables the pipeline reads and where it writes them as
+[OpenLineage](https://openlineage.io) run events. Declaring the section turns it on;
+[Lineage](@/docs/lineage.md) covers what is reported and how datasets are named.
+
+```toml
+[lineage]
+job     = "orders-cdc"
+url     = "https://marquez.example.com"
+api_key = { env = "OPENLINEAGE_API_KEY" }
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `job` | — | Required. The job's name in the lineage backend |
+| `namespace` | `"rustcdc"` | The job's namespace |
+| `url` | — | Backend base URL; events are `POST`ed to `{url}/api/v1/lineage`. Without it the transport comes from `openlineage.yml` / `OPENLINEAGE_*`, else standard error |
+| `api_key` | — | Bearer token for `url`, as a deferred reference. A literal is refused, and so is a key without `url` |
+| `interval_secs` | `10` | At most one `RUNNING` event per interval, `1`–`3600` |
+| `source_namespace` | from `[source]` | The source's namespace as the rest of the lineage graph names it, such as `postgres://db.prod.internal:5432`; must contain `://` |
+| `description` | — | The job's description |
+| `owners` | `[]` | The job's owners |
+| `tags` | `{}` | Tags on the job |
+| `allow_insecure` | `false` | Permit sending without TLS to a non-loopback host, through `url` or a transport from `openlineage.yml` / `OPENLINEAGE_*` (checked at startup). A `url` with credentials in it is refused either way |
 
 ## 9. Environment variables
 

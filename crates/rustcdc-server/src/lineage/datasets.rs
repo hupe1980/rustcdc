@@ -1,0 +1,499 @@
+//! What the rest of a lineage graph calls the captured tables and the places rows go.
+//!
+//! Names follow the OpenLineage naming conventions, so a table rustcdc reads is the same
+//! node a Spark or dbt job that reads it reports, and a topic it writes is the node a
+//! consumer of that topic reports.
+
+use rustcdc::RouteTarget;
+use rustlineage::Dataset;
+use rustlineage::facets::Catalog;
+use serde::Serialize;
+
+use crate::config::schema::{AppConfig, IcebergCatalogConfig, SinkConfig};
+use crate::topic::{TopicResolver, TopicTemplate};
+
+/// A dataset's identity in the lineage graph.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct DatasetId {
+    pub namespace: String,
+    pub name: String,
+}
+
+impl DatasetId {
+    fn of(dataset: Dataset) -> Self {
+        Self {
+            namespace: dataset.namespace,
+            name: dataset.name,
+        }
+    }
+}
+
+/// One place a delivered row lands.
+#[derive(Debug, Clone)]
+pub(crate) struct Output {
+    pub id: DatasetId,
+    /// The destination's records carry the row's columns under their own names, so a
+    /// column that arrived untouched is the same column there.
+    pub carries_columns: bool,
+    pub catalog: Option<Catalog>,
+}
+
+/// Names inputs from the source configuration and outputs from the sink configurations,
+/// indexed the way the router indexes its targets.
+#[derive(Debug)]
+pub(crate) struct Naming {
+    source: SourceNaming,
+    default: Vec<Destination>,
+    routes: Vec<Vec<Destination>>,
+}
+
+impl Naming {
+    pub fn new(config: &AppConfig) -> Result<Self, String> {
+        let source_namespace = config
+            .lineage
+            .as_ref()
+            .and_then(|lineage| lineage.source_namespace.clone());
+        let routes = config
+            .pipeline
+            .routes
+            .iter()
+            .map(|route| {
+                let sink = config
+                    .sinks
+                    .iter()
+                    .find(|named| named.name == route.sink)
+                    .ok_or_else(|| format!("route sink '{}' is not configured", route.sink))?;
+                destinations(&sink.sink)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            source: SourceNaming::new(config, source_namespace),
+            default: destinations(&config.sink)?,
+            routes,
+        })
+    }
+
+    pub fn input(&self, schema: Option<&str>, table: &str) -> DatasetId {
+        self.source.input(schema, table)
+    }
+
+    /// The outputs of a row the router sent to `target`, under the routed `schema.table`.
+    pub fn outputs(
+        &mut self,
+        target: RouteTarget,
+        schema: Option<&str>,
+        table: &str,
+        out: &mut Vec<Output>,
+    ) {
+        let destinations = match target {
+            RouteTarget::Route(index) => match self.routes.get_mut(index) {
+                Some(destinations) => destinations,
+                None => return,
+            },
+            RouteTarget::Default => &mut self.default,
+        };
+        for destination in destinations {
+            match destination {
+                Destination::Fixed(output) => out.push(output.clone()),
+                Destination::Kafka { namespace, topics } => {
+                    // The sink refuses an event whose topic does not resolve, so no row
+                    // reached a topic this cannot name.
+                    if let Ok(topic) = topics.resolve(schema, table) {
+                        out.push(Output {
+                            id: DatasetId {
+                                namespace: namespace.clone(),
+                                name: topic.to_string(),
+                            },
+                            carries_columns: true,
+                            catalog: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SourceNaming {
+    namespace: String,
+    /// Prefixed to `schema.table` where the convention names the database too.
+    database: Option<String>,
+}
+
+impl SourceNaming {
+    fn new(config: &AppConfig, namespace_override: Option<String>) -> Self {
+        let (namespace, database) = source_namespace(config);
+        Self {
+            namespace: namespace_override.unwrap_or(namespace),
+            database,
+        }
+    }
+
+    fn input(&self, schema: Option<&str>, table: &str) -> DatasetId {
+        let mut name = String::new();
+        for part in [self.database.as_deref(), schema.filter(|s| !s.is_empty())]
+            .into_iter()
+            .flatten()
+        {
+            name.push_str(part);
+            name.push('.');
+        }
+        name.push_str(table);
+        DatasetId {
+            namespace: self.namespace.clone(),
+            name,
+        }
+    }
+}
+
+fn source_namespace(config: &AppConfig) -> (String, Option<String>) {
+    #[allow(unused_imports)]
+    use crate::config::schema::SourceDriver;
+    match &config.source.driver {
+        #[cfg(feature = "postgres")]
+        SourceDriver::Postgres(pg) => (
+            format!("postgres://{}", host_port(&pg.host, pg.port)),
+            Some(pg.database.clone()),
+        ),
+        // MySQL's schema is its database: `{database}.{table}` is `{schema}.{table}`.
+        #[cfg(feature = "mysql")]
+        SourceDriver::Mysql(my) => (format!("mysql://{}", host_port(&my.host, my.port)), None),
+        #[cfg(feature = "mysql")]
+        SourceDriver::Mariadb(maria) => (
+            format!("mysql://{}", host_port(&maria.host, maria.port)),
+            None,
+        ),
+        #[cfg(feature = "sqlserver")]
+        SourceDriver::Sqlserver(ms) => (
+            format!("mssql://{}", host_port(&ms.host, ms.port)),
+            Some(ms.database.clone()),
+        ),
+        #[cfg(not(any(feature = "postgres", feature = "mysql", feature = "sqlserver")))]
+        _ => (String::from("unknown://"), None),
+    }
+}
+
+fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+#[derive(Debug)]
+enum Destination {
+    Fixed(Output),
+    /// The topic depends on the row's table, resolved exactly as the sink resolves it.
+    Kafka {
+        namespace: String,
+        topics: TopicResolver,
+    },
+}
+
+fn destinations(sink: &SinkConfig) -> Result<Vec<Destination>, String> {
+    let fixed = |id: DatasetId, carries_columns: bool| {
+        Destination::Fixed(Output {
+            id,
+            carries_columns,
+            catalog: None,
+        })
+    };
+    Ok(match sink {
+        SinkConfig::Stdout(_) => Vec::new(),
+        SinkConfig::Fan(fan) => {
+            let mut all = Vec::new();
+            for child in &fan.sinks {
+                all.extend(destinations(child)?);
+            }
+            all
+        }
+        SinkConfig::FileJsonl(file) => vec![fixed(
+            DatasetId::of(Dataset::file(file.path.display().to_string())),
+            true,
+        )],
+        SinkConfig::Http(http) => {
+            let url = url::Url::parse(&http.url).map_err(|e| format!("sink.url: {e}"))?;
+            let host = url.host_str().unwrap_or_default();
+            let namespace = match url.port_or_known_default() {
+                Some(port) => format!("{}://{}:{port}", url.scheme(), host),
+                None => format!("{}://{}", url.scheme(), host),
+            };
+            // The path names the endpoint; the query is request detail and may carry a key.
+            vec![fixed(
+                DatasetId {
+                    namespace,
+                    name: url.path().to_string(),
+                },
+                true,
+            )]
+        }
+        SinkConfig::Kafka(kafka) => {
+            let template = TopicTemplate::parse(&kafka.topic)?;
+            vec![Destination::Kafka {
+                namespace: Dataset::kafka(&kafka.brokers, "").namespace,
+                topics: TopicResolver::new(template, kafka.topic_naming.clone()),
+            }]
+        }
+        SinkConfig::Iceberg(iceberg) => {
+            let table = format!("{}.{}", iceberg.namespace, iceberg.table_name);
+            let catalog = match &iceberg.catalog {
+                IcebergCatalogConfig::Rest(rest) => {
+                    Catalog::iceberg_rest(rest.uri.trim(), rest.warehouse.trim())
+                }
+                IcebergCatalogConfig::S3Tables(s3) => Catalog {
+                    framework: "iceberg".into(),
+                    kind: "s3tables".into(),
+                    name: s3.table_bucket_arn.trim().into(),
+                    metadata_uri: Some(s3.table_bucket_arn.trim().into()),
+                    ..Catalog::default()
+                },
+            };
+            let dataset = Dataset::iceberg(catalog.clone(), table);
+            // The table's columns are the change envelope's, not the row's.
+            vec![Destination::Fixed(Output {
+                id: DatasetId::of(dataset),
+                carries_columns: false,
+                catalog: Some(catalog),
+            })]
+        }
+        // The pipe maps the record onto its table; rustcdc is configured with the pipe.
+        SinkConfig::Snowflake(snowflake) => vec![fixed(
+            DatasetId::of(Dataset::snowflake(
+                snowflake.account.trim().to_ascii_lowercase(),
+                format!(
+                    "{}.{}.{}",
+                    snowflake.database, snowflake.schema, snowflake.pipe
+                ),
+            )),
+            false,
+        )],
+        SinkConfig::Zerobus(zerobus) => {
+            let host = url::Url::parse(&zerobus.unity_catalog_url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_string))
+                .unwrap_or_else(|| zerobus.unity_catalog_url.clone());
+            vec![fixed(
+                DatasetId {
+                    namespace: format!("unitycatalog://{host}"),
+                    name: zerobus.table.clone(),
+                },
+                false,
+            )]
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naming(sink: &str, extra: &str) -> Naming {
+        let config = crate::lineage::test_config(&format!(
+            "{sink}\n\n[lineage]\njob = \"orders-cdc\"\nurl = \"https://lineage.example.com\"\n{extra}\n"
+        ));
+        Naming::new(&config).expect("naming builds")
+    }
+
+    fn outputs(naming: &mut Naming, target: RouteTarget, table: &str) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        naming.outputs(target, Some("public"), table, &mut out);
+        out.into_iter()
+            .map(|o| {
+                (
+                    format!("{}/{}", o.id.namespace, o.id.name),
+                    o.carries_columns,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dataset_naming_postgres_input_names_database_schema_and_table() {
+        let naming = naming("[sink]\ntype = \"stdout\"", "");
+        let id = naming.input(Some("public"), "orders");
+        assert_eq!(id.namespace, "postgres://localhost:5432");
+        assert_eq!(id.name, "app.public.orders");
+    }
+
+    #[test]
+    fn dataset_naming_source_namespace_overrides_the_configured_host() {
+        let naming = naming(
+            "[sink]\ntype = \"stdout\"",
+            "source_namespace = \"postgres://db.prod:5432\"",
+        );
+        assert_eq!(
+            naming.input(Some("public"), "orders").namespace,
+            "postgres://db.prod:5432"
+        );
+    }
+
+    #[test]
+    fn dataset_naming_ipv6_hosts_are_bracketed() {
+        assert_eq!(host_port("::1", 5432), "[::1]:5432");
+        assert_eq!(host_port("[::1]", 5432), "[::1]:5432");
+        assert_eq!(host_port("db", 3306), "db:3306");
+    }
+
+    #[test]
+    fn dataset_naming_mysql_and_sqlserver_follow_their_conventions() {
+        let mysql = SourceNaming {
+            namespace: format!("mysql://{}", host_port("db", 3306)),
+            database: None,
+        };
+        let id = mysql.input(Some("shop"), "orders");
+        assert_eq!(
+            (id.namespace.as_str(), id.name.as_str()),
+            ("mysql://db:3306", "shop.orders")
+        );
+        let mssql = SourceNaming {
+            namespace: format!("mssql://{}", host_port("db", 1433)),
+            database: Some("app".into()),
+        };
+        assert_eq!(mssql.input(Some("dbo"), "orders").name, "app.dbo.orders");
+    }
+
+    #[test]
+    fn dataset_naming_kafka_resolves_the_topic_per_table_like_the_sink() {
+        let mut naming = naming(
+            "[sink]\ntype = \"kafka\"\nbrokers = \"localhost:9092,b2:9092\"\ntopic = \"cdc.${schema}.${table}\"",
+            "",
+        );
+        assert_eq!(
+            outputs(&mut naming, RouteTarget::Default, "orders"),
+            [("kafka://localhost:9092/cdc.public.orders".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn dataset_naming_http_keeps_origin_and_path_and_drops_the_query() {
+        let mut naming = naming(
+            "[sink]\ntype = \"http\"\nurl = \"https://hooks.example.com/cdc?token=abc\"",
+            "",
+        );
+        assert_eq!(
+            outputs(&mut naming, RouteTarget::Default, "orders"),
+            [("https://hooks.example.com:443//cdc".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn dataset_naming_fan_reports_each_child_and_stdout_none() {
+        let mut naming = naming(
+            r#"[sink]
+type = "fan"
+[[sink.sinks]]
+type = "stdout"
+[[sink.sinks]]
+type = "file_jsonl"
+path = "/var/cdc/out.jsonl"
+"#,
+            "",
+        );
+        assert_eq!(
+            outputs(&mut naming, RouteTarget::Default, "orders"),
+            [("file//var/cdc/out.jsonl".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn dataset_naming_routes_map_to_their_named_sinks() {
+        let mut naming = naming(
+            r#"[sink]
+type = "stdout"
+[[sinks]]
+name = "lake"
+type = "file_jsonl"
+path = "/lake/orders.jsonl"
+[[pipeline.routes]]
+table_pattern = "public.orders"
+sink = "lake"
+"#,
+            "",
+        );
+        assert_eq!(
+            outputs(&mut naming, RouteTarget::Route(0), "orders"),
+            [("file//lake/orders.jsonl".to_string(), true)]
+        );
+        assert!(outputs(&mut naming, RouteTarget::Default, "orders").is_empty());
+    }
+
+    #[test]
+    fn dataset_naming_snowflake_names_the_pipe_and_carries_no_columns() {
+        let mut naming = naming(
+            r#"[sink]
+type = "snowflake"
+account_url = "https://myorg-myaccount.snowflakecomputing.com"
+account = "MYORG-MYACCOUNT"
+user = "CDC_SVC"
+database = "CDC"
+schema = "PUBLIC"
+pipe = "EVENTS_PIPE"
+[sink.auth]
+type = "key_pair"
+private_key = { env = "CDC_TEST_SOURCE_PASSWORD" }
+"#,
+            "",
+        );
+        assert_eq!(
+            outputs(&mut naming, RouteTarget::Default, "orders"),
+            [(
+                "snowflake://myorg-myaccount/CDC.PUBLIC.EVENTS_PIPE".to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn dataset_naming_iceberg_rest_uses_the_catalog_uri_and_carries_no_columns() {
+        let mut naming = naming(
+            r#"[sink]
+type = "iceberg"
+table_path = "/tmp/iceberg-table"
+namespace = "cdc"
+table_name = "events"
+[sink.catalog.rest]
+uri = "https://catalog.example.com"
+warehouse = "s3://lake/warehouse"
+"#,
+            "",
+        );
+        let mut out = Vec::new();
+        naming.outputs(RouteTarget::Default, Some("public"), "orders", &mut out);
+        let [output] = out.as_slice() else {
+            panic!("one output: {out:?}")
+        };
+        assert_eq!(output.id.namespace, "https://catalog.example.com");
+        assert_eq!(output.id.name, "cdc.events");
+        assert!(!output.carries_columns);
+        assert_eq!(
+            output.catalog.as_ref().map(|c| c.kind.as_str()),
+            Some("rest")
+        );
+    }
+
+    #[test]
+    fn dataset_naming_zerobus_names_the_unity_catalog_table() {
+        let mut naming = naming(
+            r#"[sink]
+type = "zerobus"
+endpoint = "https://1234.zerobus.us-west-2.cloud.databricks.com"
+unity_catalog_url = "https://dbc-1234.cloud.databricks.com"
+table = "main.cdc.orders"
+[sink.auth]
+type = "oauth"
+client_id = "sp"
+client_secret = { env = "CDC_TEST_SOURCE_PASSWORD" }
+"#,
+            "",
+        );
+        assert_eq!(
+            outputs(&mut naming, RouteTarget::Default, "orders"),
+            [(
+                "unitycatalog://dbc-1234.cloud.databricks.com/main.cdc.orders".to_string(),
+                false
+            )]
+        );
+    }
+}

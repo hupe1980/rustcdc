@@ -42,8 +42,8 @@ pub use runtime::{
     EventBatch, HEALTH_MIN_CONFIGURABLE_STALL_MS, HealthVerdict, IdempotencyOptions,
     OpenTransaction, PostCommitSourceConfirmPolicy, RuntimeAdminSnapshot, RuntimeConfig,
     RuntimeControl, RuntimeObservability, RuntimeOptions, RuntimeSourceConfig, RuntimeState,
-    SlotWalStatus, StallCause, StallOwner, StreamedTransactions, TransactionBoundaryPolicy,
-    TransformErrorPolicy, ValidationErrorPolicy,
+    SlotDecodingStats, SlotWalStatus, StallCause, StallOwner, StreamedTransactions,
+    TransactionBoundaryPolicy, TransformErrorPolicy, ValidationErrorPolicy,
 };
 pub use secret::{SecretProvider, SecretString};
 #[cfg(feature = "tls")]
