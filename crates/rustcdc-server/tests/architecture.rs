@@ -1321,7 +1321,6 @@ fn every_configuration_setting_is_read_by_something() {
         // struct.
         ("conn_timeout_secs", "source.rs: to_runtime_config"),
         ("database", "source.rs: to_runtime_config"),
-        ("port", "source.rs: to_runtime_config"),
         ("capture_truncate_events", "source.rs: to_runtime_config"),
         ("cdc_enabled", "source.rs: to_runtime_config"),
         ("cdc_schema", "source.rs: to_runtime_config"),
@@ -1375,14 +1374,6 @@ fn every_configuration_setting_is_read_by_something() {
         (
             "user",
             "source.rs: SqlServerProfileConfig::to_runtime_config",
-        ),
-        // Read through `IcebergCatalogConfig::location()`, which the sink calls to infer
-        // the storage backend. It stopped having an external reader when the catalog became
-        // an enum over REST and S3 Tables and the two locations were unified behind one
-        // accessor — the scanner caught that on the same commit, which is the point of it.
-        (
-            "warehouse",
-            "sink.rs: IcebergCatalogConfig::location, used by sink/iceberg.rs",
         ),
         (
             "password_env",
@@ -1828,5 +1819,26 @@ fn every_admin_route_appears_in_the_openapi_document() {
         phantom.is_empty(),
         "these paths are documented and not served: {phantom:?}\n\nRemove them from \
          src/admin/openapi.rs. A generated client would call an endpoint that 404s."
+    );
+}
+
+/// The library parses JSON floats to the nearest double in every build, not only in builds
+/// where some dependency happens to enable `float_roundtrip` (schemreg's jsonschema and the
+/// lineage client both do, so feature unification decided it per build). The library's own
+/// tests cannot notice the feature going missing, because its dev-dependencies turn it on;
+/// the manifest is the one place that can.
+#[test]
+fn the_library_enables_float_roundtrip_itself() {
+    let manifest: toml::Value = read_repo("crates/rustcdc/Cargo.toml")
+        .parse()
+        .expect("the library manifest parses");
+    let features = manifest["dependencies"]["serde_json"]["features"]
+        .as_array()
+        .expect("serde_json is declared with a features list");
+    assert!(
+        features
+            .iter()
+            .any(|f| f.as_str() == Some("float_roundtrip")),
+        "crates/rustcdc/Cargo.toml must enable serde_json's float_roundtrip: {features:?}"
     );
 }

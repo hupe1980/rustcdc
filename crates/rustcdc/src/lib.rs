@@ -111,11 +111,12 @@ pub use crate::core::{
     MetricsCollector, NoOpEventTracer, NoOpMetricsCollector, NoRowWrite, Offset, OpenTransaction,
     Operation, PostCommitSourceConfirmPolicy, Result, RowWrite, RuntimeAdminSnapshot,
     RuntimeConfig, RuntimeControl, RuntimeObservability, RuntimeOptions, RuntimeSourceConfig,
-    RuntimeState, SecretProvider, SecretString, SlotWalStatus, SnapshotMetadata, SourceErrorKind,
-    SourceMetadata, StallCause, StallOwner, StreamedTransactions, StructuredLogger,
-    TransactionBoundaryPolicy, TransactionMetadata, TransformErrorPolicy, TransportConfig,
-    ValidationError, ValidationErrorPolicy, ValidationErrors, fingerprint_event_stable,
-    fingerprint_event_transient, render_error_chain, write_runtime_metrics_prometheus,
+    RuntimeState, SecretProvider, SecretString, SlotDecodingStats, SlotWalStatus, SnapshotMetadata,
+    SourceErrorKind, SourceMetadata, StallCause, StallOwner, StreamedTransactions,
+    StructuredLogger, TransactionBoundaryPolicy, TransactionMetadata, TransformErrorPolicy,
+    TransportConfig, ValidationError, ValidationErrorPolicy, ValidationErrors,
+    fingerprint_event_stable, fingerprint_event_transient, render_error_chain,
+    write_runtime_metrics_prometheus,
 };
 #[cfg(feature = "metrics")]
 pub use crate::core::{
@@ -176,8 +177,6 @@ pub use crate::wasm::{
     WasmConfig, WasmModule, WasmRuntime, WasmRuntimeMetrics, WasmTransform,
 };
 
-#[cfg(feature = "apicurio")]
-pub use crate::codec::ApicurioRegistryConfig;
 #[cfg(feature = "avro")]
 pub use crate::codec::{AVRO_SCHEMA, AvroDecoder, AvroEncoder, avro_value_to_event};
 #[cfg(feature = "schemreg")]
@@ -193,6 +192,8 @@ pub use crate::codec::{
     SchemaVersion, SubjectNameStrategy, WireFormatDecoder, decode_wire_format, detect_wire_format,
     encode_wire_format, preflight_schema_registry, warm_schema_cache,
 };
+#[cfg(feature = "apicurio")]
+pub use crate::codec::{ApicurioIdKind, ApicurioRegistryConfig};
 pub use crate::codec::{
     AsyncCodec, BoxedAsyncCodec, BoxedCodec, Codec, CodecOutput, EncodedOutput, EncoderCodec,
     EventEncoder, JsonCodec, JsonEncoder, JsonPrettyEncoder,
@@ -208,7 +209,8 @@ pub use crate::codec::{GlueAvroConfig, GlueAvroDecoder, GlueAvroEncoder};
 #[cfg(feature = "protobuf")]
 pub use crate::codec::{ProtoEventKey, ProtobufEncoder};
 pub use crate::pipeline::{
-    HeterogeneousTableRouter, TableRoute, TableRouter, TableRouterBuilder, table_matches,
+    HeterogeneousTableRouter, RouteTarget, TableRoute, TableRouter, TableRouterBuilder,
+    table_matches,
 };
 pub use crate::sink::{
     BoxedSink, FanOutSinkAdapter, FileJsonlSink, FileJsonlSinkConfig, MemorySinkAdapter,

@@ -22,6 +22,7 @@
     signout: "M8 4.5H4.5v11H8 M11.5 6.5L15 10l-3.5 3.5 M15 10H7.5",
     link: "M8.5 11.5l3-3 M7 9.5l-1.8 1.8a2.5 2.5 0 0 0 3.5 3.5l1.8-1.8 M13 10.5l1.8-1.8a2.5 2.5 0 0 0-3.5-3.5L9.5 7",
     terminal: "M3.5 4.5h13v11h-13z M6.5 8.5l2 1.5-2 1.5 M10 12h3.5",
+    lineage: "M3 5h3c2.2 0 3.3 5 5.5 5H17 M3 15h3c2.2 0 3.3-5 5.5-5 M14.5 7.5L17 10l-2.5 2.5",
   };
   export type SymbolName = keyof typeof paths;
   export const symbolNames = Object.keys(paths);

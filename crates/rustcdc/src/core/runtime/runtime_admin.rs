@@ -360,6 +360,7 @@ impl CdcRuntime {
                 .and_then(|s| s.replication_slot_lag_bytes()),
             replication_slot_wal_status: self.last_slot_wal_status,
             replication_slot_safe_wal_size_bytes: self.last_slot_safe_wal_size_bytes,
+            replication_slot_decoding: self.last_slot_decoding,
             streamed_transactions: self.stream.as_ref().and_then(|s| s.streamed_transactions()),
         }
     }
@@ -804,6 +805,47 @@ pub fn write_runtime_metrics_prometheus<W: std::io::Write>(
                  # TYPE rustcdc_replication_slot_safe_wal_size_bytes gauge\n\
                  rustcdc_replication_slot_safe_wal_size_bytes{{source_type=\"{source_type}\"}} {safe_bytes}"
             )?;
+        }
+
+        // Counters, not gauges: the server's values are cumulative, and a
+        // `pg_stat_reset_replication_slot` is what `rate()` already treats as a reset.
+        if let Some(decoding) = &admin.replication_slot_decoding {
+            for (name, help, value) in [
+                (
+                    "spill_transactions",
+                    "Transactions PostgreSQL spilled to the primary's disk while decoding for the slot (pg_stat_replication_slots.spill_txns).",
+                    decoding.spill_transactions,
+                ),
+                (
+                    "spill_bytes",
+                    "Bytes of decoded transactions PostgreSQL spilled to the primary's disk for the slot (spill_bytes).",
+                    decoding.spill_bytes,
+                ),
+                (
+                    "stream_transactions",
+                    "In-progress transactions PostgreSQL streamed to the connector instead of spilling them (stream_txns).",
+                    decoding.stream_transactions,
+                ),
+                (
+                    "stream_bytes",
+                    "Bytes of in-progress transactions PostgreSQL streamed to the connector (stream_bytes).",
+                    decoding.stream_bytes,
+                ),
+                (
+                    "memory_exceeded",
+                    "Times decoding for the slot outgrew logical_decoding_work_mem (mem_exceeded_count, PostgreSQL 19+).",
+                    decoding.memory_exceeded,
+                ),
+            ] {
+                if let Some(value) = value {
+                    writeln!(
+                        w,
+                        "# HELP rustcdc_replication_slot_{name}_total {help}\n\
+                         # TYPE rustcdc_replication_slot_{name}_total counter\n\
+                         rustcdc_replication_slot_{name}_total{{source_type=\"{source_type}\"}} {value}"
+                    )?;
+                }
+            }
         }
 
         if let Some(streamed) = &admin.streamed_transactions {

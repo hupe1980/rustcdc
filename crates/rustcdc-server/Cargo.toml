@@ -120,7 +120,7 @@ thiserror = "2"
 # Timestamps. The admin API's wire format is fixed by `src/rfc3339.rs`, not by jiff's
 # `Display`, which prints the shortest fraction.
 jiff = { version = "1.0", features = ["serde"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 sha2 = { workspace = true }
 # Standard Webhooks `v1` signatures. Version-locked to `sha2` 0.11 through `digest` 0.11;
 # `hmac` 0.12 pairs with `sha2` 0.10 and will not compose with it.
@@ -134,7 +134,10 @@ tokio-postgres = "0.7"
 # One crypto backend for the process (aws-lc-rs, matching main.rs), and `zstd` because
 # krafka encodes zstd only behind that feature — without it a documented `compression =
 # "zstd"` fails validation at startup. Gzip, Snappy and LZ4 are always compiled in.
-krafka = { version = "0.32.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots"] }
+krafka = { version = "0.33.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots"] }
+# OpenLineage events for `[lineage]`: the typed model and the client's bounded, drop-not-block
+# delivery queue. Only the client; no server, console or CLI.
+rustlineage = { version = "0.2.0", default-features = false, features = ["client"] }
 
 # AWS credential chain. Not optional: `iceberg-catalog-s3tables` pulls it unconditionally
 # and the SQS dead-letter target needs it by name.
@@ -206,4 +209,6 @@ wat = "1"
 tokio-stream = { version = "0.1", features = ["net"] }
 # test-broker: krafka's in-process fake Kafka broker — real protocol round-trips
 # in unit tests without Docker.
-krafka = { version = "0.32.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "test-broker"] }
+krafka = { version = "0.33.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "test-broker"] }
+# `testing`: a recording client that checks each event against the official OpenLineage schemas.
+rustlineage = { version = "0.2.0", default-features = false, features = ["client", "testing"] }

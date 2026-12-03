@@ -51,6 +51,7 @@ pub(crate) const DOCUMENTED_PATHS: &[&str] = &[
     "/notifications/cloudevents",
     "/notifications/stream",
     "/schemas/{id}",
+    "/lineage",
     "/openapi.json",
 ];
 
@@ -135,6 +136,45 @@ pub(crate) fn document(version: &str) -> Value {
                 }
             },
             "schemas": {
+                "LineageDataset": {
+                    "type": "object",
+                    "required": ["namespace", "name"],
+                    "properties": {
+                        "namespace": { "type": "string" },
+                        "name": { "type": "string" }
+                    }
+                },
+                "LineageFlow": {
+                    "type": "object",
+                    "required": ["source", "destination", "columns", "column_lineage", "first_seen_at", "last_seen_at"],
+                    "properties": {
+                        "source": { "$ref": "#/components/schemas/LineageDataset" },
+                        "destination": {
+                            "oneOf": [
+                                { "$ref": "#/components/schemas/LineageDataset" },
+                                { "type": "null" }
+                            ],
+                            "description": "`null` for a destination that is no dataset (stdout)."
+                        },
+                        "columns": {
+                            "type": ["array", "null"],
+                            "items": { "type": "string" },
+                            "description": "The columns that arrived untouched; `null` unless `column_lineage` is `identity`."
+                        },
+                        "column_lineage": {
+                            "type": "string",
+                            "enum": ["identity", "rewritten", "unknown", "not_by_name"],
+                            "description": concat!(
+                                "`identity`: every row arrived with `columns` exactly as captured. ",
+                                "`rewritten`: a transform renamed, masked or rewrote a column. ",
+                                "`unknown`: the source captured a row without its table shape. ",
+                                "`not_by_name`: the destination does not keep the row's column names."
+                            )
+                        },
+                        "first_seen_at": { "type": "string", "format": "date-time" },
+                        "last_seen_at": { "type": "string", "format": "date-time" }
+                    }
+                },
                 "SignalRequest": {
                     "type": "object",
                     "additionalProperties": false,
@@ -215,6 +255,38 @@ pub(crate) fn document(version: &str) -> Value {
                             )
                         },
                         "expected_terminal_state": { "type": "string" }
+                    }
+                },
+                "ReplicationSlot": {
+                    "type": "object",
+                    "description": "The PostgreSQL replication slot, as the connector last sampled it.",
+                    "properties": {
+                        "wal_status": {
+                            "type": ["string", "null"],
+                            "enum": ["reserved", "extended", "unreserved", "lost", null],
+                            "description": "pg_replication_slots.wal_status. unreserved: lost at the next checkpoint unless the pipeline catches up."
+                        },
+                        "safe_wal_size_bytes": {
+                            "type": ["integer", "null"],
+                            "description": "WAL that can still be written before the slot is endangered; negative once unreserved, null when max_slot_wal_keep_size is unlimited."
+                        },
+                        "decoding": {
+                            "oneOf": [
+                                { "$ref": "#/components/schemas/SlotDecodingStats" },
+                                { "type": "null" }
+                            ]
+                        }
+                    }
+                },
+                "SlotDecodingStats": {
+                    "type": "object",
+                    "description": "What decoding for the slot has cost the primary (pg_stat_replication_slots), cumulative since the server last reset the slot's statistics. A counter the server does not report is null, never 0.",
+                    "properties": {
+                        "spill_transactions": { "type": ["integer", "null"], "description": "spill_txns: transactions spilled to the primary's disk." },
+                        "spill_bytes": { "type": ["integer", "null"], "description": "spill_bytes: decoded bytes spilled to the primary's disk." },
+                        "stream_transactions": { "type": ["integer", "null"], "description": "stream_txns: in-progress transactions streamed instead of spilled." },
+                        "stream_bytes": { "type": ["integer", "null"], "description": "stream_bytes: bytes of in-progress transactions streamed." },
+                        "memory_exceeded": { "type": ["integer", "null"], "description": "mem_exceeded_count: times decoding outgrew logical_decoding_work_mem. PostgreSQL 19+; null before." }
                     }
                 },
                 "OpenTransaction": {
@@ -401,6 +473,13 @@ pub(crate) fn document(version: &str) -> Value {
                                                         "description": "A transaction the source is streaming before its commit; its rows are released at the commit. Null when none is open.",
                                                         "oneOf": [
                                                             { "$ref": "#/components/schemas/OpenTransaction" },
+                                                            { "type": "null" }
+                                                        ]
+                                                    },
+                                                    "slot": {
+                                                        "description": "The replication slot; null for a source without one.",
+                                                        "oneOf": [
+                                                            { "$ref": "#/components/schemas/ReplicationSlot" },
                                                             { "type": "null" }
                                                         ]
                                                     }
@@ -606,6 +685,71 @@ pub(crate) fn document(version: &str) -> Value {
                     }
                 }
             },
+            "/lineage": {
+                "get": {
+                    "tags": ["observability"],
+                    "summary": "Which source tables flow to which destinations, as OpenLineage reports them.",
+                    "description": concat!(
+                        "`{\"enabled\": false}` without `[lineage]`. Otherwise the OpenLineage run ",
+                        "event last sent (`null` before the run starts), every flow this run has ",
+                        "delivered, and the delivery counters. `columns` lists the columns that ",
+                        "arrived untouched, or is `null` when that is not known for every row of ",
+                        "the flow. In memory, since the process started."
+                    ),
+                    "security": [{ "readToken": [] }],
+                    "responses": {
+                        "200": {
+                            "description": "The lineage snapshot.",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "required": ["enabled"],
+                                        "properties": {
+                                            "enabled": { "type": "boolean" },
+                                            "job": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "namespace": { "type": "string" },
+                                                    "name": { "type": "string" }
+                                                }
+                                            },
+                                            "run_id": { "type": "string", "format": "uuid" },
+                                            "destination": {
+                                                "type": "string",
+                                                "description": "Where events go, for people to read: the URL without credentials, a Kafka topic, a file, `console (standard error)`, `disabled`."
+                                            },
+                                            "configured_by": {
+                                                "type": "string",
+                                                "description": "What chose the destination, for people to read: `code` for `lineage.url`, an `openlineage.yml` path, `environment variables` or `defaults`."
+                                            },
+                                            "event": {
+                                                "type": ["object", "null"],
+                                                "description": "An OpenLineage 2-0-2 RunEvent."
+                                            },
+                                            "flows": {
+                                                "type": "array",
+                                                "items": { "$ref": "#/components/schemas/LineageFlow" }
+                                            },
+                                            "delivery": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "sent": { "type": "integer" },
+                                                    "failed": { "type": "integer" },
+                                                    "dropped": { "type": "integer" }
+                                                }
+                                            },
+                                            "flows_refused": { "type": "integer" }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "401": { "$ref": "#/components/responses/Unauthorized" },
+                        "429": { "$ref": "#/components/responses/RateLimited" }
+                    }
+                }
+            },
             "/openapi.json": {
                 "get": {
                     "tags": ["observability"],
@@ -752,6 +896,28 @@ mod tests {
         documented.sort_unstable();
         sent.sort_unstable();
         assert_eq!(documented, sent);
+    }
+
+    /// The documented slot is the server's, field for field, down to the library's counters.
+    #[test]
+    fn the_documented_slot_is_what_the_server_sends() {
+        let doc = document(TEST_VERSION);
+        let keys = |value: &serde_json::Value| {
+            let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+            keys.sort_unstable();
+            keys
+        };
+        let schemas = &doc["components"]["schemas"];
+        let slot = super::super::SlotStatus {
+            decoding: Some(rustcdc::SlotDecodingStats::default()),
+            ..Default::default()
+        };
+        let sent = serde_json::to_value(&slot).unwrap();
+        assert_eq!(keys(&schemas["ReplicationSlot"]["properties"]), keys(&sent));
+        assert_eq!(
+            keys(&schemas["SlotDecodingStats"]["properties"]),
+            keys(&sent["decoding"])
+        );
     }
 
     /// Every `$ref` must resolve. A dangling one breaks generators at the worst moment.

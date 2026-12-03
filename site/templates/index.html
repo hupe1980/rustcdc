@@ -153,8 +153,8 @@
         <p class="path-for">You want change data capture <strong>running</strong>.</p>
         <p>
           A configured binary and distroless container image. TOML in; Kafka, Iceberg,
-          Snowflake, Databricks, HTTP or files out. Admin API, Prometheus, OTLP traces, dead-letter
-          queue, signed audit trail.
+          Snowflake, Databricks, HTTP or files out. Admin API, Prometheus, OTLP traces, OpenLineage,
+          dead-letter queue, signed audit trail.
         </p>
         <div class="hero-run">
           <code>docker run ghcr.io/hupe1980/rustcdc-server:latest run --config-file cdc.toml</code>
@@ -303,7 +303,8 @@
         <h3>Observability that resolves</h3>
         <p>
           Prometheus and OTLP, and a health verdict with a stable stall cause that tells a quiet
-          database from a dead socket. Shipped alert rules are tested against real metric names.
+          database from a dead socket. Shipped alert rules are tested against real metric names, and
+          OpenLineage reports which tables flow where to Marquez, DataHub or OpenMetadata.
         </p>
         <a href="{{ get_url(path='/docs/runbook/') }}#1-first-response">Health verdict →</a>
       </article>

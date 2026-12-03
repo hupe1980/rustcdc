@@ -1,5 +1,6 @@
 mod auth;
 mod health;
+pub use health::SlotStatus;
 mod notify;
 mod openapi;
 mod probes;
@@ -135,6 +136,8 @@ pub struct AdminStateData {
     pub stalled_since: Option<std::time::Instant>,
     /// Transactions the source is streaming before their commit, from the last poll.
     pub streamed_transactions: Option<rustcdc::StreamedTransactions>,
+    /// The source's replication slot, from its last sample; `None` for a source without one.
+    pub replication_slot: Option<SlotStatus>,
     pub shutdown_requests_os_signal_total: u64,
     pub shutdown_completions_stopped_total: u64,
     pub shutdown_completions_error_total: u64,
@@ -588,6 +591,8 @@ pub struct AdminState {
     notification_broadcast: Arc<tokio::sync::broadcast::Sender<ControlNotification>>,
     /// The shapes `GET /schemas/{id}` resolves; filled by the delivery path.
     delivered_shapes: crate::runtime::row_shapes::DeliveredShapes,
+    /// The run's OpenLineage reporter, when `[lineage]` is declared.
+    lineage: Option<crate::lineage::Lineage>,
 }
 
 /// How many notifications a slow `/notifications/stream` subscriber may fall behind
@@ -717,6 +722,7 @@ impl AdminState {
                 health_stall_cause: None,
                 stalled_since: None,
                 streamed_transactions: None,
+                replication_slot: None,
                 shutdown_requests_os_signal_total: 0,
                 shutdown_completions_stopped_total: 0,
                 shutdown_completions_error_total: 0,
@@ -780,6 +786,7 @@ impl AdminState {
             signal_ledger,
             workers: AdminWorkers::new(),
             delivered_shapes: Default::default(),
+            lineage: crate::lineage::Lineage::from_config(config)?,
             notification_broadcast: Arc::new(
                 tokio::sync::broadcast::channel(NOTIFICATION_STREAM_BUFFER).0,
             ),
@@ -2200,7 +2207,8 @@ impl AdminState {
              # TYPE rustcdc_audit_log_drop_total counter\n\
              rustcdc_audit_log_drop_total {audit_drop}\n"
         );
-        format!("{prom}{slo_prom}{auth_prom}{audit_prom}{snapshot_prom}")
+        let lineage_prom = lineage_prometheus(self.lineage().map(crate::lineage::Lineage::stats));
+        format!("{prom}{slo_prom}{auth_prom}{audit_prom}{snapshot_prom}{lineage_prom}")
     }
 
     fn auth_prometheus(&self) -> String {
@@ -2265,8 +2273,7 @@ impl AdminState {
         d.runtime_metrics_generation = d.batches_processed;
         // Latch the verdict *before* the snapshot is consumed by the renderer, so
         // `/livez` and `/readyz` can act on it. See `AdminStateData::health_verdict`.
-        d.record_health_verdict(&runtime_metrics.runtime_admin.health);
-        d.streamed_transactions = runtime_metrics.runtime_admin.streamed_transactions.clone();
+        d.record_source_state(&runtime_metrics.runtime_admin);
         d.runtime_metrics = runtime_metrics.render_prometheus();
         d.checkpoint_age_seconds = checkpoint_age_seconds;
         d.last_terminal_reason_code = None;
@@ -3132,6 +3139,7 @@ pub(crate) fn source_json(data: &AdminStateData) -> serde_json::Value {
             .streamed_transactions
             .as_ref()
             .and_then(|streamed| streamed.largest.as_ref()),
+        "slot": data.replication_slot,
     })
 }
 

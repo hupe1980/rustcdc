@@ -1495,6 +1495,11 @@ let config = RuntimeConfig::new(...)
 | `rustcdc_replication_slot_lag_bytes` | Gauge | PostgreSQL replication slot WAL lag (`pg_current_wal_lsn - confirmed_flush_lsn`). **The single most operationally critical PostgreSQL signal**: a monotonically growing value means the slot is pinning WAL on the primary until the disk fills. Page on sustained growth. Sampled on a timer that does **not** depend on the pipeline being caught up — a sampler tied to the idle-advance path would go stale exactly while the pipeline was behind, which is when the value matters most. The cadence follows `slot_idle_advance_interval_ms`, or 15 s when idle advance is disabled, unless `slot_state_sample_interval_ms` is set. |
 | `rustcdc_replication_slot_wal_status` | Gauge | The slot's `wal_status`, one-hot over `status` = `reserved`, `extended`, `unreserved`, `lost`. Page on `unreserved`: the slot is lost at the next checkpoint unless the pipeline catches up. Kept across a reconnect; `lost` once the source refuses the slot. |
 | `rustcdc_replication_slot_safe_wal_size_bytes` | Gauge | The slot's `safe_wal_size`; negative once `unreserved`, absent when `max_slot_wal_keep_size` is unlimited. |
+| `rustcdc_replication_slot_spill_transactions_total` | Counter | Transactions decoding for the slot spilled to the primary's disk (`pg_stat_replication_slots.spill_txns`), read with each slot sample. The server's cumulative value, reset by `pg_stat_reset_replication_slot`. |
+| `rustcdc_replication_slot_spill_bytes_total` | Counter | Bytes decoding for the slot spilled to the primary's disk (`spill_bytes`). |
+| `rustcdc_replication_slot_stream_transactions_total` | Counter | In-progress transactions the primary streamed instead of spilling (`stream_txns`). |
+| `rustcdc_replication_slot_stream_bytes_total` | Counter | Bytes of in-progress transactions streamed (`stream_bytes`). |
+| `rustcdc_replication_slot_memory_exceeded_total` | Counter | Times decoding outgrew `logical_decoding_work_mem` (`mem_exceeded_count`). PostgreSQL 19+; absent before. |
 | `rustcdc_runtime_source_capability` | Gauge | Connector capability flags, one series per `capability` label |
 
 ### OpenTelemetry Exported Metrics (`OTelMetricsCollector`)

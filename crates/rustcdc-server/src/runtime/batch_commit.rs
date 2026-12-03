@@ -45,7 +45,7 @@ pub(crate) async fn handle_polled_batch(
     // Re-sending events that a partial failure already delivered is duplication, which
     // `at_least_once` permits by definition. Under `effectively_once` the aborted
     // barrier discards them, so a `read_committed` consumer sees only the retry.
-    let (transactional_barrier_active, batch_processing_stats) = loop {
+    let (transactional_barrier_active, mut batch_processing_stats) = loop {
         let transactional_barrier_active = match begin_transactional_barrier_if_needed(sink).await {
             Ok(active) => active,
             Err(outcome) => return Some(outcome),
@@ -250,6 +250,10 @@ pub(crate) async fn handle_polled_batch(
     // successfully reached sink durability and checkpoint commit.
     for sample in &batch_processing_stats.committed_correctness_samples {
         metrics_accumulator.record_correctness_sample(sample);
+    }
+    // Lineage reads only what is now committed, and cannot fail or wait.
+    if let Some(lineage) = transform_pipeline.lineage() {
+        lineage.observe(std::mem::take(&mut batch_processing_stats.lineage_flows));
     }
 
     tracing::trace!("handle_polled_batch: recording metrics");

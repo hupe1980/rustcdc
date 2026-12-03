@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
-import type { Status } from "./api";
+import type { ColumnLineage, Status } from "./api";
 import { CAUSES, rate, read } from "./health";
 import { parser, type Frame } from "./sse";
 import { describe as describeDetail, outcome } from "./signals";
 import { curl } from "./curl";
+import { bySource, columnsExplanation, columnsLabel, deliveryTone } from "./lineage";
+import { slotFacts } from "./health";
 
 const status = (health: Partial<Status["health"]>, state = "running"): Status => ({
   state,
@@ -127,5 +129,60 @@ describe("the curl an action shows", () => {
     expect(text).toContain("$RUSTCDC_ADMIN_WRITE_TOKEN");
     expect(text).toContain('"tables":["public.orders"]');
     expect(text).not.toContain("s3cret");
+  });
+});
+
+describe("lineage", () => {
+  const flow = (source: string, columns: string[] | null, claim: ColumnLineage = columns ? "identity" : "rewritten") => ({
+    source: { namespace: "postgres://db:5432", name: source },
+    destination: { namespace: "kafka://b:9092", name: source },
+    columns,
+    column_lineage: claim,
+    first_seen_at: "2026-12-03T10:00:00Z",
+    last_seen_at: "2026-12-03T10:00:00Z",
+  });
+  it("says what a flow's column claim is", () => {
+    expect(columnsLabel(flow("a", ["id"]))).toBe("1 column untouched");
+    expect(columnsLabel(flow("a", ["id", "total"]))).toBe("2 columns untouched");
+    expect(columnsLabel(flow("a", null))).toBe("Rewritten");
+    expect(columnsLabel(flow("a", null, "unknown"))).toBe("Columns unknown");
+    expect(columnsLabel(flow("a", null, "not_by_name"))).toBe("Table only");
+    expect(columnsExplanation(flow("a", null, "not_by_name"))).toContain("Iceberg");
+  });
+  it("groups flows by source, in name order", () => {
+    const groups = bySource([flow("b", null), flow("a", null), flow("b", ["id"])]);
+    expect(groups.map(([key, flows]) => [key, flows.length])).toEqual([
+      ["postgres://db:5432/a", 1],
+      ["postgres://db:5432/b", 2],
+    ]);
+  });
+  it("needs attention once an event was lost", () => {
+    const on = { enabled: true as const, job: { namespace: "n", name: "j" }, run_id: "r", destination: "d", configured_by: "code", event: null, flows: [], delivery: { sent: 1, failed: 0, dropped: 0 }, flows_refused: 0 };
+    expect(deliveryTone(on)).toBe("healthy");
+    expect(deliveryTone({ ...on, delivery: { sent: 1, failed: 0, dropped: 1 } })).toBe("attention");
+    expect(deliveryTone({ ...on, flows_refused: 2 })).toBe("attention");
+  });
+});
+
+describe("the replication slot, in words", () => {
+  const decoding = { spill_transactions: 1, spill_bytes: 6_880_000, stream_transactions: 0, stream_bytes: 0, memory_exceeded: 104 };
+  it("says what decoding cost the primary, and the fix when it spilled", () => {
+    const f = slotFacts({ wal_status: "reserved", safe_wal_size_bytes: 3_200_000_000, decoding });
+    expect(f.tone).toBe("healthy");
+    expect(f.wal).toBe("Reserved — 3.2 GB of headroom");
+    expect(f.primary).toBe("The primary spilled 6.9 MB to its disk in 1 transaction, outgrew logical_decoding_work_mem 104 times.");
+    expect(f.fix).toContain("stream_in_progress_transactions");
+  });
+  it("says nothing spilled, and leaves out what an older server does not count", () => {
+    const f = slotFacts({ wal_status: "extended", safe_wal_size_bytes: null, decoding: { ...decoding, spill_transactions: 0, spill_bytes: 0, memory_exceeded: null } });
+    expect(f.wal).toBe("Extended — no WAL limit on the server");
+    expect(f.primary).toMatch(/^Nothing spilled/);
+    expect(f.fix).toBeNull();
+  });
+  it("needs attention once the slot is unreserved", () => {
+    const f = slotFacts({ wal_status: "unreserved", safe_wal_size_bytes: -4096, decoding: null });
+    expect(f.tone).toBe("attention");
+    expect(f.wal).toContain("4.1 kB past the limit");
+    expect(f.primary).toBeNull();
   });
 });

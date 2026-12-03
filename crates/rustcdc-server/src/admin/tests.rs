@@ -3797,3 +3797,22 @@ async fn an_undelivered_signal_record_still_runs_after_a_restart() {
         "a record that never reached a terminal state must run after the restart"
     );
 }
+
+/// The lineage API key never reaches `GET /config`: the body is the same redacted snapshot
+/// `AdminState::new` stores, built here from a configuration loaded off disk.
+#[test]
+fn the_lineage_api_key_is_not_in_the_config_snapshot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = crate::config::loader_lineage_fixture(
+        dir.path(),
+        "[lineage]\njob = \"j\"\nurl = \"https://lineage.example.com\"\n\
+         api_key = { env = \"CDC_TEST_SOURCE_PASSWORD\" }\n",
+    );
+    let config = crate::config::load(&path).expect("loads");
+    let snapshot = AdminState::redacted_config_snapshot(&config);
+    assert!(snapshot.contains("lineage.example.com"), "{snapshot}");
+    assert!(
+        !snapshot.contains("test-only-not-a-real-credential"),
+        "the key's value is in GET /config: {snapshot}"
+    );
+}

@@ -9,6 +9,12 @@ import { forget, remember } from "./lib/session";
 
 let health: Record<string, unknown> = { verdict: "healthy", stall_cause: null, stalled_for_seconds: null, owner: null, restart_helps: null };
 const signals: unknown[] = [];
+const slotSampled = () => ({
+  wal_status: "reserved",
+  safe_wal_size_bytes: 3_200_000_000,
+  decoding: { spill_transactions: 1, spill_bytes: 6_880_000, stream_transactions: 0, stream_bytes: 0, memory_exceeded: 104 },
+});
+let slot: unknown = slotSampled();
 const attempts: string[] = [];
 
 const status = () => ({
@@ -19,6 +25,7 @@ const status = () => ({
   events_processed: 1240,
   batches_processed: 31,
   slo: { source_lag_seconds: 1.2 },
+  source: { open_transaction: null, slot },
   // After a snapshot signal: the signal completes (tables queued), and the table reports done.
   incremental_snapshot: signals.length
     ? { snapshot_id: "incremental-1", paused: false, tables: [{ table: "public.orders", rows_emitted: 12, chunks_emitted: 3, is_complete: true }] }
@@ -51,9 +58,28 @@ function route(method: string, path: string, body: string | undefined, token: st
     signals.push(request);
     return [200, { signal_id: request.signal_id, action_type: request.action_type, state: "STARTED" }];
   }
+  if (path === "/lineage") return [200, lineage];
   if (path.startsWith("/schemas/")) return [200, { id: "abc", schema: "public", table: "orders", columns: [{ name: "id", data_type: "bigint", nullable: false }], primary_key: ["id"] }];
   return [404, { error: `no fixture for ${method} ${path}` }];
 }
+
+// A table name is the database's to choose; this one is markup, and must arrive as text.
+const MARKUP = 'evil<img src=x onerror="window.__owned=1">';
+let lineage: unknown;
+const lineageOn = () => ({
+  enabled: true,
+  job: { namespace: "rustcdc", name: "orders-cdc" },
+  run_id: "0190d4f6-0000-7000-8000-000000000000",
+  destination: "https://marquez.example.com/api/v1/lineage",
+  configured_by: "code",
+  event: { eventType: "RUNNING" },
+  flows: [
+    { source: { namespace: "postgres://db:5432", name: "app.public.orders" }, destination: { namespace: "kafka://b1:9092", name: "public.orders" }, columns: ["id", "total"], column_lineage: "identity", first_seen_at: new Date().toISOString(), last_seen_at: new Date().toISOString() },
+    { source: { namespace: "postgres://db:5432", name: `app.public.${MARKUP}` }, destination: { namespace: "kafka://b1:9092", name: MARKUP }, columns: null, column_lineage: "rewritten", first_seen_at: new Date().toISOString(), last_seen_at: new Date().toISOString() },
+  ],
+  delivery: { sent: 3, failed: 0, dropped: 1 },
+  flows_refused: 0,
+});
 
 let app: ReturnType<typeof mount> | undefined;
 let clicks = 0;
@@ -98,6 +124,8 @@ beforeEach(() => {
   health = { verdict: "healthy", stall_cause: null, stalled_for_seconds: null, owner: null, restart_helps: null };
   signals.length = 0;
   attempts.length = 0;
+  slot = slotSampled();
+  lineage = lineageOn();
   clicks = 0;
 });
 afterEach(() => {
@@ -123,7 +151,7 @@ describe("accessibility (axe, every place and sheet)", () => {
 
   it("health, snapshots, activity, shapes, the write-token sheet and ⌘K", async () => {
     await start(true);
-    for (const place of ["#/health", "#/snapshots", "#/activity", "#/shapes/abc"]) {
+    for (const place of ["#/health", "#/snapshots", "#/activity", "#/shapes/abc", "#/lineage"]) {
       await open(place);
       expect(await violations(), place).toEqual([]);
     }
@@ -211,7 +239,7 @@ describe("markers", () => {
 describe("keyboard", () => {
   it("every control is a native, focusable control", async () => {
     await start(true);
-    for (const place of ["#/health", "#/snapshots", "#/activity", "#/shapes"]) {
+    for (const place of ["#/health", "#/snapshots", "#/activity", "#/shapes", "#/lineage"]) {
       await open(place);
       const clickable = [...document.querySelectorAll<HTMLElement>("[onclick], .btn, button, a, input, summary")];
       for (const el of clickable) {
@@ -221,12 +249,64 @@ describe("keyboard", () => {
     }
   });
 
-  it("⌘1–4 move between places", async () => {
+  it("⌘1–5 move between places", async () => {
     await start(true);
-    for (const [key, place] of [["2", "Snapshots"], ["3", "Activity"], ["4", "Shapes"], ["1", "Health"]]) {
+    for (const [key, place] of [["2", "Snapshots"], ["3", "Activity"], ["4", "Shapes"], ["5", "Lineage"], ["1", "Health"]]) {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: key!, metaKey: true }));
       await settle();
       expect(document.querySelector(".where")?.textContent).toBe(place);
     }
+  });
+});
+
+describe("lineage", () => {
+  it("renders names from the database as text, never as markup", async () => {
+    await start(true);
+    await open("#/lineage");
+    expect(document.body.textContent).toContain(MARKUP);
+    expect(document.querySelector("img")).toBeNull();
+    expect((window as unknown as { __owned?: number }).__owned).toBeUndefined();
+  });
+
+  it("shows a flow's column claim in one click", async () => {
+    await start(true);
+    await open("#/lineage");
+    await click(/2 columns untouched/);
+    const sheet = document.querySelector("[role=dialog]");
+    expect(sheet?.textContent).toContain("total");
+    expect(await violations()).toEqual([]);
+    expect(clicks).toBe(1);
+  });
+
+  it("says where events go and what configured that", async () => {
+    await start(true);
+    await open("#/lineage");
+    expect(document.body.textContent).toContain("Sending to https://marquez.example.com/api/v1/lineage");
+    expect(document.body.textContent).toContain("configured by code");
+  });
+
+  it("says how to turn it on when it is off", async () => {
+    lineage = { enabled: false };
+    await start(true);
+    await open("#/lineage");
+    expect(document.body.textContent).toContain("Lineage is off");
+    expect(document.body.textContent).toContain('job = "orders-cdc"');
+    expect(await violations()).toEqual([]);
+  });
+});
+
+describe("replication slot", () => {
+  it("shows the slot's headroom and what decoding cost the primary", async () => {
+    await start(true);
+    const card = document.querySelector("section.slot");
+    expect(card?.textContent).toContain("Reserved — 3.2 GB of headroom");
+    expect(card?.textContent).toContain("spilled 6.9 MB to its disk");
+    expect(await violations()).toEqual([]);
+  });
+
+  it("shows no slot card for a source without a slot", async () => {
+    slot = null;
+    await start(true);
+    expect(document.querySelector("section.slot")).toBeNull();
   });
 });

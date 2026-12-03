@@ -22,6 +22,8 @@ pub struct TransformPipeline {
     runtime: TransformRuntime,
     /// Applied after the rules, so a narrowed shape is known for what it is.
     row_shapes: crate::runtime::row_shapes::RowShapeDeliveryPlan,
+    /// Set when `[lineage]` is: the delivery path then notes where each row came from.
+    lineage: Option<crate::lineage::Lineage>,
 }
 
 /// A transform rule with its actions built once, at startup.
@@ -354,6 +356,7 @@ impl TransformPipeline {
             rules: compile_rules(rules)?,
             runtime,
             row_shapes: crate::runtime::row_shapes::RowShapeDeliveryPlan::default(),
+            lineage: None,
         })
     }
 
@@ -369,6 +372,17 @@ impl TransformPipeline {
 
     pub fn row_shapes(&self) -> &crate::runtime::row_shapes::RowShapeDeliveryPlan {
         &self.row_shapes
+    }
+
+    /// Report delivered flows to `lineage` once their batch is committed.
+    #[must_use]
+    pub fn with_lineage(mut self, lineage: Option<crate::lineage::Lineage>) -> Self {
+        self.lineage = lineage;
+        self
+    }
+
+    pub fn lineage(&self) -> Option<&crate::lineage::Lineage> {
+        self.lineage.as_ref()
     }
 
     /// Every configured rule that has never matched, across every stage.
@@ -1219,6 +1233,7 @@ mod tests {
             rules: compile_rules(rules).expect("compile"),
             runtime: TransformRuntime::Native,
             row_shapes: Default::default(),
+            lineage: None,
         };
         super::apply_rules(sample_event(), &pipeline.rules).expect("apply");
 

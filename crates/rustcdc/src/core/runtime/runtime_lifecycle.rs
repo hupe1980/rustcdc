@@ -185,6 +185,7 @@ impl CdcRuntime {
         self.source_position_lost = None;
         self.last_slot_wal_status = None;
         self.last_slot_safe_wal_size_bytes = None;
+        self.last_slot_decoding = None;
         self.total_events_polled = 0;
         self.total_events_committed = 0;
         self.total_events_deduplicated = 0;

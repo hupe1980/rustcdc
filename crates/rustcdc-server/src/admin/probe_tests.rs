@@ -310,3 +310,48 @@ pub(super) async fn status_names_a_transaction_streaming_before_its_commit() {
         Some(rustcdc::StreamedTransactions::new(0, 0, 0, None));
     assert!(source(&admin).await["open_transaction"].is_null());
 }
+
+/// `/status` carries the slot as the runtime last sampled it, through the one function both
+/// publish paths call; a source without a slot reports `null`, not zeros.
+#[tokio::test]
+pub(super) async fn status_reports_the_replication_slot() {
+    let admin = probe_admin().await;
+    let snapshot = |slot: serde_json::Value| -> rustcdc::RuntimeAdminSnapshot {
+        let mut value = serde_json::json!({
+            "source_type": "postgres", "state": "running", "readiness": true, "liveness": true,
+            "capabilities": {"snapshot": true, "snapshot_checkpoint_resume": true, "handoff": true,
+                "ddl_capture": true, "heartbeat": true, "tls": false, "schema_introspection": true,
+                "truncate": true, "incremental_snapshot": true},
+            "buffer_depth": 0, "in_flight_events": 0, "snapshot_active": false,
+            "stream_active": true, "handoff_complete": true, "health": {"status": "healthy"},
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(slot.as_object().unwrap().clone());
+        serde_json::from_value(value).expect("snapshot deserializes")
+    };
+
+    admin
+        .data
+        .write()
+        .await
+        .record_source_state(&snapshot(serde_json::json!({
+            "replication_slot_wal_status": "extended",
+            "replication_slot_safe_wal_size_bytes": 3_221_225_472_i64,
+            "replication_slot_decoding": {"spill_transactions": 1, "spill_bytes": 6_880_000,
+                "stream_transactions": 0, "stream_bytes": 0, "memory_exceeded": 104},
+        })));
+    let slot = &super::source_json(&*admin.data.read().await)["slot"];
+    assert_eq!(slot["wal_status"], "extended");
+    assert_eq!(slot["safe_wal_size_bytes"], 3_221_225_472_i64);
+    assert_eq!(slot["decoding"]["spill_bytes"], 6_880_000);
+    assert_eq!(slot["decoding"]["memory_exceeded"], 104);
+
+    admin
+        .data
+        .write()
+        .await
+        .record_source_state(&snapshot(serde_json::json!({})));
+    assert!(super::source_json(&*admin.data.read().await)["slot"].is_null());
+}

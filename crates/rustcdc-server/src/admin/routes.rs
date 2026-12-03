@@ -1,4 +1,4 @@
-//! The admin router, and the row-shape lookup it serves.
+//! The admin router, and the row-shape and lineage lookups it serves.
 
 use axum::{
     Json, Router,
@@ -31,6 +31,7 @@ pub fn router(state: AdminState, console: bool) -> Router {
         )
         .route("/notifications/stream", get(notifications_stream_authed))
         .route("/schemas/{id}", get(row_shape_authed))
+        .route("/lineage", get(lineage_authed))
         .route("/openapi.json", get(openapi_document))
         .with_state(state)
         .layer(axum::middleware::map_response(api_content_security_policy))
@@ -65,6 +66,41 @@ impl AdminState {
     pub fn delivered_shapes(&self) -> crate::runtime::row_shapes::DeliveredShapes {
         self.delivered_shapes.clone()
     }
+
+    /// The run's lineage reporter; the delivery path reports into the same one.
+    pub fn lineage(&self) -> Option<&crate::lineage::Lineage> {
+        self.lineage.as_ref()
+    }
+}
+
+/// `GET /lineage`: the OpenLineage event last sent, and every flow this run has seen.
+///
+/// `/status`'s budget and read check: the body names every captured table, its columns and
+/// the database host.
+async fn lineage_authed(
+    State(admin): State<AdminState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let (allowed, decision_latency) =
+        admin.allow_abuse_scope(AbuseLimitScope::Status, &headers, Some(peer_addr));
+    admin
+        .record_rate_limiter_decision(AbuseLimitScope::Status, decision_latency)
+        .await;
+    if !allowed {
+        admin
+            .record_rate_limited_request(AbuseLimitScope::Status)
+            .await;
+        return rate_limited_response("lineage");
+    }
+    if !admin.authorize_read(&headers) {
+        return unauthorized_response();
+    }
+    let body = match admin.lineage() {
+        Some(lineage) => lineage.snapshot(),
+        None => serde_json::json!({ "enabled": false }),
+    };
+    Json(body).into_response()
 }
 
 /// `GET /schemas/{id}`: a row shape this process has delivered since it started.

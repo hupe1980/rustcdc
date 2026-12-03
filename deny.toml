@@ -108,8 +108,8 @@ skip = [
     # `cargo tree -i <crate>@<version> --target all -e normal,build`):
     #   - zstd / zstd-safe 0.13 vs 0.14: apache-avro 0.21 (pinned by iceberg 0.11) vs krafka
     #       0.29's `zstd` feature. Resolves when iceberg moves to apache-avro 0.22.
-    #   - strum / strum_macros 0.27 vs 0.28: apache-avro 0.21 (iceberg) vs jsonschema 0.61
-    #       (schemreg 0.7). Same trigger.
+    #   - strum / strum_macros 0.27 vs 0.28: apache-avro 0.21 (iceberg) vs jsonschema 0.64
+    #       (schemreg, rustlineage). Same trigger: resolves when iceberg moves to apache-avro 0.22.
     #   - asyncband 0.6 vs 0.7: fastpool (opendal-service-redis) vs reqsign-azure-storage
     #       (opendal-service-azblob) — inside opendal 0.58's own service crates.
     #   - spin 0.9 vs 0.10: lazy_static <- num-bigint-dig <- rsa 0.9 <- reqsign-azure-storage,

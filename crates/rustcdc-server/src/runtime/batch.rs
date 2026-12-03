@@ -41,6 +41,8 @@ pub struct BatchProcessingStats {
     pub(crate) prepare: BatchPrepareStats,
     pub(crate) delivery: SinkDeliveryStats,
     pub(crate) committed_correctness_samples: Vec<CorrectnessSample>,
+    /// Where the delivered rows came from and went; folded into lineage after the commit.
+    pub(crate) lineage_flows: crate::lineage::BatchFlows,
     pub(crate) checkpoint_parity_requested: bool,
     pub(crate) checkpoint_parity_effective: bool,
     pub(crate) runtime_ack_commit_executed: bool,
@@ -119,11 +121,7 @@ pub async fn process_batch_events(
     struct EventPrepareResult {
         /// The transformed event and its correctness fingerprint, or `None` when a
         /// transform dropped the event.
-        prepared: Option<(
-            rustcdc::core::Event,
-            CorrectnessSample,
-            Option<std::sync::Arc<rustcdc::RowShape>>,
-        )>,
+        prepared: Option<Delivery>,
         transform_latency_us: u64,
         prepare_latency_us: u64,
     }
@@ -135,6 +133,7 @@ pub async fn process_batch_events(
         rustcdc::core::Event,
         CorrectnessSample,
         Option<std::sync::Arc<rustcdc::RowShape>>,
+        Option<crate::lineage::Origin>,
     );
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Delivery>(sink_delivery_queue_capacity.max(1));
 
@@ -150,13 +149,17 @@ pub async fn process_batch_events(
         let mut per_event_results = futures::stream::iter(events.into_iter().map(|event| async {
             let prepare_started = std::time::Instant::now();
 
+            // Before the transforms, which may rename the table or drop the shape.
+            let origin = transform_pipeline
+                .lineage()
+                .map(|_| crate::lineage::Origin::of(&event));
             let transform_started = std::time::Instant::now();
             let transformed = transform_pipeline.apply(event).await?;
             let transform_latency_us = transform_started.elapsed().as_micros() as u64;
             let prepared = transformed.map(|mut event| {
                 let sample = CorrectnessSample::from_event(&event);
                 let shape = transform_pipeline.row_shapes().prepare(&mut event);
-                (event, sample, shape)
+                (event, sample, shape, origin)
             });
 
             Ok::<EventPrepareResult, AppError>(EventPrepareResult {
@@ -208,6 +211,7 @@ pub async fn process_batch_events(
     let consumer = async {
         let mut stats = SinkDeliveryStats::default();
         let mut committed_correctness_samples = Vec::new();
+        let mut lineage_flows = crate::lineage::BatchFlows::default();
         let mut buffered_since_flush = 0usize;
         let flush_interval = flush_interval.max(1);
         let mut flush_ticker = sink.flush_tick_interval().map(tokio::time::interval);
@@ -234,7 +238,7 @@ pub async fn process_batch_events(
                 rx.recv().await
             };
 
-            let Some((event, correctness_sample, shape)) = maybe_event else {
+            let Some((event, correctness_sample, shape, origin)) = maybe_event else {
                 break;
             };
 
@@ -294,6 +298,12 @@ pub async fn process_batch_events(
             if let Some(shape) = &shape {
                 transform_pipeline.row_shapes().delivered(shape);
             }
+            // An unrouted row the router dropped has no target, and no flow.
+            if let Some(origin) = origin
+                && let Some(target) = sink.target_for(&event)
+            {
+                lineage_flows.record(origin, target, &event, shape.as_ref());
+            }
 
             let sink_send_latency_us = sink_send_started.elapsed().as_micros() as u64;
             stats.sink_send_ops_total = stats.sink_send_ops_total.saturating_add(1);
@@ -325,19 +335,17 @@ pub async fn process_batch_events(
             record_sink_flush(&mut stats, sink_flush_latency_us);
         }
 
-        Ok::<(SinkDeliveryStats, Vec<CorrectnessSample>), AppError>((
-            stats,
-            committed_correctness_samples,
-        ))
+        Ok::<_, AppError>((stats, committed_correctness_samples, lineage_flows))
     };
 
-    let (prepare_stats, (delivery_stats, committed_correctness_samples)) =
+    let (prepare_stats, (delivery_stats, committed_correctness_samples, lineage_flows)) =
         tokio::try_join!(producer, consumer)?;
 
     Ok(BatchProcessingStats {
         prepare: prepare_stats,
         delivery: delivery_stats,
         committed_correctness_samples,
+        lineage_flows,
         checkpoint_parity_requested: false,
         checkpoint_parity_effective: false,
         runtime_ack_commit_executed: false,
@@ -677,5 +685,109 @@ mod tests {
             "compact mode delivers the id only: {line}"
         );
         assert_eq!(delivered.get(shape.id()).as_deref(), Some(shape.as_ref()));
+    }
+
+    /// Column identity is claimed for a flow exactly when every delivered column is the
+    /// captured column, untouched: a pass-through keeps all, a projection keeps what it
+    /// kept, a mask keeps none.
+    #[tokio::test]
+    async fn column_lineage_only_where_the_shape_survived() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = crate::lineage::test_config(&format!(
+            r#"
+[sink]
+type = "file_jsonl"
+path = "{}"
+
+[lineage]
+job = "orders-cdc"
+
+[[pipeline.transforms]]
+name = "mask_customers"
+[pipeline.transforms.when]
+tables = ["customers"]
+[[pipeline.transforms.actions]]
+type = "mask"
+[pipeline.transforms.actions.rules]
+email = {{ type = "redact" }}
+
+[[pipeline.transforms]]
+name = "project_items"
+[pipeline.transforms.when]
+tables = ["items"]
+[[pipeline.transforms.actions]]
+type = "field_mapping"
+remove = ["secret"]
+"#,
+            dir.path().join("out.jsonl").display()
+        ));
+        let (lineage, _recorder) = crate::lineage::recording(&config);
+        let pipeline = TransformPipeline::from_config(
+            config.pipeline.transform_runtime.clone(),
+            config.pipeline.transforms.clone(),
+        )
+        .expect("pipeline")
+        .with_lineage(Some(lineage.clone()));
+        let mut router = crate::pipeline::binding::build_router(&config)
+            .await
+            .expect("router")
+            .router;
+
+        let events = ["orders", "customers", "items"].map(|table| {
+            let mut event = Event::builder(table, Operation::Insert)
+                .after(json!({"id": 1, "email": "a@example.com", "secret": "s"}))
+                .source(SourceMetadata::new("postgres", "0/1", 1))
+                .ts(1)
+                .schema("public")
+                .primary_key(["id"])
+                .build();
+            event.shape = rustcdc::RowShape::new(
+                "public",
+                table,
+                ["id", "email", "secret"]
+                    .map(|name| rustcdc::ShapeColumn::new(name, "text", false))
+                    .to_vec(),
+                vec!["id".into()],
+            )
+            .map(std::sync::Arc::new);
+            event
+        });
+        let stats =
+            process_batch_events(&mut router, events, &pipeline, 1, 1, 16, 1_000, 1_000, None)
+                .await
+                .expect("batch");
+        lineage.observe(stats.lineage_flows);
+
+        let snapshot = lineage.snapshot();
+        let columns = |table: &str| {
+            snapshot["flows"]
+                .as_array()
+                .expect("flows")
+                .iter()
+                .find(|flow| flow["source"]["name"] == format!("app.public.{table}"))
+                .map(|flow| flow["columns"].clone())
+                .unwrap_or_else(|| panic!("no flow from {table}: {snapshot}"))
+        };
+        assert_eq!(columns("orders"), json!(["id", "email", "secret"]));
+        assert_eq!(
+            columns("items"),
+            json!(["id", "email"]),
+            "a projection keeps what it kept"
+        );
+        assert_eq!(
+            columns("customers"),
+            json!(null),
+            "a masked column is not an identity"
+        );
+        let claim = |table: &str| {
+            snapshot["flows"]
+                .as_array()
+                .expect("flows")
+                .iter()
+                .find(|flow| flow["source"]["name"] == format!("app.public.{table}"))
+                .map(|flow| flow["column_lineage"].clone())
+        };
+        assert_eq!(claim("customers"), Some(json!("rewritten")));
+        assert_eq!(claim("items"), Some(json!("identity")));
     }
 }

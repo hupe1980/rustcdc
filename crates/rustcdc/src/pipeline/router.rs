@@ -45,6 +45,15 @@ pub fn table_matches(pattern: &str, table_key: &str) -> bool {
 /// ```
 pub type HeterogeneousTableRouter = TableRouter<BoxedSink>;
 
+/// Where a [`TableRouter`] sends an event, as [`TableRouter::target_for`] answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RouteTarget {
+    /// The route at this index in [`TableRouter::routes`].
+    Route(usize),
+    /// The default sink.
+    Default,
+}
+
 /// A single entry in a [`TableRouter`]: a glob pattern paired with a sink.
 #[derive(Debug)]
 pub struct TableRoute<S> {
@@ -236,35 +245,45 @@ impl<S: SinkAdapter> TableRouter<S> {
         self.default.as_ref()
     }
 
+    /// Which sink would receive `event`: the index of the first matching route, the
+    /// default, or none.
+    ///
+    /// The one place this router matches; [`route_for`](Self::route_for),
+    /// [`matched_pattern_for`](Self::matched_pattern_for) and `send` all ask it. A typed
+    /// answer, because a route's pattern can itself be `"*"` and so cannot also stand for
+    /// "the default".
+    pub fn target_for(&self, event: &Event) -> Option<RouteTarget> {
+        let key = event.qualified_table_name();
+        match self
+            .routes
+            .iter()
+            .position(|route| table_matches(&route.pattern, &key))
+        {
+            Some(index) => Some(RouteTarget::Route(index)),
+            None => self.default.as_ref().map(|_| RouteTarget::Default),
+        }
+    }
+
     /// Return the sink that would receive `event`, if any.
     ///
     /// This is a read-only probe — use [`SinkAdapter::send`] to actually deliver the event.
     pub fn route_for(&self, event: &Event) -> Option<&S> {
-        let key = event.qualified_table_name();
-        for route in &self.routes {
-            if table_matches(&route.pattern, &key) {
-                return Some(&route.sink);
-            }
+        match self.target_for(event)? {
+            RouteTarget::Route(index) => Some(&self.routes[index].sink),
+            RouteTarget::Default => self.default.as_ref(),
         }
-        self.default.as_ref()
     }
 
     /// Return the glob pattern that would match `event`, if any.
     ///
     /// Returns the pattern string of the first matching route.  Returns `None` when
     /// no route matches and no default sink is configured.
-    /// When the default sink would receive the event, returns `"*"`.
+    /// When the default sink would receive the event, returns `"*"`; use
+    /// [`target_for`](Self::target_for) to tell that apart from a route whose pattern is `"*"`.
     pub fn matched_pattern_for(&self, event: &Event) -> Option<&str> {
-        let key = event.qualified_table_name();
-        for route in &self.routes {
-            if table_matches(&route.pattern, &key) {
-                return Some(&route.pattern);
-            }
-        }
-        if self.default.is_some() {
-            Some("*")
-        } else {
-            None
+        match self.target_for(event)? {
+            RouteTarget::Route(index) => Some(&self.routes[index].pattern),
+            RouteTarget::Default => Some("*"),
         }
     }
 
@@ -324,13 +343,10 @@ impl<S: SinkAdapter> SinkAdapter for TableRouter<S> {
         if self.closed {
             return Err(Error::StateError("TableRouter is closed".into()));
         }
-        let key = event.qualified_table_name();
-        for route in &mut self.routes {
-            if table_matches(&route.pattern, &key) {
-                return route.sink.send(event).await;
-            }
+        if let Some(RouteTarget::Route(index)) = self.target_for(event) {
+            return self.routes[index].sink.send(event).await;
         }
-        if let Some(ref mut default_sink) = self.default {
+        if let Some(default_sink) = self.default.as_mut() {
             return default_sink.send(event).await;
         }
         // No match and no default.
@@ -338,8 +354,9 @@ impl<S: SinkAdapter> SinkAdapter for TableRouter<S> {
             Ok(())
         } else {
             Err(Error::StateError(format!(
-                "TableRouter '{}': no route matched '{key}' and no default sink is configured",
+                "TableRouter '{}': no route matched '{}' and no default sink is configured",
                 self.name,
+                event.qualified_table_name(),
             )))
         }
     }
@@ -805,6 +822,42 @@ mod tests {
 
         let fallback = router.route_for(&other_event).unwrap();
         assert_eq!(fallback.name(), "fallback");
+    }
+
+    /// `"*"` as a route pattern and `"*"` as `matched_pattern_for`'s answer for the default
+    /// are different things; `target_for` is the typed answer that tells them apart.
+    #[test]
+    fn target_for_tells_a_star_route_from_the_default() {
+        let router: TableRouter<MemorySinkAdapter> = TableRouter::builder("test")
+            .route("public.orders", MemorySinkAdapter::new("orders"))
+            .route("*", MemorySinkAdapter::new("everything"))
+            .default(MemorySinkAdapter::new("fallback"))
+            .build()
+            .expect("valid test routes");
+        let customers = make_event(Some("public"), "customers");
+        assert_eq!(router.target_for(&customers), Some(RouteTarget::Route(1)));
+        assert_eq!(router.route_for(&customers).unwrap().name(), "everything");
+        assert_eq!(router.matched_pattern_for(&customers), Some("*"));
+
+        let only_default: TableRouter<MemorySinkAdapter> = TableRouter::builder("test")
+            .route("public.orders", MemorySinkAdapter::new("orders"))
+            .default(MemorySinkAdapter::new("fallback"))
+            .build()
+            .expect("valid test routes");
+        assert_eq!(
+            only_default.target_for(&customers),
+            Some(RouteTarget::Default)
+        );
+        assert_eq!(
+            only_default.target_for(&make_event(Some("public"), "orders")),
+            Some(RouteTarget::Route(0))
+        );
+
+        let no_default: TableRouter<MemorySinkAdapter> = TableRouter::builder("test")
+            .route("public.orders", MemorySinkAdapter::new("orders"))
+            .build()
+            .expect("valid test routes");
+        assert_eq!(no_default.target_for(&customers), None);
     }
 
     #[tokio::test]

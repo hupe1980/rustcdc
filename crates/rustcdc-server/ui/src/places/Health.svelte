@@ -4,7 +4,7 @@
   import Pipeline from "../components/Pipeline.svelte";
   import Sparkline from "../components/Sparkline.svelte";
   import type { Status } from "../lib/api";
-  import type { Reading } from "../lib/health";
+  import { slotFacts, type Reading } from "../lib/health";
   import { ago, count, duration, secondsSince } from "../lib/format";
 
   let {
@@ -27,6 +27,7 @@
   const uptime = $derived(secondsSince(status?.started_at));
   const lag = $derived(status?.slo.source_lag_seconds ?? status?.slo.checkpoint_age_seconds ?? null);
   const icon = $derived(reading.tone === "stalled" ? "warning" : reading.tone === "healthy" ? "check" : "info");
+  const slot = $derived(status?.source?.slot ? slotFacts(status.source.slot) : null);
   const word = $derived(reading.tone === "stalled" ? "Stalled" : reading.tone === "healthy" ? "Healthy" : "Attention");
 </script>
 
@@ -63,6 +64,17 @@
     <div class="card"><dt>Events captured</dt><dd class="num">{status ? count(status.events_processed) : "—"}</dd></div>
     <div class="card"><dt>Running for</dt><dd class="num">{uptime === null ? "—" : duration(uptime)}</dd></div>
   </dl>
+
+  {#if slot}
+    <section class="card slot" aria-labelledby="slot-title">
+      <h2 class="section-title" id="slot-title">Replication slot</h2>
+      <p class="wal {slot.tone}">
+        <Symbol name={slot.tone === "healthy" ? "check" : "warning"} size={13} />{slot.wal}
+      </p>
+      {#if slot.primary}<p>{slot.primary}</p>{/if}
+      {#if slot.fix}<p class="next">{slot.fix}</p>{/if}
+    </section>
+  {/if}
 </div>
 
 <style>
@@ -103,6 +115,22 @@
   }
   .runbook:hover { text-decoration: underline; }
   .strip { grid-column: 1 / -1; }
+  .slot {
+    grid-column: 1 / -1;
+    display: grid;
+    gap: var(--s2);
+  }
+  .slot p {
+    margin: 0;
+    max-width: 70ch;
+    font-size: 14px;
+  }
+  .wal {
+    display: inline-flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .wal.attention :global(svg) { color: var(--attention); }
   .pulse { grid-column: 1 / -1; }
   .pulse-row {
     display: flex;

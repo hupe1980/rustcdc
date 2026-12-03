@@ -1472,6 +1472,10 @@ impl StreamHandle for PostgresStreamHandle {
         self.last_slot_state.as_ref()?.safe_wal_size
     }
 
+    fn replication_slot_decoding(&self) -> Option<crate::core::SlotDecodingStats> {
+        self.last_slot_state.as_ref()?.decoding
+    }
+
     fn streamed_transactions(&self) -> Option<crate::core::StreamedTransactions> {
         self.provider.streamed_transactions()
     }
@@ -4225,6 +4229,7 @@ mod tests {
             wal_status: Some(crate::core::SlotWalStatus::Lost),
             safe_wal_size: None,
             invalidation_reason: Some("idle_timeout".into()),
+            decoding: None,
         };
         let backend = MockValidationBackend {
             slot_exists: true,
@@ -4330,6 +4335,13 @@ mod tests {
             wal_status: Some(crate::core::SlotWalStatus::Unreserved),
             safe_wal_size: Some(-4096),
             invalidation_reason: None,
+            decoding: Some(crate::core::SlotDecodingStats::new(
+                Some(1),
+                Some(6_880_000),
+                Some(0),
+                Some(0),
+                Some(104),
+            )),
         });
         handle
             .next_events(10)
@@ -4340,6 +4352,12 @@ mod tests {
             Some(crate::core::SlotWalStatus::Unreserved)
         );
         assert_eq!(handle.replication_slot_safe_wal_size_bytes(), Some(-4096));
+        assert_eq!(
+            handle
+                .replication_slot_decoding()
+                .and_then(|stats| stats.memory_exceeded),
+            Some(104)
+        );
     }
 
     #[tokio::test]

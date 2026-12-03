@@ -352,7 +352,9 @@ impl SnowflakeSinkConfig {
         //
         // Loopback is exempt for the same reason `sink.http` exempts it: a local fake or a
         // sidecar proxy is a real shape, and it is what the contract suite drives.
-        if !self.account_url.starts_with("https://") && !is_loopback_url(&self.account_url) {
+        if !self.account_url.starts_with("https://")
+            && !crate::config::net::is_loopback_url(&self.account_url)
+        {
             return Err(format!(
                 "sink.snowflake.account_url '{}' must use https://; the key-pair JWT and the \
                  scoped token it exchanges for are both bearer credentials. Only loopback \
@@ -529,7 +531,7 @@ impl ZerobusSinkConfig {
             ));
         }
 
-        let loopback = is_loopback_url(&self.endpoint);
+        let loopback = crate::config::net::is_loopback_url(&self.endpoint);
         if !self.endpoint.starts_with("https://") && !loopback {
             return Err(format!(
                 "sink.zerobus.endpoint '{}' must use https://; the OAuth client secret and \
@@ -767,8 +769,12 @@ impl HttpSinkConfig {
                     .to_string(),
             );
         }
-        crate::config::loader::validate_http_sink_url_policy(&self.url)
-            .map_err(|e| e.to_string())?;
+        // The message, not the error's `Display`: the caller wraps it in
+        // `ConfigError::Invalid` itself, and relabels `sink.http.` for a named sink.
+        crate::config::loader::validate_http_sink_url_policy(&self.url).map_err(|e| match e {
+            crate::error::ConfigError::Invalid(message) => message,
+            other => other.to_string(),
+        })?;
         if self.timeout_ms == 0 {
             return Err("sink.http.timeout_ms must be > 0".to_string());
         }
@@ -998,23 +1004,6 @@ pub struct IcebergRestCatalogConfig {
     /// Optional OAuth credential (`<client_id>:<client_secret>`).
     #[serde(default)]
     pub credential: Option<SecretString>,
-}
-
-/// Is this URL pointed at loopback?
-fn is_loopback_url(url: &str) -> bool {
-    let rest = url
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| url.trim().strip_prefix("https://"))
-        .unwrap_or(url.trim());
-    let host = rest
-        .split(['/', '?'])
-        .next()
-        .unwrap_or("")
-        .rsplit_once(':')
-        .map(|(host, _port)| host)
-        .unwrap_or(rest.split(['/', '?']).next().unwrap_or(""));
-    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
 }
 
 fn validate_optional_secret(secret: &Option<SecretString>, field: &str) -> Result<(), String> {

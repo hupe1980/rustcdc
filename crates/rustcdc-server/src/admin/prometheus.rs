@@ -465,6 +465,28 @@ pub(super) fn snapshot_progress_prometheus(
 }
 
 /// Escape a Prometheus label value: backslash, quote, newline.
+/// Lineage delivery and tracker size. Nothing without `[lineage]`: a zero would read as
+/// "reporting, and nothing failed".
+pub(super) fn lineage_prometheus(stats: Option<crate::lineage::LineageStats>) -> String {
+    let Some(stats) = stats else {
+        return String::new();
+    };
+    format!(
+        "# HELP rustcdc_lineage_events_total OpenLineage events by outcome: sent, failed after retries, or dropped because the queue was full\n\
+         # TYPE rustcdc_lineage_events_total counter\n\
+         rustcdc_lineage_events_total{{outcome=\"sent\"}} {}\n\
+         rustcdc_lineage_events_total{{outcome=\"failed\"}} {}\n\
+         rustcdc_lineage_events_total{{outcome=\"dropped\"}} {}\n\
+         # HELP rustcdc_lineage_flows Distinct source-to-destination flows this run has reported\n\
+         # TYPE rustcdc_lineage_flows gauge\n\
+         rustcdc_lineage_flows {}\n\
+         # HELP rustcdc_lineage_flows_refused_total Flows not tracked because the tracker was full\n\
+         # TYPE rustcdc_lineage_flows_refused_total counter\n\
+         rustcdc_lineage_flows_refused_total {}\n",
+        stats.sent, stats.failed, stats.dropped, stats.flows, stats.flows_refused
+    )
+}
+
 pub(super) fn escape_metric_label(value: &str) -> String {
     value
         .replace('\\', "\\\\")

@@ -709,6 +709,15 @@ pub trait StreamHandle: Send + Sync {
         None
     }
 
+    /// What decoding for the replication slot has cost the source server, from the most
+    /// recent sample: spilled and streamed transactions, and on PostgreSQL 19+ how often
+    /// decoding outgrew `logical_decoding_work_mem`.
+    ///
+    /// `None` for connectors without a slot and before the first sample.
+    fn replication_slot_decoding(&self) -> Option<crate::core::SlotDecodingStats> {
+        None
+    }
+
     /// Transactions being received before their commit, when the connector streams them.
     ///
     /// `None` for connectors and protocols that receive a transaction only once it commits.

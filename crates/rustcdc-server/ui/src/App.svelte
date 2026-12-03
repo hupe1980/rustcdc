@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The window: a glass sidebar with the four places and a live status light, a toolbar, solid
+  // The window: a glass sidebar with the five places and a live status light, a toolbar, solid
   // content. `/status` is read every two seconds; everything on screen is derived from it.
   import Symbol from "./components/Symbol.svelte";
   import Palette, { type Command } from "./components/Palette.svelte";
@@ -8,16 +8,18 @@
   import Snapshots from "./places/Snapshots.svelte";
   import Activity from "./places/Activity.svelte";
   import Shapes from "./places/Shapes.svelte";
+  import Lineage from "./places/Lineage.svelte";
   import { ApiError, get, whenUnauthorized, type Status } from "./lib/api";
   import { read as reading, rate } from "./lib/health";
   import { forget, remember, token } from "./lib/session";
 
-  type Place = "health" | "snapshots" | "activity" | "shapes";
+  type Place = "health" | "snapshots" | "activity" | "shapes" | "lineage";
   const PLACES: { id: Place; label: string; icon: string }[] = [
     { id: "health", label: "Health", icon: "pulse" },
     { id: "snapshots", label: "Snapshots", icon: "snapshot" },
     { id: "activity", label: "Activity", icon: "activity" },
     { id: "shapes", label: "Shapes", icon: "shape" },
+    { id: "lineage", label: "Lineage", icon: "lineage" },
   ];
   const POLL_MS = 2000;
   const KEEP = 150; // five minutes of samples
@@ -141,7 +143,7 @@
       icon.href = `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='${fill}'/><path d='M7 16h4l2.5-6 5 12 2.5-6h4' fill='none' stroke='white' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/></svg>`;
   });
 
-  // ── Routing: #/health · #/snapshots · #/activity · #/shapes[/<id>] ──────
+  // ── Routing: #/health · #/snapshots · #/activity · #/shapes[/<id>] · #/lineage ──
   function route() {
     const [, p, id] = location.hash.split("/");
     place = (PLACES.find((x) => x.id === p)?.id ?? "health") as Place;
@@ -165,7 +167,7 @@
     if (k === "k") {
       e.preventDefault();
       paletteOpen = !paletteOpen;
-    } else if (["1", "2", "3", "4"].includes(k)) {
+    } else if (["1", "2", "3", "4", "5"].includes(k)) {
       e.preventDefault();
       go(`#/${PLACES[Number(k) - 1]!.id}`);
     }
@@ -252,8 +254,10 @@
               writeOpen = true;
             }}
           />
-        {:else}
+        {:else if place === "shapes"}
           <Shapes id={shapeId} ongo={(id) => go(`#/shapes/${encodeURIComponent(id)}`)} />
+        {:else}
+          <Lineage />
         {/if}
       </main>
     </div>

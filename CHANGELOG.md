@@ -9,6 +9,7 @@ what breaks and what to do about it.
 
 A transaction larger than a batch arrives once and loses nothing across a restart, on PostgreSQL,
 MySQL and MariaDB; a PostgreSQL transaction larger than memory is captured with bounded memory.
+The server reports its pipelines to OpenLineage backends, with column lineage where it can prove it.
 **Upgrade now if you capture MySQL or MariaDB, or write to Snowflake**: 0.23 can lose rows on a
 restart in both.
 
@@ -75,6 +76,23 @@ its slot, so the guides drop the `wal_level` step and its restart.
 - *Evidence*: `postgres_default_wal_level_integration` captures from a stock `postgres:19` on
   both WAL transports, and fails its precondition when `wal_level=logical` is planted.
 
+### Added: what decoding costs the primary, and the slot before it stalls
+
+Each slot sample also reads the slot's `pg_stat_replication_slots` row: what decoding spilled to
+the primary's disk or streamed instead, as `rustcdc_replication_slot_{spill,stream}_{transactions,bytes}_total`,
+and on PostgreSQL 19 how often it outgrew `logical_decoding_work_mem`
+(`rustcdc_replication_slot_memory_exceeded_total`; absent before 19, not zero). `/status` gains
+`source.slot` with these and the slot's `wal_status` and headroom, and the console's Health view
+shows them, with the fix when the primary spills. No new privilege is needed. PostgreSQL 19's
+slot-sync skip columns mean nothing on the primary, so rustcdc does not report them; the guide
+names the query to run on the standby.
+
+- Library: `SlotDecodingStats`, `RuntimeAdminSnapshot::replication_slot_decoding`.
+- *Evidence*: `postgres_slot_decoding_counters` spills a 20 000-row transaction on PostgreSQL 15
+  and 19, and fails when the stats row is not read; a malformed or missing row costs the counters,
+  never the `wal_status` sample (`a_malformed_stats_row_leaves_only_its_counter_unread`); the
+  unauthenticated `/status` probe now carries a sampled slot.
+
 ### Added: an experimental `debezium_json` codec (#38)
 
 `[sink.codec] type = "debezium_json"` (library: `DebeziumJsonCodec`, feature `debezium-json`)
@@ -90,6 +108,61 @@ project's format. Thanks to @vu2jpr for the proposal.
   it does not reproduce fails the event instead of going out as text.
 - *Evidence*: `tests/debezium_json_corpus.rs` matches a corpus recorded from Debezium Server
   3.6.0.Final record for record; each of about 40 mappings, planted wrong, fails it.
+
+### Added: OpenLineage
+
+`[lineage]` with a `job` name reports the pipeline to Marquez, DataHub, OpenMetadata or any
+OpenLineage backend: one run per process, with every source table it delivered rows from and every
+destination they reached, named by the OpenLineage conventions so the graph joins the jobs on
+either side. Column lineage, as direct identities, is sent only where every row of every flow into
+an output arrived with its table shape and the destination keeps columns by name (Kafka, HTTP,
+files); rustcdc does not guess a mapping. Events are sent in the background after commit: a slow or
+dead backend costs lineage events, counted in `rustcdc_lineage_events_total`, never a batch. A
+`FAIL` event carries the error with credentials removed. Without `url` the transport comes from
+`openlineage.yml` or `OPENLINEAGE_*`, and the server refuses to start when that sends without TLS to
+a remote host, or into the standard output a `stdout` sink writes. `GET /lineage` and a fifth
+console place, **Lineage** (⌘5), show where events go, the flows, the column claim per flow and the
+event exactly as sent.
+
+- Library: `TableRouter::target_for` returns a `RouteTarget`, the typed answer to which sink an
+  event goes to; `route_for`, `matched_pattern_for` and `send` all ask it.
+- *Evidence*: `column_lineage_only_where_the_shape_survived` (a mask and a column removal through
+  the real transform chain); `lineage_backend_that_never_answers_does_not_hold_a_batch`;
+  `dead_lettered_and_filtered_events_make_no_flow`;
+  `lineage_requires_the_read_token_and_serves_a_valid_event` (the served event passes
+  OpenLineage validation); `the_served_event_is_the_prepared_one`;
+  `a_plaintext_transport_from_the_environment_is_refused_unless_allowed`;
+  `a_transport_writing_to_stdout_is_refused_beside_a_stdout_sink`; `fail_reports_the_scrubbed_error`.
+
+### Fixed: the HTTP sink refused `[::1]`, and named sinks' URL errors
+
+- The HTTP sink accepts plaintext to `http://[::1]`, as it always did to `127.0.0.1`. The HTTP
+  sink, Snowflake, Zerobus and OTLP now share one loopback check instead of three. A scheme-less Zerobus endpoint such as
+  `localhost:50051` no longer passes as loopback and reached the client with TLS off; write
+  `http://localhost:50051`.
+- A plaintext URL in a named HTTP sink is reported as `sinks.<name>.http.url`, not as the default
+  sink's `sink.http.url`, and with one `invalid configuration:` prefix instead of two.
+- The library enables serde_json's `float_roundtrip` itself. It had it only when another
+  dependency of the build did, so whether a float parsed to the nearest double depended on which
+  other crates were linked.
+- *Evidence*: `an_ipv6_loopback_http_sink_url_is_accepted_like_the_ipv4_one`,
+  `a_named_http_sink_url_error_names_the_named_sink`, `a_zerobus_endpoint_is_loopback_only_as_a_url`,
+  `the_library_enables_float_roundtrip_itself`.
+
+### Changed: schemreg 0.8, and the Apicurio settings rustcdc dropped
+
+- A registry answering 5xx or 429 with a Confluent JSON error body is now transient and retried;
+  the body's `error_code` hid the HTTP status, so such an outage failed the event.
+- Apicurio records carry the schema's `contentId`, as Apicurio 3's serializers write it.
+  `registry.apicurio_id_kind = "global_id"` (library: `ApicurioRegistryConfig::with_id_kind`)
+  keeps global ids for consumers that read them; it is refused with `flavor = "confluent"`, where
+  the registry decides.
+- With `flavor = "apicurio"`, `references` and `pool_max_idle_per_host` were silently dropped;
+  references now register as artifact references, and the pool size applies.
+- One jsonschema in the tree, so four `cargo deny` exceptions are gone.
+- *Evidence*: `apicurio_registry_config_is_carried_through_verbatim` (failed on `pool_max_idle_per_host`
+  before the fix), `apicurio_id_kind_only_with_the_apicurio_flavor`,
+  `a_server_error_with_an_error_body_is_transient`.
 
 ### Security: dependency advisories
 
@@ -112,6 +185,8 @@ more than nine fraction digits and read a leap second `:60` as `:59`.
 
 ### Changed: dependencies and the local gate
 
+- krafka 0.33 (share-group admin; nothing rustcdc uses changed); pin-project-lite and sha2 off
+  yanked versions.
 - opentelemetry 0.33, tracing-opentelemetry 0.34, protox 0.10 (one duplicate crate fewer),
   testcontainers 0.28. Majors that would duplicate a crate, or that `iceberg` 0.11 pins, stay.
 - `cargo xtask gate` adds `lib-subset`, `lib-mysql` and `doc`: #48 passed the gate and failed 25
@@ -122,9 +197,13 @@ more than nine fraction digits and read a leap second `:60` as `:59`.
 
 - `PostgresOffset` and `MysqlOffset` gain a public field, `transaction`; struct literals add
   `transaction: None`, or use `::new`. `PostgresSourceConfig` gains `transaction_buffer_bytes`.
-- `StreamHandle` gains `resume_within` (defaulted); a handle that wraps another must forward it.
+- `StreamHandle` gains `resume_within` and `replication_slot_decoding` (both defaulted); a handle
+  that wraps another must forward them.
 - `Codec` and `AsyncCodec` gain a defaulted `delivery()`; `BuiltSink::send_encoded` and
   `KafkaSink::send_encoded` take `Option<Bytes>` keys.
+- A scheme-less `sink.zerobus.endpoint` is refused; give it a scheme.
+- `ConfluentProtobufDecoder::decode` is synchronous; drop the `.await`. It makes no registry call.
+- `ApicurioRegistryConfig` gains `id_kind`; `ApicurioIdKind` is new.
 - `sink.snowflake.resume_scan_max_events` is removed;
   `rustcdc_sink_snowflake_resume_scan_exhausted_total` is now
   `rustcdc_sink_snowflake_resume_boundary_mismatches_total`.
@@ -137,6 +216,9 @@ more than nine fraction digits and read a leap second `:60` as `:59`.
 - Under `sql_peek`, a transaction over 256 MiB of events now stops the stream instead of growing
   memory: raise `transaction_buffer_bytes`, or use `streaming_replication`.
 - MySQL and MariaDB still hold an open transaction in memory until its XID.
+- With `flavor = "apicurio"`, records now carry content ids where 0.23 wrote global ids. Consumers
+  that resolve global ids need `registry.apicurio_id_kind = "global_id"`; Apicurio 3's own
+  deserializers read content ids by default.
 
 ## 0.23.2
 

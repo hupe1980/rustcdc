@@ -88,8 +88,22 @@ export type Status = {
   slo: { checkpoint_age_seconds?: number | null; source_lag_seconds?: number | null; readiness_rate?: number | null };
   incremental_snapshot?: SnapshotProgress | null;
   /** A transaction the source is receiving before its commit. */
-  source?: { open_transaction?: OpenTransaction | null };
+  source?: { open_transaction?: OpenTransaction | null; slot?: ReplicationSlot | null };
   audit: { entries_total: number; recent_entries: AuditEntry[] };
+};
+
+/** The PostgreSQL replication slot as last sampled; counters are null where the server has none. */
+export type ReplicationSlot = {
+  wal_status: "reserved" | "extended" | "unreserved" | "lost" | null;
+  safe_wal_size_bytes: number | null;
+  decoding: {
+    spill_transactions: number | null;
+    spill_bytes: number | null;
+    stream_transactions: number | null;
+    stream_bytes: number | null;
+    /** PostgreSQL 19+. */
+    memory_exceeded: number | null;
+  } | null;
 };
 
 export type OpenTransaction = { xid: number; changes: number; bytes: number; spilled: boolean; started_at_ms: number };
@@ -105,3 +119,32 @@ export type RowShape = { id: string; schema: string; table: string; columns?: Sh
 
 export type SignalAction = "execute_snapshot" | "pause_snapshot" | "resume_snapshot" | "stop_snapshot" | "log_marker";
 export type SignalAccepted = { signal_id: string; action_type: SignalAction; state: string };
+
+export type LineageDataset = { namespace: string; name: string };
+/** What can be said about a flow's columns: see `GET /lineage` in the OpenAPI document. */
+export type ColumnLineage = "identity" | "rewritten" | "unknown" | "not_by_name";
+/** One source table to one destination. `columns`: those that arrived untouched, when `column_lineage` is `identity`. */
+export type LineageFlow = {
+  source: LineageDataset;
+  destination: LineageDataset | null;
+  columns: string[] | null;
+  column_lineage: ColumnLineage;
+  first_seen_at: string;
+  last_seen_at: string;
+};
+export type Lineage =
+  | { enabled: false }
+  | {
+      enabled: true;
+      job: LineageDataset;
+      run_id: string;
+      /** Where events go, for display: a URL without credentials, a topic, a file, the console. */
+      destination: string;
+      /** What chose that: `code` (`lineage.url`), an openlineage.yml path, `environment variables`, `defaults`. */
+      configured_by: string;
+      /** The OpenLineage run event last sent; null before the run starts. */
+      event: Record<string, unknown> | null;
+      flows: LineageFlow[];
+      delivery: { sent: number; failed: number; dropped: number };
+      flows_refused: number;
+    };

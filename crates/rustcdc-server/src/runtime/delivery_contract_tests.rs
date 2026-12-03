@@ -1189,3 +1189,169 @@ async fn a_lost_slot_at_startup_parks() {
         "a lost slot at startup must park and then stop cleanly, not fail the start"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Lineage: reporting, never on the commit path
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A lineage backend that accepts the connection and never answers.
+#[derive(Debug)]
+struct NeverAnswers;
+
+#[async_trait]
+impl rustlineage::Transport for NeverAnswers {
+    async fn send(&self, _event: &rustlineage::Event) -> rustlineage::Result<()> {
+        std::future::pending().await
+    }
+}
+
+/// Report the pipeline's flows through `client`, as `[lineage]` would.
+fn report_lineage(
+    pipeline: &mut Pipeline,
+    state_dir: &Path,
+    output_path: &Path,
+    client: rustlineage::Client,
+) -> crate::lineage::Lineage {
+    let mut config = config_for(state_dir, output_path);
+    config.lineage = Some(toml::from_str("job = \"ledger-cdc\"").expect("lineage section"));
+    let lineage =
+        crate::lineage::Lineage::with_client(&config, client, std::time::Duration::from_millis(1))
+            .expect("lineage")
+            .drain_within(std::time::Duration::from_millis(50));
+    pipeline.transform_pipeline = TransformPipeline::from_config(Default::default(), Vec::new())
+        .expect("an empty transform pipeline")
+        .with_lineage(Some(lineage.clone()));
+    lineage
+}
+
+/// **Lineage cannot hold a batch.** The backend never answers; every batch still commits,
+/// the health verdict is what it is without lineage, and the undelivered events are
+/// counted rather than waited for.
+#[tokio::test]
+async fn lineage_backend_that_never_answers_does_not_hold_a_batch() {
+    let control_dir = tempfile::tempdir().expect("tempdir");
+    let control_output = control_dir.path().join("out.jsonl");
+    let mut control = Pipeline::start(control_dir.path(), &control_output, 6, 3, &[]).await;
+    control.pump(4).await;
+    let verdict_without_lineage = control.admin_state.health_snapshot_for_tests().await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = dir.path().join("out.jsonl");
+    let mut pipeline = Pipeline::start(dir.path(), &output, 6, 3, &[]).await;
+    // The client's own bound on a send is longer than this test runs: nothing here
+    // finishes because a send gave up.
+    let client = rustlineage::Client::builder()
+        .transport(NeverAnswers)
+        .queue_capacity(1)
+        .retry(rustlineage::RetryPolicy::none().max_elapsed(std::time::Duration::from_secs(600)))
+        .build()
+        .expect("client");
+    let lineage = report_lineage(&mut pipeline, dir.path(), &output, client);
+    lineage.start();
+
+    let handled = tokio::time::timeout(std::time::Duration::from_secs(10), pipeline.pump(4))
+        .await
+        .expect("a batch waited on the lineage backend");
+    assert_eq!(handled, 2);
+    assert_eq!(delivered_ids(&output), vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        pipeline.admin_state.health_snapshot_for_tests().await,
+        verdict_without_lineage
+    );
+    assert_eq!(lineage.stats().flows, 1, "the committed flow was observed");
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        lineage.finish("clean_stop", None),
+    )
+    .await
+    .expect("shutdown is bounded");
+    assert!(
+        lineage.stats().dropped >= 1,
+        "events the backend could not take are counted: {:?}",
+        lineage.stats()
+    );
+}
+
+/// A row that was quarantined or filtered out never reached the destination, so it makes
+/// no flow; the same rows delivered do.
+#[tokio::test]
+async fn dead_lettered_and_filtered_events_make_no_flow() {
+    // Delivered: one flow, so the two cases below are not vacuous.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = dir.path().join("out.jsonl");
+    let mut pipeline = Pipeline::start(dir.path(), &output, 3, 3, &[]).await;
+    let (client, _recorder) = rustlineage::testing::client();
+    let lineage = report_lineage(&mut pipeline, dir.path(), &output, client);
+    pipeline.pump(1).await;
+    assert_eq!(lineage.stats().flows, 1);
+
+    // Filtered: every row dropped by a transform.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = dir.path().join("out.jsonl");
+    let mut pipeline = Pipeline::start(dir.path(), &output, 3, 3, &[]).await;
+    let (client, _recorder) = rustlineage::testing::client();
+    let lineage = report_lineage(&mut pipeline, dir.path(), &output, client);
+    let rules: Vec<crate::config::schema::TransformRuleConfig> = toml::from_str::<toml::Value>(
+        r#"
+[[rules]]
+name = "only_orders"
+[[rules.actions]]
+type = "filter"
+include_tables = ["orders"]
+"#,
+    )
+    .expect("toml")["rules"]
+        .clone()
+        .try_into()
+        .expect("rules");
+    pipeline.transform_pipeline = TransformPipeline::from_config(Default::default(), rules)
+        .expect("pipeline")
+        .with_lineage(Some(lineage.clone()));
+    pipeline.pump(1).await;
+    assert!(delivered_ids(&output).is_empty());
+    assert_eq!(lineage.stats().flows, 0, "a filtered row went nowhere");
+
+    // Dead-lettered: every row over the size limit, quarantined.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = dir.path().join("out.jsonl");
+    let mut pipeline =
+        Pipeline::start_with_max_event_bytes(dir.path(), &output, 3, 3, &[], 1).await;
+    let (client, _recorder) = rustlineage::testing::client();
+    let lineage = report_lineage(&mut pipeline, dir.path(), &output, client);
+    let dlq = tokio::sync::Mutex::new(
+        crate::dlq::DeadLetterQueue::build(&crate::config::dlq::DlqConfig {
+            enabled: true,
+            target: crate::config::dlq::DlqTarget::File(crate::config::dlq::FileDlqConfig {
+                path: dir.path().join("dlq.jsonl").display().to_string(),
+                max_bytes: 1 << 20,
+            }),
+        })
+        .await
+        .expect("dlq builds")
+        .expect("enabled dlq is present"),
+    );
+    let batch = pipeline.runtime.poll_event_batch().await.expect("poll");
+    let outcome = handle_polled_batch(
+        &mut pipeline.runtime,
+        &mut pipeline.router,
+        &pipeline.transform_pipeline,
+        &pipeline.admin_state,
+        &pipeline.checkpoint_age_source,
+        &mut pipeline.reconciler,
+        &pipeline.loop_config,
+        &pipeline.recovery_policy,
+        &mut pipeline.recoverable,
+        &mut pipeline.metrics,
+        &pipeline.sink_metrics,
+        Some(&dlq),
+        None,
+        batch,
+    )
+    .await;
+    assert!(
+        outcome.is_none(),
+        "the batch completes with its rows quarantined"
+    );
+    assert_eq!(lineage.stats().flows, 0, "a quarantined row went nowhere");
+}

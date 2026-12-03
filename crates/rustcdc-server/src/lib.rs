@@ -42,6 +42,7 @@ pub mod commands;
 pub mod config;
 pub mod dlq;
 pub mod error;
+pub mod lineage;
 /// Secret redaction for the `/status` config snapshot.
 ///
 /// Public so the randomised property suite in `tests/fuzz_properties.rs` and the

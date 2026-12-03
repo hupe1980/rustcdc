@@ -122,7 +122,8 @@ async fn run_pipeline(
     .with_row_shapes(crate::runtime::row_shapes::RowShapeDeliveryPlan::new(
         app_config.runtime.row_shape,
         admin_state.delivered_shapes(),
-    ));
+    ))
+    .with_lineage(admin_state.lineage().cloned());
 
     // ── Backend dispatch ──────────────────────────────────────────────────
     let state =
@@ -297,6 +298,9 @@ async fn run_with_runtime_state(
     }
 
     admin_state.set_state(InstanceState::Running).await;
+    if let Some(lineage) = admin_state.lineage() {
+        lineage.start();
+    }
     let sink_name = sink.name().to_string();
     let requested_delivery_contract = app_config.delivery_contract.as_label().to_string();
     let sink_delivery_guarantee = sink.delivery_guarantee().as_label().to_string();
@@ -1035,6 +1039,7 @@ pub(crate) mod tests {
             snapshot_tables: Vec::new(),
             incremental_snapshot: Default::default(),
             dlq: Default::default(),
+            lineage: None,
             sinks: Vec::new(),
         }
     }

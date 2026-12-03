@@ -270,6 +270,48 @@ fn redact_query_secrets(rest: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// Redact credentials from prose: an error message, a log line, anything not shaped as a
+/// configuration document.
+///
+/// [`strip_url_userinfo`] expects the whole string to be one URL, so a message such as
+/// `connection to postgres://cdc:pw@db:5432/app failed` passed through it untouched. This
+/// applies the same rules to each whitespace-separated token instead: a token holding a URL
+/// loses its userinfo and its secret-named query values, and a bare `name=value` token whose
+/// name looks secret (a libpq `password=…`) loses its value.
+pub fn redact_free_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for token in text.split_inclusive(char::is_whitespace) {
+        let (word, space) = token.split_at(token.trim_end().len());
+        out.push_str(&redact_token(word));
+        out.push_str(space);
+    }
+    out
+}
+
+fn redact_token(word: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if let Some(scheme_end) = word.find("://") {
+        // The scheme starts after whatever wraps the URL in prose: a quote, a parenthesis.
+        let start = word[..scheme_end]
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_ascii_alphanumeric() || "+-.".contains(*c))
+            .last()
+            .map_or(scheme_end, |(index, _)| index);
+        return match strip_url_userinfo(&word[start..]) {
+            Some(stripped) => Cow::Owned(format!("{}{stripped}", &word[..start])),
+            None => Cow::Borrowed(word),
+        };
+    }
+    if let Some((name, _)) = word.split_once('=') {
+        let bare = name.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        if !bare.is_empty() && is_sensitive_key_name(bare) {
+            return Cow::Owned(format!("{name}=[REDACTED]"));
+        }
+    }
+    Cow::Borrowed(word)
+}
+
 fn redact_value(v: &mut serde_json::Value, path: &mut Vec<String>) {
     match v {
         serde_json::Value::Object(map) => {
@@ -599,5 +641,28 @@ mod tests {
                  so the entry changes nothing. Remove it."
             );
         }
+    }
+
+    #[test]
+    fn credentials_inside_prose_are_redacted() {
+        let text = "runtime_poll_error: connecting to postgres://cdc:hunter2@db:5432/app?sslpassword=s3 \
+                    failed ('https://u:p@api.example.com/x?api_key=k1&page=2'), dsn host=db password=pw2";
+        let out = super::redact_free_text(text);
+        for secret in ["hunter2", "s3 ", "u:p@", "k1", "pw2"] {
+            assert!(!out.contains(secret), "{secret} survived: {out}");
+        }
+        for kept in [
+            "runtime_poll_error",
+            "db:5432/app",
+            "api.example.com/x",
+            "page=2",
+            "host=db",
+        ] {
+            assert!(out.contains(kept), "{kept} was lost: {out}");
+        }
+        assert_eq!(
+            super::redact_free_text("nothing to see here"),
+            "nothing to see here"
+        );
     }
 }
