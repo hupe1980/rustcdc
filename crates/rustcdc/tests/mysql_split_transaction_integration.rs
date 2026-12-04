@@ -5,6 +5,9 @@
 //! transaction larger than one batch is checkpointed part-way through. That checkpoint must
 //! resume where a restart delivers the rest of the transaction: never after its commit, and
 //! never from its start.
+//!
+//! With a small `transaction_buffer_bytes` the connector itself releases the transaction before
+//! its XID, so the first batch arrives without a total.
 #![cfg(feature = "mysql")]
 
 #[path = "support/matrix.rs"]
@@ -44,18 +47,38 @@ fn runtime(config: &MysqlSourceConfig, dir: &std::path::Path) -> rustcdc::Result
     )
 }
 
-fn row_ids(batch: &rustcdc::EventBatch) -> Vec<i64> {
+/// A delivered row: its id, its transaction's id and whether it carried the total.
+#[derive(Debug, Clone, Copy)]
+struct Row {
+    id: i64,
+    tx_id: u64,
+    has_total: bool,
+}
+
+fn rows(batch: &rustcdc::EventBatch) -> Vec<Row> {
     batch
         .events()
         .iter()
         .filter(|event| !event.op.is_schema_change())
-        .filter_map(|event| event.after.as_ref()?.get("id")?.as_str()?.parse().ok())
+        .filter_map(|event| {
+            let tx = event.transaction.as_ref()?;
+            Some(Row {
+                id: event.after.as_ref()?.get("id")?.as_str()?.parse().ok()?,
+                tx_id: tx.tx_id,
+                has_total: tx.total_events.is_some(),
+            })
+        })
         .collect()
 }
 
 /// Commits the first batch of a `ROWS`-row transaction, stops, restarts from the checkpoint,
-/// and returns every row id the two sessions delivered, in delivery order.
-async fn delivered_across_a_restart(image: &str, tag: &str) -> rustcdc::Result<Vec<i64>> {
+/// and returns every row the two sessions delivered, in delivery order, with how many the
+/// first delivered.
+async fn delivered_across_a_restart(
+    image: &str,
+    tag: &str,
+    transaction_buffer_bytes: u64,
+) -> rustcdc::Result<(Vec<Row>, usize)> {
     let container = GenericImage::new(image, tag)
         .with_exposed_port(3306.tcp())
         .with_wait_for(WaitFor::message_on_stderr("ready for connections"))
@@ -105,6 +128,7 @@ async fn delivered_across_a_restart(image: &str, tag: &str) -> rustcdc::Result<V
         server_id: 4343,
         transport: TransportConfig::plaintext(),
         stream_poll_interval_ms: 50,
+        transaction_buffer_bytes,
         ..MysqlSourceConfig::default()
     };
     let dir = tempfile::tempdir().map_err(rustcdc::Error::IoError)?;
@@ -129,18 +153,19 @@ async fn delivered_across_a_restart(image: &str, tag: &str) -> rustcdc::Result<V
     let mut delivered = Vec::new();
     for _ in 0..100 {
         let batch = first.poll_event_batch().await?;
-        let ids = row_ids(&batch);
+        let rows = rows(&batch);
         first.commit_ack(batch.ack_mode()).await?;
-        if !ids.is_empty() {
+        if !rows.is_empty() {
             assert!(
-                ids.len() < ROWS as usize,
+                rows.len() < ROWS as usize,
                 "the transaction must be split for this test to mean anything"
             );
-            delivered.extend(ids);
+            delivered.extend(rows);
             break;
         }
     }
     assert!(!delivered.is_empty(), "session 1 delivered nothing");
+    let first_session = delivered.len();
     // Stop without delivering the rest, as a crash would.
     drop(first);
 
@@ -150,26 +175,46 @@ async fn delivered_across_a_restart(image: &str, tag: &str) -> rustcdc::Result<V
     let mut idle = 0;
     while idle < 20 {
         let batch = second.poll_event_batch().await?;
-        let ids = row_ids(&batch);
+        let rows = rows(&batch);
         second.commit_ack(batch.ack_mode()).await?;
-        if ids.is_empty() {
+        if rows.is_empty() {
             idle += 1;
         } else {
             idle = 0;
-            delivered.extend(ids);
+            delivered.extend(rows);
         }
     }
     drop(second);
-    Ok(delivered)
+    Ok((delivered, first_session))
 }
 
-async fn assert_no_row_is_lost(image: &str, tag: &str) -> rustcdc::Result<()> {
+async fn assert_no_row_is_lost(
+    image: &str,
+    tag: &str,
+    transaction_buffer_bytes: u64,
+) -> rustcdc::Result<()> {
     install_rustls_provider();
     if std::env::var("CDC_RS_RUN_DOCKER_TESTS").as_deref() != Ok("1") {
         eprintln!("skipping {image} split transaction test (set CDC_RS_RUN_DOCKER_TESTS=1)");
         return Ok(());
     }
-    let delivered = delivered_across_a_restart(image, tag).await?;
+    let (rows, first_session) =
+        delivered_across_a_restart(image, tag, transaction_buffer_bytes).await?;
+    let released_early = transaction_buffer_bytes < 64 * 1024;
+    assert_eq!(
+        rows[..first_session].iter().all(|row| !row.has_total),
+        released_early,
+        "the first batch carries a total only when the transaction was held to its XID"
+    );
+    // The replay is the same transaction to every consumer that keys on its id.
+    assert!(
+        rows.iter().all(|row| row.tx_id == rows[0].tx_id),
+        "a restart changed the transaction's id: {:?}",
+        rows.iter()
+            .map(|row| row.tx_id)
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+    let delivered: Vec<i64> = rows.iter().map(|row| row.id).collect();
     let missing: Vec<i64> = (1..=ROWS).filter(|id| !delivered.contains(id)).collect();
     assert!(
         missing.is_empty(),
@@ -189,12 +234,32 @@ async fn assert_no_row_is_lost(image: &str, tag: &str) -> rustcdc::Result<()> {
     Ok(())
 }
 
+/// Small enough that a 300-row transaction is released long before its XID.
+const SMALL_BUFFER: u64 = 4 * 1024;
+
 #[tokio::test(flavor = "multi_thread")]
 async fn mysql_restart_inside_a_split_transaction_loses_no_row() -> rustcdc::Result<()> {
-    assert_no_row_is_lost("mysql", matrix::full(matrix::Engine::Mysql)).await
+    let default = rustcdc::MysqlSourceConfig::default_transaction_buffer_bytes();
+    assert_no_row_is_lost("mysql", matrix::full(matrix::Engine::Mysql), default).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mariadb_restart_inside_a_split_transaction_loses_no_row() -> rustcdc::Result<()> {
-    assert_no_row_is_lost("mariadb", matrix::full(matrix::Engine::Mariadb)).await
+    let default = rustcdc::MysqlSourceConfig::default_transaction_buffer_bytes();
+    assert_no_row_is_lost("mariadb", matrix::full(matrix::Engine::Mariadb), default).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_restart_inside_a_transaction_released_early_loses_no_row() -> rustcdc::Result<()> {
+    assert_no_row_is_lost("mysql", matrix::full(matrix::Engine::Mysql), SMALL_BUFFER).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mariadb_restart_inside_a_transaction_released_early_loses_no_row() -> rustcdc::Result<()> {
+    assert_no_row_is_lost(
+        "mariadb",
+        matrix::full(matrix::Engine::Mariadb),
+        SMALL_BUFFER,
+    )
+    .await
 }

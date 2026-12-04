@@ -1,18 +1,14 @@
-#[cfg(test)]
-use std::path::PathBuf;
 use std::{
     collections::HashMap,
-    fs,
-    path::Path,
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
 
-use arrow_array::{RecordBatch, StringArray, builder::StringDictionaryBuilder, types::Int8Type};
-use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use arrow_array::RecordBatch;
 use iceberg::ErrorKind;
-use iceberg::spec::{DataFileFormat, NestedField, PrimitiveType, Schema, Type};
+use iceberg::arrow::RecordBatchPartitionSplitter;
+use iceberg::spec::{DataFile, DataFileFormat};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -30,22 +26,61 @@ use iceberg_catalog_s3tables::{
     S3TABLES_CATALOG_PROP_ENDPOINT_URL, S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN,
     S3TablesCatalogBuilder,
 };
-use iceberg_storage_opendal::OpenDalStorageFactory;
-use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-use parquet::file::properties::WriterProperties;
+use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 use rustcdc::{
     core::{Error as RtError, Event},
-    fingerprint_event_stable,
     sink::SinkAdapter,
 };
 use tokio::time::{Duration, sleep};
 
-use crate::config::schema::{IcebergSchemaMode, IcebergSinkConfig, IcebergStorageConfig};
+use crate::config::schema::IcebergSinkConfig;
 use crate::config::sink::IcebergCatalogConfig;
+use crate::sink::resume::{Decision, Position, Resume};
+
+mod auth;
+mod log_table;
+
+/// Snapshot-summary keys this sink writes on every commit.
+const SUMMARY_WRITER: &str = "rustcdc.writer";
+const SUMMARY_POSITION: &str = "rustcdc.position";
+const SUMMARY_COMMIT: &str = "rustcdc.commit";
+
+/// Who the sink writes as, and the durable checkpoint its positions count from.
+#[derive(Debug, Clone)]
+pub(crate) struct Writer {
+    pub(crate) id: String,
+    pub(crate) durable: crate::state::DurableCheckpoint,
+}
+
+/// The newest snapshot this writer committed, as its summary records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Marker {
+    snapshot_id: i64,
+    position: Position,
+    commit: String,
+}
+
+/// A commit whose outcome the catalog did not report: it may or may not have landed.
+#[derive(Debug)]
+struct Unconfirmed {
+    commit: String,
+    files: Vec<String>,
+}
 
 pub struct IcebergSink {
     cfg: IcebergSinkConfig,
     pending: Vec<Event>,
+    /// The position of the last buffered event: the marker of the next commit.
+    pending_end: Option<Position>,
+    writer: Writer,
+    resume: Resume,
+    /// The commit id of this writer's newest marker, as this process last saw it. Any other
+    /// newest marker of this writer means a second writer commits under the same id.
+    last_commit: Option<String>,
+    /// Settled before anything else is buffered: the runtime re-sends the batch.
+    unconfirmed: Option<Unconfirmed>,
+    /// A commit failed: the next `send` or `flush` re-reads the table's marker first.
+    needs_reconcile: bool,
     /// Running byte estimate for the in-memory pending buffer.
     /// Used to enforce `cfg.max_pending_bytes` backpressure.
     pending_bytes: usize,
@@ -56,11 +91,6 @@ pub struct IcebergSink {
     /// the trait, and `commit` already takes `&dyn Catalog`.
     catalog: Arc<dyn Catalog>,
     table_ident: TableIdent,
-    file_name_prefix: String,
-    flush_lock: Arc<tokio::sync::Mutex<()>>,
-    flush_concurrent_attempts: Arc<AtomicU64>,
-    flush_lock_contention_ms_total: Arc<AtomicU64>,
-    flush_lock_contention_ms_max: Arc<AtomicU64>,
     /// Counts data files written to storage that could not be committed to the
     /// Iceberg catalog (orphaned by a terminal commit failure). Non-zero values
     /// indicate storage bloat that an operator should clean up manually.
@@ -78,93 +108,22 @@ fn now_epoch_ms() -> u64 {
 }
 
 impl IcebergSink {
-    pub async fn open(cfg: &IcebergSinkConfig) -> rustcdc::core::Result<Self> {
+    pub(crate) async fn open(
+        cfg: &IcebergSinkConfig,
+        writer: Writer,
+    ) -> rustcdc::core::Result<Self> {
         cfg.validate().map_err(RtError::ConfigError)?;
+        let catalog = build_catalog(cfg).await?;
+        Self::open_with_catalog(cfg, catalog, writer).await
+    }
 
-        // Create the local table directory only for filesystem-backed warehouses.
-        // Cloud-backed warehouses (S3, GCS, ADLS) do not use the local table_path
-        // as actual storage; attempting fs::create_dir_all on an s3:// path would
-        // silently create a local directory with that literal name.
-        let warehouse = cfg.catalog.location();
-        let is_local = warehouse.starts_with("file://")
-            || warehouse.starts_with('/')
-            || (!warehouse.contains("://"));
-        if is_local {
-            fs::create_dir_all(&cfg.table_path).map_err(RtError::IoError)?;
-        }
-
-        let storage_factory = {
-            // If the user left storage at the default (LocalFs) but the
-            // warehouse URI indicates a cloud backend, auto-infer the factory.
-            // This preserves backward compatibility while enabling cloud URIs
-            // without requiring explicit storage config.
-            let effective_storage = match &cfg.storage {
-                IcebergStorageConfig::LocalFs if !is_local => infer_storage_config(warehouse),
-                other => other.clone(),
-            };
-            build_storage_factory_from(&effective_storage, cfg)?
-        };
-
-        let catalog: Arc<dyn Catalog> = match &cfg.catalog {
-            IcebergCatalogConfig::Rest(rest) => {
-                let mut props = HashMap::from([
-                    (
-                        REST_CATALOG_PROP_URI.to_string(),
-                        rest.uri.trim().to_string(),
-                    ),
-                    (
-                        REST_CATALOG_PROP_WAREHOUSE.to_string(),
-                        warehouse.to_string(),
-                    ),
-                ]);
-                if let Some(token) = &rest.token {
-                    let resolved = token.resolve().map_err(|e| {
-                        RtError::ConfigError(format!(
-                            "sink.iceberg.catalog.rest.token could not be resolved: {e}"
-                        ))
-                    })?;
-                    props.insert("token".to_string(), resolved.trim().to_string());
-                }
-                if let Some(credential) = &rest.credential {
-                    let resolved = credential.resolve().map_err(|e| {
-                        RtError::ConfigError(format!(
-                            "sink.iceberg.catalog.rest.credential could not be resolved: {e}"
-                        ))
-                    })?;
-                    props.insert("credential".to_string(), resolved.trim().to_string());
-                }
-                Arc::new(
-                    RestCatalogBuilder::default()
-                        .with_storage_factory(Arc::new(storage_factory))
-                        .load("cdc-rest", props)
-                        .await
-                        .map_err(map_iceberg_error)?,
-                )
-            }
-            IcebergCatalogConfig::S3Tables(s3) => {
-                // No storage factory: S3 Tables owns the underlying bucket and hands back
-                // the file IO for it. Supplying our own OpenDAL factory here would point
-                // writes at a bucket the catalog does not manage, which is how data files
-                // end up unreferenced by any snapshot.
-                let mut props = HashMap::from([(
-                    S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN.to_string(),
-                    s3.table_bucket_arn.trim().to_string(),
-                )]);
-                if let Some(endpoint) = &s3.endpoint_url {
-                    props.insert(
-                        S3TABLES_CATALOG_PROP_ENDPOINT_URL.to_string(),
-                        endpoint.trim().to_string(),
-                    );
-                }
-                Arc::new(
-                    S3TablesCatalogBuilder::default()
-                        .load("cdc-s3tables", props)
-                        .await
-                        .map_err(map_iceberg_error)?,
-                )
-            }
-        };
-
+    /// Open against a catalog the caller built: the seam the tests use to run the real
+    /// write and commit path against an in-process catalog.
+    pub(crate) async fn open_with_catalog(
+        cfg: &IcebergSinkConfig,
+        catalog: Arc<dyn Catalog>,
+        writer: Writer,
+    ) -> rustcdc::core::Result<Self> {
         let namespace = NamespaceIdent::new(cfg.namespace.clone());
         let table_ident = TableIdent::new(namespace.clone(), cfg.table_name.clone());
 
@@ -178,31 +137,48 @@ impl IcebergSink {
                 .await
                 .map_err(map_iceberg_error)?;
         }
-
-        ensure_table_exists(
-            catalog.as_ref(),
-            &cfg.table_path,
-            &namespace,
-            &table_ident,
-            cfg.schema_mode,
-        )
-        .await?;
+        let table = ensure_table_exists(catalog.as_ref(), &namespace, &table_ident, cfg).await?;
+        log_table::check(&table)?;
+        let marker = newest_marker(&table, &writer.id)?;
+        let mut resume = Resume::default();
+        resume.arm(marker.as_ref().map(|m| m.position.clone()));
+        if let Some(marker) = marker.as_ref() {
+            tracing::info!(
+                writer = %writer.id,
+                snapshot_id = marker.snapshot_id,
+                position = %marker.position.encode(),
+                "iceberg sink resumes after its last committed snapshot"
+            );
+        }
 
         Ok(Self {
             cfg: cfg.clone(),
             pending: Vec::new(),
+            pending_end: None,
+            writer,
+            resume,
+            last_commit: marker.map(|m| m.commit),
+            unconfirmed: None,
+            needs_reconcile: false,
             pending_bytes: 0,
             closed: false,
             catalog,
             table_ident,
-            file_name_prefix: format!("cdc-{}", uuid::Uuid::new_v4().simple()),
-            flush_lock: Arc::new(tokio::sync::Mutex::new(())),
-            flush_concurrent_attempts: Arc::new(AtomicU64::new(0)),
-            flush_lock_contention_ms_total: Arc::new(AtomicU64::new(0)),
-            flush_lock_contention_ms_max: Arc::new(AtomicU64::new(0)),
             orphaned_data_files_total: Arc::new(AtomicU64::new(0)),
             last_snapshot_expiry_ms: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Load the table and refuse it if it is no longer one this sink can write: another
+    /// engine may have changed it since the last load.
+    async fn load_checked_table(&self) -> rustcdc::core::Result<Table> {
+        let table = self
+            .catalog
+            .load_table(&self.table_ident)
+            .await
+            .map_err(map_iceberg_error)?;
+        log_table::check(&table)?;
+        Ok(table)
     }
 
     pub async fn send_event_json_bytes(
@@ -213,6 +189,33 @@ impl IcebergSink {
         if self.closed {
             return Err(RtError::StateError("sink is closed".to_string()));
         }
+        // Settled before anything is buffered: the resume filter runs on the way in, and the
+        // runtime is re-sending a batch whose commit may already be in the table.
+        self.reconcile().await?;
+
+        let checkpoint = self.writer.durable.get();
+        let position = match self
+            .resume
+            .admit(checkpoint, &event.source.offset, "iceberg")
+        {
+            Ok(Decision::Deliver(position)) => position,
+            Ok(Decision::Skip) => return Ok(()),
+            Err(committed) => {
+                return Err(RtError::StateError(format!(
+                    "Iceberg table '{}' holds rows of writer '{}' through checkpoint {} \
+                     (snapshot marker '{}'), but this pipeline resumes from checkpoint {}: the \
+                     checkpoint store was reset or restored, or another pipeline commits under \
+                     this writer id. Resuming would skip or duplicate rows. Restore the \
+                     checkpoint, or set sink.iceberg.writer_id to a new value to deliver from \
+                     the restored checkpoint again.",
+                    self.table_ident,
+                    self.writer.id,
+                    committed.checkpoint,
+                    committed.encode(),
+                    checkpoint,
+                )));
+            }
+        };
 
         // Accurate byte estimate: use the actual serialized JSON length of
         // the row payload rather than a fixed 256-byte constant.  This bounds
@@ -243,6 +246,7 @@ impl IcebergSink {
 
         self.pending_bytes += event_byte_estimate;
         self.pending.push(event.clone());
+        self.pending_end = Some(position);
         Ok(())
     }
 
@@ -263,49 +267,88 @@ impl IcebergSink {
         self.send_event_json_bytes(&event, event_json).await
     }
 
+    /// Commit what is buffered as one snapshot that carries this writer's marker.
+    ///
+    /// Whatever happens, the buffer is handed over: on success it is in the table, and on
+    /// failure the runtime re-sends the batch, which `reconcile` filters against what landed.
     async fn commit_pending_with_retry(&mut self) -> rustcdc::core::Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
+        let result = self.commit_pending().await;
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.pending_end = None;
+        if result.is_err() {
+            self.needs_reconcile = true;
+        }
+        result
+    }
 
+    async fn commit_pending(&mut self) -> rustcdc::core::Result<()> {
+        let end = self.pending_end.clone().ok_or_else(|| {
+            RtError::StateError("a buffered Iceberg batch has no end position".to_string())
+        })?;
+        let commit = uuid::Uuid::new_v4().to_string();
         let started_at = Instant::now();
         let snapshot_rows = self.pending.len();
-        let write_table = self
-            .catalog
-            .load_table(&self.table_ident)
-            .await
-            .map_err(map_iceberg_error)?;
-        let batch = events_to_record_batch(&self.pending, self.cfg.schema_mode)?;
-        let data_files =
-            write_data_files(&write_table, batch, &self.file_name_prefix, &self.cfg).await?;
+        let write_table = self.load_checked_table().await?;
+        let batch = log_table::record_batch(&self.pending, self.cfg.schema_mode)?;
+        let data_files = write_data_files(&write_table, batch).await?;
+        let properties = HashMap::from([
+            (SUMMARY_WRITER.to_string(), self.writer.id.clone()),
+            (SUMMARY_POSITION.to_string(), end.encode()),
+            (SUMMARY_COMMIT.to_string(), commit.clone()),
+        ]);
 
         let mut backoff_ms = self.cfg.retry_backoff_ms;
         for attempt in 1..=self.cfg.max_commit_retries {
-            let table = self
-                .catalog
-                .load_table(&self.table_ident)
-                .await
-                .map_err(map_iceberg_error)?;
+            let table = match self.load_checked_table().await {
+                Ok(table) => table,
+                // Before the first attempt nothing can have landed; after one, the answer is
+                // the table's, and it could not be read.
+                Err(e) if attempt == 1 => {
+                    self.discard_data_files(&write_table, &data_files).await;
+                    return Err(e);
+                }
+                Err(e) => {
+                    self.keep_unconfirmed(commit, &data_files);
+                    return Err(e);
+                }
+            };
+            // An earlier attempt failed after the catalog applied it.
+            if attempt > 1 && commit_landed(&table, &commit) {
+                self.committed(commit, snapshot_rows, attempt, started_at)
+                    .await;
+                return Ok(());
+            }
+            // A marker of this writer that this process did not write. None proves nothing:
+            // other writers' commits can expire this writer's snapshots.
+            if let Some(newest) = newest_marker(&table, &self.writer.id)?
+                && Some(&newest.commit) != self.last_commit.as_ref()
+            {
+                self.discard_data_files(&write_table, &data_files).await;
+                return Err(RtError::StateError(format!(
+                    "another writer committed to Iceberg table '{}' under writer id '{}' \
+                     (snapshot {}). Two writers sharing one id would skip each other's rows on \
+                     restart. Give each pipeline its own sink.iceberg.writer_id.",
+                    self.table_ident, self.writer.id, newest.snapshot_id,
+                )));
+            }
+
             let tx = Transaction::new(&table);
-            let append_action = tx.fast_append().add_data_files(data_files.clone());
+            let append_action = tx
+                .fast_append()
+                .set_snapshot_properties(properties.clone())
+                .add_data_files(data_files.clone());
             let tx = append_action
                 .apply(tx)
                 .map_err(|e| RtError::StateError(format!("iceberg append action failed: {e}")))?;
 
             match tx.commit(self.catalog.as_ref()).await {
                 Ok(_) => {
-                    tracing::info!(
-                        metric = "rustcdc_iceberg_commit",
-                        outcome = "success",
-                        snapshot_rows,
-                        attempt,
-                        retries = attempt - 1,
-                        latency_us = started_at.elapsed().as_micros() as u64,
-                        "iceberg commit completed"
-                    );
-                    self.pending.clear();
-                    self.pending_bytes = 0;
-                    self.maybe_expire_snapshots().await;
+                    self.committed(commit, snapshot_rows, attempt, started_at)
+                        .await;
                     return Ok(());
                 }
                 Err(err) if attempt < self.cfg.max_commit_retries && should_retry_commit(&err) => {
@@ -324,56 +367,39 @@ impl IcebergSink {
                     sleep(Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms.saturating_mul(2)).min(self.cfg.retry_backoff_max_ms);
                 }
-                Err(err) => {
-                    let failure_class = commit_failure_class(&err);
-                    let orphaned_paths: Vec<String> = data_files
-                        .iter()
-                        .map(|f| f.file_path().to_owned())
-                        .collect();
-                    let orphaned_count = orphaned_paths.len() as u64;
+                Err(err) if commit_definitely_refused(&err) => {
                     tracing::error!(
                         metric = "rustcdc_iceberg_commit",
                         outcome = "failure",
-                        failure_class,
+                        failure_class = commit_failure_class(&err),
                         snapshot_rows,
                         attempt,
-                        retries = attempt - 1,
                         latency_us = started_at.elapsed().as_micros() as u64,
-                        retryable = err.retryable(),
                         error = %err,
-                        orphaned_data_file_count = orphaned_count,
-                        ?orphaned_paths,
-                        "iceberg commit failed; attempting best-effort orphan cleanup"
+                        "iceberg commit refused; deleting the data files it would have added"
                     );
-
-                    // Best-effort cleanup so storage does not accumulate unboundedly.
-                    // Failure to delete is logged but does not mask the original error.
-                    //
-                    // This goes through the table's own `FileIO`, not `tokio::fs`:
-                    // `DataFile::file_path()` is a warehouse URI, so on S3, GCS or ADLS
-                    // — where an orphaned file costs money for as long as it exists —
-                    // `remove_file("s3://bucket/…")` could only ever fail with
-                    // NotFound, and every cloud deployment leaked silently.
-                    let file_io = write_table.file_io();
-                    for path in &orphaned_paths {
-                        match file_io.delete(path).await {
-                            Ok(()) => tracing::info!(
-                                orphaned_path = %path,
-                                "deleted orphaned iceberg data file"
-                            ),
-                            Err(e) => tracing::warn!(
-                                orphaned_path = %path,
-                                error = %e,
-                                "failed to delete orphaned iceberg data file; \
-                                 manual cleanup required"
-                            ),
-                        }
-                    }
-
-                    self.orphaned_data_files_total
-                        .fetch_add(orphaned_count, Ordering::Relaxed);
+                    self.discard_data_files(&write_table, &data_files).await;
                     return Err(RtError::StateError(format!(
                         "iceberg commit failed after {attempt} attempt(s): {err}"
+                    )));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        metric = "rustcdc_iceberg_commit",
+                        outcome = "unknown",
+                        failure_class = commit_failure_class(&err),
+                        snapshot_rows,
+                        attempt,
+                        latency_us = started_at.elapsed().as_micros() as u64,
+                        error = %err,
+                        "the catalog did not say whether the iceberg commit landed; its files \
+                         are kept and the table is asked before the batch is retried"
+                    );
+                    self.keep_unconfirmed(commit, &data_files);
+                    // Transient: the runtime retries the batch in place, and `reconcile`
+                    // skips what the table turns out to hold.
+                    return Err(RtError::SourceError(format!(
+                        "iceberg commit outcome unknown after {attempt} attempt(s): {err}"
                     )));
                 }
             }
@@ -382,6 +408,88 @@ impl IcebergSink {
         Err(RtError::StateError(
             "iceberg commit retry loop exhausted unexpectedly".to_string(),
         ))
+    }
+
+    async fn committed(&mut self, commit: String, rows: usize, attempt: u32, started: Instant) {
+        tracing::info!(
+            metric = "rustcdc_iceberg_commit",
+            outcome = "success",
+            snapshot_rows = rows,
+            attempt,
+            retries = attempt - 1,
+            latency_us = started.elapsed().as_micros() as u64,
+            "iceberg commit completed"
+        );
+        self.last_commit = Some(commit);
+        self.maybe_expire_snapshots().await;
+    }
+
+    fn keep_unconfirmed(&mut self, commit: String, data_files: &[DataFile]) {
+        self.unconfirmed = Some(Unconfirmed {
+            commit,
+            files: data_files
+                .iter()
+                .map(|f| f.file_path().to_string())
+                .collect(),
+        });
+    }
+
+    /// After a failed commit, learn from the table what landed before buffering again.
+    ///
+    /// The runtime re-sends the batch from its last acknowledgement, so the count rewinds to
+    /// the last successful flush, and the filter is re-armed from the table's newest marker
+    /// of this writer: rows a commit put there, early or unconfirmed, are skipped.
+    async fn reconcile(&mut self) -> rustcdc::core::Result<()> {
+        if !self.needs_reconcile {
+            return Ok(());
+        }
+        let table = self.load_checked_table().await?;
+        if let Some(unconfirmed) = self.unconfirmed.take() {
+            if commit_landed(&table, &unconfirmed.commit) {
+                tracing::info!(
+                    commit = %unconfirmed.commit,
+                    "the iceberg commit whose outcome was unknown landed; its rows are skipped \
+                     on the retry"
+                );
+            } else {
+                self.orphaned_data_files_total
+                    .fetch_add(unconfirmed.files.len() as u64, Ordering::Relaxed);
+                tracing::warn!(
+                    commit = %unconfirmed.commit,
+                    orphaned_paths = ?unconfirmed.files,
+                    "the iceberg commit whose outcome was unknown did not land; its data files \
+                     are referenced by no snapshot and are left for manual cleanup"
+                );
+            }
+        }
+        let marker = newest_marker(&table, &self.writer.id)?;
+        self.last_commit = marker.as_ref().map(|m| m.commit.clone());
+        self.resume.arm(marker.map(|m| m.position));
+        self.resume.rewind();
+        self.needs_reconcile = false;
+        Ok(())
+    }
+
+    /// Best-effort delete of data files no snapshot will reference. Through the table's own
+    /// `FileIO`, since a data file's path is a warehouse URI (`s3://…`), not a local path.
+    async fn discard_data_files(&self, table: &Table, data_files: &[DataFile]) {
+        let file_io = table.file_io();
+        for path in data_files.iter().map(DataFile::file_path) {
+            match file_io.delete(path).await {
+                Ok(()) => {
+                    tracing::info!(orphaned_path = %path, "deleted orphaned iceberg data file")
+                }
+                Err(e) => {
+                    self.orphaned_data_files_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        orphaned_path = %path,
+                        error = %e,
+                        "failed to delete orphaned iceberg data file; manual cleanup required"
+                    );
+                }
+            }
+        }
     }
 
     /// Expire old snapshots, at most once per `snapshot_expiry.interval_ms`.
@@ -418,18 +526,30 @@ impl IcebergSink {
         let older_than_ms = now_ms.saturating_sub(expiry.older_than_ms) as i64;
         let result = async {
             let table = self.catalog.load_table(&self.table_ident).await?;
+            // The table's owner turned garbage collection off, typically because a
+            // maintenance job owns expiry; deleting its snapshots would override that.
+            // iceberg-rust refuses too; checking first keeps that refusal from logging a
+            // failure every interval on a table that is working as its owner intended.
+            if !table.metadata().table_properties().gc_enabled()? {
+                return Ok(None);
+            }
             let tx = Transaction::new(&table);
             let action = tx
                 .expire_snapshots()
                 .expire_older_than_ms(older_than_ms)
                 .retain_last(expiry.retain_last);
             let tx = action.apply(tx)?;
-            tx.commit(self.catalog.as_ref()).await
+            tx.commit(self.catalog.as_ref()).await.map(Some)
         }
         .await;
 
         match result {
-            Ok(_) => tracing::info!(
+            Ok(None) => tracing::debug!(
+                metric = "rustcdc_iceberg_snapshot_expiry",
+                outcome = "skipped",
+                "the table sets gc.enabled = false; snapshot expiry left to its owner"
+            ),
+            Ok(Some(_)) => tracing::info!(
                 metric = "rustcdc_iceberg_snapshot_expiry",
                 outcome = "success",
                 retain_last = expiry.retain_last,
@@ -446,48 +566,15 @@ impl IcebergSink {
         }
     }
 
-    fn observe_flush_lock_wait(&self, wait_ms: u64) {
-        if wait_ms == 0 {
-            return;
-        }
-
-        self.flush_concurrent_attempts
-            .fetch_add(1, Ordering::Relaxed);
-        self.flush_lock_contention_ms_total
-            .fetch_add(wait_ms, Ordering::Relaxed);
-
-        let mut current_max = self.flush_lock_contention_ms_max.load(Ordering::Relaxed);
-        while wait_ms > current_max {
-            match self.flush_lock_contention_ms_max.compare_exchange_weak(
-                current_max,
-                wait_ms,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(observed) => current_max = observed,
-            }
-        }
-    }
-
-    pub fn flush_lock_contention_events_total(&self) -> u64 {
-        self.flush_concurrent_attempts.load(Ordering::Relaxed)
-    }
-
-    pub fn flush_lock_contention_ms_total(&self) -> u64 {
-        self.flush_lock_contention_ms_total.load(Ordering::Relaxed)
-    }
-
-    pub fn flush_lock_contention_ms_max(&self) -> u64 {
-        self.flush_lock_contention_ms_max.load(Ordering::Relaxed)
-    }
-
-    /// Total number of data files written to storage but never committed to the
-    /// catalog due to terminal commit failures. Exposed as
-    /// `cdc_iceberg_orphaned_data_files_total` in Prometheus metrics. Non-zero
-    /// values require operator attention to reclaim storage.
+    /// Data files no snapshot references that the sink failed to delete; each is left on
+    /// storage for manual cleanup (`rustcdc_iceberg_orphaned_data_files_total`).
     pub fn orphaned_data_files_total(&self) -> u64 {
         self.orphaned_data_files_total.load(Ordering::Relaxed)
+    }
+
+    /// Rows skipped on resume, and resume boundaries that did not match.
+    pub(crate) fn resume_counts(&self) -> (u64, u64) {
+        (self.resume.rows_skipped, self.resume.boundary_mismatches)
     }
 }
 
@@ -509,23 +596,10 @@ impl SinkAdapter for IcebergSink {
             return Err(RtError::StateError("sink is closed".to_string()));
         }
 
-        let lock_wait_started = Instant::now();
-        let flush_lock = Arc::clone(&self.flush_lock);
-        let _flush_guard = flush_lock.lock().await;
-        let lock_wait_ms = lock_wait_started.elapsed().as_micros() as u64;
-        self.observe_flush_lock_wait(lock_wait_ms);
-        if lock_wait_ms > 0 {
-            tracing::warn!(
-                metric = "rustcdc_iceberg_flush_lock_contention_ms",
-                lock_wait_ms,
-                contention_total_ms = self.flush_lock_contention_ms_total.load(Ordering::Relaxed),
-                contention_max_ms = self.flush_lock_contention_ms_max.load(Ordering::Relaxed),
-                contention_events = self.flush_concurrent_attempts.load(Ordering::Relaxed),
-                "iceberg flush lock contention observed"
-            );
-        }
-
-        self.commit_pending_with_retry().await
+        self.reconcile().await?;
+        self.commit_pending_with_retry().await?;
+        self.resume.flushed();
+        Ok(())
     }
 
     async fn close(&mut self) -> rustcdc::core::Result<()> {
@@ -541,256 +615,168 @@ impl SinkAdapter for IcebergSink {
     }
 
     fn delivery_guarantee(&self) -> rustcdc::sink::SinkDeliveryGuarantee {
-        // Iceberg sinks buffer writes in memory and commit on flush; delivery
-        // is at-least-once (duplicates possible after a crash before commit).
-        rustcdc::sink::SinkDeliveryGuarantee::AtLeastOnce
+        // Each snapshot carries this writer's position, and a restart skips what the table
+        // already holds.
+        rustcdc::sink::SinkDeliveryGuarantee::EffectivelyOnce
     }
 }
 
+/// Build the configured catalog.
+async fn build_catalog(cfg: &IcebergSinkConfig) -> rustcdc::core::Result<Arc<dyn Catalog>> {
+    match &cfg.catalog {
+        IcebergCatalogConfig::Rest(rest) => {
+            let resolve = |secret: &rustcdc::SecretString, field: &str| {
+                secret.resolve().map(|v| v.trim().to_string()).map_err(|e| {
+                    RtError::ConfigError(format!(
+                        "sink.iceberg.catalog.rest.{field} could not be resolved: {e}"
+                    ))
+                })
+            };
+            let mut props = HashMap::new();
+            for (key, value) in &rest.properties {
+                props.insert(
+                    key.clone(),
+                    resolve(value, &format!("properties.\"{key}\""))?,
+                );
+            }
+            props.insert(
+                REST_CATALOG_PROP_URI.to_string(),
+                rest.uri.trim().to_string(),
+            );
+            if let Some(warehouse) = &rest.warehouse {
+                props.insert(
+                    REST_CATALOG_PROP_WAREHOUSE.to_string(),
+                    warehouse.trim().to_string(),
+                );
+            }
+            if let Some(token) = &rest.token {
+                props.insert("token".to_string(), resolve(token, "token")?);
+            }
+            let mut builder = RestCatalogBuilder::default()
+                // The backend follows each path's scheme, so the warehouse the catalog
+                // chooses decides it; nothing here has to guess from the configured one.
+                .with_storage_factory(Arc::new(OpenDalResolvingStorageFactory::new()));
+            if let Some(credential) = &rest.credential {
+                builder = builder.with_auth_manager(auth::RenewingAuthManager::new(
+                    &resolve(credential, "credential")?,
+                    rest.oauth2_server_uri.clone(),
+                    rest.oauth2_scope.clone(),
+                ));
+            }
+            Ok(Arc::new(
+                builder
+                    .load("cdc-rest", props)
+                    .await
+                    .map_err(map_iceberg_error)?,
+            ))
+        }
+        IcebergCatalogConfig::S3Tables(s3) => {
+            // No storage factory: S3 Tables owns the bucket and hands back its file IO.
+            let mut props = HashMap::from([(
+                S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN.to_string(),
+                s3.table_bucket_arn.trim().to_string(),
+            )]);
+            if let Some(endpoint) = &s3.endpoint_url {
+                props.insert(
+                    S3TABLES_CATALOG_PROP_ENDPOINT_URL.to_string(),
+                    endpoint.trim().to_string(),
+                );
+            }
+            Ok(Arc::new(
+                S3TablesCatalogBuilder::default()
+                    .load("cdc-s3tables", props)
+                    .await
+                    .map_err(map_iceberg_error)?,
+            ))
+        }
+    }
+}
+
+/// Load the table, creating it when absent. The catalog places it: S3 Tables refuses a
+/// location set by the writer, and a REST catalog derives one from its warehouse.
 async fn ensure_table_exists(
     catalog: &dyn Catalog,
-    table_path: &Path,
     namespace: &NamespaceIdent,
     table_ident: &TableIdent,
-    _schema_mode: IcebergSchemaMode,
-) -> rustcdc::core::Result<()> {
+    cfg: &IcebergSinkConfig,
+) -> rustcdc::core::Result<Table> {
     if catalog
         .table_exists(table_ident)
         .await
         .map_err(map_iceberg_error)?
     {
-        return Ok(());
+        return catalog
+            .load_table(table_ident)
+            .await
+            .map_err(map_iceberg_error);
     }
-
-    let schema = Schema::builder()
-        .with_fields(vec![
-            Arc::new(NestedField::optional(
-                1,
-                "event_json",
-                Type::Primitive(PrimitiveType::String),
-            )),
-            Arc::new(NestedField::optional(
-                2,
-                "schema_name",
-                Type::Primitive(PrimitiveType::String),
-            )),
-            Arc::new(NestedField::required(
-                3,
-                "table_name",
-                Type::Primitive(PrimitiveType::String),
-            )),
-            Arc::new(NestedField::required(
-                4,
-                "operation",
-                Type::Primitive(PrimitiveType::String),
-            )),
-            Arc::new(NestedField::required(
-                5,
-                "event_ts_ms",
-                Type::Primitive(PrimitiveType::Long),
-            )),
-            Arc::new(NestedField::required(
-                6,
-                "source_name",
-                Type::Primitive(PrimitiveType::String),
-            )),
-            Arc::new(NestedField::required(
-                7,
-                "source_offset",
-                Type::Primitive(PrimitiveType::String),
-            )),
-            Arc::new(NestedField::required(
-                8,
-                "source_ts_ms",
-                Type::Primitive(PrimitiveType::Long),
-            )),
-            Arc::new(NestedField::required(
-                9,
-                "fingerprint_hex",
-                Type::Primitive(PrimitiveType::String),
-            )),
-            // Partial-image marker (rustcdc ≥ 0.7.0): `false` means the source could
-            // not supply every column of `after` (PostgreSQL unchanged-TOAST). Kept as
-            // a first-class column so data-quality queries can find partial events with
-            // a cheap columnar predicate; the full per-column list lives inside
-            // `event_json` when `schema_mode = "normalized_with_raw"`.
-            Arc::new(NestedField::required(
-                10,
-                "has_complete_after_image",
-                Type::Primitive(PrimitiveType::Boolean),
-            )),
-        ])
-        .build()
-        .map_err(map_iceberg_error)?;
-
-    let table_location = to_file_uri(table_path)?;
-    let table_creation = TableCreation::builder()
+    let creation = TableCreation::builder()
         .name(table_ident.name.clone())
-        .schema(schema)
-        .location(table_location)
-        .properties(HashMap::new())
+        .schema(log_table::schema().map_err(map_iceberg_error)?)
+        .properties(cfg.table_properties.clone())
         .build();
-
     catalog
-        .create_table(namespace, table_creation)
+        .create_table(namespace, creation)
         .await
-        .map_err(map_iceberg_error)?;
-
-    Ok(())
+        .map_err(map_iceberg_error)
 }
 
-fn iceberg_field(name: &str, data_type: DataType, nullable: bool, field_id: u32) -> Field {
-    let mut metadata = HashMap::new();
-    metadata.insert(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string());
-    Field::new(name, data_type, nullable).with_metadata(metadata)
-}
-
-fn events_to_record_batch(
-    events: &[Event],
-    schema_mode: IcebergSchemaMode,
-) -> rustcdc::core::Result<RecordBatch> {
-    let schema = Arc::new(ArrowSchema::new(vec![
-        iceberg_field("event_json", DataType::Utf8, true, 1),
-        iceberg_field("schema_name", DataType::Utf8, true, 2),
-        iceberg_field("table_name", DataType::Utf8, false, 3),
-        iceberg_field(
-            "operation",
-            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
-            false,
-            4,
-        ),
-        iceberg_field("event_ts_ms", DataType::Int64, false, 5),
-        iceberg_field("source_name", DataType::Utf8, false, 6),
-        iceberg_field("source_offset", DataType::Utf8, false, 7),
-        iceberg_field("source_ts_ms", DataType::Int64, false, 8),
-        iceberg_field("fingerprint_hex", DataType::Utf8, false, 9),
-        iceberg_field("has_complete_after_image", DataType::Boolean, false, 10),
-    ]));
-
-    let mut event_json = Vec::with_capacity(events.len());
-    let mut schema_name = Vec::with_capacity(events.len());
-    let mut table_name = Vec::with_capacity(events.len());
-    // Use dictionary encoding for `operation`: the set of CDC operations is tiny
-    // (insert/update/delete/read/truncate ≤ 5 distinct values), so dictionary
-    // encoding cuts per-row Parquet storage by ~8× and speeds up predicate pushdown.
-    let mut operation = StringDictionaryBuilder::<Int8Type>::new();
-    let mut event_ts_ms = Vec::with_capacity(events.len());
-    let mut source_name = Vec::with_capacity(events.len());
-    let mut source_offset = Vec::with_capacity(events.len());
-    let mut source_ts_ms = Vec::with_capacity(events.len());
-    let mut fingerprint_hex = Vec::with_capacity(events.len());
-    let mut has_complete_after_image = Vec::with_capacity(events.len());
-
-    for event in events {
-        let raw_event_json = match schema_mode {
-            IcebergSchemaMode::Normalized => None,
-            IcebergSchemaMode::NormalizedWithRaw => {
-                Some(serde_json::to_string(event).map_err(|e| {
-                    RtError::SerializationError(format!("iceberg event serialization failed: {e}"))
-                })?)
-            }
-        };
-        event_json.push(raw_event_json);
-        schema_name.push(event.schema.clone());
-        table_name.push(event.table.clone());
-        operation.append_value(format!("{:?}", event.op).to_lowercase());
-        event_ts_ms.push(i64::try_from(event.ts).unwrap_or(i64::MAX));
-        source_name.push(event.source.source_name.clone());
-        source_offset.push(event.source.offset.clone());
-        source_ts_ms.push(i64::try_from(event.source.timestamp).unwrap_or(i64::MAX));
-        fingerprint_hex.push(
-            fingerprint_event_stable(event)
-                .map_err(|e| RtError::SerializationError(e.to_string()))?,
-        );
-        has_complete_after_image.push(event.has_complete_after_image());
-    }
-
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(event_json)),
-            Arc::new(StringArray::from(schema_name)),
-            Arc::new(StringArray::from(table_name)),
-            Arc::new(operation.finish()),
-            Arc::new(arrow_array::Int64Array::from(event_ts_ms)),
-            Arc::new(StringArray::from(source_name)),
-            Arc::new(StringArray::from(source_offset)),
-            Arc::new(arrow_array::Int64Array::from(source_ts_ms)),
-            Arc::new(StringArray::from(fingerprint_hex)),
-            Arc::new(arrow_array::BooleanArray::from(has_complete_after_image)),
-        ],
-    )
-    .map_err(|e| RtError::StateError(format!("failed to build record batch: {e}")))
-}
-
+/// Write `batch` as data files the way the table says: its `write.*` properties and its
+/// default partition spec.
 async fn write_data_files(
     table: &Table,
     batch: RecordBatch,
-    file_name_prefix: &str,
-    cfg: &IcebergSinkConfig,
-) -> rustcdc::core::Result<Vec<iceberg::spec::DataFile>> {
-    let location_generator =
-        DefaultLocationGenerator::new(table.metadata()).map_err(map_iceberg_error)?;
-    let file_name_generator =
-        DefaultFileNameGenerator::new(file_name_prefix.to_string(), None, DataFileFormat::Parquet);
-    // parquet's own default is UNCOMPRESSED. CDC payloads are JSON-shaped and highly
-    // repetitive, so leaving it there stores several times the bytes for no gain.
-    let writer_properties = WriterProperties::builder()
-        .set_compression(cfg.parquet_compression.to_parquet())
-        .set_max_row_group_row_count(Some(cfg.parquet_row_group_rows))
-        .build();
-    let parquet_writer_builder =
-        ParquetWriterBuilder::new(writer_properties, table.metadata().current_schema().clone());
-    let rolling_writer_builder = RollingFileWriterBuilder::new_with_default_file_size(
-        parquet_writer_builder,
+) -> rustcdc::core::Result<Vec<DataFile>> {
+    let metadata = table.metadata();
+    let properties = metadata.table_properties();
+    let target_file_size = properties
+        .write_target_file_size_bytes()
+        .map_err(map_iceberg_error)?;
+    let parquet =
+        ParquetWriterBuilder::from_table_properties(&properties, metadata.current_schema().clone())
+            .map_err(map_iceberg_error)?;
+    let writer_builder = DataFileWriterBuilder::new(RollingFileWriterBuilder::new(
+        parquet,
+        target_file_size,
         table.file_io().clone(),
-        location_generator,
-        file_name_generator,
-    );
-    let mut data_file_writer = DataFileWriterBuilder::new(rolling_writer_builder)
-        .build(None)
-        .await
-        .map_err(map_iceberg_error)?;
+        DefaultLocationGenerator::new(metadata).map_err(map_iceberg_error)?,
+        // A prefix per write: the generator numbers files from zero, so a prefix reused by
+        // the next flush would overwrite a file an earlier snapshot already references.
+        DefaultFileNameGenerator::new(
+            format!("cdc-{}", uuid::Uuid::now_v7().simple()),
+            None,
+            DataFileFormat::Parquet,
+        ),
+    ));
 
-    data_file_writer
-        .write(batch)
-        .await
-        .map_err(map_iceberg_error)?;
-    data_file_writer.close().await.map_err(map_iceberg_error)
-}
+    let spec = metadata.default_partition_spec();
+    let groups = if spec.is_unpartitioned() {
+        vec![(None, batch)]
+    } else {
+        RecordBatchPartitionSplitter::try_new_with_computed_values(
+            metadata.current_schema().clone(),
+            spec.clone(),
+        )
+        .and_then(|splitter| splitter.split(&batch))
+        .map_err(map_iceberg_error)?
+        .into_iter()
+        .map(|(key, rows)| (Some(key), rows))
+        .collect()
+    };
 
-#[cfg(test)]
-fn find_latest_metadata_file(table_path: &Path) -> rustcdc::core::Result<Option<String>> {
-    let metadata_dir = table_path.join("metadata");
-    if !metadata_dir.is_dir() {
-        return Ok(None);
+    // One partition's writer is closed before the next opens: a batch can span thousands
+    // of partitions (a backfill over `day(event_ts)`), and each open writer buffers a row
+    // group.
+    let mut data_files = Vec::new();
+    for (partition, rows) in groups {
+        let mut writer = writer_builder
+            .build(partition)
+            .await
+            .map_err(map_iceberg_error)?;
+        writer.write(rows).await.map_err(map_iceberg_error)?;
+        data_files.extend(writer.close().await.map_err(map_iceberg_error)?);
     }
-
-    let mut newest: Option<(i32, PathBuf)> = None;
-    for entry in fs::read_dir(&metadata_dir).map_err(RtError::IoError)? {
-        let entry = entry.map_err(RtError::IoError)?;
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
-            continue;
-        };
-        let Some(version) = metadata_file_version(name) else {
-            continue;
-        };
-
-        match &newest {
-            Some((current_version, _)) if version <= *current_version => {}
-            _ => newest = Some((version, path)),
-        }
-    }
-
-    Ok(newest.map(|(_, path)| path.to_string_lossy().to_string()))
-}
-
-#[cfg(test)]
-fn metadata_file_version(file_name: &str) -> Option<i32> {
-    let version = file_name.strip_suffix(".metadata.json")?;
-    let (version, _) = version.split_once('-')?;
-    version.parse::<i32>().ok()
+    Ok(data_files)
 }
 
 fn map_iceberg_error(err: iceberg::Error) -> RtError {
@@ -814,494 +800,1077 @@ fn should_retry_commit(err: &iceberg::Error) -> bool {
     )
 }
 
-fn to_file_uri(path: &Path) -> rustcdc::core::Result<String> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(RtError::IoError)?
-            .join(path)
-    };
-    let canonical = absolute.canonicalize().map_err(RtError::IoError)?;
-
-    let file_url = url::Url::from_file_path(&canonical).map_err(|_| {
-        RtError::StateError(format!(
-            "failed to convert path '{}' to file URI",
-            canonical.display()
-        ))
-    })?;
-
-    Ok(file_url.to_string())
-}
-
-/// Build an `OpenDalStorageFactory` for the Iceberg catalog.
+/// Whether the catalog certainly did not apply the commit.
 ///
-/// Selects the correct cloud storage backend based on the explicit
-/// `storage` config field or auto-detects from the warehouse URI scheme.
-/// This replaces the previous hard-coded `OpenDalStorageFactory::Fs` which
-/// silently failed (or created spurious local directories) for cloud URIs.
-fn build_storage_factory_from(
-    storage: &IcebergStorageConfig,
-    cfg: &IcebergSinkConfig,
-) -> rustcdc::core::Result<OpenDalStorageFactory> {
-    match storage {
-        IcebergStorageConfig::LocalFs => Ok(OpenDalStorageFactory::Fs),
-
-        IcebergStorageConfig::S3 => {
-            // OpenDAL's S3 service resolves credentials via its standard chain:
-            // environment variables (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
-            // AWS_DEFAULT_REGION, AWS_ENDPOINT_URL), shared credential file,
-            // and IMDSv2 — in that order.  Set those vars in the process
-            // environment before startup or use IAM instance/task roles.
-            //
-            // iceberg-storage-opendal 0.10 dropped `configured_scheme`: the S3 storage
-            // now matches `s3://` and `s3a://` itself, so a warehouse URI written either
-            // way resolves without the sink having to sniff the prefix.
-            Ok(OpenDalStorageFactory::S3 {
-                customized_credential_load: None,
-            })
-        }
-
-        IcebergStorageConfig::Gcs => {
-            // Credentials via Application Default Credentials (ADC):
-            // GOOGLE_APPLICATION_CREDENTIALS env var, or gcloud auth,
-            // or GCE metadata service.
-            Ok(OpenDalStorageFactory::Gcs)
-        }
-
-        IcebergStorageConfig::Adls => {
-            // Azure credentials via AZURE_STORAGE_ACCOUNT_KEY,
-            // AZURE_CLIENT_ID + AZURE_TENANT_ID + AZURE_CLIENT_SECRET,
-            // or managed identity.
-            //
-            // AzureStorageScheme is a private type in iceberg-storage-opendal;
-            // construct the factory variant via serde_json deserialization
-            // (external tagging with the enum variant name).
-            let warehouse = cfg.catalog.location();
-            let scheme_str =
-                if warehouse.starts_with("abfs://") || warehouse.starts_with("abfss://") {
-                    "Abfs"
-                } else {
-                    "Adls"
-                };
-            serde_json::from_str::<OpenDalStorageFactory>(&format!(
-                r#"{{"Azdls":{{"configured_scheme":"{scheme_str}"}}}}"#
-            ))
-            .map_err(|e| RtError::ConfigError(format!("Failed to build ADLS storage factory: {e}")))
-        }
-    }
+/// Anything else — a 500, 502 or 504 ("the commit state is unknown"), a transport error after
+/// the request left — may have landed, and deleting its files would leave a snapshot that
+/// references files that are gone.
+fn commit_definitely_refused(err: &iceberg::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::CatalogCommitConflicts
+            | ErrorKind::TableNotFound
+            | ErrorKind::NamespaceNotFound
+            | ErrorKind::DataInvalid
+            | ErrorKind::PreconditionFailed
+            | ErrorKind::FeatureUnsupported
+    )
 }
 
-/// Auto-detect `IcebergStorageConfig` variant from a warehouse URI when
-/// the user left `storage` at the default `local_fs` but the warehouse
-/// indicates a cloud backend.
-pub fn infer_storage_config(warehouse: &str) -> IcebergStorageConfig {
-    if warehouse.starts_with("s3://") || warehouse.starts_with("s3a://") {
-        IcebergStorageConfig::S3
-    } else if warehouse.starts_with("gs://") || warehouse.starts_with("gcs://") {
-        IcebergStorageConfig::Gcs
-    } else if warehouse.starts_with("az://")
-        || warehouse.starts_with("abfs://")
-        || warehouse.starts_with("abfss://")
-    {
-        IcebergStorageConfig::Adls
-    } else {
-        // file://, bare path, or unknown scheme → local FS
-        IcebergStorageConfig::LocalFs
+/// The current snapshot and its ancestors, newest first.
+fn ancestry(table: &Table) -> impl Iterator<Item = &iceberg::spec::SnapshotRef> {
+    let metadata = table.metadata();
+    std::iter::successors(metadata.current_snapshot(), move |snapshot| {
+        snapshot
+            .parent_snapshot_id()
+            .and_then(|id| metadata.snapshot_by_id(id))
+    })
+}
+
+/// The newest snapshot `writer` committed, in the current snapshot's ancestry.
+///
+/// Snapshots of other writers — another pipeline, a compaction job — are passed over. A
+/// marker of this writer that does not parse was not written by this sink, and nothing it
+/// says can be compared, so it is refused rather than guessed at.
+fn newest_marker(table: &Table, writer: &str) -> rustcdc::core::Result<Option<Marker>> {
+    for snapshot in ancestry(table) {
+        let properties = &snapshot.summary().additional_properties;
+        if properties.get(SUMMARY_WRITER).map(String::as_str) != Some(writer) {
+            continue;
+        }
+        let raw = properties.get(SUMMARY_POSITION).map(String::as_str);
+        let position = raw.and_then(Position::parse).ok_or_else(|| {
+            RtError::StateError(format!(
+                "snapshot {} of Iceberg table '{}' names writer '{writer}' with position {:?}, \
+                 which this sink did not write (it writes '<checkpoint>:<index>:<digest>'). \
+                 Set sink.iceberg.writer_id to a new value.",
+                snapshot.snapshot_id(),
+                table.identifier(),
+                raw,
+            ))
+        })?;
+        return Ok(Some(Marker {
+            snapshot_id: snapshot.snapshot_id(),
+            position,
+            commit: properties.get(SUMMARY_COMMIT).cloned().unwrap_or_default(),
+        }));
     }
+    Ok(None)
+}
+
+/// Whether a snapshot in the current ancestry carries commit id `commit`.
+fn commit_landed(table: &Table, commit: &str) -> bool {
+    ancestry(table).any(|snapshot| {
+        snapshot
+            .summary()
+            .additional_properties
+            .get(SUMMARY_COMMIT)
+            .map(String::as_str)
+            == Some(commit)
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::io::Write;
+    use std::collections::{BTreeSet, HashMap};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
-    use crate::config::schema::{
-        IcebergCatalogConfig, IcebergRestCatalogConfig, IcebergSchemaMode,
-    };
     use arrow_array::{Array, StringArray};
-    use iceberg::Error;
+    use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+    use iceberg::spec::{FormatVersion, Transform, UnboundPartitionSpec};
+    use iceberg::{Catalog, CatalogBuilder, Error, NamespaceIdent, TableCreation};
     use tokio::sync::Barrier;
 
     use super::*;
+    use crate::config::schema::{IcebergRestCatalogConfig, IcebergSchemaMode};
 
-    fn event_json(id: i64, name: &str) -> String {
-        serde_json::json!({
+    #[test]
+    fn every_credential_file_io_property_must_be_deferred() {
+        use crate::config::sink::iceberg_property_is_secret;
+        use iceberg::io as p;
+        for key in [
+            p::S3_SECRET_ACCESS_KEY,
+            p::S3_SESSION_TOKEN,
+            p::S3_SSE_KEY,
+            p::GCS_CREDENTIALS_JSON,
+            p::GCS_TOKEN,
+            p::ADLS_CONNECTION_STRING,
+            p::ADLS_ACCOUNT_KEY,
+            p::ADLS_SAS_TOKEN,
+            p::ADLS_CLIENT_SECRET,
+            p::OSS_ACCESS_KEY_SECRET,
+            p::HF_TOKEN,
+            "header.Authorization",
+        ] {
+            assert!(iceberg_property_is_secret(key), "{key} is a credential");
+        }
+        for key in [
+            p::S3_ENDPOINT,
+            p::S3_ACCESS_KEY_ID,
+            p::S3_REGION,
+            p::S3_PATH_STYLE_ACCESS,
+            p::S3_SSE_TYPE,
+            p::ADLS_ACCOUNT_NAME,
+            p::GCS_PROJECT_ID,
+            "header.X-Iceberg-Access-Delegation",
+        ] {
+            assert!(
+                !iceberg_property_is_secret(key),
+                "{key} is not a credential"
+            );
+        }
+    }
+
+    fn event(id: i64, table: &str, ts_ms: u64) -> Event {
+        serde_json::from_value(serde_json::json!({
             "before": null,
-            "after": { "id": id, "name": name },
+            "after": { "id": id },
             "op": "insert",
-            "source": {
-                "source_name": "postgres",
-                "offset": format!("lsn-{id}"),
-                "timestamp": 1
-            },
-            "ts": 1,
+            "source": { "source_name": "postgres", "offset": format!("lsn-{id}"), "timestamp": ts_ms },
+            "ts": ts_ms,
             "schema": "public",
-            "table": "users",
+            "table": table,
             "primary_key": ["id"],
             "snapshot": null,
             "transaction": null,
             "envelope_version": 1
-        })
-        .to_string()
+        }))
+        .expect("event")
     }
 
-    async fn send_json(sink: &mut IcebergSink, event_json: String) {
-        sink.send_json_bytes(event_json.as_bytes())
-            .await
-            .expect("send_json")
+    fn writer(id: &str) -> Writer {
+        Writer {
+            id: id.to_string(),
+            durable: crate::state::DurableCheckpoint::default(),
+        }
     }
 
-    fn append_cfg(path: PathBuf) -> IcebergSinkConfig {
-        let catalog = IcebergCatalogConfig::Rest(IcebergRestCatalogConfig {
-            uri: std::env::var("CDC_TEST_ICEBERG_REST_URI")
-                .unwrap_or_else(|_| "http://127.0.0.1:8181".to_string()),
-            warehouse: std::env::var("CDC_TEST_ICEBERG_REST_WAREHOUSE")
-                .unwrap_or_else(|_| "file:///tmp/cdc-iceberg-warehouse".to_string()),
-            token: std::env::var("CDC_TEST_ICEBERG_REST_TOKEN")
-                .ok()
-                .map(rustcdc::SecretString::new),
-            credential: std::env::var("CDC_TEST_ICEBERG_REST_CREDENTIAL")
-                .ok()
-                .map(rustcdc::SecretString::new),
-        });
-
+    fn cfg() -> IcebergSinkConfig {
         IcebergSinkConfig {
-            table_path: path,
-            catalog,
-            namespace: "cdc".to_string(),
-            table_name: "events".to_string(),
-            schema_mode: IcebergSchemaMode::Normalized,
-            max_commit_retries: 3,
-            retry_backoff_ms: 5,
-            retry_backoff_max_ms: 20,
-            parquet_compression: Default::default(),
-            parquet_row_group_rows: 1_048_576,
-            snapshot_expiry: Default::default(),
-            max_pending_events: 100_000,
-            max_pending_bytes: 256 * 1024 * 1024,
-            storage: Default::default(),
-        }
-    }
-
-    fn has_iceberg_rest_test_env() -> bool {
-        std::env::var("CDC_TEST_ICEBERG_REST_URI").is_ok()
-            && std::env::var("CDC_TEST_ICEBERG_REST_WAREHOUSE").is_ok()
-    }
-
-    #[tokio::test]
-    async fn append_mode_writes_iceberg_metadata_and_parquet_files() {
-        if !has_iceberg_rest_test_env() {
-            eprintln!(
-                "skipping iceberg rest integration test (CDC_TEST_ICEBERG_REST_URI/CDC_TEST_ICEBERG_REST_WAREHOUSE not set)"
-            );
-            return;
-        }
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let table_root = dir.path().join("tbl");
-        let mut sink = IcebergSink::open(&append_cfg(table_root.clone()))
-            .await
-            .expect("open sink");
-
-        send_json(&mut sink, event_json(1, "a")).await;
-        send_json(&mut sink, event_json(2, "b")).await;
-        sink.flush().await.expect("flush");
-
-        assert!(has_file_suffix(&table_root, ".metadata.json"));
-        assert!(has_file_suffix(&table_root, ".parquet"));
-    }
-
-    #[test]
-    fn find_latest_metadata_file_prefers_versioned_filename_over_mtime() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let table_root = dir.path().join("tbl");
-        let metadata_dir = table_root.join("metadata");
-        fs::create_dir_all(&metadata_dir).expect("metadata dir");
-
-        let newer_name = "00002-acde-acde-acde-acde00000002.metadata.json";
-        let older_name = "00001-acde-acde-acde-acde00000001.metadata.json";
-
-        let newer_path = metadata_dir.join(newer_name);
-        let older_path = metadata_dir.join(older_name);
-
-        fs::File::create(&newer_path)
-            .and_then(|mut file| file.write_all(b"newer"))
-            .expect("write newer metadata");
-        fs::File::create(&older_path)
-            .and_then(|mut file| file.write_all(b"older"))
-            .expect("write older metadata");
-
-        let latest = find_latest_metadata_file(&table_root)
-            .expect("latest metadata lookup")
-            .expect("metadata file expected");
-
-        assert_eq!(Path::new(&latest), newer_path.as_path());
-    }
-
-    #[test]
-    fn find_latest_metadata_file_ignores_malformed_metadata_names() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let table_root = dir.path().join("tbl");
-        let metadata_dir = table_root.join("metadata");
-        fs::create_dir_all(&metadata_dir).expect("metadata dir");
-
-        let malformed_path = metadata_dir.join("zzz.metadata.json");
-        let valid_path = metadata_dir.join("00003-acde-acde-acde-acde00000003.metadata.json");
-
-        fs::File::create(&malformed_path).expect("write malformed metadata");
-        fs::File::create(&valid_path).expect("write valid metadata");
-
-        let latest = find_latest_metadata_file(&table_root)
-            .expect("latest metadata lookup")
-            .expect("metadata file expected");
-
-        assert_eq!(Path::new(&latest), valid_path.as_path());
-    }
-
-    #[tokio::test]
-    async fn reopen_reuses_latest_metadata_and_can_append_again() {
-        if !has_iceberg_rest_test_env() {
-            eprintln!(
-                "skipping iceberg rest integration test (CDC_TEST_ICEBERG_REST_URI/CDC_TEST_ICEBERG_REST_WAREHOUSE not set)"
-            );
-            return;
-        }
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let table_root = dir.path().join("tbl");
-
-        let mut sink_a = IcebergSink::open(&append_cfg(table_root.clone()))
-            .await
-            .expect("open sink a");
-        send_json(&mut sink_a, event_json(1, "a")).await;
-        sink_a.flush().await.expect("flush a");
-        drop(sink_a);
-
-        let mut sink_b = IcebergSink::open(&append_cfg(table_root.clone()))
-            .await
-            .expect("open sink b");
-        send_json(&mut sink_b, event_json(2, "b")).await;
-        sink_b.flush().await.expect("flush b");
-
-        assert!(has_file_suffix(&table_root, ".metadata.json"));
-        assert!(has_file_suffix(&table_root, ".parquet"));
-    }
-
-    #[tokio::test]
-    async fn concurrent_flushes_succeed_with_conflict_retries() {
-        if !has_iceberg_rest_test_env() {
-            eprintln!(
-                "skipping iceberg rest integration test (CDC_TEST_ICEBERG_REST_URI/CDC_TEST_ICEBERG_REST_WAREHOUSE not set)"
-            );
-            return;
-        }
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let table_root = dir.path().join("tbl");
-        run_concurrent_flushes(&table_root, 2, 6).await;
-
-        assert!(count_files_with_suffix(&table_root, ".metadata.json") >= 3);
-        assert!(count_files_with_suffix(&table_root, ".parquet") >= 2);
-    }
-
-    #[tokio::test]
-    async fn high_contention_flushes_succeed_with_four_writers() {
-        if !has_iceberg_rest_test_env() {
-            eprintln!(
-                "skipping iceberg rest integration test (CDC_TEST_ICEBERG_REST_URI/CDC_TEST_ICEBERG_REST_WAREHOUSE not set)"
-            );
-            return;
-        }
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let table_root = dir.path().join("tbl");
-
-        run_concurrent_flushes(&table_root, 4, 10).await;
-
-        assert!(count_files_with_suffix(&table_root, ".metadata.json") >= 5);
-        assert!(count_files_with_suffix(&table_root, ".parquet") >= 4);
-
-        let metadata_names = file_names_with_suffix(&table_root, ".metadata.json");
-        let parquet_names = file_names_with_suffix(&table_root, ".parquet");
-
-        assert!(metadata_names.len() >= 5);
-        assert!(parquet_names.len() >= 4);
-        assert!(all_unique(&metadata_names));
-        assert!(all_unique(&parquet_names));
-    }
-
-    #[test]
-    fn commit_failure_class_maps_conflict_and_retryable_errors() {
-        let conflict = Error::new(ErrorKind::CatalogCommitConflicts, "conflict");
-        assert_eq!(commit_failure_class(&conflict), "catalog_commit_conflict");
-
-        let retryable = Error::new(ErrorKind::Unexpected, "retryable").with_retryable(true);
-        assert_eq!(commit_failure_class(&retryable), "retryable_commit_error");
-
-        let terminal = Error::new(ErrorKind::Unexpected, "terminal");
-        assert_eq!(commit_failure_class(&terminal), "commit_error");
-    }
-
-    #[test]
-    fn should_retry_commit_only_for_conflict_or_retryable_errors() {
-        let conflict = Error::new(ErrorKind::CatalogCommitConflicts, "conflict");
-        assert!(should_retry_commit(&conflict));
-
-        let retryable = Error::new(ErrorKind::Unexpected, "retryable").with_retryable(true);
-        assert!(should_retry_commit(&retryable));
-
-        let terminal = Error::new(ErrorKind::Unexpected, "terminal");
-        assert!(!should_retry_commit(&terminal));
-    }
-
-    fn has_file_suffix(root: &Path, suffix: &str) -> bool {
-        count_files_with_suffix(root, suffix) > 0
-    }
-
-    fn count_files_with_suffix(root: &Path, suffix: &str) -> usize {
-        let mut stack = vec![root.to_path_buf()];
-        let mut count = 0;
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = fs::read_dir(dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                if let Some(name) = path.file_name().and_then(|v| v.to_str())
-                    && name.ends_with(suffix)
-                {
-                    count += 1;
-                }
-            }
-        }
-
-        count
-    }
-
-    fn file_names_with_suffix(root: &Path, suffix: &str) -> Vec<String> {
-        let mut stack = vec![root.to_path_buf()];
-        let mut names = Vec::new();
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = fs::read_dir(dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                if let Some(name) = path.file_name().and_then(|v| v.to_str())
-                    && name.ends_with(suffix)
-                {
-                    names.push(name.to_string());
-                }
-            }
-        }
-
-        names
-    }
-
-    fn all_unique(names: &[String]) -> bool {
-        let mut seen = std::collections::HashSet::new();
-        names.iter().all(|name| seen.insert(name))
-    }
-
-    #[test]
-    fn normalized_schema_mode_omits_raw_event_payload_column_values() {
-        let event: Event = serde_json::from_str(&event_json(1, "normalized"))
-            .expect("event payload should deserialize");
-
-        let batch =
-            events_to_record_batch(&[event], IcebergSchemaMode::Normalized).expect("record batch");
-
-        let raw_col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("raw payload column should be StringArray");
-        assert!(raw_col.is_null(0));
-    }
-
-    #[test]
-    fn normalized_with_raw_schema_mode_keeps_raw_event_payload_column_values() {
-        let event: Event =
-            serde_json::from_str(&event_json(2, "raw")).expect("event payload should deserialize");
-
-        let batch = events_to_record_batch(&[event], IcebergSchemaMode::NormalizedWithRaw)
-            .expect("record batch");
-
-        let raw_col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("raw payload column should be StringArray");
-        assert!(!raw_col.is_null(0));
-        let value = raw_col.value(0);
-        assert!(value.contains("\"table\":\"users\""));
-    }
-
-    async fn run_concurrent_flushes(table_root: &Path, writer_count: usize, max_retries: u32) {
-        let cfg = IcebergSinkConfig {
-            table_path: table_root.to_path_buf(),
             catalog: IcebergCatalogConfig::Rest(IcebergRestCatalogConfig {
-                uri: std::env::var("CDC_TEST_ICEBERG_REST_URI")
-                    .unwrap_or_else(|_| "http://127.0.0.1:8181".to_string()),
-                warehouse: std::env::var("CDC_TEST_ICEBERG_REST_WAREHOUSE")
-                    .unwrap_or_else(|_| "file:///tmp/cdc-iceberg-warehouse".to_string()),
-                token: std::env::var("CDC_TEST_ICEBERG_REST_TOKEN")
-                    .ok()
-                    .map(rustcdc::SecretString::new),
-                credential: std::env::var("CDC_TEST_ICEBERG_REST_CREDENTIAL")
-                    .ok()
-                    .map(rustcdc::SecretString::new),
+                uri: "http://unused".to_string(),
+                warehouse: Some("file:///unused".to_string()),
+                token: None,
+                credential: None,
+                oauth2_server_uri: None,
+                oauth2_scope: None,
+                properties: Default::default(),
             }),
-            schema_mode: IcebergSchemaMode::Normalized,
             namespace: "cdc".to_string(),
             table_name: "events".to_string(),
-            max_commit_retries: max_retries,
-            retry_backoff_ms: 5,
-            retry_backoff_max_ms: 40,
-            parquet_compression: Default::default(),
-            parquet_row_group_rows: 1_048_576,
+            schema_mode: IcebergSchemaMode::Normalized,
+            max_commit_retries: 10,
+            retry_backoff_ms: 1,
+            retry_backoff_max_ms: 5,
+            table_properties: Default::default(),
             snapshot_expiry: Default::default(),
+            writer_id: None,
             max_pending_events: 100_000,
             max_pending_bytes: 256 * 1024 * 1024,
-            storage: Default::default(),
-        };
+        }
+    }
 
-        let barrier = Arc::new(Barrier::new(writer_count));
-        let mut flushes = Vec::with_capacity(writer_count);
-
-        for index in 0..writer_count {
-            let mut sink = IcebergSink::open(&cfg)
+    /// An in-process catalog over a local warehouse: the sink's real write and commit path,
+    /// with no server.
+    async fn catalog(warehouse: &Path) -> Arc<dyn Catalog> {
+        Arc::new(
+            MemoryCatalogBuilder::default()
+                .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
+                .load(
+                    "test",
+                    HashMap::from([(
+                        MEMORY_CATALOG_WAREHOUSE.to_string(),
+                        format!("file://{}", warehouse.display()),
+                    )]),
+                )
                 .await
-                .unwrap_or_else(|e| panic!("open sink {index} failed: {e}"));
-            send_json(
-                &mut sink,
-                event_json(10 + index as i64, &format!("writer-{index}")),
-            )
-            .await;
+                .expect("memory catalog"),
+        )
+    }
 
+    /// Create `cdc.events` the way another tool would, before the sink opens.
+    async fn precreate(catalog: &dyn Catalog, edit: impl FnOnce(TableCreation) -> TableCreation) {
+        let ns = NamespaceIdent::new("cdc".to_string());
+        catalog
+            .create_namespace(&ns, HashMap::new())
+            .await
+            .expect("namespace");
+        let creation = TableCreation::builder()
+            .name("events".to_string())
+            .schema(log_table::schema().expect("schema"))
+            .build();
+        catalog
+            .create_table(&ns, edit(creation))
+            .await
+            .expect("create table");
+    }
+
+    async fn write(sink: &mut IcebergSink, events: &[Event]) -> rustcdc::core::Result<()> {
+        for e in events {
+            sink.send(e).await?;
+        }
+        sink.flush().await
+    }
+
+    async fn table(catalog: &dyn Catalog) -> Table {
+        catalog
+            .load_table(&TableIdent::new(
+                NamespaceIdent::new("cdc".into()),
+                "events".into(),
+            ))
+            .await
+            .expect("load")
+    }
+
+    fn parquet_files(root: &Path) -> Vec<PathBuf> {
+        let mut stack = vec![root.to_path_buf()];
+        let mut files = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "parquet") {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
+
+    /// Every row the table's current snapshot holds, read through its data files: a scan
+    /// fails when the snapshot references a file that is gone.
+    async fn scan_rows(catalog: &dyn Catalog) -> iceberg::Result<usize> {
+        use futures::TryStreamExt;
+        let table = table(catalog).await;
+        if table.metadata().current_snapshot().is_none() {
+            return Ok(0);
+        }
+        let batches: Vec<RecordBatch> = table
+            .scan()
+            .build()?
+            .to_arrow()
+            .await?
+            .try_collect()
+            .await?;
+        Ok(batches.iter().map(RecordBatch::num_rows).sum())
+    }
+
+    /// A catalog that misbehaves on its next commits: `unknown` of them are applied and then
+    /// answered as a REST catalog answers a 500 (the commit state is unknown), and `refused`
+    /// of them are refused outright, as for a table that is gone.
+    #[derive(Debug)]
+    struct FlakyCatalog {
+        inner: Arc<dyn Catalog>,
+        unknown: AtomicU32,
+        refused: AtomicU32,
+    }
+
+    fn take(counter: &AtomicU32) -> bool {
+        counter
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
+    #[async_trait::async_trait]
+    impl Catalog for FlakyCatalog {
+        async fn list_namespaces(
+            &self,
+            parent: Option<&NamespaceIdent>,
+        ) -> iceberg::Result<Vec<NamespaceIdent>> {
+            self.inner.list_namespaces(parent).await
+        }
+        async fn create_namespace(
+            &self,
+            namespace: &NamespaceIdent,
+            properties: HashMap<String, String>,
+        ) -> iceberg::Result<iceberg::Namespace> {
+            self.inner.create_namespace(namespace, properties).await
+        }
+        async fn get_namespace(
+            &self,
+            namespace: &NamespaceIdent,
+        ) -> iceberg::Result<iceberg::Namespace> {
+            self.inner.get_namespace(namespace).await
+        }
+        async fn namespace_exists(&self, namespace: &NamespaceIdent) -> iceberg::Result<bool> {
+            self.inner.namespace_exists(namespace).await
+        }
+        async fn update_namespace(
+            &self,
+            namespace: &NamespaceIdent,
+            properties: HashMap<String, String>,
+        ) -> iceberg::Result<()> {
+            self.inner.update_namespace(namespace, properties).await
+        }
+        async fn drop_namespace(&self, namespace: &NamespaceIdent) -> iceberg::Result<()> {
+            self.inner.drop_namespace(namespace).await
+        }
+        async fn list_tables(
+            &self,
+            namespace: &NamespaceIdent,
+        ) -> iceberg::Result<Vec<TableIdent>> {
+            self.inner.list_tables(namespace).await
+        }
+        async fn create_table(
+            &self,
+            namespace: &NamespaceIdent,
+            creation: TableCreation,
+        ) -> iceberg::Result<Table> {
+            self.inner.create_table(namespace, creation).await
+        }
+        async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
+            self.inner.load_table(table).await
+        }
+        async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+            self.inner.drop_table(table).await
+        }
+        async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+            self.inner.purge_table(table).await
+        }
+        async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
+            self.inner.table_exists(table).await
+        }
+        async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> iceberg::Result<()> {
+            self.inner.rename_table(src, dest).await
+        }
+        async fn register_table(
+            &self,
+            table: &TableIdent,
+            metadata_location: String,
+        ) -> iceberg::Result<Table> {
+            self.inner.register_table(table, metadata_location).await
+        }
+        async fn update_table(&self, commit: iceberg::TableCommit) -> iceberg::Result<Table> {
+            if take(&self.refused) {
+                return Err(Error::new(
+                    iceberg::ErrorKind::TableNotFound,
+                    "Tried to update a table that does not exist",
+                ));
+            }
+            let table = self.inner.update_table(commit).await?;
+            if take(&self.unknown) {
+                return Err(Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "An unknown server-side problem occurred; the commit state is unknown.",
+                ));
+            }
+            Ok(table)
+        }
+    }
+
+    /// The catalog applied the commit and answered 500. The runtime retries the batch.
+    #[tokio::test]
+    async fn a_commit_whose_outcome_is_unknown_keeps_its_files_and_counts_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog: Arc<dyn Catalog> = Arc::new(FlakyCatalog {
+            inner: catalog(dir.path()).await,
+            unknown: AtomicU32::new(1),
+            refused: AtomicU32::new(0),
+        });
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+            .await
+            .expect("open");
+        let batch = [event(1, "users", 1), event(2, "users", 1)];
+
+        write(&mut sink, &batch)
+            .await
+            .expect_err("the catalog answered with an unknown outcome");
+        write(&mut sink, &batch).await.expect("the retried batch");
+
+        assert_eq!(
+            scan_rows(catalog.as_ref()).await.expect("the table reads"),
+            2
+        );
+    }
+
+    /// The catalog refused the commit: nothing references the files, so they are deleted.
+    #[tokio::test]
+    async fn a_definite_refusal_deletes_the_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog: Arc<dyn Catalog> = Arc::new(FlakyCatalog {
+            inner: catalog(dir.path()).await,
+            unknown: AtomicU32::new(0),
+            refused: AtomicU32::new(1),
+        });
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+            .await
+            .expect("open");
+
+        let error = write(&mut sink, &[event(1, "users", 1)])
+            .await
+            .expect_err("refused");
+        assert!(!error.is_recoverable(), "{error}");
+        assert!(parquet_files(dir.path()).is_empty());
+    }
+
+    /// The crash this sink is exactly-once against: the batch committed, the checkpoint did
+    /// not move, and the restarted pipeline replays the batch.
+    #[tokio::test]
+    async fn a_restart_after_an_unrecorded_checkpoint_appends_nothing_twice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        let batch: Vec<Event> = (1..=3).map(|id| event(id, "users", 1)).collect();
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+            .await
+            .expect("open");
+        write(&mut sink, &batch).await.expect("commit");
+        drop(sink);
+
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+            .await
+            .expect("restart");
+        let mut replay = batch.clone();
+        replay.push(event(4, "users", 1));
+        write(&mut sink, &replay).await.expect("replay");
+
+        assert_eq!(scan_rows(catalog.as_ref()).await.expect("scan"), 4);
+        assert_eq!(sink.resume_counts(), (3, 0));
+        let metrics = crate::sink::BuiltSink::Iceberg(Box::new(sink)).delivery_metrics();
+        assert_eq!(metrics.rows_skipped_on_resume_total, 3);
+    }
+
+    /// Another pipeline's snapshot says nothing about this one's events.
+    #[tokio::test]
+    async fn another_writers_marker_is_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        let batch = [event(1, "users", 1), event(2, "users", 1)];
+        let mut other = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("other"))
+            .await
+            .expect("open");
+        write(&mut other, &batch).await.expect("other commits");
+
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+            .await
+            .expect("open");
+        write(&mut sink, &batch)
+            .await
+            .expect("this pipeline commits");
+
+        assert_eq!(scan_rows(catalog.as_ref()).await.expect("scan"), 4);
+    }
+
+    /// The table is ahead of a checkpoint newer than the one resumed from: the checkpoint
+    /// store was restored. No skip is right, so delivery stops.
+    #[tokio::test]
+    async fn a_marker_from_a_newer_checkpoint_stops_delivery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        let ahead = writer("sink");
+        ahead.durable.set(5);
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), ahead)
+            .await
+            .expect("open");
+        write(&mut sink, &[event(1, "users", 1)])
+            .await
+            .expect("commit");
+
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+            .await
+            .expect("restart");
+        let error = sink
+            .send(&event(1, "users", 1))
+            .await
+            .expect_err("a restored checkpoint is refused")
+            .to_string();
+        assert!(
+            error.contains("checkpoint 5") && error.contains("checkpoint 0"),
+            "{error}"
+        );
+        assert_eq!(scan_rows(catalog.as_ref()).await.expect("scan"), 1);
+    }
+
+    /// Two sinks under one writer id would skip each other's rows on restart: the second to
+    /// commit is refused instead.
+    #[tokio::test]
+    async fn a_writer_id_shared_with_another_sink_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        let mut first = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+            .await
+            .expect("open");
+        let mut second = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+            .await
+            .expect("open");
+        write(&mut first, &[event(1, "users", 1)])
+            .await
+            .expect("first commits");
+
+        let error = write(&mut second, &[event(2, "users", 1)])
+            .await
+            .expect_err("the shared id is refused")
+            .to_string();
+        assert!(error.contains("writer_id"), "{error}");
+        assert_eq!(scan_rows(catalog.as_ref()).await.expect("scan"), 1);
+    }
+
+    const DAY_MS: u64 = 86_400_000;
+
+    #[tokio::test]
+    async fn the_catalog_places_the_table_and_a_reopened_sink_appends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+
+        let pipeline = writer("sink");
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), pipeline.clone())
+            .await
+            .expect("open");
+        write(&mut sink, &[event(1, "users", 1), event(2, "users", 1)])
+            .await
+            .expect("write");
+        drop(sink);
+        // The state backend wrote the checkpoint after the flush.
+        pipeline.durable.set(2);
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), pipeline)
+            .await
+            .expect("reopen");
+        write(&mut sink, &[event(3, "users", 1)])
+            .await
+            .expect("write again");
+
+        let table = table(catalog.as_ref()).await;
+        let warehouse = format!("file://{}", dir.path().display());
+        assert!(
+            table.metadata().location().starts_with(&warehouse),
+            "{} is not under the warehouse",
+            table.metadata().location()
+        );
+        assert_eq!(table.metadata().snapshots().count(), 2);
+        assert_eq!(parquet_files(dir.path()).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_second_flush_keeps_the_first_flushs_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+            .await
+            .expect("open");
+        write(&mut sink, &[event(1, "users", 1), event(2, "users", 1)])
+            .await
+            .expect("first flush");
+        write(&mut sink, &[event(3, "users", 1)])
+            .await
+            .expect("second flush");
+
+        let table = table(catalog.as_ref()).await;
+        let summary = table
+            .metadata()
+            .current_snapshot()
+            .expect("snapshot")
+            .summary();
+        assert_eq!(
+            summary
+                .additional_properties
+                .get("total-records")
+                .map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(parquet_files(dir.path()).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn event_and_source_time_are_timestamps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+            .await
+            .expect("open");
+        let schema = table(catalog.as_ref())
+            .await
+            .metadata()
+            .current_schema()
+            .clone();
+        for name in ["event_ts", "source_ts"] {
+            let field = schema.field_by_name(name).expect(name);
+            assert_eq!(field.field_type.to_string(), "timestamptz", "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tables_write_properties_reach_the_data_files() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        precreate(catalog.as_ref(), |c| TableCreation {
+            properties: HashMap::from([(
+                "write.parquet.compression-codec".to_string(),
+                "snappy".to_string(),
+            )]),
+            ..c
+        })
+        .await;
+
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog, writer("sink"))
+            .await
+            .expect("open");
+        write(&mut sink, &[event(1, "users", 1)])
+            .await
+            .expect("write");
+
+        let files = parquet_files(dir.path());
+        assert_eq!(files.len(), 1);
+        let reader = SerializedFileReader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
+        let compression = reader.metadata().row_group(0).column(0).compression();
+        assert_eq!(compression, parquet::basic::Compression::SNAPPY);
+    }
+
+    #[tokio::test]
+    async fn table_properties_apply_to_a_table_the_sink_creates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        let mut cfg = cfg();
+        cfg.table_properties
+            .insert("write.parquet.compression-codec".into(), "gzip".into());
+        IcebergSink::open_with_catalog(&cfg, catalog.clone(), writer("sink"))
+            .await
+            .expect("open");
+        let table = table(catalog.as_ref()).await;
+        assert_eq!(
+            table
+                .metadata()
+                .properties()
+                .get("write.parquet.compression-codec")
+                .map(String::as_str),
+            Some("gzip")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partitioned_table_gets_one_file_per_partition() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        let spec = UnboundPartitionSpec::builder()
+            .add_partition_field(3, "table_name", Transform::Identity)
+            .and_then(|b| b.add_partition_field(5, "event_day", Transform::Day))
+            .expect("spec")
+            .build();
+        precreate(catalog.as_ref(), |c| TableCreation {
+            partition_spec: Some(spec),
+            ..c
+        })
+        .await;
+
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+            .await
+            .expect("open");
+        write(
+            &mut sink,
+            &[
+                event(1, "users", 1),
+                event(2, "orders", 1),
+                event(3, "users", DAY_MS + 1),
+                event(4, "users", 2),
+            ],
+        )
+        .await
+        .expect("write");
+
+        let table = table(catalog.as_ref()).await;
+        let summary = &table
+            .metadata()
+            .current_snapshot()
+            .expect("snapshot")
+            .summary();
+        assert_eq!(
+            summary
+                .additional_properties
+                .get("added-data-files")
+                .map(String::as_str),
+            Some("3")
+        );
+        let partitions: BTreeSet<String> = parquet_files(dir.path())
+            .iter()
+            .map(|f| {
+                let rel = f.parent().unwrap().strip_prefix(dir.path()).unwrap();
+                rel.components()
+                    .rev()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .collect();
+        assert_eq!(
+            partitions,
+            BTreeSet::from([
+                "table_name=orders/event_day=1970-01-01".to_string(),
+                "table_name=users/event_day=1970-01-01".to_string(),
+                "table_name=users/event_day=1970-01-02".to_string(),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_table_with_another_schema_is_refused_by_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        let ns = NamespaceIdent::new("cdc".to_string());
+        catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+        let other = iceberg::spec::Schema::builder()
+            .with_fields(vec![Arc::new(iceberg::spec::NestedField::required(
+                1,
+                "id",
+                iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Long),
+            ))])
+            .build()
+            .unwrap();
+        catalog
+            .create_table(
+                &ns,
+                TableCreation::builder()
+                    .name("events".into())
+                    .schema(other)
+                    .build(),
+            )
+            .await
+            .unwrap();
+
+        let err = IcebergSink::open_with_catalog(&cfg(), catalog, writer("sink"))
+            .await
+            .err()
+            .expect("refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("cdc.events") && msg.contains("field 1"),
+            "{msg}"
+        );
+        assert!(parquet_files(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_schema_changed_after_open_is_refused_before_the_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+            .await
+            .expect("open");
+
+        // Another engine replaces the table, renaming a column, between two of the
+        // sink's commits.
+        let ident = table(catalog.as_ref()).await.identifier().clone();
+        catalog.drop_table(&ident).await.expect("drop");
+        let fields = log_table::schema()
+            .unwrap()
+            .as_struct()
+            .fields()
+            .iter()
+            .map(|f| match f.id {
+                3 => Arc::new(iceberg::spec::NestedField::required(
+                    3,
+                    "tbl",
+                    (*f.field_type).clone(),
+                )),
+                _ => f.clone(),
+            })
+            .collect::<Vec<_>>();
+        let renamed = iceberg::spec::Schema::builder()
+            .with_fields(fields)
+            .build()
+            .unwrap();
+        catalog
+            .create_table(
+                ident.namespace(),
+                TableCreation::builder()
+                    .name("events".into())
+                    .schema(renamed)
+                    .build(),
+            )
+            .await
+            .expect("recreate");
+
+        let err = write(&mut sink, &[event(1, "users", 1)])
+            .await
+            .expect_err("refused");
+        assert!(err.to_string().contains("field 3"), "{err}");
+        assert!(
+            parquet_files(dir.path()).is_empty(),
+            "no data file is left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_table_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        precreate(catalog.as_ref(), |c| TableCreation {
+            properties: HashMap::from([("encryption.key-id".to_string(), "k1".to_string())]),
+            ..c
+        })
+        .await;
+        let err = IcebergSink::open_with_catalog(&cfg(), catalog, writer("sink"))
+            .await
+            .err()
+            .expect("refused");
+        assert!(err.to_string().contains("encryption.key-id"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_v3_table_records_row_lineage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        precreate(catalog.as_ref(), |c| TableCreation {
+            format_version: FormatVersion::V3,
+            ..c
+        })
+        .await;
+
+        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+            .await
+            .expect("open");
+        write(&mut sink, &[event(1, "users", 1), event(2, "users", 1)])
+            .await
+            .expect("first");
+        write(&mut sink, &[event(3, "users", 1)])
+            .await
+            .expect("second");
+
+        let table = table(catalog.as_ref()).await;
+        assert_eq!(table.metadata().next_row_id(), 3);
+        let current = table.metadata().current_snapshot().expect("snapshot");
+        assert_eq!(
+            current.row_range(),
+            Some((2, 1)),
+            "the second batch starts at row 2"
+        );
+    }
+
+    struct WarnCounter(Arc<AtomicU32>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCounter {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Snapshots left, and warnings logged, after three flushes with expiry keeping only
+    /// the newest.
+    async fn snapshots_after_expiry(gc_enabled: Option<&str>) -> (usize, u32) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let warnings = Arc::new(AtomicU32::new(0));
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(WarnCounter(Arc::clone(&warnings))),
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        precreate(catalog.as_ref(), |c| TableCreation {
+            properties: gc_enabled
+                .map(|v| HashMap::from([("gc.enabled".to_string(), v.to_string())]))
+                .unwrap_or_default(),
+            ..c
+        })
+        .await;
+        let mut cfg = cfg();
+        cfg.snapshot_expiry.enabled = true;
+        cfg.snapshot_expiry.retain_last = 1;
+        cfg.snapshot_expiry.older_than_ms = 1;
+        cfg.snapshot_expiry.interval_ms = 1;
+        let mut sink = IcebergSink::open_with_catalog(&cfg, catalog.clone(), writer("sink"))
+            .await
+            .expect("open");
+        for i in 0..3 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            write(&mut sink, &[event(i, "users", 1)])
+                .await
+                .expect("write");
+            sink.last_snapshot_expiry_ms.store(0, Ordering::Relaxed);
+        }
+        let snapshots = table(catalog.as_ref()).await.metadata().snapshots().count();
+        (snapshots, warnings.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn expiry_leaves_a_table_with_gc_disabled_alone_and_says_nothing() {
+        assert_eq!(snapshots_after_expiry(None).await, (1, 0), "expiry runs");
+        assert_eq!(snapshots_after_expiry(Some("false")).await, (3, 0));
+    }
+
+    #[tokio::test]
+    async fn concurrent_sinks_commit_through_conflict_retries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = catalog(dir.path()).await;
+        let writers = 4;
+        let barrier = Arc::new(Barrier::new(writers));
+        let mut flushes = Vec::new();
+        for i in 0..writers {
+            let mut sink = IcebergSink::open_with_catalog(
+                &cfg(),
+                catalog.clone(),
+                writer(&format!("writer-{i}")),
+            )
+            .await
+            .expect("open");
+            sink.send(&event(i as i64, "users", 1)).await.expect("send");
             let barrier = Arc::clone(&barrier);
             flushes.push(tokio::spawn(async move {
                 barrier.wait().await;
                 sink.flush().await
             }));
         }
-
-        for (index, flush) in flushes.into_iter().enumerate() {
-            flush
-                .await
-                .unwrap_or_else(|e| panic!("join {index} failed: {e}"))
-                .unwrap_or_else(|e| panic!("flush {index} failed: {e}"));
+        for flush in flushes {
+            flush.await.expect("join").expect("flush");
         }
+        assert_eq!(
+            table(catalog.as_ref()).await.metadata().snapshots().count(),
+            writers
+        );
+    }
+
+    #[test]
+    fn reserved_table_properties_are_refused_in_config() {
+        let mut cfg = cfg();
+        cfg.table_properties
+            .insert("format-version".into(), "3".into());
+        let err = cfg.validate().expect_err("reserved");
+        assert!(err.contains("format-version"), "{err}");
+    }
+
+    #[test]
+    fn commit_failure_class_maps_conflict_and_retryable_errors() {
+        let conflict = Error::new(ErrorKind::CatalogCommitConflicts, "conflict");
+        assert_eq!(commit_failure_class(&conflict), "catalog_commit_conflict");
+        assert!(should_retry_commit(&conflict));
+        let retryable = Error::new(ErrorKind::Unexpected, "retryable").with_retryable(true);
+        assert_eq!(commit_failure_class(&retryable), "retryable_commit_error");
+        assert!(should_retry_commit(&retryable));
+        let terminal = Error::new(ErrorKind::Unexpected, "terminal");
+        assert_eq!(commit_failure_class(&terminal), "commit_error");
+        assert!(!should_retry_commit(&terminal));
+    }
+
+    #[test]
+    fn schema_mode_decides_whether_the_raw_event_is_kept() {
+        let e = event(1, "users", 1);
+        let raw = |mode| {
+            let batch = log_table::record_batch(std::slice::from_ref(&e), mode).expect("batch");
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .clone();
+            (!col.is_null(0)).then(|| col.value(0).to_string())
+        };
+        assert_eq!(raw(IcebergSchemaMode::Normalized), None);
+        assert!(
+            raw(IcebergSchemaMode::NormalizedWithRaw)
+                .unwrap()
+                .contains("\"table\":\"users\"")
+        );
+    }
+
+    /// A REST catalog whose token endpoint issues one-second tokens and whose namespace
+    /// listing refuses any token older than that.
+    async fn fake_rest_catalog(refuse_credential: bool) -> (String, Arc<AtomicU32>) {
+        use axum::{
+            Json, Router,
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            routing::{get, post},
+        };
+        type Issued = Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>>;
+        let exchanges = Arc::new(AtomicU32::new(0));
+        let issued: Issued = Default::default();
+        let state = (
+            Arc::clone(&exchanges),
+            Arc::clone(&issued),
+            refuse_credential,
+        );
+        let app = Router::new()
+            .route("/v1/config", get(|| async { Json(serde_json::json!({"defaults": {}, "overrides": {}})) }))
+            .route(
+                "/v1/oauth/tokens",
+                post(|State((n, issued, refuse)): State<(Arc<AtomicU32>, Issued, bool)>| async move {
+                    if refuse {
+                        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({
+                            "error": "invalid_client", "error_description": "unknown client"
+                        })));
+                    }
+                    let token = format!("tok-{}", n.fetch_add(1, Ordering::SeqCst) + 1);
+                    issued.lock().unwrap().insert(token.clone(), std::time::Instant::now());
+                    (StatusCode::OK, Json(serde_json::json!({
+                        "access_token": token, "token_type": "bearer", "expires_in": 1
+                    })))
+                }),
+            )
+            .route(
+                "/v1/namespaces",
+                get(|State((_, issued, _)): State<(Arc<AtomicU32>, Issued, bool)>, headers: HeaderMap| async move {
+                    let token = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                        .unwrap_or_default()
+                        .to_string();
+                    let fresh = issued
+                        .lock()
+                        .unwrap()
+                        .get(&token)
+                        .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1));
+                    if fresh {
+                        (StatusCode::OK, Json(serde_json::json!({"namespaces": []})))
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": {
+                            "message": "token expired", "type": "NotAuthorizedException", "code": 401
+                        }})))
+                    }
+                }),
+            )
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (uri, exchanges)
+    }
+
+    async fn rest_catalog(uri: &str) -> iceberg::Result<iceberg_catalog_rest::RestCatalog> {
+        RestCatalogBuilder::default()
+            .with_auth_manager(auth::RenewingAuthManager::new("client:s3cr3t", None, None))
+            .load(
+                "test",
+                HashMap::from([(REST_CATALOG_PROP_URI.to_string(), uri.to_string())]),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_credential_token_is_renewed_before_it_expires() {
+        let (uri, exchanges) = fake_rest_catalog(false).await;
+        let catalog = rest_catalog(&uri).await.expect("catalog");
+        for _ in 0..3 {
+            catalog
+                .list_namespaces(None)
+                .await
+                .expect("an unexpired token");
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        }
+        assert!(exchanges.load(Ordering::SeqCst) >= 3, "{exchanges:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_credential_is_reported_without_the_secret() {
+        let (uri, _) = fake_rest_catalog(true).await;
+        let err = match rest_catalog(&uri).await {
+            Ok(catalog) => catalog.list_namespaces(None).await.expect_err("refused"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:?} {err}");
+        assert!(
+            msg.contains("invalid_client") && msg.contains("/v1/oauth/tokens"),
+            "{msg}"
+        );
+        assert!(!msg.contains("s3cr3t"), "{msg}");
     }
 }

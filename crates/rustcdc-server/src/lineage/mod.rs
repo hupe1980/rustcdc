@@ -7,6 +7,7 @@
 //! backend that is slow, down or refusing costs counted events, never a batch.
 
 mod datasets;
+pub(crate) use datasets::source_identity;
 mod event;
 pub(crate) mod tracker;
 
@@ -56,6 +57,8 @@ struct Inner {
     interval: Duration,
     drain: Duration,
     tracker: Mutex<tracker::Tracker>,
+    /// Fan-out child chains, for naming a chained child's outputs on the delivery path.
+    child_chains: Arc<datasets::ChildChains>,
     changed: Arc<Notify>,
     phase: Mutex<Phase>,
     /// The tracker revision the last event carried.
@@ -129,8 +132,10 @@ impl Lineage {
             .ok_or_else(|| config_error("lineage is not configured".into()))?;
         let naming =
             datasets::Naming::new(config).map_err(|e| config_error(format!("lineage: {e}")))?;
+        let child_chains = naming.child_chains();
         Ok(Self {
             inner: Arc::new(Inner {
+                child_chains,
                 client,
                 run_id: Uuid::now_v7(),
                 job: event::job(lineage),
@@ -205,6 +210,19 @@ impl Lineage {
                 "lineage events still queued at shutdown were not delivered"
             );
         }
+    }
+
+    /// What each chained fan-out child behind `target` makes of `event`; empty when no
+    /// child of the configuration has its own transforms.
+    pub(crate) fn child_outcomes(
+        &self,
+        target: rustcdc::RouteTarget,
+        event: &rustcdc::Event,
+    ) -> datasets::ChildOutcomes {
+        if self.inner.child_chains.is_empty() {
+            return Vec::new();
+        }
+        self.inner.child_chains.outcomes(target, event)
     }
 
     pub fn stats(&self) -> LineageStats {
@@ -337,7 +355,10 @@ fn sink_writes_stdout(sink: &crate::config::schema::SinkConfig) -> bool {
     use crate::config::schema::SinkConfig;
     match sink {
         SinkConfig::Stdout(_) => true,
-        SinkConfig::Fan(fan) => fan.sinks.iter().any(sink_writes_stdout),
+        SinkConfig::Fan(fan) => fan
+            .sinks
+            .iter()
+            .any(|child| sink_writes_stdout(&child.sink)),
         _ => false,
     }
 }
@@ -590,7 +611,7 @@ tags = { tier = "gold" }
         assert!(error.contains("stdout sink"), "{error}");
 
         let fanned = test_config(
-            "[sink]\ntype = \"fan\"\n\n[[sink.sinks]]\ntype = \"stdout\"\n\n[lineage]\njob = \"j\"\n",
+            "[sink]\ntype = \"fan_out\"\n\n[[sink.sinks]]\ntype = \"stdout\"\n\n[lineage]\njob = \"j\"\n",
         );
         check_destination(&fanned, &client).expect_err("a stdout child counts");
 

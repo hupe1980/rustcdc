@@ -139,7 +139,8 @@ pub struct PostgresOffset {
 #[non_exhaustive]
 pub struct TransactionResume {
     /// The source's id for the transaction, where it is stable across restarts (a
-    /// PostgreSQL xid). The first transaction decoded after resuming must carry it.
+    /// PostgreSQL xid; a MySQL or MariaDB transaction's id, derived from its GTID or binlog
+    /// coordinate). The first transaction decoded after resuming must carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_id: Option<u64>,
     /// Data events of the transaction already delivered.

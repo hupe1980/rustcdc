@@ -285,16 +285,16 @@ anyway.** It is recorded data loss. Treat it as a data incident, not a warning.
 
 ```bash
 # What was dropped and why?
-tail -n 50 /var/lib/rustcdc/dlq.jsonl | jq -r '[.ts_ms, .table, .source_offset, .error] | @tsv'
+tail -n 50 /var/lib/rustcdc/dlq.jsonl | jq -r '[.ts_ms, .stage, .table, .source_offset, .error] | @tsv'
 
-# Which tables and causes dominate?
-jq -r '.error' /var/lib/rustcdc/dlq.jsonl | sort | uniq -c | sort -rn
+# Which stages and causes dominate?
+jq -r '[.stage, .error] | @tsv' /var/lib/rustcdc/dlq.jsonl | sort | uniq -c | sort -rn
 ```
 
 With the `kafka` target the same questions are answerable from the record headers, without
 deserialising anything — the record key is the source table, and
-`__rustcdc.dlq.source.table`, `__rustcdc.dlq.source.offset`, `__rustcdc.dlq.sink` and
-`__rustcdc.dlq.exception.message` carry the rest:
+`__rustcdc.dlq.source.table`, `__rustcdc.dlq.source.offset`, `__rustcdc.dlq.stage`,
+`__rustcdc.dlq.sink` and `__rustcdc.dlq.exception.message` carry the rest:
 
 ```bash
 kafka-console-consumer --bootstrap-server kafka:9092 --topic cdc.dlq \
@@ -307,15 +307,20 @@ Common causes and their fixes:
 |---|---|---|
 | `max_event_bytes` | Encoded payload over the limit | Raise `runtime.max_event_bytes` to just under the broker's `max.message.bytes`, or exclude the offending column with a transform |
 | `codec` / `schema` | Registry rejected the schema | Reconcile the subject's compatibility mode; check the registry is reachable |
-| `ValidationError` | Envelope contract violation after a transform | Inspect the transform rule that touched the table |
+| `"stage": "transform"` | A rule failed on the row, under `transform_error_policy = "dead_letter"` | Fix the rule named in the error; the record holds no row, so re-read it from the source (below) |
 
-**Replaying after the fix.** The DLQ is JSONL of full events, which is what `replay`
-consumes:
+**Replaying after the fix.** A sink-stage record holds the event as the sink was sent it,
+which is what `replay` consumes; replay delivers it as recorded, without running the
+transforms again:
 
 ```bash
-jq -c '.event' /var/lib/rustcdc/dlq.jsonl > /tmp/replay.jsonl
-rustcdc replay /tmp/replay.jsonl --config-file /etc/rustcdc/config.toml
+jq -c 'select(.stage == "sink") | .event' /var/lib/rustcdc/dlq.jsonl > /tmp/replay.jsonl
+rustcdc replay /tmp/replay.jsonl --config-file /etc/rustcdc/config.toml --sink kafka
 ```
+
+A transform-stage record holds no row, because the row before the transforms is the row
+before masking. After fixing the rule, backfill the table with `rustcdc snapshot
+<schema.table>`, or re-read the rows by the offsets in the records.
 
 Replay delivers to the configured sink and does **not** move the checkpoint. Under
 `at_least_once` a replayed event that had partially succeeded may duplicate; that is

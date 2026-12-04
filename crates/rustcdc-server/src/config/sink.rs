@@ -21,11 +21,12 @@ pub enum SinkConfig {
     Snowflake(SnowflakeSinkConfig),
     /// Databricks Unity Catalog Delta tables, via Zerobus Ingest.
     Zerobus(Box<ZerobusSinkConfig>),
-    /// Deliver each event to all child sinks in sequence.
+    /// Deliver each event to every child sink, concurrently, each child in order.
     ///
     /// The effective delivery guarantee is the weakest guarantee of any child
     /// sink.  All child sinks must flush successfully before the pipeline
     /// advances its checkpoint.
+    #[serde(rename = "fan_out")]
     Fan(FanSinkConfig),
 }
 
@@ -608,9 +609,19 @@ pub struct NamedSinkConfig {
 /// Configuration for the fan-out meta-sink.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct FanSinkConfig {
-    /// Ordered list of child sink configurations.  At least two sinks are
-    /// required; use a single-sink config directly otherwise.
-    pub sinks: Vec<SinkConfig>,
+    /// The children, in order. Each receives every event, shaped by its own `transforms`.
+    pub sinks: Vec<FanChildConfig>,
+}
+
+/// One fan-out child: a sink, and the rules that shape this child's copy of each event.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct FanChildConfig {
+    #[serde(flatten)]
+    pub sink: SinkConfig,
+    /// `[[sink.sinks.transforms]]`: applied after `[[pipeline.transforms]]`, to this child
+    /// only. Native actions; `transform_runtime` stays pipeline-wide.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transforms: Vec<super::pipeline::TransformRuleConfig>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
@@ -889,43 +900,6 @@ pub enum IcebergSchemaMode {
     NormalizedWithRaw,
 }
 
-/// Storage backend for the Iceberg table data files.
-///
-/// The backend is selected automatically from the `catalog.rest.warehouse` URI
-/// scheme when `storage` is not specified in config:
-/// - `file://` or bare path → `local_fs`
-/// - `s3://` or `s3a://`    → `s3` (credentials from AWS standard chain)
-/// - `gs://`                → `gcs` (credentials from Application Default Credentials)
-/// - `az://` or `abfs://`   → `adls` (credentials from Azure standard chain)
-///
-/// Set `storage` explicitly to override the auto-detected backend type.
-/// Credentials should be provided via environment variables following each
-/// cloud provider's standard credential resolution chain:
-///
-/// S3  → `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`,
-///        `AWS_ENDPOINT_URL` (for S3-compatible stores).
-/// GCS → `GOOGLE_APPLICATION_CREDENTIALS` (path to service account JSON).
-/// ADLS → `AZURE_STORAGE_ACCOUNT_KEY` or `AZURE_CLIENT_SECRET` + `AZURE_TENANT_ID`.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case", tag = "type")]
-pub enum IcebergStorageConfig {
-    /// Local filesystem (default for `file://` warehouses).
-    #[default]
-    LocalFs,
-
-    /// AWS S3 or S3-compatible object storage.
-    /// Credentials resolved from AWS standard chain (env vars, shared
-    /// credential file, IAM instance role, ECS task role, IMDSv2).
-    S3,
-
-    /// Google Cloud Storage.
-    /// Credentials resolved from Application Default Credentials (ADC).
-    Gcs,
-
-    /// Azure Data Lake Storage Gen2 (ABFS / ADLS Gen2).
-    Adls,
-}
-
 /// Which Iceberg catalog backs the table.
 ///
 /// Exactly one variant, chosen by the table key: `[sink.catalog.rest]` or
@@ -955,14 +929,6 @@ pub enum IcebergCatalogConfig {
 }
 
 impl IcebergCatalogConfig {
-    /// The warehouse or table-bucket location, used to infer the storage backend.
-    pub fn location(&self) -> &str {
-        match self {
-            Self::Rest(rest) => rest.warehouse.trim(),
-            Self::S3Tables(s3) => s3.table_bucket_arn.trim(),
-        }
-    }
-
     /// Label for diagnostics and configuration error messages.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -994,17 +960,65 @@ pub struct IcebergRestCatalogConfig {
     /// Iceberg REST catalog base URI.
     pub uri: String,
 
-    /// Catalog warehouse location (for example, `s3://warehouse` or `file:///var/lib/warehouse`).
-    pub warehouse: String,
+    /// Warehouse to request (for example `s3://warehouse/`). Unset, the catalog's own default
+    /// applies.
+    #[serde(default)]
+    pub warehouse: Option<String>,
 
     /// Optional static bearer token for REST catalog authentication.
     #[serde(default)]
     pub token: Option<SecretString>,
 
-    /// Optional OAuth credential (`<client_id>:<client_secret>`).
+    /// Optional OAuth2 client credential (`<client_id>:<client_secret>`), exchanged for a
+    /// token that is renewed before it expires.
     #[serde(default)]
     pub credential: Option<SecretString>,
+
+    /// Token endpoint for `credential` (default: `<uri>/v1/oauth/tokens`).
+    #[serde(default)]
+    pub oauth2_server_uri: Option<String>,
+
+    /// OAuth2 scope requested with `credential` (default: `catalog`).
+    #[serde(default)]
+    pub oauth2_scope: Option<String>,
+
+    /// Further catalog and file IO properties, such as `s3.endpoint`, `s3.path-style-access`
+    /// or `header.X-Iceberg-Access-Delegation`. A credential among them (`s3.secret-access-key`)
+    /// must be a deferred secret reference.
+    #[serde(default)]
+    pub properties: BTreeMap<String, SecretString>,
 }
+
+/// Whether an Iceberg catalog property holds a credential, so the loader refuses it written
+/// as a literal.
+pub fn iceberg_property_is_secret(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "secret",
+        "token",
+        "password",
+        "account-key",
+        "credential",
+        "sas",
+        // An ADLS connection string embeds the account key; an SSE-C key decrypts the data.
+        "connection-string",
+        "sse.key",
+        "authorization",
+        "api-key",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
+}
+
+/// Catalog properties the sink sets from its own fields.
+const ICEBERG_PROPERTIES_OWNED_BY_FIELDS: [(&str, &str); 6] = [
+    ("uri", "uri"),
+    ("warehouse", "warehouse"),
+    ("token", "token"),
+    ("credential", "credential"),
+    ("oauth2-server-uri", "oauth2_server_uri"),
+    ("scope", "oauth2_scope"),
+];
 
 fn validate_optional_secret(secret: &Option<SecretString>, field: &str) -> Result<(), String> {
     let Some(secret) = secret else {
@@ -1027,24 +1041,8 @@ fn validate_optional_secret(secret: &Option<SecretString>, field: &str) -> Resul
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct IcebergSinkConfig {
-    /// Root directory for the iceberg table (local filesystem path or URI).
-    ///
-    /// For cloud warehouses this field is still required but should point to
-    /// a local path used only for the Iceberg catalog REST communication;
-    /// actual data files are written to the `catalog.rest.warehouse` location.
-    pub table_path: PathBuf,
-
     /// Iceberg catalog backend configuration.
     pub catalog: IcebergCatalogConfig,
-
-    /// Storage backend for data files.
-    ///
-    /// When not configured the backend is inferred from the warehouse URI
-    /// scheme: `file://` → `local_fs`, `s3://` → `s3`, `gs://` → `gcs`,
-    /// `az://` / `abfs://` → `adls`.  Set this explicitly to supply
-    /// non-default credentials or to override the automatic detection.
-    #[serde(default)]
-    pub storage: IcebergStorageConfig,
 
     /// Catalog namespace for the events table (default: `"cdc"`).
     #[serde(default = "default_iceberg_namespace")]
@@ -1084,53 +1082,22 @@ pub struct IcebergSinkConfig {
     #[serde(default = "default_iceberg_retry_backoff_max_ms")]
     pub retry_backoff_max_ms: u64,
 
-    /// Parquet compression for the data files this sink writes.
-    ///
-    /// CDC payloads are JSON-shaped and repetitive, so the default (`zstd`) typically
-    /// cuts stored bytes several-fold over uncompressed at negligible write cost.
+    /// Properties set on the table when the sink creates it, such as
+    /// `write.parquet.compression-codec` or `write.target-file-size-bytes`. Ignored for a
+    /// table that already exists: its own properties decide how its files are written.
     #[serde(default)]
-    pub parquet_compression: IcebergParquetCompression,
-
-    /// Rows per Parquet row group (default: 1 048 576).
-    ///
-    /// Row groups are the unit a reader can skip with statistics; smaller groups
-    /// prune better on selective scans and cost more metadata.
-    #[serde(default = "default_iceberg_row_group_rows")]
-    pub parquet_row_group_rows: usize,
+    pub table_properties: BTreeMap<String, String>,
 
     /// Periodic snapshot expiry.
     #[serde(default)]
     pub snapshot_expiry: IcebergSnapshotExpiryConfig,
-}
 
-/// Parquet compression codec for Iceberg data files.
-#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum IcebergParquetCompression {
-    /// No compression. Fastest to write, largest on disk.
-    Uncompressed,
-    /// Fast, moderate ratio.
-    Snappy,
-    /// Best ratio at CDC-shaped data; the default.
-    #[default]
-    Zstd,
-    /// Widely supported, slower than zstd at a similar ratio.
-    Gzip,
-    /// Fastest decompression, weakest ratio.
-    Lz4,
-}
-
-impl IcebergParquetCompression {
-    pub fn to_parquet(self) -> parquet::basic::Compression {
-        use parquet::basic::{Compression, GzipLevel, ZstdLevel};
-        match self {
-            Self::Uncompressed => Compression::UNCOMPRESSED,
-            Self::Snappy => Compression::SNAPPY,
-            Self::Zstd => Compression::ZSTD(ZstdLevel::default()),
-            Self::Gzip => Compression::GZIP(GzipLevel::default()),
-            Self::Lz4 => Compression::LZ4_RAW,
-        }
-    }
+    /// Names this pipeline's snapshots, so a restart finds how far it got in a table other
+    /// writers commit to as well. Defaults to the source's exclusive identity plus the sink's
+    /// place in the configuration, e.g. `postgres://db:5432/app/cdc_slot#sink`. Set it when two
+    /// pipelines would otherwise share one: they read one SQL Server database into one table.
+    #[serde(default)]
+    pub writer_id: Option<String>,
 }
 
 /// Periodic Iceberg snapshot expiry.
@@ -1176,10 +1143,6 @@ impl Default for IcebergSnapshotExpiryConfig {
     }
 }
 
-fn default_iceberg_row_group_rows() -> usize {
-    1_048_576
-}
-
 fn default_iceberg_expire_older_than_ms() -> u64 {
     7 * 24 * 60 * 60 * 1_000
 }
@@ -1194,21 +1157,56 @@ fn default_iceberg_expiry_interval_ms() -> u64 {
 
 impl IcebergSinkConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if self.table_path.as_os_str().is_empty() {
-            return Err("sink.iceberg.table_path must not be empty".to_string());
+        if self
+            .writer_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err("sink.iceberg.writer_id must not be empty when set".to_string());
         }
-
         match &self.catalog {
             IcebergCatalogConfig::Rest(rest) => {
                 if rest.uri.trim().is_empty() {
                     return Err("sink.iceberg.catalog.rest.uri must not be empty".to_string());
                 }
 
-                if rest.warehouse.trim().is_empty() {
-                    return Err("sink.iceberg.catalog.rest.warehouse must not be empty".to_string());
+                if rest
+                    .warehouse
+                    .as_deref()
+                    .is_some_and(|w| w.trim().is_empty())
+                {
+                    return Err(
+                        "sink.iceberg.catalog.rest.warehouse must not be empty when set"
+                            .to_string(),
+                    );
+                }
+                for key in rest.properties.keys() {
+                    if let Some((_, field)) = ICEBERG_PROPERTIES_OWNED_BY_FIELDS
+                        .iter()
+                        .find(|(p, _)| p == key)
+                    {
+                        return Err(format!(
+                            "sink.iceberg.catalog.rest.properties.\"{key}\" is set by the \
+                             `{field}` field; use that instead"
+                        ));
+                    }
                 }
                 validate_optional_secret(&rest.token, "sink.iceberg.catalog.rest.token")?;
                 validate_optional_secret(&rest.credential, "sink.iceberg.catalog.rest.credential")?;
+                if rest.credential.is_none()
+                    && (rest.oauth2_server_uri.is_some() || rest.oauth2_scope.is_some())
+                {
+                    return Err(
+                        "sink.iceberg.catalog.rest.oauth2_server_uri and oauth2_scope apply \
+                                only with credential"
+                            .to_string(),
+                    );
+                }
+                if rest.token.is_some() && rest.credential.is_some() {
+                    return Err(
+                        "sink.iceberg.catalog.rest: set token or credential, not both".to_string(),
+                    );
+                }
             }
             IcebergCatalogConfig::S3Tables(s3) => {
                 let arn = s3.table_bucket_arn.trim();
@@ -1240,6 +1238,18 @@ impl IcebergSinkConfig {
             }
         }
 
+        if let Some(key) = self
+            .table_properties
+            .keys()
+            .find(|k| iceberg::spec::TableProperties::RESERVED_PROPERTIES.contains(&k.as_str()))
+        {
+            return Err(format!(
+                "sink.iceberg.table_properties.\"{key}\" is reserved: the catalog sets it. A \
+                 table the sink creates is format version 2; to choose another, create the \
+                 table yourself with the event log's schema"
+            ));
+        }
+
         if self.max_commit_retries == 0 {
             return Err("sink.iceberg.max_commit_retries must be > 0".to_string());
         }
@@ -1264,10 +1274,6 @@ impl IcebergSinkConfig {
 
         if self.max_pending_bytes == 0 {
             return Err("sink.iceberg.max_pending_bytes must be > 0".to_string());
-        }
-
-        if self.parquet_row_group_rows == 0 {
-            return Err("sink.iceberg.parquet_row_group_rows must be > 0".to_string());
         }
 
         if self.snapshot_expiry.enabled {

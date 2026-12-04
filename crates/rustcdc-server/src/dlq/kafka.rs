@@ -18,6 +18,7 @@ pub const HEADER_SOURCE_TABLE: &str = "__rustcdc.dlq.source.table";
 pub const HEADER_SOURCE_OFFSET: &str = "__rustcdc.dlq.source.offset";
 /// The sink that could not accept the event.
 pub const HEADER_SINK: &str = "__rustcdc.dlq.sink";
+pub const HEADER_STAGE: &str = "__rustcdc.dlq.stage";
 /// The rendered error chain that condemned the event.
 pub const HEADER_EXCEPTION_MESSAGE: &str = "__rustcdc.dlq.exception.message";
 
@@ -64,6 +65,10 @@ fn dead_letter_headers(record: &DeadLetterRecord) -> Vec<(String, Option<Bytes>)
         (
             HEADER_SINK.to_string(),
             Some(Bytes::from(record.sink.clone())),
+        ),
+        (
+            HEADER_STAGE.to_string(),
+            Some(Bytes::from_static(record.stage.as_str().as_bytes())),
         ),
         (
             HEADER_EXCEPTION_MESSAGE.to_string(),

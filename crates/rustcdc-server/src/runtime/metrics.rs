@@ -540,19 +540,16 @@ pub(crate) struct SinkMetricsSnapshot {
     sink_terminal_error_timeout_total: u64,
     sink_terminal_error_other_total: u64,
     sink_iceberg_orphaned_data_files_total: u64,
-    sink_iceberg_flush_lock_contention_events_total: u64,
-    sink_iceberg_flush_lock_contention_ms_total: u64,
-    sink_iceberg_flush_lock_contention_ms_max: u64,
     sink_kafka_oauth_token_fetches_total: u64,
     sink_kafka_oauth_token_fetch_failures_total: u64,
     sink_kafka_oauth_token_expiry_epoch_ms: u64,
     sink_kafka_tombstones_total: u64,
     sink_kafka_unkeyed_deletes_total: u64,
     sink_snowflake_rows_appended_total: u64,
-    sink_snowflake_rows_skipped_on_resume_total: u64,
+    sink_rows_skipped_on_resume_total: u64,
     sink_snowflake_channel_reopens_total: u64,
     sink_snowflake_commit_wait_ms_total: u64,
-    sink_snowflake_resume_boundary_mismatches_total: u64,
+    sink_resume_boundary_mismatches_total: u64,
     sink_zerobus_records_ingested_total: u64,
     sink_zerobus_ack_wait_ms_total: u64,
     sink_zerobus_stream_opens_total: u64,
@@ -1055,22 +1052,10 @@ impl SinkMetricsSnapshot {
         );
         encoder.counter(
             "rustcdc_iceberg_orphaned_data_files_total",
-            "Data files written to storage that no Iceberg snapshot references, \
-             orphaned by a terminal commit failure",
+            "Data files no Iceberg snapshot references that the sink could not delete \
+             after a refused or failed commit",
             &sink_labels,
             self.sink_iceberg_orphaned_data_files_total,
-        );
-        encoder.counter(
-            "rustcdc_sink_iceberg_flush_lock_contention_events_total",
-            "Total iceberg flush calls that observed lock contention",
-            &sink_labels,
-            self.sink_iceberg_flush_lock_contention_events_total,
-        );
-        encoder.counter(
-            "rustcdc_sink_iceberg_flush_lock_contention_ms_total",
-            "Total iceberg flush lock wait time in milliseconds",
-            &sink_labels,
-            self.sink_iceberg_flush_lock_contention_ms_total,
         );
         encoder.counter(
             "rustcdc_sink_kafka_oauth_token_fetches_total",
@@ -1123,12 +1108,13 @@ impl SinkMetricsSnapshot {
                 self.sink_snowflake_rows_appended_total,
             ),
             (
-                "rustcdc_sink_snowflake_rows_skipped_on_resume_total",
-                "Rows dropped on resume because Snowflake's committed offset token already \
-                 covered them. Non-zero after a crash between a committed flush and the \
-                 checkpoint write — that window is what this sink's exactly-once handling \
-                 exists for. Persistently rising means the checkpoint is not advancing",
-                self.sink_snowflake_rows_skipped_on_resume_total,
+                "rustcdc_sink_rows_skipped_on_resume_total",
+                "Rows dropped on resume because the destination's committed position (the \
+                 Snowflake offset token, the Iceberg snapshot marker) already covered them. \
+                 Non-zero after a crash between a committed flush and the checkpoint write — \
+                 that window is what exactly-once handling exists for. Persistently rising \
+                 means the checkpoint is not advancing",
+                self.sink_rows_skipped_on_resume_total,
             ),
             (
                 "rustcdc_sink_snowflake_channel_reopens_total",
@@ -1164,20 +1150,14 @@ impl SinkMetricsSnapshot {
                 self.sink_zerobus_stream_opens_total,
             ),
             (
-                "rustcdc_sink_snowflake_resume_boundary_mismatches_total",
-                "Resumes whose replay did not reproduce the event Snowflake committed last. \
+                "rustcdc_sink_resume_boundary_mismatches_total",
+                "Resumes whose replay did not reproduce the event the destination committed last. \
                  Rows near that resume point may be duplicated — alert on any increase",
-                self.sink_snowflake_resume_boundary_mismatches_total,
+                self.sink_resume_boundary_mismatches_total,
             ),
         ] {
             encoder.counter(name, help, &sink_labels, value);
         }
-        encoder.gauge(
-            "rustcdc_sink_iceberg_flush_lock_contention_ms_max",
-            "Maximum observed iceberg flush lock wait time in milliseconds",
-            &sink_labels,
-            self.sink_iceberg_flush_lock_contention_ms_max,
-        );
         encoder.counter(
             "rustcdc_data_events_total",
             "Total source events observed by runtime correctness tracker",
@@ -1389,9 +1369,6 @@ pub(crate) fn sink_metrics_prometheus(
     sink_terminal_error_timeout_total: u64,
     sink_terminal_error_other_total: u64,
     sink_iceberg_orphaned_data_files_total: u64,
-    sink_iceberg_flush_lock_contention_events_total: u64,
-    sink_iceberg_flush_lock_contention_ms_total: u64,
-    sink_iceberg_flush_lock_contention_ms_max: u64,
 ) -> String {
     sink_metrics_snapshot(
         sink_name,
@@ -1440,9 +1417,6 @@ pub(crate) fn sink_metrics_prometheus(
         sink_terminal_error_timeout_total,
         sink_terminal_error_other_total,
         sink_iceberg_orphaned_data_files_total,
-        sink_iceberg_flush_lock_contention_events_total,
-        sink_iceberg_flush_lock_contention_ms_total,
-        sink_iceberg_flush_lock_contention_ms_max,
     )
     .render_prometheus()
 }
@@ -1495,9 +1469,6 @@ pub(crate) fn sink_metrics_snapshot(
     sink_terminal_error_timeout_total: u64,
     sink_terminal_error_other_total: u64,
     sink_iceberg_orphaned_data_files_total: u64,
-    sink_iceberg_flush_lock_contention_events_total: u64,
-    sink_iceberg_flush_lock_contention_ms_total: u64,
-    sink_iceberg_flush_lock_contention_ms_max: u64,
 ) -> SinkMetricsSnapshot {
     SinkMetricsSnapshot {
         dlq_events_quarantined_total: 0,
@@ -1568,19 +1539,16 @@ pub(crate) fn sink_metrics_snapshot(
         sink_terminal_error_timeout_total,
         sink_terminal_error_other_total,
         sink_iceberg_orphaned_data_files_total,
-        sink_iceberg_flush_lock_contention_events_total,
-        sink_iceberg_flush_lock_contention_ms_total,
-        sink_iceberg_flush_lock_contention_ms_max,
         // Populated by `with_kafka_oauth` and `with_snowflake` at the one call site that
         // holds the accumulator; not part of this function's positional argument list,
         // which is already at the clippy limit.
         sink_kafka_oauth_token_fetches_total: 0,
         sink_kafka_oauth_token_fetch_failures_total: 0,
         sink_snowflake_rows_appended_total: 0,
-        sink_snowflake_rows_skipped_on_resume_total: 0,
+        sink_rows_skipped_on_resume_total: 0,
         sink_snowflake_channel_reopens_total: 0,
         sink_snowflake_commit_wait_ms_total: 0,
-        sink_snowflake_resume_boundary_mismatches_total: 0,
+        sink_resume_boundary_mismatches_total: 0,
         sink_zerobus_records_ingested_total: 0,
         sink_zerobus_ack_wait_ms_total: 0,
         sink_zerobus_stream_opens_total: 0,
@@ -1703,19 +1671,16 @@ pub(crate) struct RuntimeLoopMetricsAccumulator {
     sink_terminal_error_timeout_total: u64,
     sink_terminal_error_other_total: u64,
     sink_iceberg_orphaned_data_files_total: u64,
-    sink_iceberg_flush_lock_contention_events_total: u64,
-    sink_iceberg_flush_lock_contention_ms_total: u64,
-    sink_iceberg_flush_lock_contention_ms_max: u64,
     sink_kafka_oauth_token_fetches_total: u64,
     sink_kafka_oauth_token_fetch_failures_total: u64,
     sink_kafka_oauth_token_expiry_epoch_ms: u64,
     sink_kafka_tombstones_total: u64,
     sink_kafka_unkeyed_deletes_total: u64,
     sink_snowflake_rows_appended_total: u64,
-    sink_snowflake_rows_skipped_on_resume_total: u64,
+    sink_rows_skipped_on_resume_total: u64,
     sink_snowflake_channel_reopens_total: u64,
     sink_snowflake_commit_wait_ms_total: u64,
-    sink_snowflake_resume_boundary_mismatches_total: u64,
+    sink_resume_boundary_mismatches_total: u64,
     sink_zerobus_records_ingested_total: u64,
     sink_zerobus_ack_wait_ms_total: u64,
     sink_zerobus_stream_opens_total: u64,
@@ -1824,19 +1789,16 @@ impl RuntimeLoopMetricsAccumulator {
             sink_terminal_error_timeout_total: 0,
             sink_terminal_error_other_total: 0,
             sink_iceberg_orphaned_data_files_total: 0,
-            sink_iceberg_flush_lock_contention_events_total: 0,
-            sink_iceberg_flush_lock_contention_ms_total: 0,
-            sink_iceberg_flush_lock_contention_ms_max: 0,
             sink_kafka_oauth_token_fetches_total: 0,
             sink_kafka_oauth_token_fetch_failures_total: 0,
             sink_kafka_oauth_token_expiry_epoch_ms: 0,
             sink_kafka_tombstones_total: 0,
             sink_kafka_unkeyed_deletes_total: 0,
             sink_snowflake_rows_appended_total: 0,
-            sink_snowflake_rows_skipped_on_resume_total: 0,
+            sink_rows_skipped_on_resume_total: 0,
             sink_snowflake_channel_reopens_total: 0,
             sink_snowflake_commit_wait_ms_total: 0,
-            sink_snowflake_resume_boundary_mismatches_total: 0,
+            sink_resume_boundary_mismatches_total: 0,
             sink_zerobus_records_ingested_total: 0,
             sink_zerobus_ack_wait_ms_total: 0,
             sink_zerobus_stream_opens_total: 0,
@@ -1925,7 +1887,8 @@ impl RuntimeLoopMetricsAccumulator {
     pub(crate) fn merge_batch_processing_stats(&mut self, stats: &batch::BatchProcessingStats) {
         self.dlq_events_total = self
             .dlq_events_total
-            .saturating_add(stats.delivery.dlq_events_total);
+            .saturating_add(stats.delivery.dlq_events_total)
+            .saturating_add(stats.prepare.dlq_events_total);
         self.transform_ops_total = self
             .transform_ops_total
             .saturating_add(stats.prepare.transform_ops_total);
@@ -2147,23 +2110,6 @@ impl RuntimeLoopMetricsAccumulator {
                     .iceberg_orphaned_data_files_total
                     .saturating_sub(before.iceberg_orphaned_data_files_total),
             );
-        self.sink_iceberg_flush_lock_contention_events_total = self
-            .sink_iceberg_flush_lock_contention_events_total
-            .saturating_add(
-                after
-                    .iceberg_flush_lock_contention_events_total
-                    .saturating_sub(before.iceberg_flush_lock_contention_events_total),
-            );
-        self.sink_iceberg_flush_lock_contention_ms_total = self
-            .sink_iceberg_flush_lock_contention_ms_total
-            .saturating_add(
-                after
-                    .iceberg_flush_lock_contention_ms_total
-                    .saturating_sub(before.iceberg_flush_lock_contention_ms_total),
-            );
-        self.sink_iceberg_flush_lock_contention_ms_max = self
-            .sink_iceberg_flush_lock_contention_ms_max
-            .max(after.iceberg_flush_lock_contention_ms_max);
 
         // krafka's counters are already process-cumulative, so these are taken as-is
         // rather than accumulated from the before/after delta. The expiry is a gauge:
@@ -2193,9 +2139,9 @@ impl RuntimeLoopMetricsAccumulator {
                 after.snowflake_rows_appended_total,
             ),
             (
-                &mut self.sink_snowflake_rows_skipped_on_resume_total,
-                before.snowflake_rows_skipped_on_resume_total,
-                after.snowflake_rows_skipped_on_resume_total,
+                &mut self.sink_rows_skipped_on_resume_total,
+                before.rows_skipped_on_resume_total,
+                after.rows_skipped_on_resume_total,
             ),
             (
                 &mut self.sink_snowflake_channel_reopens_total,
@@ -2208,9 +2154,9 @@ impl RuntimeLoopMetricsAccumulator {
                 after.snowflake_commit_wait_ms_total,
             ),
             (
-                &mut self.sink_snowflake_resume_boundary_mismatches_total,
-                before.snowflake_resume_boundary_mismatches_total,
-                after.snowflake_resume_boundary_mismatches_total,
+                &mut self.sink_resume_boundary_mismatches_total,
+                before.resume_boundary_mismatches_total,
+                after.resume_boundary_mismatches_total,
             ),
             (
                 &mut self.sink_zerobus_records_ingested_total,
@@ -2374,9 +2320,6 @@ impl RuntimeLoopMetricsAccumulator {
             self.sink_terminal_error_timeout_total,
             self.sink_terminal_error_other_total,
             self.sink_iceberg_orphaned_data_files_total,
-            self.sink_iceberg_flush_lock_contention_events_total,
-            self.sink_iceberg_flush_lock_contention_ms_total,
-            self.sink_iceberg_flush_lock_contention_ms_max,
         );
 
         sink_metrics
@@ -2391,13 +2334,12 @@ impl RuntimeLoopMetricsAccumulator {
         sink_metrics.sink_kafka_tombstones_total = self.sink_kafka_tombstones_total;
         sink_metrics.sink_kafka_unkeyed_deletes_total = self.sink_kafka_unkeyed_deletes_total;
         sink_metrics.sink_snowflake_rows_appended_total = self.sink_snowflake_rows_appended_total;
-        sink_metrics.sink_snowflake_rows_skipped_on_resume_total =
-            self.sink_snowflake_rows_skipped_on_resume_total;
+        sink_metrics.sink_rows_skipped_on_resume_total = self.sink_rows_skipped_on_resume_total;
         sink_metrics.sink_snowflake_channel_reopens_total =
             self.sink_snowflake_channel_reopens_total;
         sink_metrics.sink_snowflake_commit_wait_ms_total = self.sink_snowflake_commit_wait_ms_total;
-        sink_metrics.sink_snowflake_resume_boundary_mismatches_total =
-            self.sink_snowflake_resume_boundary_mismatches_total;
+        sink_metrics.sink_resume_boundary_mismatches_total =
+            self.sink_resume_boundary_mismatches_total;
         sink_metrics.sink_zerobus_records_ingested_total = self.sink_zerobus_records_ingested_total;
         sink_metrics.sink_zerobus_ack_wait_ms_total = self.sink_zerobus_ack_wait_ms_total;
         sink_metrics.sink_zerobus_stream_opens_total = self.sink_zerobus_stream_opens_total;
@@ -2728,6 +2670,27 @@ mod tests {
             Some(42)
         );
         assert_eq!(parse_numeric_offset_component("offset=abc"), None);
+    }
+
+    /// A transform failure is dead-lettered before delivery, so it is counted in the prepare
+    /// stage; `rustcdc_dlq_events_total` must carry it as well as the sink's.
+    #[test]
+    fn a_dead_lettered_transform_failure_is_counted_with_the_sinks() {
+        let mut metrics = RuntimeLoopMetricsAccumulator::new(
+            "stdout",
+            "at_least_once",
+            true,
+            "at_least_once",
+            false,
+            false,
+            128,
+            50_000,
+        );
+        let mut stats = crate::runtime::batch::BatchProcessingStats::default();
+        stats.prepare.dlq_events_total = 2;
+        stats.delivery.dlq_events_total = 1;
+        metrics.merge_batch_processing_stats(&stats);
+        assert_eq!(metrics.dlq_events_total, 3);
     }
 
     /// The same event delivered twice counts once as a duplicate; a different event does not.

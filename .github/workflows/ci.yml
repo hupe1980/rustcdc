@@ -1056,6 +1056,10 @@ jobs:
           - suite: integration_kafka
             broker: kafka
             container: rustcdc-integration-kafka
+          # A REST catalog with authentication on, and its warehouse in an S3-compatible store.
+          - suite: integration_iceberg
+            container: rustcdc-integration-iceberg-catalog rustcdc-integration-iceberg-s3
+            network: rustcdc-integration-iceberg
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -1068,11 +1072,13 @@ jobs:
           RUSTCDC_INTEGRATION: "1"
           RUSTCDC_TEST_BROKER: ${{ matrix.broker }}
         run: cargo test -p rustcdc-server --all-features --locked --test ${{ matrix.suite }} -- --test-threads=1
-      # Removes the container **this** job started, not a fixed name: otherwise one broker's
+      # Removes the containers **this** job started, not fixed names: otherwise one broker's
       # job removes a container it never started and leaves its own running.
-      - name: Clean up the container
+      - name: Clean up the containers
         if: always()
-        run: docker rm -f ${{ matrix.container }} || true
+        run: |
+          docker rm -f ${{ matrix.container }} || true
+          if [ -n "${{ matrix.network }}" ]; then docker network rm ${{ matrix.network }} || true; fi
 
   # ── The pipeline, end to end ───────────────────────────────────────────────
   #

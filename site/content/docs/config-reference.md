@@ -377,8 +377,8 @@ transaction whose remaining events have not arrived yet is **withheld** rather t
 delivered partially — including when the rest is simply still in flight from the source,
 which for a streaming connector is the normal case rather than the exception.
 
-A source that releases a large transaction before its commit (PostgreSQL past
-`transaction_buffer_bytes`) gives no total until its last event, so the runtime withholds it
+A source that releases a large transaction before its commit (PostgreSQL, MySQL or MariaDB
+past `transaction_buffer_bytes`) gives no total until its last event, so the runtime withholds it
 until then, up to `max_buffer_size`.
 
 **The one case it cannot honour.** A single transaction larger than `max_buffer_size` does not
@@ -1070,6 +1070,7 @@ connector downtime. MySQL 8.4 and later reject `expire_logs_days` at startup.
 | `conn_timeout_secs` | `u64` | 30 | Range 1–300. |
 | `stream_poll_interval_ms` | `u64` | 50 | Range 1–60 000. |
 | `max_events_per_poll` | `usize` | 1 000 | Range 1–100 000. |
+| `transaction_buffer_bytes` | `u64` | 268 435 456 | One transaction's events held until its XID, by estimated serialized size. Past it they are released with `total_events: None`; a checkpoint inside the transaction records how much was delivered. Must be > 0. See [Large transactions](@/docs/connectors/mysql.md#large-transactions). |
 | `handoff_overlap_drain_budget_ms` | `u64` | `stream_poll_interval_ms * 8` | Wall-clock budget for draining overlap events during snapshot-to-stream handoff. `0` disables the budget (unlimited drain). |
 
 **Why `server_id` has no auto-generated default.** A generated id can collide across

@@ -15,6 +15,12 @@ pub enum Engine {
     SqlServer,
     Kafka,
     Redpanda,
+    /// The object store under the Iceberg suite's warehouse.
+    Rustfs,
+    /// Creates the Iceberg suite's bucket.
+    AwsCli,
+    /// The Iceberg suite's REST catalog.
+    Rustberg,
 }
 
 impl Engine {
@@ -26,6 +32,9 @@ impl Engine {
             Self::SqlServer => "sqlserver",
             Self::Kafka => "kafka",
             Self::Redpanda => "redpanda",
+            Self::Rustfs => "rustfs",
+            Self::AwsCli => "awscli",
+            Self::Rustberg => "rustberg",
         }
     }
 

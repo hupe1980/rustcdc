@@ -754,19 +754,16 @@ dir = "/tmp/cdc-state"
 fn rejects_iceberg_write_mode_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path: PathBuf = dir.path().join("cdc.toml");
-    let table_path = dir.path().join("iceberg-table");
-
     std::fs::write(
         &config_path,
-        format!(
-            r#"
+        r#"
 api_version = "v1alpha1"
 
 [source.postgres]
 host = "localhost"
 port = 5432
 user = "cdc_user"
-password = {{ env = "CDC_TEST_SOURCE_PASSWORD" }}
+password = { env = "CDC_TEST_SOURCE_PASSWORD" }
 database = "mydb"
 replication_slot_name = "cdc_slot"
 publication_name = "cdc_pub"
@@ -781,7 +778,6 @@ mode = "plaintext"
 
 [sink]
 type = "iceberg"
-table_path = "{}"
 write_mode = "upsert"
 
 [sink.catalog.rest]
@@ -791,8 +787,6 @@ warehouse = "file:///tmp/cdc-iceberg-warehouse"
 [state]
 dir = "/tmp/cdc-state"
 "#,
-            table_path.display()
-        ),
     )
     .expect("write config");
 
@@ -1622,7 +1616,6 @@ mode = "plaintext"
 
 [sink]
 type = "iceberg"
-table_path = "/tmp/iceberg-table"
 namespace = "cdc"
 table_name = "events"
 
@@ -1642,6 +1635,88 @@ dir = "/tmp/cdc-state"
         err.to_string()
             .contains("sink.catalog.rest.token must use deferred secret references")
     );
+}
+
+fn iceberg_properties_config(properties: &str) -> Result<crate::config::AppConfig, String> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path: PathBuf = dir.path().join("cdc.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+api_version = "v1"
+
+[source.postgres]
+host = "localhost"
+port = 5432
+user = "cdc_user"
+password = {{ env = "CDC_TEST_SOURCE_PASSWORD" }}
+database = "mydb"
+replication_slot_name = "cdc_slot"
+publication_name = "cdc_pub"
+table_include_list = []
+table_exclude_list = []
+
+[source.postgres.transport]
+mode = "plaintext"
+
+[sink]
+type = "iceberg"
+
+[sink.catalog.rest]
+uri = "http://127.0.0.1:8181"
+
+[sink.catalog.rest.properties]
+{properties}
+
+[state]
+dir = "/tmp/cdc-state"
+"#
+        ),
+    )
+    .expect("write config");
+    load(&config_path).map_err(|e| e.to_string())
+}
+
+/// A self-hosted S3 needs its endpoint and path-style addressing named; the key that
+/// unlocks it must not be written into the file.
+#[test]
+fn iceberg_catalog_properties_take_an_endpoint_and_refuse_a_literal_secret() {
+    let config = iceberg_properties_config(
+        r#""s3.endpoint" = "http://s3:9000"
+"s3.path-style-access" = "true"
+"s3.secret-access-key" = { env = "CDC_TEST_SOURCE_PASSWORD" }"#,
+    )
+    .expect("a deferred secret and a literal endpoint load");
+    let crate::config::sink::SinkConfig::Iceberg(iceberg) = &config.sink else {
+        panic!("expected an iceberg sink");
+    };
+    let crate::config::sink::IcebergCatalogConfig::Rest(rest) = &iceberg.catalog else {
+        panic!("expected a rest catalog");
+    };
+    assert_eq!(
+        rest.warehouse, None,
+        "the warehouse is the catalog's when unset"
+    );
+    assert_eq!(rest.properties.len(), 3);
+    let rendered = format!("{config:?}");
+    assert!(
+        !rendered.contains(
+            &std::env::var("CDC_TEST_SOURCE_PASSWORD").expect("set by .cargo/config.toml")
+        ),
+        "a property secret is redacted: {rendered}"
+    );
+
+    let err = iceberg_properties_config(r#""s3.secret-access-key" = "plaintext""#)
+        .expect_err("a literal secret is refused");
+    assert!(err.contains("properties.\"s3.secret-access-key\""), "{err}");
+
+    let err = iceberg_properties_config(r#""warehouse" = "s3://w/""#)
+        .expect_err("a property owned by a field is refused");
+    assert!(err.contains("`warehouse` field"), "{err}");
+    let err = iceberg_properties_config(r#""uri" = "https://elsewhere.example""#)
+        .expect_err("a property cannot move the catalog");
+    assert!(err.contains("`uri` field"), "{err}");
 }
 
 /// AWS S3 Tables is selected by the catalog table key, and needs no warehouse URI.
@@ -1678,7 +1753,6 @@ mode = "plaintext"
 
 [sink]
 type = "iceberg"
-table_path = "/tmp/iceberg-table"
 namespace = "cdc"
 table_name = "events"
 
@@ -1702,9 +1776,11 @@ dir = "/tmp/cdc-state"
     let crate::config::sink::SinkConfig::Iceberg(iceberg) = &config.sink else {
         panic!("expected an iceberg sink");
     };
-    assert_eq!(iceberg.catalog.kind(), "s3tables");
+    let crate::config::sink::IcebergCatalogConfig::S3Tables(s3) = &iceberg.catalog else {
+        panic!("expected an s3tables catalog");
+    };
     assert_eq!(
-        iceberg.catalog.location(),
+        s3.table_bucket_arn,
         "arn:aws:s3tables:eu-central-1:123456789012:bucket/cdc"
     );
 
@@ -2030,7 +2106,7 @@ fn effectively_once_rejects_fan_out_even_when_every_child_is_transactional() {
         "effectively_once",
         r#"
 [sink]
-type = "fan"
+type = "fan_out"
 
 [[sink.sinks]]
 type = "kafka"
@@ -2060,9 +2136,8 @@ transactional_id = "cdc-eos-b"
 
 /// The documented Snowflake path must actually load.
 ///
-/// `DELIVERY.md`'s "Snowflake exception" and the sink table both promise that a Snowflake
-/// sink reaches `effectively_once` through the channel's offset token, with no Kafka
-/// anywhere. The old two-boolean test required a transactional barrier as well, so this
+/// The guide and the sink table both promise that a Snowflake sink reaches
+/// `effectively_once` through the channel's offset token, with no Kafka anywhere. The old two-boolean test required a transactional barrier as well, so this
 /// configuration was refused at load — reporting "missing idempotent delivery" for a sink
 /// whose idempotence is the entire mechanism.
 #[test]
@@ -2098,6 +2173,28 @@ private_key = { env = "CDC_TEST_SNOWFLAKE_KEY" }
     ]);
 
     load(&path).expect("the documented Snowflake exception must load");
+}
+
+/// An Iceberg sink reaches `effectively_once` through the marker in each snapshot, with no
+/// Kafka anywhere.
+#[test]
+fn effectively_once_accepts_an_iceberg_sink() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = eos_fixture(
+        dir.path(),
+        "effectively_once",
+        r#"
+[sink]
+type = "iceberg"
+
+[sink.catalog.rest]
+uri = "http://localhost:8181"
+"#,
+        "",
+    );
+    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
+
+    load(&path).expect("an Iceberg sink reaches effectively_once");
 }
 
 /// A named sink in transactional mode is still a transactional sink.
@@ -2152,7 +2249,7 @@ fn a_literal_bearer_token_in_a_fan_out_child_is_refused() {
         "at_least_once",
         r#"
 [sink]
-type = "fan"
+type = "fan_out"
 
 [[sink.sinks]]
 type = "stdout"
@@ -2187,7 +2284,7 @@ fn a_literal_webhook_signing_key_in_a_fan_out_child_is_refused() {
         "at_least_once",
         r#"
 [sink]
-type = "fan"
+type = "fan_out"
 
 [[sink.sinks]]
 type = "stdout"

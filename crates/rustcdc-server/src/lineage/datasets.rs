@@ -9,7 +9,10 @@ use rustlineage::Dataset;
 use rustlineage::facets::Catalog;
 use serde::Serialize;
 
+use std::sync::Arc;
+
 use crate::config::schema::{AppConfig, IcebergCatalogConfig, SinkConfig};
+use crate::pipeline::transform::RuleChain;
 use crate::topic::{TopicResolver, TopicTemplate};
 
 /// A dataset's identity in the lineage graph.
@@ -45,6 +48,49 @@ pub(crate) struct Naming {
     source: SourceNaming,
     default: Vec<Destination>,
     routes: Vec<Vec<Destination>>,
+    chains: Arc<ChildChains>,
+}
+
+/// Where a fan-out child's own transforms put a row: `None` when they dropped it, else
+/// the routed `(schema, table)`. One per chained child of the row's target, in order.
+pub(crate) type ChildOutcomes = Vec<Option<(Option<String>, String)>>;
+
+/// The fan-out child chains behind each router target, in the order of their
+/// `Destination::Chained` slots. Read on the delivery path, without the tracker's lock.
+#[derive(Debug, Default)]
+pub(crate) struct ChildChains {
+    default: Vec<RuleChain>,
+    routes: Vec<Vec<RuleChain>>,
+}
+
+impl ChildChains {
+    /// Run `event` through each chained child of `target`.
+    ///
+    /// A failing chain counts as dropping the row: the fan-out delivers such an event to
+    /// no child, so nothing reaches any output.
+    pub fn outcomes(&self, target: RouteTarget, event: &rustcdc::Event) -> ChildOutcomes {
+        let chains = match target {
+            RouteTarget::Route(index) => match self.routes.get(index) {
+                Some(chains) => chains,
+                None => return Vec::new(),
+            },
+            RouteTarget::Default => &self.default,
+        };
+        chains
+            .iter()
+            .map(|chain| {
+                chain
+                    .apply(event.clone())
+                    .ok()
+                    .flatten()
+                    .map(|shaped| (shaped.schema, shaped.table))
+            })
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.default.is_empty() && self.routes.iter().all(Vec::is_empty)
+    }
 }
 
 impl Naming {
@@ -53,24 +99,29 @@ impl Naming {
             .lineage
             .as_ref()
             .and_then(|lineage| lineage.source_namespace.clone());
-        let routes = config
-            .pipeline
-            .routes
-            .iter()
-            .map(|route| {
-                let sink = config
-                    .sinks
-                    .iter()
-                    .find(|named| named.name == route.sink)
-                    .ok_or_else(|| format!("route sink '{}' is not configured", route.sink))?;
-                destinations(&sink.sink)
-            })
-            .collect::<Result<_, _>>()?;
+        let mut chains = ChildChains::default();
+        let mut routes = Vec::with_capacity(config.pipeline.routes.len());
+        for route in &config.pipeline.routes {
+            let sink = config
+                .sinks
+                .iter()
+                .find(|named| named.name == route.sink)
+                .ok_or_else(|| format!("route sink '{}' is not configured", route.sink))?;
+            let mut route_chains = Vec::new();
+            routes.push(destinations(&sink.sink, &mut route_chains)?);
+            chains.routes.push(route_chains);
+        }
+        let default = destinations(&config.sink, &mut chains.default)?;
         Ok(Self {
             source: SourceNaming::new(config, source_namespace),
-            default: destinations(&config.sink)?,
+            default,
             routes,
+            chains: Arc::new(chains),
         })
+    }
+
+    pub fn child_chains(&self) -> Arc<ChildChains> {
+        Arc::clone(&self.chains)
     }
 
     pub fn input(&self, schema: Option<&str>, table: &str) -> DatasetId {
@@ -78,11 +129,13 @@ impl Naming {
     }
 
     /// The outputs of a row the router sent to `target`, under the routed `schema.table`.
+    /// `children` is what each chained fan-out child's transforms made of it.
     pub fn outputs(
         &mut self,
         target: RouteTarget,
         schema: Option<&str>,
         table: &str,
+        children: &[Option<(Option<String>, String)>],
         out: &mut Vec<Output>,
     ) {
         let destinations = match target {
@@ -92,22 +145,44 @@ impl Naming {
             },
             RouteTarget::Default => &mut self.default,
         };
-        for destination in destinations {
-            match destination {
-                Destination::Fixed(output) => out.push(output.clone()),
-                Destination::Kafka { namespace, topics } => {
-                    // The sink refuses an event whose topic does not resolve, so no row
-                    // reached a topic this cannot name.
-                    if let Ok(topic) = topics.resolve(schema, table) {
-                        out.push(Output {
-                            id: DatasetId {
-                                namespace: namespace.clone(),
-                                name: topic.to_string(),
-                            },
-                            carries_columns: true,
-                            catalog: None,
-                        });
-                    }
+        resolve(destinations, schema, table, children, true, out);
+    }
+}
+
+fn resolve(
+    destinations: &mut [Destination],
+    schema: Option<&str>,
+    table: &str,
+    children: &[Option<(Option<String>, String)>],
+    carries_columns: bool,
+    out: &mut Vec<Output>,
+) {
+    for destination in destinations {
+        match destination {
+            Destination::Fixed(output) => out.push(Output {
+                carries_columns: output.carries_columns && carries_columns,
+                ..output.clone()
+            }),
+            Destination::Kafka { namespace, topics } => {
+                // The sink refuses an event whose topic does not resolve, so no row
+                // reached a topic this cannot name.
+                if let Ok(topic) = topics.resolve(schema, table) {
+                    out.push(Output {
+                        id: DatasetId {
+                            namespace: namespace.clone(),
+                            name: topic.to_string(),
+                        },
+                        carries_columns,
+                        catalog: None,
+                    });
+                }
+            }
+            // Column lineage is not claimed through a child's chain: its rules can rename,
+            // mask or replace columns, and the shape the row was delivered with describes
+            // the pipeline's event, not this child's copy.
+            Destination::Chained { slot, inner } => {
+                if let Some(Some((schema, table))) = children.get(*slot) {
+                    resolve(inner, schema.as_deref(), table, &[], false, out);
                 }
             }
         }
@@ -174,6 +249,31 @@ fn source_namespace(config: &AppConfig) -> (String, Option<String>) {
     }
 }
 
+/// What only this pipeline reads from its source: the server, plus the resource the source
+/// lets one reader hold — a PostgreSQL slot, a MySQL or MariaDB `server_id`. Two pipelines
+/// cannot share either, so two pipelines never share an identity. SQL Server has no such
+/// resource, so its identity is the database.
+pub(crate) fn source_identity(config: &AppConfig) -> String {
+    #[allow(unused_imports)]
+    use crate::config::schema::SourceDriver;
+    let (namespace, database) = source_namespace(config);
+    match &config.source.driver {
+        #[cfg(feature = "postgres")]
+        SourceDriver::Postgres(pg) => {
+            format!("{namespace}/{}/{}", pg.database, pg.replication_slot_name)
+        }
+        #[cfg(feature = "mysql")]
+        SourceDriver::Mysql(my) => format!("{namespace}/server_id={}", my.server_id),
+        #[cfg(feature = "mysql")]
+        SourceDriver::Mariadb(maria) => format!("{namespace}/server_id={}", maria.server_id),
+        #[allow(unreachable_patterns)]
+        _ => match database {
+            Some(database) => format!("{namespace}/{database}"),
+            None => namespace,
+        },
+    }
+}
+
 fn host_port(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
@@ -185,6 +285,12 @@ fn host_port(host: &str, port: u16) -> String {
 #[derive(Debug)]
 enum Destination {
     Fixed(Output),
+    /// A fan-out child with its own transforms: its outputs are named from what they make
+    /// of the row, `slot` indexing the target's `ChildChains`.
+    Chained {
+        slot: usize,
+        inner: Vec<Destination>,
+    },
     /// The topic depends on the row's table, resolved exactly as the sink resolves it.
     Kafka {
         namespace: String,
@@ -192,7 +298,10 @@ enum Destination {
     },
 }
 
-fn destinations(sink: &SinkConfig) -> Result<Vec<Destination>, String> {
+fn destinations(
+    sink: &SinkConfig,
+    chains: &mut Vec<RuleChain>,
+) -> Result<Vec<Destination>, String> {
     let fixed = |id: DatasetId, carries_columns: bool| {
         Destination::Fixed(Output {
             id,
@@ -204,8 +313,19 @@ fn destinations(sink: &SinkConfig) -> Result<Vec<Destination>, String> {
         SinkConfig::Stdout(_) => Vec::new(),
         SinkConfig::Fan(fan) => {
             let mut all = Vec::new();
-            for child in &fan.sinks {
-                all.extend(destinations(child)?);
+            for (i, child) in fan.sinks.iter().enumerate() {
+                let inner = destinations(&child.sink, chains)?;
+                if child.transforms.is_empty() {
+                    all.extend(inner);
+                } else {
+                    let chain = RuleChain::compile(child.transforms.clone())
+                        .map_err(|e| format!("sink.sinks[{i}].transforms: {e}"))?;
+                    chains.push(chain);
+                    all.push(Destination::Chained {
+                        slot: chains.len() - 1,
+                        inner,
+                    });
+                }
             }
             all
         }
@@ -239,9 +359,13 @@ fn destinations(sink: &SinkConfig) -> Result<Vec<Destination>, String> {
         SinkConfig::Iceberg(iceberg) => {
             let table = format!("{}.{}", iceberg.namespace, iceberg.table_name);
             let catalog = match &iceberg.catalog {
-                IcebergCatalogConfig::Rest(rest) => {
-                    Catalog::iceberg_rest(rest.uri.trim(), rest.warehouse.trim())
-                }
+                IcebergCatalogConfig::Rest(rest) => Catalog::iceberg_rest(
+                    rest.uri.trim(),
+                    rest.warehouse
+                        .as_deref()
+                        .unwrap_or(rest.uri.as_str())
+                        .trim(),
+                ),
                 IcebergCatalogConfig::S3Tables(s3) => Catalog {
                     framework: "iceberg".into(),
                     kind: "s3tables".into(),
@@ -298,7 +422,7 @@ mod tests {
 
     fn outputs(naming: &mut Naming, target: RouteTarget, table: &str) -> Vec<(String, bool)> {
         let mut out = Vec::new();
-        naming.outputs(target, Some("public"), table, &mut out);
+        naming.outputs(target, Some("public"), table, &[], &mut out);
         out.into_iter()
             .map(|o| {
                 (
@@ -315,6 +439,23 @@ mod tests {
         let id = naming.input(Some("public"), "orders");
         assert_eq!(id.namespace, "postgres://localhost:5432");
         assert_eq!(id.name, "app.public.orders");
+    }
+
+    /// The slot is what only one pipeline can hold, so it is in the identity; the sink path
+    /// tells two sinks of one pipeline apart.
+    #[test]
+    fn the_writer_id_names_the_slot_and_the_path() {
+        let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
+        let config = crate::lineage::test_config("[sink]\ntype = \"stdout\"\n");
+        let identity = source_identity(&config);
+        assert_eq!(identity, "postgres://localhost:5432/app/cdc_slot");
+        let ctx = crate::sink::SinkBuildContext::new(1)
+            .with_source_identity(identity)
+            .with_path("sinks.lake");
+        assert_eq!(
+            ctx.default_writer_id(),
+            "postgres://localhost:5432/app/cdc_slot#sinks.lake"
+        );
     }
 
     #[test]
@@ -382,7 +523,7 @@ mod tests {
     fn dataset_naming_fan_reports_each_child_and_stdout_none() {
         let mut naming = naming(
             r#"[sink]
-type = "fan"
+type = "fan_out"
 [[sink.sinks]]
 type = "stdout"
 [[sink.sinks]]
@@ -450,7 +591,6 @@ private_key = { env = "CDC_TEST_SOURCE_PASSWORD" }
         let mut naming = naming(
             r#"[sink]
 type = "iceberg"
-table_path = "/tmp/iceberg-table"
 namespace = "cdc"
 table_name = "events"
 [sink.catalog.rest]
@@ -460,7 +600,13 @@ warehouse = "s3://lake/warehouse"
             "",
         );
         let mut out = Vec::new();
-        naming.outputs(RouteTarget::Default, Some("public"), "orders", &mut out);
+        naming.outputs(
+            RouteTarget::Default,
+            Some("public"),
+            "orders",
+            &[],
+            &mut out,
+        );
         let [output] = out.as_slice() else {
             panic!("one output: {out:?}")
         };

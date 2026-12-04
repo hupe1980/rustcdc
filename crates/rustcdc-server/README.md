@@ -33,11 +33,11 @@ with configurable delivery semantics, a pluggable WASM transform pipeline, and a
 
 | | |
 |---|---|
-| 🔌 **Four sources, seven sinks** | PostgreSQL · MySQL · MariaDB · SQL Server → stdout · JSONL · HTTP · Kafka · Iceberg · Snowflake · Databricks, plus fan-out to several at once. [Not all are equally proven](#connector-maturity) |
-| 🎯 **Explicit delivery contracts** | `at_least_once`, or `effectively_once`: a batch's records and its checkpoint commit together (Kafka transaction or Snowflake offset token). Configurations that cannot deliver it are rejected at startup. Optional `preserve_transactions` so a sink never commits half a source transaction |
+| 🔌 **Four sources, seven sinks** | PostgreSQL · MySQL · MariaDB · SQL Server → stdout · JSONL · HTTP · Kafka · Iceberg · Snowflake · Databricks, plus fan-out to several at once, each child shaped by its own transforms. [Not all are equally proven](#connector-maturity) |
+| 🎯 **Explicit delivery contracts** | `at_least_once`, or `effectively_once`: a batch's records and its checkpoint commit together (Kafka transaction, Snowflake offset token, or Iceberg snapshot marker). Configurations that cannot deliver it are rejected at startup. Optional `preserve_transactions` so a sink never commits half a source transaction |
 | 🌊 **Non-blocking backfill** | DBLog watermark incremental snapshots interleave with the live stream and resume mid-chunk after a restart; tables can be added to a running pipeline |
 | 🧩 **Transforms and codecs** | Masking (redact / HMAC / AES-GCM), field mapping, outbox, routing, sandboxed WASM; JSON, CloudEvents, Avro, Protobuf and Debezium-compatible JSON, with Confluent, Apicurio or AWS Glue registry framing |
-| ☠️ **Dead-letter queue** | Opt-in. A poison record is quarantined to a file, a Kafka topic or Amazon SQS with its source offset and cause; an environmental failure (a revoked ACL) halts instead of draining the stream into the DLQ |
+| ☠️ **Dead-letter queue** | Opt-in. A poison record is quarantined to a file, a Kafka topic or Amazon SQS with its source offset and cause; an environmental failure (a revoked ACL) halts instead of draining the stream into the DLQ. With `transform_error_policy = "dead_letter"` a failing transform is recorded too — by position, never the unmasked row |
 | 🧭 **OpenLineage** | A `[lineage]` section with a job name and a backend URL reports every table read and every destination written to Marquez, DataHub, OpenMetadata or any OpenLineage backend, with column lineage where the columns provably arrived untouched. Sent off the commit path: a dead backend costs lineage events, never throughput. [Lineage](https://hupe1980.github.io/rustcdc/docs/lineage/) |
 | 🔭 **Operable** | An operator [console](https://hupe1980.github.io/rustcdc/docs/console/) at `/ui`, Prometheus and OTLP, a health verdict that tells a quiet database from a dead socket and names who can fix a stall, a signed audit trail, and a distroless multi-arch image with SLSA provenance and SBOM |
 
@@ -66,7 +66,7 @@ Versions: [Supported versions](https://hupe1980.github.io/rustcdc/docs/supported
 | Kafka | ✅ | **Apache Kafka and Redpanda**, both — ordering through the real router, keyless partitioning, delivery counters |
 | stdout · JSONL | ✅ | Covered by the delivery-contract suite, which crash-injects |
 | HTTP | ⚠️ unit-tested only | Status-class and retry behaviour against a refused socket; no container suite |
-| Iceberg | ⚠️ unit-tested only | REST-catalog tests are env-gated on an external catalog. Supports Iceberg REST **and** AWS S3 Tables |
+| Iceberg | ✅ REST · ⚠️ S3 Tables | A **REST catalog with authentication** (rustberg) and its warehouse in an **S3-compatible store** (RustFS): create, append across runs, a day-partitioned table, a refused table, a refused key. Read back with a table scan. S3 Tables is not run in CI |
 | Snowflake | ⚠️ contract-tested | The commit wait, stale-sequencer recovery, resume filtering and NDJSON framing are asserted against a **local fake** of the Snowpipe Streaming API on every build. No account-backed suite |
 | Databricks (Zerobus) | ⚠️ contract-tested | The durability wait, failure path, JSON framing and advertised contract are asserted against an in-process fake built from the SDK's **own generated gRPC server trait**, so a contract change stops it compiling. No workspace-backed suite |
 
@@ -307,10 +307,10 @@ a pooler.
 | **file_jsonl** | at_least_once | Rotatable, append-only |
 | **HTTP** | at_least_once | Batched, configurable retry |
 | **Apache Kafka** | at_least_once · effectively_once | Pure-Rust client (krafka), idempotent + transactional producers, pipelined sends with per-record delivery confirmation and per-partition ordering, PK-keyed partitioning with per-table fallback, SASL + mTLS + OIDC |
-| **Apache Iceberg** | at_least_once | REST catalog, S3/GCS/ABS storage, zstd Parquet, periodic snapshot expiry |
+| **Apache Iceberg** | at_least_once · effectively_once | REST catalog (OAuth2 token renewal) or S3 Tables, S3/GCS/ADLS storage, the table's own write properties and partition spec, optional snapshot expiry |
 | **Snowflake** | at_least_once · effectively_once | Snowpipe Streaming high-performance REST API; `flush` waits for the channel's offset token |
 | **Databricks** (`zerobus`) | at_least_once | Unity Catalog Delta tables via Zerobus Ingest |
-| **fan** | weakest child | Delivers each event to every child sink; all must flush before the checkpoint advances |
+| **fan** | weakest child | Delivers each event to every child sink, each through its own `[[sink.sinks.transforms]]`; all must flush before the checkpoint advances |
 
 ---
 
@@ -351,7 +351,7 @@ delivery_contract = "effectively_once"  # at_least_once | effectively_once
 | Contract | Guarantee | Kafka | HTTP |
 |---|---|---|---|
 | `at_least_once` | Delivered ≥ 1×; checkpoint advances only after durable delivery and is written once a second, so a crash replays at most that second | ✅ | ✅ |
-| `effectively_once` | A batch's records and its checkpoint commit together: in one Kafka transaction, or against the sink's destination-side offset token (Snowflake). A crash keeps both or neither. The Kafka route needs a transactional sink and `state.offset.backend = "kafka_topic"` on the same cluster. It must hold for **every** routed sink; anything that cannot deliver it is rejected at load, naming the sink. [How it works](https://hupe1980.github.io/rustcdc/docs/concepts/#3-delivery-contracts). | ✅ | ❌ |
+| `effectively_once` | A batch's records and its checkpoint commit together: in one Kafka transaction, or against the position the sink records at the destination (Snowflake's offset token, Iceberg's snapshot marker). A crash keeps both or neither. The Kafka route needs a transactional sink and `state.offset.backend = "kafka_topic"` on the same cluster. It must hold for **every** routed sink; anything that cannot deliver it is rejected at load, naming the sink. [How it works](https://hupe1980.github.io/rustcdc/docs/concepts/#3-delivery-contracts). | ✅ | ❌ |
 
 ---
 
@@ -470,7 +470,7 @@ rustcdc snapshot public.invoices --admin-write-token-env RUSTCDC_WRITE_TOKEN
 docker pull ghcr.io/hupe1980/rustcdc-server:latest
 
 # Pin to a specific version
-docker pull ghcr.io/hupe1980/rustcdc-server:0.24.0
+docker pull ghcr.io/hupe1980/rustcdc-server:0.25.0
 ```
 
 Images are built on distroless/cc (no shell, no package manager), signed with SLSA provenance, and include a software bill of materials (SBOM). [See the Dockerfile](../../Dockerfile) for build details.

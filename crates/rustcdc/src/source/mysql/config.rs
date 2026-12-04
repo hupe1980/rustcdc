@@ -62,6 +62,7 @@ impl Default for MysqlSourceConfig {
             table_exclude_list: Vec::new(),
             server_flavor: ServerFlavor::Mysql,
             handoff_overlap_drain_budget_ms: Self::default_handoff_overlap_drain_budget_ms(),
+            transaction_buffer_bytes: Self::default_transaction_buffer_bytes(),
         }
     }
 }
@@ -80,6 +81,11 @@ impl MysqlSourceConfig {
     /// when deserializing configs that predate this field.
     pub const fn default_handoff_overlap_drain_budget_ms() -> u64 {
         STREAM_POLL_INTERVAL_MS * 8
+    }
+
+    /// 256 MiB of one open transaction's events held before its XID.
+    pub const fn default_transaction_buffer_bytes() -> u64 {
+        256 * 1024 * 1024
     }
 
     /// Default for `binlog_format_check`: on. The serde `default` for the field.
@@ -209,6 +215,11 @@ impl MysqlSourceConfig {
         if self.max_events_per_poll == 0 {
             return Err(Error::ConfigError(
                 "mysql max_events_per_poll must be greater than zero".into(),
+            ));
+        }
+        if self.transaction_buffer_bytes == 0 {
+            return Err(Error::ConfigError(
+                "mysql transaction_buffer_bytes must be greater than zero".into(),
             ));
         }
         if self.max_events_per_poll > MAX_MAX_EVENTS_PER_POLL {

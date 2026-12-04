@@ -20,6 +20,8 @@ pub struct BatchPrepareStats {
     pub(crate) prepare_latency_us_total: u64,
     pub(crate) prepare_latency_us_last: u64,
     pub(crate) prepare_latency_us_buckets: [u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
+    /// Events whose transforms failed and were dead-lettered during this batch.
+    pub(crate) dlq_events_total: u64,
 }
 
 #[derive(Debug, Default)]
@@ -122,6 +124,9 @@ pub async fn process_batch_events(
         /// The transformed event and its correctness fingerprint, or `None` when a
         /// transform dropped the event.
         prepared: Option<Delivery>,
+        /// The event as it arrived and the error, when a transform failed on it under
+        /// `transform_error_policy = "dead_letter"`.
+        transform_failure: Option<(rustcdc::core::Event, rustcdc::core::Error)>,
         transform_latency_us: u64,
         prepare_latency_us: u64,
     }
@@ -145,6 +150,9 @@ pub async fn process_batch_events(
     // waiting on `recv()`. The result was a deadlock on every batch: all events
     // of the first batch were delivered, then the pipeline hung forever with no
     // checkpoint written and no error logged.
+    // Captured before the consumer borrows the sink for the batch.
+    let sink_name = sink.name().to_string();
+    let dead_letter_transform_failures = transform_pipeline.dead_letters_failures();
     let producer = async move {
         let mut per_event_results = futures::stream::iter(events.into_iter().map(|event| async {
             let prepare_started = std::time::Instant::now();
@@ -154,7 +162,16 @@ pub async fn process_batch_events(
                 .lineage()
                 .map(|_| crate::lineage::Origin::of(&event));
             let transform_started = std::time::Instant::now();
-            let transformed = transform_pipeline.apply(event).await?;
+            // Under `dead_letter` the failing event has to be recorded after the rules
+            // consumed it, so a copy is kept while they run: the cost of the policy.
+            let arrived = dead_letter_transform_failures.then(|| event.clone());
+            let (transformed, transform_failure) = match transform_pipeline.apply(event).await {
+                Ok(transformed) => (transformed, None),
+                Err(error) => match arrived {
+                    Some(arrived) => (None, Some((arrived, error))),
+                    None => return Err(error.into()),
+                },
+            };
             let transform_latency_us = transform_started.elapsed().as_micros() as u64;
             let prepared = transformed.map(|mut event| {
                 let sample = CorrectnessSample::from_event(&event);
@@ -164,6 +181,7 @@ pub async fn process_batch_events(
 
             Ok::<EventPrepareResult, AppError>(EventPrepareResult {
                 prepared,
+                transform_failure,
                 transform_latency_us,
                 prepare_latency_us: prepare_started.elapsed().as_micros() as u64,
             })
@@ -191,6 +209,11 @@ pub async fn process_batch_events(
                 &mut stats.prepare_latency_us_buckets,
                 event_result.prepare_latency_us,
             );
+
+            if let Some((event, error)) = event_result.transform_failure {
+                dead_letter_transform_failure(dlq, &sink_name, &event, error.into()).await?;
+                stats.dlq_events_total = stats.dlq_events_total.saturating_add(1);
+            }
 
             if let Some(delivery) = event_result.prepared {
                 tx.send(delivery).await.map_err(|_| {
@@ -254,6 +277,16 @@ pub async fn process_batch_events(
                 // dead-lettering a transient failure would discard good data because a
                 // broker was briefly unavailable.
                 Err(err) if err.is_recoverable() => return Err(err),
+                // A fan-out child's own transforms failed. The fan-out runs every child's
+                // chain before sending to any, so no sink holds this event.
+                Err(err) if err.is_transform_error() => {
+                    if !dead_letter_transform_failures {
+                        return Err(err);
+                    }
+                    dead_letter_transform_failure(dlq, sink.name(), &event, err).await?;
+                    stats.dlq_events_total = stats.dlq_events_total.saturating_add(1);
+                    continue;
+                }
                 // Permanent, but *not* the record's fault — bad credentials, a missing
                 // topic, a revoked ACL. Quarantining these would drain the entire change
                 // stream into the DLQ one event at a time while reporting success. Halt
@@ -302,7 +335,11 @@ pub async fn process_batch_events(
             if let Some(origin) = origin
                 && let Some(target) = sink.target_for(&event)
             {
-                lineage_flows.record(origin, target, &event, shape.as_ref());
+                let children = transform_pipeline
+                    .lineage()
+                    .map(|lineage| lineage.child_outcomes(target, &event))
+                    .unwrap_or_default();
+                lineage_flows.record_through(origin, target, &event, shape.as_ref(), children);
             }
 
             let sink_send_latency_us = sink_send_started.elapsed().as_micros() as u64;
@@ -350,6 +387,33 @@ pub async fn process_batch_events(
         checkpoint_parity_effective: false,
         runtime_ack_commit_executed: false,
     })
+}
+
+/// Record a transform failure under `transform_error_policy = "dead_letter"`: position and
+/// error, never the row. Without a target the failure halts; the loader refuses that
+/// configuration, so reaching it means a caller built the loop without one.
+async fn dead_letter_transform_failure(
+    dlq: Option<&tokio::sync::Mutex<crate::dlq::DeadLetterQueue>>,
+    sink: &str,
+    event: &rustcdc::core::Event,
+    error: AppError,
+) -> Result<(), AppError> {
+    let Some(dlq) = dlq else {
+        return Err(error);
+    };
+    let record = crate::dlq::DeadLetterRecord::transform_failure(sink, event, &error);
+    tracing::warn!(
+        target: "rustcdc_audit",
+        action = "dead_letter",
+        stage = "transform",
+        table = %record.table,
+        source_offset = %record.source_offset,
+        error = %error,
+        "a transform failed on this event; recording its position and advancing"
+    );
+    // Fatal by design, as for a sink failure: advancing past an event that was neither
+    // delivered nor recorded is the silent loss this exists to prevent.
+    dlq.lock().await.write(&record).await
 }
 
 #[allow(clippy::too_many_arguments)] // internal wiring of long-lived pipeline components

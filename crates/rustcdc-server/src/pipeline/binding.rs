@@ -33,6 +33,12 @@ pub struct BuiltRouter {
     /// in. Without it those families render as a constant zero and the alert rules that
     /// watch them can never fire.
     pub sink_metrics: SinkMetricsRegistry,
+    /// Every fan-out child's own transform chain, labelled with its configuration path,
+    /// for `TransformPipeline::with_child_chains`.
+    pub child_chains: Vec<(
+        String,
+        std::sync::Arc<crate::pipeline::transform::RuleChain>,
+    )>,
 }
 
 /// Build a [`TableRouter`] from the top-level application configuration.
@@ -56,35 +62,42 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
     // Each sink preflights the topics *it* will be asked for, not the pipeline's whole
     // table list. A named sink behind `table_pattern = "public.orders"` that demanded a
     // topic for `public.customers` — a table routed elsewhere — would fail startup over
-    // a topic that will never receive an event.
-    //
-    // Schema events are published under `<table>__ddl_events`, so a known table can also
-    // need a topic for its schema events. Whether it does is the transforms' decision, and
-    // where they go is the routes'.
-    let mut known = sink::SinkBuildContext::known_tables_from_config(config);
-    let schema_events = crate::pipeline::transform::schema_event_tables(
+    // a topic that will never receive an event. The same holds for a table the transforms
+    // drop or rename, and for the schema events a connector writes per table: whether
+    // they reach a sink is the transforms' decision, and where they go is the routes'.
+    let (default_probes, route_probes) = crate::pipeline::transform::PreflightProbes::for_tables(
+        &sink::SinkBuildContext::known_tables_from_config(config),
+    )
+    .through_pipeline(
         &config.pipeline.transform_runtime,
         &config.pipeline.transforms,
-        &known,
-    );
-    known.extend(schema_events.iter().cloned());
-    let assignment = assign_known_tables(known, &config.pipeline.routes);
+    )
+    .split(&config.pipeline.routes);
     let durable_checkpoint = crate::state::DurableCheckpoint::default();
-    // A sink whose codec has no record for a schema change never publishes one, so it must
-    // not demand a topic for them.
-    let context_for = |sink_config: &crate::config::sink::SinkConfig,
-                       mut tables: Vec<crate::topic::QualifiedTable>| {
-        if sink_config.codec_skips_schema_changes() {
-            tables.retain(|table| !schema_events.contains(table));
-        }
+    let source_identity = crate::lineage::source_identity(config);
+    let child_chains = sink::ChildChains::default();
+    let context_for = |path: String, probes: crate::pipeline::transform::PreflightProbes| {
         sink::SinkBuildContext::new(config.runtime.max_event_bytes)
-            .with_known_tables(tables)
+            .with_preflight(probes)
+            .with_path(path)
+            .with_child_chains(std::sync::Arc::clone(&child_chains))
             .with_durable_checkpoint(durable_checkpoint.clone())
+            .with_source_identity(source_identity.clone())
+    };
+    let take_chains = || {
+        std::mem::take(
+            &mut *child_chains
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     };
 
     // Always build the default sink binding.
-    let default_binding =
-        sink::build_binding(&config.sink, &context_for(&config.sink, assignment.default)).await?;
+    let default_binding = sink::build_binding(
+        &config.sink,
+        &context_for("sink".to_string(), default_probes),
+    )
+    .await?;
     let mut sink_metrics = SinkMetricsRegistry::default();
     sink_metrics.register(default_binding.metrics_handle());
 
@@ -95,6 +108,7 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
             transaction_handle,
             durable_checkpoint,
             sink_metrics,
+            child_chains: take_chains(),
         });
     }
 
@@ -135,8 +149,12 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
                 )),
             )));
         }
-        let tables = assignment.per_route.get(index).cloned().unwrap_or_default();
-        let binding = sink::build_binding(sink_config, &context_for(sink_config, tables)).await?;
+        let probes = route_probes.get(index).cloned().unwrap_or_default();
+        let binding = sink::build_binding(
+            sink_config,
+            &context_for(format!("sinks.{}", route.sink), probes),
+        )
+        .await?;
         sink_metrics.register(binding.metrics_handle());
         routes.push((route.table_pattern.clone(), binding));
     }
@@ -156,47 +174,8 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
         transaction_handle,
         durable_checkpoint,
         sink_metrics,
+        child_chains: take_chains(),
     })
-}
-
-/// Which of the configuration's known tables each sink will actually be asked for.
-struct KnownTableAssignment {
-    /// Tables no route claims — what the default `[sink]` receives.
-    default: Vec<crate::topic::QualifiedTable>,
-    /// Tables per route, in route order.
-    per_route: Vec<Vec<crate::topic::QualifiedTable>>,
-}
-
-/// Split the configuration's concrete tables the way the router will split its events.
-///
-/// Only the Kafka sink's topic preflight consumes this, and only when its `topic` is a
-/// template — but getting the split wrong is a startup failure over a topic that will
-/// never receive an event, so it uses the router's own matcher and the router's own
-/// first-match-wins order rather than an approximation of them.
-///
-/// A table matching no route lands on the default sink, which is exactly what
-/// `TableRouter::route_for` does.
-fn assign_known_tables(
-    tables: Vec<crate::topic::QualifiedTable>,
-    routes: &[crate::config::pipeline::RouteConfig],
-) -> KnownTableAssignment {
-    let mut assignment = KnownTableAssignment {
-        default: Vec::new(),
-        per_route: vec![Vec::new(); routes.len()],
-    };
-
-    for table in tables {
-        let key = table.display();
-        match routes
-            .iter()
-            .position(|route| rustcdc::pipeline::table_matches(&route.table_pattern, &key))
-        {
-            Some(index) => assignment.per_route[index].push(table),
-            None => assignment.default.push(table),
-        }
-    }
-
-    assignment
 }
 
 /// Check that `[[pipeline.routes]]` and `[[sinks]]` name each other consistently.
@@ -273,6 +252,7 @@ mod preflight_tests;
 mod tests {
     use crate::config::pipeline::RouteConfig;
     use crate::config::sink::{NamedSinkConfig, SinkConfig};
+    use crate::pipeline::transform::PreflightProbes;
     use crate::topic::QualifiedTable;
 
     fn stdout_sink(name: &str) -> NamedSinkConfig {
@@ -287,6 +267,18 @@ mod tests {
         entries
             .iter()
             .filter_map(|entry| QualifiedTable::parse_concrete(entry))
+            .collect()
+    }
+
+    fn split(entries: &[&str], routes: &[RouteConfig]) -> (PreflightProbes, Vec<PreflightProbes>) {
+        PreflightProbes::for_tables(&concrete(entries)).split(routes)
+    }
+
+    fn names(probes: &PreflightProbes) -> Vec<String> {
+        probes
+            .row_tables()
+            .iter()
+            .map(QualifiedTable::display)
             .collect()
     }
 
@@ -345,41 +337,29 @@ mod tests {
     /// receive an event.
     #[test]
     fn each_sink_preflights_only_the_tables_its_route_claims() {
-        let assignment = super::assign_known_tables(
-            concrete(&["public.orders", "public.customers", "billing.invoices"]),
+        let (default, per_route) = split(
+            &["public.orders", "public.customers", "billing.invoices"],
             &[route("public.orders", "a"), route("billing.*", "b")],
         );
 
-        let names = |tables: &[QualifiedTable]| {
-            tables
-                .iter()
-                .map(QualifiedTable::display)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(names(&assignment.per_route[0]), vec!["public.orders"]);
-        assert_eq!(names(&assignment.per_route[1]), vec!["billing.invoices"]);
+        assert_eq!(names(&per_route[0]), vec!["public.orders"]);
+        assert_eq!(names(&per_route[1]), vec!["billing.invoices"]);
         // Everything no route claims falls to the default sink, exactly as the router
         // itself falls through.
-        assert_eq!(names(&assignment.default), vec!["public.customers"]);
+        assert_eq!(names(&default), vec!["public.customers"]);
     }
 
     /// First match wins, in both the router and this split. A later route that also
     /// matches must not steal the table from the earlier one.
     #[test]
     fn the_table_split_follows_the_routers_first_match_wins_order() {
-        let assignment = super::assign_known_tables(
-            concrete(&["public.orders"]),
+        let (default, per_route) = split(
+            &["public.orders"],
             &[route("public.orders", "a"), route("public.*", "b")],
         );
-        assert_eq!(
-            assignment.per_route[0]
-                .iter()
-                .map(QualifiedTable::display)
-                .collect::<Vec<_>>(),
-            vec!["public.orders"]
-        );
-        assert!(assignment.per_route[1].is_empty());
-        assert!(assignment.default.is_empty());
+        assert_eq!(names(&per_route[0]), vec!["public.orders"]);
+        assert!(names(&per_route[1]).is_empty());
+        assert!(names(&default).is_empty());
     }
 
     /// `table_include_list` takes glob patterns, so it cannot be rendered into topic
@@ -388,18 +368,12 @@ mod tests {
     /// names wholesale — and a patterned entry must not silently become a table.
     #[test]
     fn a_glob_entry_contributes_no_preflight_table_and_reaches_no_route() {
-        let assignment = super::assign_known_tables(
-            // `concrete` applies the same filter the config path does.
-            concrete(&["public.orders", "public.tmp_*"]),
+        // `concrete` applies the same filter the config path does.
+        let (_, per_route) = split(
+            &["public.orders", "public.tmp_*"],
             &[route("public.*", "a")],
         );
-        assert_eq!(
-            assignment.per_route[0]
-                .iter()
-                .map(QualifiedTable::display)
-                .collect::<Vec<_>>(),
-            vec!["public.orders"]
-        );
+        assert_eq!(names(&per_route[0]), vec!["public.orders"]);
     }
 
     #[test]

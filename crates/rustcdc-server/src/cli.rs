@@ -303,7 +303,8 @@ pub struct InspectCheckpointArgs {
 
 #[derive(Debug, Parser)]
 pub struct ReplayArgs {
-    /// Path to the event replay file produced by `cdc run --replay-output`.
+    /// JSONL file of events to deliver as recorded: a `file_jsonl` sink's output, or a
+    /// DLQ's `event` fields. The configuration's transforms are not applied again.
     #[arg(value_name = "FILE")]
     pub event_file: PathBuf,
 

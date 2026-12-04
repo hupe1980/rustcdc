@@ -107,6 +107,12 @@ impl AppError {
     /// unclassified error is **not** dead-letterable, for the same reason
     /// [`AppError::is_recoverable`] defaults to false: halting is loud, and quarantine
     /// is quiet.
+    /// A transform's failure, rather than a sink's: decided by
+    /// `runtime.transform_error_policy`, not by the record-attributability rule below.
+    pub fn is_transform_error(&self) -> bool {
+        matches!(self, Self::Runtime(err) if err.is_transform_error())
+    }
+
     pub fn is_dead_letterable(&self) -> bool {
         match self {
             // Record-scoped: the payload itself is the problem.

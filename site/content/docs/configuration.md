@@ -23,7 +23,7 @@ delivery_contract = "at_least_once"   # at_least_once | effectively_once
 | Field | Required | Default | Description |
 |---|---|---|---|
 | `api_version` | yes | — | Schema version. Must be `"v1"`. |
-| `delivery_contract` | no | `"at_least_once"` | When the checkpoint advances relative to delivery. `"effectively_once"` needs either a transactional Kafka sink with `state.offset.backend = "kafka_topic"` on the same cluster, or a Snowflake sink (whose channel offset token needs no Kafka). It applies to **every** routed sink, allows at most one transactional Kafka sink, and rejects fan-out; any other combination is rejected at load, naming the sink at fault. See [delivery contracts](@/docs/concepts.md#3-delivery-contracts). |
+| `delivery_contract` | no | `"at_least_once"` | When the checkpoint advances relative to delivery. `"effectively_once"` needs either a transactional Kafka sink with `state.offset.backend = "kafka_topic"` on the same cluster, or a sink that records its position at the destination: Snowflake (the channel's offset token) or Iceberg (a marker in each snapshot), neither of which needs Kafka. It applies to **every** routed sink, allows at most one transactional Kafka sink, and rejects fan-out; any other combination is rejected at load, naming the sink at fault. See [delivery contracts](@/docs/concepts.md#3-delivery-contracts). |
 
 ### Unknown keys are rejected
 
@@ -83,7 +83,7 @@ transaction_buffer_bytes        = 268435456  # one transaction's events until it
 stream_poll_interval_ms = 100
 max_events_per_poll     = 1000
 
-# Exact "schema.table" names; include takes precedence over exclude
+# "schema.table" names or globs ("app.*"); include takes precedence over exclude
 table_include_list = ["public.orders", "public.customers"]
 table_exclude_list = []
 
@@ -149,7 +149,7 @@ binlog_format_check = true     # verify binlog_format = ROW at connect time
 stream_poll_interval_ms = 100
 max_events_per_poll     = 1000
 
-# Exact "database.table" names; include takes precedence over exclude
+# "database.table" names or globs ("app.*"); include takes precedence over exclude
 table_include_list = ["mydb.orders"]
 table_exclude_list = []
 
@@ -178,7 +178,7 @@ conn_timeout_secs       = 15
 prereq_pool_size        = 4
 capture_truncate_events = false     # opt-in TRUNCATE capture via DDL trigger
 
-# Exact "schema.table" names; include takes precedence over exclude
+# "schema.table" names or globs ("app.*"); include takes precedence over exclude
 table_include_list = ["dbo.orders"]
 table_exclude_list = []
 
@@ -192,8 +192,8 @@ See the [SQL Server connector guide](@/docs/connectors/sqlserver.md#6-configurat
 
 ## 3. Sink (`[sink]` / `[[sinks]]`)
 
-Use `[sink]` for a single sink, or `[[sinks]]` with `[[pipeline.routes]]` for
-fan-out to multiple named sinks.
+Use `[sink]` for a single sink; `[[sinks]]` with `[[pipeline.routes]]` to send each table to
+one of several named sinks; or `type = "fan_out"` to send every event to several sinks.
 
 ### stdout (development only)
 
@@ -762,42 +762,147 @@ event becomes a row carrying `operation`, `source_offset`, `fingerprint_hex` and
 image; nothing merges updates or deletes into a current-state view. Answering "what does
 `public.orders` look like now?" is a `MERGE`/window query the consumer writes.
 
-There is no `write_mode` setting. A setting whose only legal value is
-`"append"` — a knob with a single value is documentation pretending to be configuration,
-and it invited the belief that an upsert mode existed. Upsert via Iceberg v2 equality
-deletes is the tracked gap; when it lands the setting returns with two real values.
-
-Because nothing merges, **enable `snapshot_expiry`**: the sink commits a snapshot per
-flush, and unbounded snapshot metadata is read in full on every planning pass.
+The sink only appends; there is no upsert mode.
 
 ```toml
 [sink]
 type       = "iceberg"
 namespace  = "cdc"
 table_name = "events"
-table_path = "/var/lib/rustcdc/iceberg/events"   # local staging/table path (required)
 
 # Exactly one catalog table: [sink.catalog.rest] or [sink.catalog.s3tables]
 [sink.catalog.rest]
-uri       = "https://rest-catalog.example.com"
-warehouse = "s3://my-warehouse/cdc"
-token     = { env = "ICEBERG_CATALOG_TOKEN" }
-
-[sink.storage]
-type = "s3"   # local_fs | s3 | gcs | adls
+uri        = "https://rest-catalog.example.com"
+warehouse  = "s3://my-warehouse/cdc"   # optional when the catalog has a default
+credential = { env = "ICEBERG_CATALOG_CREDENTIAL" }   # <client_id>:<client_secret>
 
 # Buffer limits (flush when either is exceeded)
 max_pending_events = 100000     # default 100,000 events
 max_pending_bytes  = 268435456  # default 256 MiB
 
-# Schema mode
 schema_mode = "normalized_with_raw"   # normalized | normalized_with_raw
 
-# Parquet output
-parquet_compression    = "zstd"     # uncompressed | snappy | zstd | gzip | lz4
-parquet_row_group_rows = 1048576
+# writer_id = "orders-lake"   # default: the source's slot or server_id plus the sink's path
 
-# Snapshot expiry (off by default)
+# Applied only when the sink creates the table
+[sink.table_properties]
+"write.parquet.compression-codec" = "zstd"
+"write.target-file-size-bytes"    = "134217728"
+```
+
+**The table decides how it is written.** Data files follow the table's own `write.parquet.*`
+properties (codec and level, row-group, page and dictionary sizes) and
+`write.target-file-size-bytes`, and are written through the table's default partition spec,
+whatever it is. `table_properties` sets those properties on a table the sink creates; on an
+existing table they are ignored, because a maintenance tool or another engine may own them.
+The catalog chooses where a new table lives. A table the sink creates is format version 2 and
+unpartitioned; to start with another version or a partition spec (`day(event_ts)` is the usual
+one), create the table yourself with the schema below.
+
+**The event log's schema:**
+
+| Id | Column | Type |
+|---|---|---|
+| 1 | `event_json` | optional string — the whole event with `normalized_with_raw`, else null |
+| 2 | `schema_name` | optional string |
+| 3 | `table_name` | string |
+| 4 | `operation` | string |
+| 5 | `event_ts` | timestamptz |
+| 6 | `source_name` | string |
+| 7 | `source_offset` | string |
+| 8 | `source_ts` | timestamptz |
+| 9 | `fingerprint_hex` | string |
+| 10 | `has_complete_after_image` | boolean |
+
+**What the sink refuses**, at start and again before every commit, naming the table and the
+cause: a table whose schema is not this one (by field id, name, type and nullability), and a
+table that sets `encryption.key-id` — the sink cannot encrypt, and a format version 2 table
+would otherwise receive plaintext.
+
+**Exactly once.** Each commit's snapshot summary carries three properties: `rustcdc.writer`,
+the pipeline that wrote it; `rustcdc.position`, its last event as `<checkpoint>:<n>:<digest>`
+(the `n`th event after durable checkpoint `<checkpoint>`, the same position the
+[Snowflake sink](#snowflake-type-snowflake) uses); and `rustcdc.commit`, a unique id. On start
+the sink walks back from the current snapshot to its writer's newest one, and skips the
+replayed events that snapshot already covers. So a crash between the commit and the
+checkpoint write leaves each row in the table once, and `delivery_contract =
+"effectively_once"` is accepted with no Kafka anywhere. The marker compared with the
+checkpoint the pipeline resumes from:
+
+- **an older checkpoint** — the ordinary restart: nothing is skipped;
+- **the same checkpoint** — the table is ahead by the `n` events whose checkpoint write did not
+  land: exactly those are skipped, and the last one's source offset is checked against the
+  digest. A mismatch is logged and counted;
+- **a newer checkpoint** — the checkpoint store was reset or restored: delivery stops with an
+  error naming both. Restore the checkpoint, or set a new `writer_id` to deliver from the
+  restored position again;
+- **a marker this sink did not write** under its writer id — refused at start, naming the
+  snapshot.
+
+`writer_id` defaults to what only this pipeline reads from its source, plus the sink's place in
+the configuration: `postgres://db:5432/app/cdc_slot#sink` (the slot), or
+`mysql://db:3306/server_id=42#sinks.lake` (the `server_id`). Snapshots of other writers —
+another pipeline, a compaction job — are passed over. Two pipelines that read one SQL Server
+database into one table must each set their own `writer_id`: SQL Server has no per-reader
+resource to tell them apart. A second sink committing under the same id is refused at its
+commit, naming the snapshot, rather than left to skip the other's rows.
+
+**A commit the catalog may or may not have applied keeps its files.** A REST catalog answers
+500, 502 and 504 with "the commit state is unknown", and a connection can drop after the request
+left. The sink keeps the data files, fails the flush as transient, and before the runtime's
+retry is buffered it reads the table: if the snapshot with that commit id is there, its rows are
+skipped; if not, its files are counted in `rustcdc_iceberg_orphaned_data_files_total`. Only a
+definite refusal — a conflict that exhausted its retries, a missing table, invalid data — deletes
+the files the commit wrote. Before every retry the sink also checks whether the previous
+attempt landed.
+
+**Limits.** The guarantee holds when the replay from the checkpoint reproduces the events after
+it, as on PostgreSQL, MySQL and MariaDB. SQL Server replays a split transaction from its start,
+and a transform that drops events non-deterministically changes the count; either can make rows
+near the resume point arrive twice, or a short replay skip past what the table has. A writer's
+newest snapshot expired by other writers' commits before a restart turns that resume into at
+least once: rows arrive twice, none is lost. `rustcdc_sink_rows_skipped_on_resume_total` and
+`rustcdc_sink_resume_boundary_mismatches_total` count skips and mismatches.
+
+**Authentication.** `token` is a static bearer token. `credential` is exchanged for a token at
+`oauth2_server_uri` (default `<uri>/v1/oauth/tokens`, `oauth2_scope` default `catalog`), and the token
+is renewed when a fifth of its lifetime is left; the lifetime is the endpoint's `expires_in`,
+else the token's JWT `exp`. A token with neither is kept until the process restarts. A renewal
+that fails while the current token is still valid is logged and retried on the next request.
+
+**Storage follows the table's location.** The scheme of the location the catalog gives the
+table chooses the backend: `s3://` and `s3a://`, `gs://`, `abfss://` (ADLS Gen2) or `file://`.
+There is nothing to configure when the catalog vends credentials with the table. Otherwise S3
+and GCS use their standard credential chains (environment, profile, instance or workload
+identity), and anything else goes in `properties`: catalog and file IO properties passed
+through as the catalog and the storage expect them.
+
+```toml
+[sink.catalog.rest]
+uri = "http://127.0.0.1:8181"
+
+[sink.catalog.rest.properties]
+"s3.endpoint"            = "http://127.0.0.1:9000"   # MinIO, RustFS, Ceph
+"s3.path-style-access"   = "true"
+"s3.region"              = "us-east-1"
+"s3.access-key-id"       = "rustcdc"
+"s3.secret-access-key"   = { env = "S3_SECRET_ACCESS_KEY" }
+# "header.X-Iceberg-Access-Delegation" = "vended-credentials"
+```
+
+A property that holds a credential (`s3.secret-access-key`, `s3.session-token`, `s3.sse.key`,
+`adls.account-key`, `adls.sas-token`, `adls.connection-string`, `adls.client-secret`,
+`gcs.credentials-json`, `gcs.oauth2.token`, an `Authorization` header) is refused written as
+a literal and must be `{ env = "VAR" }`. `uri`, `warehouse`, `token`, `credential`,
+`oauth2-server-uri` and `scope` are refused as properties: they have fields of their own.
+
+**Snapshot expiry is off by default, and should stay off when a maintenance tool owns the
+table** (Spark or Trino `expire_snapshots`, a managed service, S3 Tables). Two expiry
+schedules on one table are duplicated work and the shorter retention wins. On a table that
+sets `gc.enabled = false` the sink never expires. Turn it on only when nothing else maintains
+the table: the sink commits a snapshot per flush, and nothing else prunes them.
+
+```toml
 [sink.snapshot_expiry]
 enabled       = true
 older_than_ms = 604800000   # 7 days — the time-travel window readers keep
@@ -816,7 +921,6 @@ self-hosted one. `[sink.catalog.s3tables]` selects AWS S3 Tables:
 type       = "iceberg"
 namespace  = "cdc"
 table_name = "events"
-table_path = "/var/lib/rustcdc/iceberg/events"
 
 [sink.catalog.s3tables]
 table_bucket_arn = "arn:aws:s3tables:eu-central-1:123456789012:bucket/lakehouse"
@@ -833,8 +937,8 @@ AWS chain — environment, profile, IMDS, EKS web identity — the same chain th
 and MSK IAM authentication use.
 
 **Why this is worth choosing for a CDC change log.** Because nothing merges, this sink
-writes many small data files, and a terminal commit failure leaves data files no snapshot
-references (`rustcdc_iceberg_orphaned_data_files_total`). S3 Tables runs compaction,
+writes many small data files, and a failed commit whose files the sink cannot delete leaves
+files no snapshot references (`rustcdc_iceberg_orphaned_data_files_total`). S3 Tables runs compaction,
 snapshot expiry and unreferenced-file removal as a managed service, which is exactly that
 maintenance burden. Set `[sink.snapshot_expiry]` only for the REST path; letting both this
 sink and the service expire snapshots is duplicated work, not belt-and-braces.
@@ -843,16 +947,19 @@ It does **not** turn the change log into a table. Deduplicating to current-row s
 still a `MERGE INTO` or a view on the reader's side — see the note at the top of this
 section.
 
-**No `[sink.storage]` for S3 Tables.** The service owns the underlying bucket and supplies
-the file IO for it; configuring an OpenDAL storage backend here would point writes at a
-bucket the catalog does not manage, which is how data files end up referenced by nothing.
+**S3 Tables takes no storage settings.** The service owns the table's bucket and the
+standard AWS chain signs the writes to it.
 
 
 | Field | Default | Description |
 |---|---|---|
-| `parquet_compression` | `"zstd"` | CDC payloads are JSON-shaped and repetitive, so the default typically cuts stored bytes several-fold at negligible write cost. `uncompressed` is parquet's own default and is almost never what you want here. |
-| `parquet_row_group_rows` | `1048576` | Row groups are the unit a reader can skip with statistics; smaller groups prune better on selective scans and cost more metadata. |
-| `snapshot_expiry.enabled` | `false` | A CDC sink commits on every flush, so the table gains a snapshot per flush and its metadata is read in full on every planning pass. Nothing prunes that on its own. |
+| `table_properties` | `{}` | Properties for a table the sink creates. Reserved keys (`format-version`, `uuid`, …) are refused at load |
+| `catalog.rest.warehouse` | — | The warehouse to ask the catalog for. Omit it when the catalog has a default |
+| `catalog.rest.properties` | `{}` | Catalog and file IO properties. A credential among them must be a deferred reference |
+| `catalog.rest.token` / `credential` | — | One or neither. Both are secrets and must be `{ env = "VAR" }` |
+| `catalog.rest.oauth2_server_uri` | `<uri>/v1/oauth/tokens` | Token endpoint for `credential` |
+| `catalog.rest.oauth2_scope` | `catalog` | OAuth2 scope for `credential` |
+| `snapshot_expiry.enabled` | `false` | Leave off when a maintenance tool owns the table |
 | `snapshot_expiry.older_than_ms` | 7 days | Snapshots older than this are dropped. This **is** the time-travel window — size it for the longest query or rollback you must support. |
 | `snapshot_expiry.retain_last` | `10` | Floor on retained snapshots regardless of age. |
 | `snapshot_expiry.interval_ms` | 1 hour | Expiry rewrites table metadata, so running it per flush would multiply catalog traffic for no benefit. |
@@ -867,19 +974,10 @@ data-quality checks can find them with a columnar predicate. The per-column
 `schema_mode = "normalized_with_raw"`; with `normalized` they are dropped along
 with the rest of the payload.
 
-**Storage backends:**
+### Routing tables to named sinks
 
-| `type` | Authentication |
-|---|---|
-| `local_fs` | None |
-| `s3` | `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`, or instance profile |
-| `gcs` | `GOOGLE_APPLICATION_CREDENTIALS`, or Workload Identity |
-| `adls` | `AZURE_STORAGE_ACCOUNT_KEY`, or managed identity |
-
-### Fan-out (multiple sinks)
-
-Named sinks flatten their sink fields next to `name` (no nested sub-table).
-Each route maps one glob pattern to one named sink:
+Each event goes to **one** sink: the first route whose pattern matches, else `[sink]`. Named
+sinks flatten their sink fields next to `name` (no nested sub-table):
 
 ```toml
 # Default sink — receives events that match no route
@@ -897,7 +995,6 @@ name       = "iceberg_orders"
 type       = "iceberg"
 namespace  = "cdc"
 table_name = "orders"
-table_path = "/var/lib/rustcdc/iceberg/orders"
 
   [sinks.catalog.rest]
   uri       = "https://rest-catalog.example.com"
@@ -933,6 +1030,83 @@ before a single connection is opened:
 
 `rustcdc validate-config` reports all three without contacting anything.
 
+
+### Fan-out: every event to several sinks (`type = "fan_out"`)
+
+```toml
+[sink]
+type = "fan_out"
+
+[[sink.sinks]]
+type    = "kafka"
+brokers = "broker:9092"
+topic   = "cdc.${schema}.${table}"
+
+[[sink.sinks]]
+type       = "iceberg"
+namespace  = "cdc"
+table_name = "events"
+
+  [sink.sinks.catalog.rest]
+  uri       = "https://rest-catalog.example.com"
+  warehouse = "s3://my-warehouse/cdc"
+```
+
+Every event goes to every child — concurrently, each child seeing events in order — and the
+checkpoint advances only once all of them have flushed. A child that hangs holds up all of them.
+A failure in one child fails the batch, so after a restart the children that had already
+accepted it receive it again: each child is at least once, and the slowest child holds back the
+others. `effectively_once` refuses a fan-out sink, since one transaction cannot span its
+children.
+
+**Each child can shape its own copy.** `[[pipeline.transforms]]` run once, before the fan-out;
+a child's `[[sink.sinks.transforms]]` then run on that child's copy only. The usual case is an
+outbox: the lakehouse keeps the change log as captured, and Kafka gets the domain events the
+outbox rows carry.
+
+```toml
+[sink]
+type = "fan_out"
+
+[[sink.sinks]]                     # the change log, as captured
+type       = "iceberg"
+namespace  = "cdc"
+table_name = "events"
+
+  [sink.sinks.catalog.rest]
+  uri = "https://rest-catalog.example.com"
+
+[[sink.sinks]]                     # the domain events
+type    = "kafka"
+brokers = "broker:9092"
+topic   = "events.${table}"
+
+  [[sink.sinks.transforms]]
+  name = "outbox_inserts_only"     # no other table, no cleanup job's deletes
+  [[sink.sinks.transforms.actions]]
+  type           = "filter"
+  include_tables = ["outbox_events"]
+  include_ops    = ["insert"]
+
+  [[sink.sinks.transforms]]
+  name = "unwrap_outbox"
+  [[sink.sinks.transforms.actions]]
+  type  = "outbox"
+  table = "outbox_events"
+```
+
+A child's rules take the same actions as `[[pipeline.transforms]]`; `transform_runtime` (WASM)
+stays pipeline-wide. A filter in a child's chain drops the event for that child only, and the
+checkpoint still waits for every child. Every child's chain runs before any child is sent the
+event, so a chain that fails leaves the event in no sink; `runtime.transform_error_policy`
+decides what happens next. **Mask in `[[pipeline.transforms]]`**: a mask in one child's chain
+masks that child's copy, and the other children receive the column as captured.
+
+Startup preflight follows the chains: a Kafka child describes the topics of the tables its own
+rules let through, under the names they give. A rule that names its output from the row's
+contents (the outbox's `event_type`) cannot be predicted, so those topics are not checked at
+startup. Lineage names each child's outputs from what its chain delivered, and claims no column
+lineage through a child's chain.
 
 ### Snowflake (`type = "snowflake"`)
 
@@ -1017,7 +1191,7 @@ CREATE USER cdc_svc TYPE = SERVICE
   );
 ```
 
-**This is the only sink here that is exactly-once without a Kafka transaction.**
+**Exactly once without a Kafka transaction,** like the [Iceberg sink](#apache-iceberg).
 
 A Snowpipe Streaming *channel* carries an **offset token**: a string attached to a batch,
 which Snowflake persists once those rows are committed, and returns when the channel is
@@ -1057,7 +1231,7 @@ reopen the sink compares Snowflake's token with the checkpoint it resumes from:
   `channel`, or drop this one if its rows are to be delivered again.
 
 An event's own source offset is not the token because it is not unique — a MySQL
-transaction's events share its commit position, a PostgreSQL multi-insert's rows share one
+transaction's events share its start position, a PostgreSQL multi-insert's rows share one
 change LSN — and it says nothing about where a restart starts.
 
 **Setup on the Snowflake side.** Create the pipe and grant the service user on it, then
@@ -1088,11 +1262,11 @@ openssl rsa -pubin -in rsa_key.pub -outform DER \
 | `channel` | `"rustcdc"` | Give each pipeline its own. Two writers on one channel fence each other in a loop |
 | `commit_timeout_ms` | `45000` | A durability bound, not a latency knob. Kept below `runtime.sink_flush_timeout_ms` |
 
-**Metrics.** `rustcdc_sink_snowflake_rows_appended_total`,
-`…_rows_skipped_on_resume_total` (non-zero after a crash between commit and checkpoint —
-that is the window this design exists for), `…_channel_reopens_total` (climbing means a
-second writer shares the channel name), `…_commit_wait_ms_total`, and
-`…_resume_boundary_mismatches_total` (alert on any increase).
+**Metrics.** `rustcdc_sink_snowflake_rows_appended_total`, `…_channel_reopens_total`
+(climbing means a second writer shares the channel name) and `…_commit_wait_ms_total`; with the
+Iceberg sink, `rustcdc_sink_rows_skipped_on_resume_total` (non-zero after a crash between commit
+and checkpoint — the window this design exists for) and
+`rustcdc_sink_resume_boundary_mismatches_total` (alert on any increase).
 
 **Coverage.** The sink's contract — the commit wait, the stale-sequencer recovery, resume
 filtering, NDJSON framing — is asserted against a local fake of the API in
@@ -1414,7 +1588,10 @@ with `true` it becomes a transform error routed through
 An `INSERT` into `table` whose row carries `aggregate_id`, `event_type` and
 `payload` is rewritten into the domain event it represents: `table` becomes the
 `event_type`, `after` becomes the `payload`, and `aggregate_id` becomes the key —
-so each aggregate keeps its own ordering downstream. `UPDATE` and `DELETE`
+so each aggregate keeps its own ordering downstream. The key is read from the
+row, so the payload carries `aggregate_id` too, added when the application did
+not write it. `payload` is a JSON object, or text holding one (a `text` column
+from before `jsonb`); anything else is a transform error. `UPDATE` and `DELETE`
 against the outbox table are a cleanup job's housekeeping and pass through
 untouched.
 
@@ -1433,7 +1610,7 @@ mode = "wasm"
   fuel_yield_interval  = 10000     # null = no fuel limit
 ```
 
-### Routes (fan-out)
+### Routes
 
 ```toml
 [[pipeline.routes]]
@@ -1476,10 +1653,12 @@ queue_url        = "https://sqs.eu-central-1.amazonaws.com/123456789012/cdc-dlq"
 # message_group_id = "rustcdc-dlq"          # FIFO queues only (URL ends `.fifo`)
 ```
 
-**Quarantined records contain row data.** They are a copy of the event *after* the
-transform pipeline — so masking applies — but the target still needs the same protection,
-retention policy and access control as the sink itself. A dead-letter file on a shared
-volume, or a topic anyone can read, is an unlogged copy of your database.
+**Quarantined records contain row data.** A record of an event a sink refused
+(`"stage": "sink"`) is a copy of the event *after* the transforms, so masking applies, but the
+target still needs the same protection, retention policy and access control as the sink itself.
+A dead-letter file on a shared volume, or a topic anyone can read, is an unlogged copy of your
+database. A record of an event a transform failed on (`"stage": "transform"`) holds no row at
+all: before the transforms is before masking.
 
 #### Why SQS is a dead-letter target and **not** a sink
 
@@ -1533,7 +1712,13 @@ identically forever, so skipping is the only way forward:
 * a broker rejection of the record itself — `MessageTooLarge`, `InvalidRecord`,
   `RecordListTooLarge`, `InvalidTimestamp`
 * a codec or schema-registry rejection
-* an envelope-contract violation after a transform
+
+**Quarantined only when you ask** — a transform that fails on the row: a strict field mapping
+missing its column, an `unwrap` of an absent field, an outbox row without its payload, an
+envelope the transforms left contradictory. Whether that is the row's fault or a broken rule
+cannot be told from the error, so `runtime.transform_error_policy` decides: `halt` (the default)
+stops, `dead_letter` records the row's table, source offset and error, without the row, and
+continues.
 
 **Retried, never quarantined** — transient. Broker unavailable, leader election, timeout,
 connection reset. These are retried under the `[runtime]` backoff and circuit-breaker
@@ -1548,14 +1733,20 @@ stops instead, so the real cause is what you see.
 
 ### Operating it
 
-Each record is one JSON object per line carrying the timestamp, sink, table, **source
-offset**, the error, and the full event. The source offset is what tells you which
-upstream position was skipped, and the full event is what makes a replay possible:
+Each record is one JSON object per line carrying the timestamp, the `stage` it failed at
+(`sink` or `transform`), the sink it was bound for, the table, the **source offset**, the error,
+and, for a sink failure, the event as the sink was sent it. The source offset tells you which
+upstream position was skipped. A sink-stage event replays as it stands: `rustcdc replay`
+delivers events as recorded and does not run the transforms again.
 
 ```bash
-jq -c '.event' /var/lib/rustcdc/dlq.jsonl > replay.jsonl
-rustcdc replay replay.jsonl --config-file cdc.toml
+jq -c 'select(.stage == "sink") | .event' /var/lib/rustcdc/dlq.jsonl > replay.jsonl
+rustcdc replay replay.jsonl --config-file cdc.toml --sink kafka
 ```
+
+A transform-stage record carries no event. Fix the rule, then re-read the row from the source:
+an [incremental snapshot](@/docs/operations.md) of the table, or the row itself from the
+database, by the table and offset in the record.
 
 The `kafka` target additionally attaches the triage fields as **record headers**, so a
 dead-letter topic can be filtered without deserialising every payload — which is what you
@@ -1565,7 +1756,8 @@ want at 3 a.m. with a console consumer:
 |---|---|
 | `__rustcdc.dlq.source.table` | Fully-qualified `"schema.table"` (also the record key) |
 | `__rustcdc.dlq.source.offset` | The upstream position that was skipped |
-| `__rustcdc.dlq.sink` | The sink that refused the event |
+| `__rustcdc.dlq.stage` | `sink` or `transform` |
+| `__rustcdc.dlq.sink` | The sink the event was bound for |
 | `__rustcdc.dlq.exception.message` | The rendered error chain, truncated to 2 KiB |
 
 The namespace mirrors krafka's `__krafka.dlq.*` convention without reusing its names:
@@ -1622,9 +1814,9 @@ max_event_bytes              = 1048576   # reject events larger than this (bytes
 sink_delivery_queue_capacity = 128       # prepared-event queue between transform and sink
 
 # Transform error policy
-transform_error_policy = "halt"   # halt | skip — skip drops the event AND advances
-                                  # the checkpoint past it (counted in
-                                  # rustcdc_runtime_events_skipped_total: data loss)
+transform_error_policy = "halt"   # halt | dead_letter — dead_letter records the row's
+                                  # position (never the row) in [dlq] and advances past
+                                  # it: recorded data loss, in rustcdc_dlq_events_total
 
 # Post-commit source confirmation
 post_commit_source_confirm_policy = "fail_fast"   # continue | fail_fast
@@ -1678,7 +1870,7 @@ max_delay_ms     = 10000
 | `sink_flush_timeout_ms` | `60000` | Per-batch flush deadline; set K8s `terminationGracePeriodSeconds` higher |
 | `max_event_bytes` | `1048576` | Maximum serialized event size |
 | `sink_delivery_queue_capacity` | `128` | Prepared-event queue capacity |
-| `transform_error_policy` | `"halt"` | `halt` = stop pipeline on error; `skip` = drop event, advance the checkpoint past it (**data loss**, counted in `rustcdc_runtime_events_skipped_total`) |
+| `transform_error_policy` | `"halt"` | What a failing transform does, in `[[pipeline.transforms]]` or a fan-out child's chain. `halt` stops the pipeline before the row. `dead_letter` writes the row's table, source offset and error to `[dlq]` (required) **without the row**, which is unmasked before the transforms, and advances past it: recorded data loss, counted in `rustcdc_dlq_events_total` |
 | `post_commit_source_confirm_policy` | `"fail_fast"` | Behaviour when the post-commit source confirmation fails |
 | `correctness_dedup_window_size` | `50000` | Fingerprint window for duplicate/reorder detection metrics |
 | `transaction_boundary` | `"split"` | `split` cuts batches wherever the buffer limits fall — lowest latency, bounded memory. `preserve_transactions` never ends a batch mid-transaction: batches are otherwise cut on `max_buffer_size`, `max_event_bytes` and barrier capacity, none of which know anything about transactions, so a sink can commit rows 1–3 of a five-row transaction — a state that never existed in the source. A transaction larger than `max_buffer_size` is still delivered split, with a WARN, because a permanent silent stall would be worse. |

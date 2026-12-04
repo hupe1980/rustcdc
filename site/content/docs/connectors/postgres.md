@@ -236,10 +236,10 @@ filter (`table_include_list`, `table_exclude_list`, `publication_name`,
 delivered, the transaction is replayed whole and a WARN says why — duplicates, never a gap.
 
 *Limits:* the release is decided by bytes, so changing `transaction_buffer_bytes` while a
-transaction is in flight changes which of its events carry `total_events`, and with it their
-idempotency fingerprint. A schema-change event inside a transaction is emitted only when the
-session saw the table with another shape first, so a restart may number the rest of that
-transaction's events one lower than the first delivery did. And PostgreSQL cannot stream a
+transaction is in flight changes which of its events carry `total_events`, though not their
+idempotency fingerprint, which leaves it out. A schema-change event inside a transaction is
+emitted only when the session saw the table with another shape first, so a restart may number
+the rest of that transaction's events one lower than the first delivery did. And PostgreSQL cannot stream a
 transaction while a row's TOASTed value is only partly decoded: a transaction whose rows carry
 TOASTed values is mostly spilled on the primary, as under v1.
 
@@ -715,7 +715,7 @@ transaction_buffer_bytes        = 268435456  # one committed transaction's event
 stream_poll_interval_ms = 100
 max_events_per_poll     = 1000
 
-# Table filtering (exact "schema.table" names; include takes precedence)
+# Table filtering ("schema.table" names or globs; include takes precedence)
 table_include_list = ["public.orders", "public.customers"]
 table_exclude_list = []
 
@@ -749,8 +749,8 @@ mode = "plaintext"    # plaintext | tls
 | `conn_timeout_secs` | `30` | Connection timeout in seconds |
 | `stream_poll_interval_ms` | `50` | Stream poll interval; under `streaming_replication` the server pushes, so this bounds the idle backstop rather than delivery latency |
 | `max_events_per_poll` | `1000` | Maximum events yielded per poll cycle |
-| `table_include_list` | empty (= all) | Exact `schema.table` names to capture; takes precedence over the exclude list |
-| `table_exclude_list` | empty | Exact `schema.table` names to suppress; ignored when the include list is non-empty |
+| `table_include_list` | empty (= all) | `schema.table` names or [globs](@/docs/config-reference.md#table-filter-patterns) to capture; takes precedence over the exclude list |
+| `table_exclude_list` | empty | `schema.table` names or [globs](@/docs/config-reference.md#table-filter-patterns) to suppress; ignored when the include list is non-empty |
 | `require_primary` | `true` | (`[source]` level) Fail at startup if the server is a replica |
 
 
@@ -771,7 +771,7 @@ metrics:
 | `rustcdc_runtime_poll_age_ms` | gauge | Milliseconds since the last poll returned, empty batches included — the poll loop's own liveness |
 | `rustcdc_runtime_delivery_age_ms` | gauge | Milliseconds since events last arrived. High on its own just means the source is quiet — do not alert on it |
 | `rustcdc_replication_slot_lag_bytes` | gauge | Slot WAL lag (`pg_current_wal_lsn - confirmed_flush_lsn`). Unbounded growth risks slot invalidation |
-| `rustcdc_runtime_events_skipped_total` | counter | Events permanently dropped by `transform_error_policy = "skip"`. **Any increase is data loss** |
+| `rustcdc_dlq_events_total` | counter | Events quarantined to `[dlq]`, by a sink's refusal or a transform failure under `transform_error_policy = "dead_letter"`. **Any increase is recorded data loss** |
 | `rustcdc_source_consecutive_poll_errors` | gauge | Replication stream errors since last success; resets on reconnect |
 | `rustcdc_runtime_checkpoint_age_ms` | gauge | Age of the last durable checkpoint (milliseconds) |
 | `rustcdc_runtime_events_committed_total` | counter | Total events acknowledged and checkpointed |
@@ -780,7 +780,7 @@ metrics:
 SLO alert rules are in
 [`monitoring/rustcdc_slo_alerts.yml`](https://github.com/hupe1980/rustcdc/blob/main/monitoring/rustcdc_slo_alerts.yml).
 `RUSTCDCRuntimeStalled`, `RUSTCDCReplicationSlotLagHigh`,
-`RUSTCDCEventsSkippedDataLoss`, `RUSTCDCCheckpointAgeHigh`, and
+`RUSTCDCEventsQuarantined`, `RUSTCDCCheckpointAgeHigh`, and
 `RUSTCDCReadinessRateLow` are most relevant for PostgreSQL replication health.
 
 

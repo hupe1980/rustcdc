@@ -110,6 +110,33 @@ server_id = 101
     assert_eq!(mysql, &expected);
 }
 
+/// The open-transaction buffer limit is a `[source.mysql]` setting too.
+#[test]
+#[cfg(feature = "mysql")]
+fn mysql_transaction_buffer_bytes_loads() {
+    let _env = crate::test_env::EnvGuard::set(&[(SECRET_VAR, "mysql-secret")]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = write_config(
+        dir.path(),
+        r#"[source.mysql]
+host = "db.internal"
+user = "cdc_user"
+password = { env = "CDC_TEST_SOURCE_PASSWORD" }
+database = "mydb"
+server_id = 101
+transaction_buffer_bytes = 1048576
+"#,
+    );
+
+    let cfg = load(&config_path).expect("the limit should load");
+    let mysql = match &cfg.source.driver {
+        crate::config::schema::SourceDriver::Mysql(mysql) => mysql,
+        #[allow(unreachable_patterns)]
+        other => panic!("expected a mysql source, got {other:?}"),
+    };
+    assert_eq!(mysql.transaction_buffer_bytes, 1_048_576);
+}
+
 #[cfg(feature = "sqlserver")]
 fn load_sqlserver(source: &str) -> rustcdc::SqlServerSourceConfig {
     let dir = tempfile::tempdir().expect("tempdir");

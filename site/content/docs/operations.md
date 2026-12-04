@@ -247,7 +247,7 @@ rustcdc status --admin-read-token-env RUSTCDC_READ_TOKEN --require-running
 | `rustcdc_runtime_delivery_age_ms` | **do not alert** | Milliseconds since events last arrived. High on its own is a quiet database. A diagnostic to read beside the poll age, never a condition |
 | `rustcdc_runtime_idempotency_evictions_total` | sustained growth | The dedup window is too small for this deployment's replay distance, so duplicates older than the window stop being suppressed. Raise `runtime.idempotency.capacity` |
 | `rustcdc_runtime_idempotency_unidentifiable_total` | growth on a keyed table | Events with neither transaction metadata nor a resolvable primary key are deliberately **not** deduplicated. Expected for keyless tables; unexpected growth means a key is missing from the row image |
-| `rustcdc_runtime_events_skipped_total` | any increase | Events permanently dropped by `transform_error_policy = "skip"` — the checkpoint advances past them, so **any increase is confirmed data loss** |
+| `rustcdc_dlq_events_total` | any increase | Events quarantined to `[dlq]`: refused by a sink, or failed by a transform under `transform_error_policy = "dead_letter"`. The checkpoint advances past them, so **any increase is recorded data loss** |
 | `rustcdc_replication_slot_lag_bytes` | > 1 GiB sustained | PostgreSQL slot WAL retention; growth risks slot invalidation (`max_slot_wal_keep_size`) or a full WAL volume |
 | `rustcdc_replication_slot_wal_status{status=…}` | `status="unreserved"` == 1 | The slot's `wal_status`, one-hot over `reserved`, `extended`, `unreserved`, `lost`. `unreserved` means the slot is lost at the next checkpoint unless the pipeline catches up — the one alert that fires while the slot can still be saved. `extended` does not page |
 | `rustcdc_replication_slot_safe_wal_size_bytes` | — | The slot's `safe_wal_size`: WAL that can still be written before the slot is endangered; negative once `unreserved`. Absent when `max_slot_wal_keep_size` is unlimited |
@@ -374,9 +374,10 @@ Consequences:
 
 ## 5. Replay events
 
-If you have captured a JSONL event file (from a `file_jsonl` sink, a DLQ, or a
-previous `stdout` run), you can replay it through the full transform + sink pipeline
-without connecting to the source database:
+If you have captured a JSONL event file (from a `file_jsonl` sink, a DLQ's sink-stage
+records, or a previous `stdout` run), you can deliver it to a sink without connecting to the
+source database. The events are delivered **as recorded**: every one of those files already
+holds events after the transforms, so replay does not run them again.
 
 ```bash
 # Replay to stdout
@@ -890,7 +891,7 @@ why the direction matters.
 
 The `rustcdc_sink_*` and `rustcdc_iceberg_*` families report the transport's own view of
 delivery — HTTP status classes, batch-size and retry-delay histograms, pending bytes,
-Iceberg orphaned files and flush-lock contention, Kafka OAUTHBEARER token health. They are
+Iceberg orphaned files, Kafka OAUTHBEARER token health. They are
 sampled once per batch from the sink bindings directly, not through the routing layer,
 because the router's generic adapter interface has room for four counters and these are
 thirty. With `[[pipeline.routes]]` configured they are the **sum across every route**, so a

@@ -23,6 +23,9 @@ pub enum OutboxResult {
     NotOutboxEvent,
 }
 
+/// The outbox column naming the aggregate, and the key column of the unwrapped event.
+const AGGREGATE_ID: &str = "aggregate_id";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Unwraps the transactional-outbox pattern: turns an outbox row into its domain event.
 ///
@@ -83,10 +86,28 @@ impl OutboxTransform {
             .ok_or_else(|| Error::TransformError("event_type must be a string".into()))?
             .to_string();
 
-        let payload = after
+        let payload = match after
             .get("payload")
             .ok_or_else(|| Error::TransformError("missing payload in outbox event".into()))?
-            .clone();
+        {
+            Value::Object(object) => object.clone(),
+            // A `text` payload column holding a JSON document, common where the outbox
+            // was created before `jsonb`.
+            Value::String(text) => match serde_json::from_str(text) {
+                Ok(Value::Object(object)) => object,
+                _ => {
+                    return Err(Error::TransformError(
+                        "outbox payload is text that does not hold a JSON object".into(),
+                    ));
+                }
+            },
+            _ => {
+                return Err(Error::TransformError(
+                    "outbox payload must be a JSON object, or text holding one".into(),
+                ));
+            }
+        };
+        let payload = Value::Object(payload);
 
         Ok(OutboxResult::IsOutboxEvent {
             aggregate_id,
@@ -114,12 +135,18 @@ impl Transform for OutboxTransform {
                 // Rewrite table to event_type — mirrors Debezium Outbox Event Router
                 // topic-per-aggregate-type routing.
                 event.table = event_type;
-                // Expose the business payload as the event body.
-                event.after = Some(payload);
-                // Expose aggregate_id as the primary key so sinks can use it as a
-                // partition / ordering key (e.g., Kafka partition key for per-aggregate
-                // ordering guarantees).
-                event.primary_key = Some(vec![aggregate_id]);
+                // The payload is the event body, and `aggregate_id` its key. A key is read
+                // from the row by column name, so the id travels in the body under that
+                // name — every event of one aggregate then lands on one partition, in
+                // order. A payload that already names its aggregate keeps its own value.
+                let mut body = match payload {
+                    Value::Object(body) => body,
+                    _ => unreachable!("apply_outbox returns an object payload"),
+                };
+                body.entry(AGGREGATE_ID)
+                    .or_insert(Value::String(aggregate_id));
+                event.after = Some(Value::Object(body));
+                event.primary_key = Some(vec![AGGREGATE_ID.to_string()]);
                 // The payload is the application's document, not the outbox table's row.
                 event.shape = None;
                 Ok(true)
@@ -209,23 +236,36 @@ mod tests {
         assert!(transform.apply(&mut e).unwrap());
         // event.table must become the event_type.
         assert_eq!(e.table, "order.placed");
-        // event.after must be the extracted business payload only.
-        assert_eq!(e.after.unwrap(), json!({"order_id": 42, "total": 99.9}));
+        // event.after is the business payload, plus the aggregate id the key is read from.
+        assert_eq!(
+            e.after.unwrap(),
+            json!({"order_id": 42, "total": 99.9, "aggregate_id": "order-42"})
+        );
     }
 
+    /// The key a sink derives is what partitions the stream, so that is what is asserted:
+    /// every event of one aggregate carries the same key, whatever its payload holds.
     #[tokio::test]
-    async fn apply_sets_aggregate_id_as_primary_key() {
+    async fn the_aggregate_id_is_the_record_key() {
+        use crate::codec::{EventEncoder, JsonEncoder};
         let transform = OutboxTransform::new("outbox");
-        let mut e = event(
-            "outbox",
-            json!({"aggregate_id": "order-42", "event_type": "order.placed", "payload": {}}),
-        );
-        transform.apply(&mut e).unwrap();
-        assert_eq!(
-            e.primary_key.as_deref(),
-            Some([String::from("order-42")].as_slice()),
-            "aggregate_id must become the primary key for partition ordering"
-        );
+        for payload in [
+            json!({}),
+            json!({"order_id": 42}),
+            json!("{\"order_id\": 42}"),
+        ] {
+            let mut e = event(
+                "outbox",
+                json!({"aggregate_id": "order-42", "event_type": "order.placed", "payload": payload}),
+            );
+            transform.apply(&mut e).unwrap();
+            let key = JsonEncoder.encode_key(&e).unwrap();
+            assert_eq!(
+                key.as_deref(),
+                Some(br#"{"aggregate_id":"order-42"}"#.as_slice()),
+                "payload {payload}"
+            );
+        }
     }
 
     #[tokio::test]
