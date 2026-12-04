@@ -81,10 +81,9 @@ Every command runs from the repository root. `cargo build` builds both crates;
   idempotent on a key you control.
 - **`effectively_once`** — a batch's records and its checkpoint commit together: in one
   Kafka transaction, or against a destination-side offset token where the sink offers one.
-  A crash keeps both or neither. It is *not* available in every configuration — the ones
-  that cannot deliver it are rejected at startup rather than degraded quietly — and
-  [the limits are described in full](https://hupe1980.github.io/rustcdc/docs/concepts/#3-delivery-contracts)
-  rather than glossed over.
+  A crash keeps both or neither. A configuration that cannot deliver it is rejected at
+  startup; [the limits](https://hupe1980.github.io/rustcdc/docs/concepts/#3-delivery-contracts)
+  are written down.
 
 Where a guarantee has a limit, the limit is written next to it.
 

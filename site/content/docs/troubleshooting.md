@@ -364,7 +364,7 @@ WARNING checkpoint latency exceeding 1s
 | Checkpoint store slow (disk I/O) | 1. Switch to FileCheckpoint on faster disk; 2. Increase max_buffer_size to batch more events |
 | Checkpoint store slow (external backend) | Optimize backend-specific checkpoint writes and indexes; monitor write latency and contention |
 | Buffer size too small | Increase `max_buffer_size` in RuntimeConfig (e.g., 50_000 → 100_000) |
-| Transform errors causing queue buildup | Check transform error logs; fix failing transforms or set `transform_error_policy = Skip` |
+| Transform errors causing queue buildup | Check transform error logs; fix failing transforms, or (server) set `transform_error_policy = "dead_letter"` with a `[dlq]` |
 
 ---
 
@@ -688,7 +688,7 @@ WARNING events filtered by transform (count=50)
 |------------|--------|
 | Route table not found | Update route transform to include all source tables |
 | Regex invalid | Use online regex tester (regex101.com); test pattern before deploying |
-| Transform policy = Halt | If acceptable data loss, change to `transform_error_policy = Skip` |
+| Transform policy = Halt | If recorded data loss is acceptable, change to `transform_error_policy = "dead_letter"` with a `[dlq]` |
 | Column doesn't exist | Verify column name matches source schema exactly (case-sensitive) |
 
 ---

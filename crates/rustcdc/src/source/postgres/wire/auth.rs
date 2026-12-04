@@ -136,7 +136,7 @@ impl ScramExchange {
     /// present, and adding a second one would be a second thing to audit.
     pub(super) fn start(password: &str) -> Result<(Self, String)> {
         let mut nonce_bytes = [0u8; CLIENT_NONCE_BYTES];
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .secure_random
             .fill(&mut nonce_bytes)
             .map_err(|_| {

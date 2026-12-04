@@ -4,7 +4,7 @@ use rustcdc::transform::{ShapeGuard, UnmatchedRule};
 use rustcdc::wasm::{TransformResult, WasmConfig as RustcdcWasmConfig, WasmRuntime};
 use rustcdc::{
     BeforeImage, CapturedDdl, Error, Event, FieldMappingConfig, FieldMappingTransform,
-    MaskHashConfig, MaskHashTransform, MaskRule, Result, fingerprint_event_stable,
+    MaskHashConfig, MaskHashTransform, MaskRule, Operation, Result, fingerprint_event_stable,
 };
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -18,12 +18,109 @@ use crate::config::schema::{
 use crate::topic::QualifiedTable;
 
 pub struct TransformPipeline {
-    rules: Vec<CompiledRule>,
+    rules: RuleChain,
+    /// Each fan-out child's own chain, labelled `sink.sinks[i]`. Held here only so their
+    /// never-matched rules are reported with the pipeline's; the fan-out applies them.
+    child_chains: Vec<(String, Arc<RuleChain>)>,
     runtime: TransformRuntime,
     /// Applied after the rules, so a narrowed shape is known for what it is.
     row_shapes: crate::runtime::row_shapes::RowShapeDeliveryPlan,
     /// Set when `[lineage]` is: the delivery path then notes where each row came from.
     lineage: Option<crate::lineage::Lineage>,
+    /// `runtime.transform_error_policy`, for the pipeline's rules and every child chain.
+    error_policy: crate::config::schema::RuntimeTransformErrorPolicy,
+}
+
+/// Compiled native rules: the pipeline's `[[pipeline.transforms]]`, or one fan-out child's
+/// `[[sink.sinks.transforms]]`. One type for both, so a rule means the same thing wherever
+/// it is written.
+pub struct RuleChain {
+    rules: Vec<CompiledRule>,
+}
+
+impl std::fmt::Debug for RuleChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.rules.iter().map(|rule| &rule.name))
+            .finish()
+    }
+}
+
+impl RuleChain {
+    /// Build every action once, resolving mask keys, so a broken rule fails at startup.
+    pub fn compile(rules: Vec<TransformRuleConfig>) -> Result<Self> {
+        Ok(Self {
+            rules: compile_rules(rules)?,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Apply the rules; `None` when one drops the event.
+    ///
+    /// The envelope is validated after the rules, and the row's shape claim is released
+    /// when they changed its columns.
+    pub fn apply(&self, event: Event) -> Result<Option<Event>> {
+        if self.rules.is_empty() {
+            return Ok(Some(event));
+        }
+        let shape = ShapeGuard::capture(&event);
+        let Some(event) = apply_rules(event, &self.rules)? else {
+            return Ok(None);
+        };
+        let mut event = finalize_transformed(event)?;
+        shape.release(&mut event);
+        Ok(Some(event))
+    }
+
+    /// Never-matched rules, each named `{rule}/{stage}`.
+    pub fn unmatched_rules(&self) -> Vec<UnmatchedRule> {
+        self.rules
+            .iter()
+            .flat_map(|rule| {
+                rule.actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        CompiledAction::Native {
+                            transform,
+                            warn_on_unmatched: true,
+                        } => Some(transform.unmatched_rules()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|mut unmatched| {
+                        // rustcdc names the *stage* (`mask_hash`); the operator wrote
+                        // `name = "redact_pii"` in the config and that is what they will
+                        // grep for. Qualify with both so the alert label points at the
+                        // rule they can actually go and fix.
+                        unmatched.transform = format!("{}/{}", rule.name, unmatched.transform);
+                        unmatched
+                    })
+            })
+            .collect()
+    }
+}
+
+/// A fan-out child's chain, in the shape the library's fan-out applies.
+#[derive(Debug)]
+pub struct ChildChain(pub Arc<RuleChain>);
+
+impl rustcdc::transform::Transform for ChildChain {
+    fn apply(&self, event: &mut Event) -> Result<bool> {
+        match self.0.apply(std::mem::take(event))? {
+            Some(shaped) => {
+                *event = shaped;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn name(&self) -> &str {
+        "transforms"
+    }
 }
 
 /// A transform rule with its actions built once, at startup.
@@ -173,7 +270,8 @@ impl std::fmt::Debug for TransformPipeline {
             TransformRuntime::Wasm(..) => "Wasm",
         };
         f.debug_struct("TransformPipeline")
-            .field("rules_count", &self.rules.len())
+            .field("rules", &self.rules)
+            .field("child_chains", &self.child_chains.len())
             .field("runtime", &runtime_label)
             .finish()
     }
@@ -353,11 +451,27 @@ impl TransformPipeline {
         };
 
         Ok(Self {
-            rules: compile_rules(rules)?,
+            rules: RuleChain::compile(rules)?,
+            child_chains: Vec::new(),
+            error_policy: Default::default(),
             runtime,
             row_shapes: crate::runtime::row_shapes::RowShapeDeliveryPlan::default(),
             lineage: None,
         })
+    }
+
+    /// The pipeline `run` builds: the configured rules and runtime, every fan-out child's
+    /// chain from `build_router`, and `runtime.transform_error_policy`.
+    pub fn for_run(
+        config: &crate::config::schema::AppConfig,
+        child_chains: Vec<(String, Arc<RuleChain>)>,
+    ) -> Result<Self> {
+        Ok(Self::from_config(
+            config.pipeline.transform_runtime.clone(),
+            config.pipeline.transforms.clone(),
+        )?
+        .with_child_chains(child_chains)
+        .with_error_policy(config.runtime.transform_error_policy))
     }
 
     /// Deliver row shapes per `runtime.row_shape`, recording them for `GET /schemas/{id}`.
@@ -397,29 +511,42 @@ impl TransformPipeline {
     /// are unmatched, so the metric's absence is the healthy state and `> 0` is a
     /// complete alert rule.
     pub fn unmatched_rules(&self) -> Vec<UnmatchedRule> {
+        let children = self.child_chains.iter().flat_map(|(label, chain)| {
+            chain
+                .unmatched_rules()
+                .into_iter()
+                .map(move |mut unmatched| {
+                    unmatched.transform = format!("{label}/{}", unmatched.transform);
+                    unmatched
+                })
+        });
         self.rules
-            .iter()
-            .flat_map(|rule| {
-                rule.actions
-                    .iter()
-                    .filter_map(|action| match action {
-                        CompiledAction::Native {
-                            transform,
-                            warn_on_unmatched: true,
-                        } => Some(transform.unmatched_rules()),
-                        _ => None,
-                    })
-                    .flatten()
-                    .map(|mut unmatched| {
-                        // rustcdc names the *stage* (`mask_hash`); the operator wrote
-                        // `name = "redact_pii"` in the config and that is what they will
-                        // grep for. Qualify with both so the alert label points at the
-                        // rule they can actually go and fix.
-                        unmatched.transform = format!("{}/{}", rule.name, unmatched.transform);
-                        unmatched
-                    })
-            })
+            .unmatched_rules()
+            .into_iter()
+            .chain(children)
             .collect()
+    }
+
+    /// What a failing transform does: halt the pipeline, or dead-letter the event.
+    #[must_use]
+    pub fn with_error_policy(
+        mut self,
+        policy: crate::config::schema::RuntimeTransformErrorPolicy,
+    ) -> Self {
+        self.error_policy = policy;
+        self
+    }
+
+    /// Whether a failing transform is dead-lettered rather than halting.
+    pub fn dead_letters_failures(&self) -> bool {
+        self.error_policy == crate::config::schema::RuntimeTransformErrorPolicy::DeadLetter
+    }
+
+    /// Report each fan-out child's chain with the pipeline's rules.
+    #[must_use]
+    pub fn with_child_chains(mut self, chains: Vec<(String, Arc<RuleChain>)>) -> Self {
+        self.child_chains = chains;
+        self
     }
 
     /// Log a WARN naming every never-matched rule. Returns how many were reported.
@@ -485,53 +612,28 @@ impl TransformPipeline {
     }
 
     pub async fn apply(&self, event: Event) -> Result<Option<Event>> {
-        // Nothing to apply: the row, and so its shape, cannot change.
-        if self.rules.is_empty() && matches!(self.runtime, TransformRuntime::Native) {
-            return Ok(Some(event));
-        }
-        // The shape the row claimed on the way in. A rule — or a WASM module, which may
-        // rewrite the payload wholesale — that changes the columns invalidates the claim.
-        let shape = ShapeGuard::capture(&event);
-        let native_rules_active = !self.rules.is_empty();
-        let transformed = apply_rules(event, &self.rules)?;
-        let Some(event) = transformed else {
+        let Some(event) = self.rules.apply(event)? else {
             return Ok(None);
         };
-
-        let transformed = match &self.runtime {
-            TransformRuntime::Native => {
-                if native_rules_active {
-                    Some(finalize_transformed(event)?)
-                } else {
-                    // Pass-through: the source already validated its own envelope;
-                    // re-validating every event here would only add hot-path cost.
-                    Some(event)
-                }
-            }
-            TransformRuntime::Wasm(pool) => {
-                // WasmRuntime::transform() serializes the event exactly once
-                // and enforces memory_limit_mb (which we set to min(max_memory_bytes,
-                // max_event_bytes) at construction time).  No pre-serialization
-                // is needed here — doing so would allocate and serialize twice.
-                let mut guard = pool.acquire().await;
-                match guard.transform(&event).await? {
-                    TransformResult::Ok(transformed) => {
-                        let mut transformed = finalize_transformed(*transformed)?;
-                        // A module can rewrite any value under any name, which no comparison
-                        // of column names can see; and whatever shape it returns is its own
-                        // claim, not one a connector made.
-                        transformed.shape = None;
-                        Some(transformed)
-                    }
-                    TransformResult::Filtered => None,
-                }
-            }
+        let TransformRuntime::Wasm(pool) = &self.runtime else {
+            return Ok(Some(event));
         };
-
-        Ok(transformed.map(|mut event| {
-            shape.release(&mut event);
-            event
-        }))
+        // WasmRuntime::transform() serializes the event exactly once and enforces
+        // memory_limit_mb (which we set to min(max_memory_bytes, max_event_bytes) at
+        // construction time). No pre-serialization is needed here — doing so would
+        // allocate and serialize twice.
+        let mut guard = pool.acquire().await;
+        match guard.transform(&event).await? {
+            TransformResult::Ok(transformed) => {
+                let mut transformed = finalize_transformed(*transformed)?;
+                // A module can rewrite any value under any name, which no comparison of
+                // column names can see; and whatever shape it returns is its own claim,
+                // not one a connector made.
+                transformed.shape = None;
+                Ok(Some(transformed))
+            }
+            TransformResult::Filtered => Ok(None),
+        }
     }
 }
 
@@ -546,7 +648,7 @@ impl TransformPipeline {
 fn finalize_transformed(mut event: Event) -> Result<Event> {
     reconcile_availability_lists(&mut event);
     event.validate().map_err(|errors| {
-        Error::ConfigError(format!(
+        Error::TransformError(format!(
             "transform produced an invalid event envelope for table '{}': {errors}",
             event.table
         ))
@@ -612,46 +714,155 @@ fn apply_rules(event: Event, rules: &[CompiledRule]) -> Result<Option<Event>> {
     Ok(Some(current))
 }
 
-/// The known tables whose schema events the configured rules let through, under the name
-/// they reach the router with.
+/// The events a sink can expect, one probe per known table and operation, for its startup
+/// preflight: the Kafka sink describes the topic of every table it will be sent.
 ///
-/// Startup needs this to know which schema-event topics a sink will be asked for: a
-/// connector writes one when it captures DDL for the table. The probe is an `ALTER_TABLE`
-/// event published through [`CapturedDdl::to_event`], the same call every connector makes,
-/// so a rule that reads the payload (`unwrap` or `flatten` on `result_schema`, a strict field
-/// mapping) sees the fields it sees at runtime. The one-column `result_schema` stands in for
-/// the table's. A rule that still errors on it counts as dropping the event.
+/// Probes go through the same rules the events will, so a sink is asked for the tables its
+/// transforms let through, under the names they give: the pipeline's rules for every sink,
+/// then a fan-out child's own for that child. A rule that decides by the row's contents
+/// (an outbox unwrap names the topic after a payload field) cannot be predicted; the probe
+/// shows what a rule does to a row it cannot read.
 ///
-/// Returns nothing when the transform runtime is WASM. The module runs after these rules,
-/// cannot be run here, and may drop or rename schema events, so a topic predicted without it
-/// could fail startup although nothing is ever written to it.
-pub(crate) fn schema_event_tables(
-    runtime: &TransformRuntimeConfig,
-    rules: &[TransformRuleConfig],
-    tables: &[QualifiedTable],
-) -> Vec<QualifiedTable> {
-    if runtime.mode == TransformRuntimeMode::Wasm {
-        return Vec::new();
+/// The schema-change probe is an `ALTER_TABLE` event published through
+/// [`CapturedDdl::to_event`], the same call every connector makes, so a rule that reads the
+/// payload (`unwrap` or `flatten` on `result_schema`, a strict field mapping) sees the fields
+/// it sees at runtime. A rule that errors on it counts as dropping the schema event: the
+/// topic is an extra, and demanding one nothing writes to fails startup. A rule that errors
+/// on a row probe keeps the row's table, because real rows reach it whatever the probe saw.
+#[derive(Debug, Clone, Default)]
+pub struct PreflightProbes {
+    rows: Vec<Event>,
+    schema_events: Vec<Event>,
+}
+
+impl PreflightProbes {
+    pub fn for_tables(tables: &[QualifiedTable]) -> Self {
+        let rows = tables
+            .iter()
+            .flat_map(|table| {
+                [Operation::Insert, Operation::Update, Operation::Delete]
+                    .into_iter()
+                    .map(|op| {
+                        let mut event = Event::default();
+                        event.op = op;
+                        event.table = table.table.clone();
+                        event.schema = table.schema.clone();
+                        event.after = Some(Value::Object(Map::new()));
+                        event
+                    })
+            })
+            .collect();
+        let schema_events = tables
+            .iter()
+            .map(|table| {
+                let mut event = schema_change_probe(table);
+                // `to_event` always sets a schema. Keep the configured table's own, so an
+                // unqualified entry renders the way its data topic does.
+                event.schema = table.schema.clone();
+                event
+            })
+            .collect();
+        Self {
+            rows,
+            schema_events,
+        }
     }
-    let Ok(compiled) = compile_rules(rules.to_vec()) else {
-        return Vec::new();
-    };
-    tables
-        .iter()
-        .filter_map(|table| {
-            let mut event = schema_change_probe(table);
-            // `to_event` always sets a schema. Keep the configured table's own, so an
-            // unqualified entry renders the way its data topic does.
-            event.schema = table.schema.clone();
-            match apply_rules(event, &compiled) {
-                Ok(Some(event)) => Some(QualifiedTable {
-                    schema: event.schema,
-                    table: event.table,
-                }),
-                _ => None,
+
+    /// The probes after the pipeline's rules.
+    ///
+    /// Under a WASM runtime no schema event is predicted: the module runs after these
+    /// rules, cannot be run here, and may drop or rename schema events, so a topic
+    /// predicted without it could fail startup although nothing is ever written to it.
+    pub fn through_pipeline(
+        &self,
+        runtime: &TransformRuntimeConfig,
+        rules: &[TransformRuleConfig],
+    ) -> Self {
+        let Ok(chain) = RuleChain::compile(rules.to_vec()) else {
+            // `TransformPipeline::from_config` reports the broken rule at startup.
+            return self.clone();
+        };
+        let mut through = self.through(&chain);
+        if runtime.mode == TransformRuntimeMode::Wasm {
+            through.schema_events.clear();
+        }
+        through
+    }
+
+    /// The probes after `chain`.
+    pub fn through(&self, chain: &RuleChain) -> Self {
+        if chain.is_empty() {
+            return self.clone();
+        }
+        Self {
+            rows: self
+                .rows
+                .iter()
+                .filter_map(|probe| match apply_rules(probe.clone(), &chain.rules) {
+                    Ok(shaped) => shaped,
+                    Err(_) => Some(probe.clone()),
+                })
+                .collect(),
+            schema_events: self
+                .schema_events
+                .iter()
+                .filter_map(|probe| apply_rules(probe.clone(), &chain.rules).ok().flatten())
+                .collect(),
+        }
+    }
+
+    /// Split the probes the way the router will split their events: first matching
+    /// route, else the default sink.
+    pub fn split(self, routes: &[crate::config::pipeline::RouteConfig]) -> (Self, Vec<Self>) {
+        let mut default = Self::default();
+        let mut per_route = vec![Self::default(); routes.len()];
+        let slot = |event: &Event| {
+            let key = QualifiedTable {
+                schema: event.schema.clone(),
+                table: event.table.clone(),
             }
+            .display();
+            routes
+                .iter()
+                .position(|route| rustcdc::pipeline::table_matches(&route.table_pattern, &key))
+        };
+        for event in self.rows {
+            match slot(&event) {
+                Some(index) => per_route[index].rows.push(event),
+                None => default.rows.push(event),
+            }
+        }
+        for event in self.schema_events {
+            match slot(&event) {
+                Some(index) => per_route[index].schema_events.push(event),
+                None => default.schema_events.push(event),
+            }
+        }
+        (default, per_route)
+    }
+
+    /// The row tables, deduplicated.
+    pub fn row_tables(&self) -> Vec<QualifiedTable> {
+        tables_of(&self.rows)
+    }
+
+    /// The schema-event tables, deduplicated.
+    pub fn schema_event_tables(&self) -> Vec<QualifiedTable> {
+        tables_of(&self.schema_events)
+    }
+}
+
+fn tables_of(events: &[Event]) -> Vec<QualifiedTable> {
+    let mut tables: Vec<QualifiedTable> = events
+        .iter()
+        .map(|event| QualifiedTable {
+            schema: event.schema.clone(),
+            table: event.table.clone(),
         })
-        .collect()
+        .collect();
+    tables.sort();
+    tables.dedup();
+    tables
 }
 
 /// The schema-change event a connector publishes when it captures DDL for `table`.
@@ -789,13 +1000,13 @@ fn unwrap_after_field(mut event: Event, field: &str) -> Result<Event> {
     let table = event.table.clone();
     let map = ensure_after_object_mut(&mut event)?;
     let nested = map.remove(field).ok_or_else(|| {
-        Error::ConfigError(format!(
+        Error::TransformError(format!(
             "transform unwrap failed: after.{field} is missing for table '{table}'"
         ))
     })?;
 
     let Value::Object(object) = nested else {
-        return Err(Error::ConfigError(format!(
+        return Err(Error::TransformError(format!(
             "transform unwrap failed: after.{field} is not an object for table '{}'",
             event.table
         )));
@@ -812,13 +1023,13 @@ fn flatten_after_field(mut event: Event, field: &str, prefix: Option<&str>) -> R
     let table = event.table.clone();
     let map = ensure_after_object_mut(&mut event)?;
     let nested = map.remove(field).ok_or_else(|| {
-        Error::ConfigError(format!(
+        Error::TransformError(format!(
             "transform flatten failed: after.{field} is missing for table '{table}'"
         ))
     })?;
 
     let Value::Object(object) = nested else {
-        return Err(Error::ConfigError(format!(
+        return Err(Error::TransformError(format!(
             "transform flatten failed: after.{field} is not an object for table '{}'",
             event.table
         )));
@@ -936,7 +1147,7 @@ fn ensure_after_object_mut(event: &mut Event) -> Result<&mut Map<String, Value>>
 
     match event.after.as_mut() {
         Some(Value::Object(map)) => Ok(map),
-        _ => Err(Error::ConfigError(format!(
+        _ => Err(Error::TransformError(format!(
             "transform requires event.after object for table '{}'",
             event.table
         ))),
@@ -960,26 +1171,30 @@ mod tests {
         QualifiedTable::parse_concrete(entry).expect("concrete table")
     }
 
+    fn schema_event_names(probes: &PreflightProbes) -> Vec<String> {
+        probes
+            .schema_event_tables()
+            .iter()
+            .map(QualifiedTable::display)
+            .collect()
+    }
+
     /// The schema-event table keeps the configured schema half, whatever the connector
     /// calls it: a PostgreSQL or SQL Server schema, or a MySQL database.
     #[test]
     fn schema_event_tables_keep_each_connectors_schema_half() {
-        let found = schema_event_tables(
-            &TransformRuntimeConfig::default(),
-            &[],
-            &[
-                table("inventory.orders"),
-                table("dbo.orders"),
-                table("orders"),
-            ],
-        );
-        let names: Vec<String> = found.iter().map(QualifiedTable::display).collect();
+        let probes = PreflightProbes::for_tables(&[
+            table("inventory.orders"),
+            table("dbo.orders"),
+            table("orders"),
+        ])
+        .through_pipeline(&TransformRuntimeConfig::default(), &[]);
         assert_eq!(
-            names,
+            schema_event_names(&probes),
             vec![
-                "inventory.orders__ddl_events",
+                "orders__ddl_events",
                 "dbo.orders__ddl_events",
-                "orders__ddl_events"
+                "inventory.orders__ddl_events"
             ]
         );
     }
@@ -992,7 +1207,51 @@ mod tests {
             mode: TransformRuntimeMode::Wasm,
             ..TransformRuntimeConfig::default()
         };
-        assert!(schema_event_tables(&wasm, &[], &[table("public.orders")]).is_empty());
+        let probes =
+            PreflightProbes::for_tables(&[table("public.orders")]).through_pipeline(&wasm, &[]);
+        assert!(probes.schema_event_tables().is_empty());
+        assert_eq!(probes.row_tables(), vec![table("public.orders")]);
+    }
+
+    /// A filter that keeps one table leaves the others without a topic to demand, and a
+    /// route preflights the table under the name it gives.
+    #[test]
+    fn the_pipelines_rules_narrow_and_rename_the_preflight_tables() {
+        let rules: Vec<TransformRuleConfig> = serde_json::from_value(json!([
+            {"name": "keep_orders", "actions": [{"type": "filter", "include_tables": ["orders"]}]},
+            {"name": "rename", "actions": [{"type": "route", "table": "orders_v2"}]},
+        ]))
+        .expect("rules");
+        let probes =
+            PreflightProbes::for_tables(&[table("public.orders"), table("public.customers")])
+                .through_pipeline(&TransformRuntimeConfig::default(), &rules);
+        assert_eq!(probes.row_tables(), vec![table("public.orders_v2")]);
+    }
+
+    /// A row the probe cannot satisfy still reaches the sink at runtime under its table's
+    /// name, so an erroring rule keeps the row table; the schema event, an extra, is dropped.
+    #[test]
+    fn a_rule_that_errors_on_the_probe_keeps_the_row_table() {
+        let rules: Vec<TransformRuleConfig> = serde_json::from_value(json!([
+            {"name": "unwrap", "actions": [{"type": "unwrap", "field": "payload"}]},
+        ]))
+        .expect("rules");
+        let probes = PreflightProbes::for_tables(&[table("public.outbox")])
+            .through_pipeline(&TransformRuntimeConfig::default(), &rules);
+        assert_eq!(probes.row_tables(), vec![table("public.outbox")]);
+        assert!(probes.schema_event_tables().is_empty());
+    }
+
+    /// A per-row failure is the row's transform failing, not a misconfiguration: it is what
+    /// `runtime.transform_error_policy` decides about.
+    #[test]
+    fn a_missing_unwrap_field_is_a_transform_error() {
+        let rules: Vec<TransformRuleConfig> = serde_json::from_value(json!([
+            {"name": "unwrap", "actions": [{"type": "unwrap", "field": "payload"}]},
+        ]))
+        .expect("rules");
+        let error = apply_rules(sample_event(), &rules).expect_err("no payload field");
+        assert!(error.is_transform_error(), "{error:?}");
     }
 
     /// Compile config rules and run one event through them.
@@ -1229,13 +1488,8 @@ mod tests {
             ),
         ])];
 
-        let pipeline = TransformPipeline {
-            rules: compile_rules(rules).expect("compile"),
-            runtime: TransformRuntime::Native,
-            row_shapes: Default::default(),
-            lineage: None,
-        };
-        super::apply_rules(sample_event(), &pipeline.rules).expect("apply");
+        let pipeline = TransformPipeline::from_config(Default::default(), rules).expect("compile");
+        pipeline.rules.apply(sample_event()).expect("apply");
 
         let unmatched = pipeline.unmatched_rules();
         assert_eq!(
@@ -1329,9 +1583,11 @@ mod tests {
         let routed = apply_rules(event, &rules).expect("apply").expect("kept");
 
         assert_eq!(routed.table, "OrderPlaced");
+        // The aggregate id travels in the body, where the record key is read from.
+        assert_eq!(routed.primary_key, Some(vec!["aggregate_id".to_string()]));
         assert_eq!(
             routed.after.expect("after"),
-            json!({"order_id": 42, "total": 99.5})
+            json!({"order_id": 42, "total": 99.5, "aggregate_id": "order-42"})
         );
     }
 

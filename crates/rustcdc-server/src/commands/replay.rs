@@ -14,25 +14,19 @@ use crate::runtime::batch;
 
 pub async fn execute(args: ReplayArgs, config_path: Option<&Path>) -> Result<(), AppError> {
     // Build the sink from config (or fall back to stdout if no config given).
-    let (sink_config, transform_runtime, transform_rules, runtime_tuning, delivery_contract) =
-        if let Some(cfg_path) = config_path {
-            let cfg = config::load(cfg_path)?;
-            (
-                cfg.sink,
-                cfg.pipeline.transform_runtime,
-                cfg.pipeline.transforms,
-                cfg.runtime,
-                cfg.delivery_contract,
-            )
-        } else {
-            (
-                crate::config::schema::SinkConfig::Stdout(Default::default()),
-                Default::default(),
-                Vec::new(),
-                crate::config::schema::RuntimeTuningConfig::default(),
-                DeliveryContract::default(),
-            )
-        };
+    // The configuration's transforms are not applied. Every file replay reads — a
+    // `file_jsonl` sink's output, a DLQ's events, a `stdout` capture — holds events that
+    // already went through them, and a second pass hashes a hashed column again.
+    let (sink_config, runtime_tuning, delivery_contract) = if let Some(cfg_path) = config_path {
+        let cfg = config::load(cfg_path)?;
+        (cfg.sink, cfg.runtime, cfg.delivery_contract)
+    } else {
+        (
+            crate::config::schema::SinkConfig::Stdout(Default::default()),
+            crate::config::schema::RuntimeTuningConfig::default(),
+            DeliveryContract::default(),
+        )
+    };
 
     let override_sink = match args.sink {
         ReplaySink::Stdout => Some(crate::config::schema::SinkConfig::Stdout(Default::default())),
@@ -88,7 +82,7 @@ pub async fn execute(args: ReplayArgs, config_path: Option<&Path>) -> Result<(),
 
     let checkpoint_parity_plan = batch::checkpoint_parity_plan(args.checkpoint_parity_mode, &sink);
     let transform_pipeline =
-        transform::TransformPipeline::from_config(transform_runtime, transform_rules)?;
+        transform::TransformPipeline::from_config(Default::default(), Vec::new())?;
 
     // Parse the idempotency guard offset.
     let skip_before: Option<u64> = match args.skip_before_offset.as_deref() {
@@ -545,6 +539,61 @@ max_event_bytes = {}
         );
 
         std::fs::write(path, config).expect("write file_jsonl replay config");
+    }
+
+    /// Every file replay reads holds events the transforms already shaped. A second pass
+    /// would hash a hashed column again, or, as here, fail a strict rename whose source
+    /// field the first pass already moved.
+    #[tokio::test]
+    async fn replay_does_not_transform_again() {
+        let dir = tempdir().expect("tempdir");
+        let config_path = dir.path().join("cdc.toml");
+        let state_dir = dir.path().join("state");
+        let output_path = dir.path().join("replay-output.jsonl");
+        std::fs::create_dir_all(&state_dir).expect("create state dir");
+        write_file_jsonl_replay_config(&config_path, &state_dir, &output_path, 1024 * 1024);
+        let mut config = std::fs::read_to_string(&config_path).expect("config");
+        config.push_str(
+            r#"
+[[pipeline.transforms]]
+name = "rename"
+[[pipeline.transforms.actions]]
+type = "field_mapping"
+rename = [["name", "full_name"]]
+strict = true
+"#,
+        );
+        std::fs::write(&config_path, config).expect("config");
+
+        let shaped = Event::builder("users", Operation::Insert)
+            .after(json!({"id": 1, "full_name": "already renamed"}))
+            .source(SourceMetadata::new("postgres", "0/1", 1))
+            .ts(1)
+            .schema("public")
+            .primary_key(["id"])
+            .build();
+        let replay_file = dir.path().join("replay.jsonl");
+        write_replay_file(&replay_file, std::slice::from_ref(&shaped));
+
+        execute(
+            ReplayArgs {
+                event_file: replay_file,
+                sink: ReplaySink::FileJsonl,
+                limit: None,
+                max_file_bytes: Some(10 * 1024 * 1024),
+                max_line_bytes: 1024 * 1024,
+                checkpoint_parity_mode: CheckpointParityMode::Enabled,
+                skip_before_offset: None,
+            },
+            Some(&config_path),
+        )
+        .await
+        .expect("the recorded event is delivered as recorded");
+
+        let delivered = std::fs::read_to_string(&output_path).expect("output");
+        let delivered: Event =
+            serde_json::from_str(delivered.lines().next().expect("one line")).expect("event");
+        assert_eq!(delivered.after, shaped.after);
     }
 
     #[tokio::test]

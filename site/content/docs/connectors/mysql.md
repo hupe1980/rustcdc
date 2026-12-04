@@ -94,24 +94,39 @@ server must have `gtid_mode = ON` / `enforce_gtid_consistency = ON`). With
 
 ### Binlog position vs. GTID
 
-| Mode | `source_offset` format | Failover support |
+| Mode | `source.offset` format | Failover support |
 |---|---|---|
 | Binlog position | `mysql-bin.000001:1234` | Manual (update host + offset) |
-| GTID | `3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5` | Automatic (GTID set is server-global) |
+| GTID | `mysql-bin.000001:1234#gtid=3E11FA47-71CA-11E1-9E33-C80AA9429562:6` | Automatic (GTID set is server-global) |
+
+A row event's `source.offset` is where its transaction starts, plus that transaction's own GTID.
+Every event of one transaction carries the same one. The checkpoint stores the executed GTID set
+instead, so a restart reads the transaction again from before it.
+`transaction.tx_id` is derived from the transaction: from its GTID when it has one, else from
+the binlog coordinate of its first event. So a replayed transaction keeps its id, and with it
+its CloudEvents id and its idempotency fingerprint.
 
 
-### Transactions larger than a batch
+### Large transactions
 
-A transaction's events are released together at its XID, each carrying the transaction's commit
-coordinate as `source.offset` and its size as `total_events`. The runtime then delivers it in as
-many batches as `max_buffer_size` takes. A checkpoint after one of them resumes from the
-coordinate *before* the transaction and records how many of its rows were delivered, so a
-restart reads the transaction again and drops exactly those: no row lost, none repeated, under
-`effectively_once` as under `at_least_once`. If `table_include_list` or `table_exclude_list`
-changed in between, the transaction is replayed whole and a WARN says why.
+The connector holds a transaction's events until its XID, which is when its size is known: every
+event then carries it as `total_events`. That is bounded by `transaction_buffer_bytes` (256 MiB,
+measured as the events' estimated serialized size, not their larger size in memory). Past it,
+events are released as they come with `total_events: null`, all but the newest; the events held
+at the XID carry the total, and the transaction's last event is always among them.
 
-*Limit:* the connector holds an open transaction's events in memory until its XID, however large
-it is. PostgreSQL bounds this with `transaction_buffer_bytes`; MySQL and MariaDB do not.
+The runtime delivers a transaction in as many batches as `max_buffer_size` takes. A checkpoint
+after one of them resumes from the coordinate *before* the transaction and records how many of
+its rows were delivered, so a restart reads the transaction again and drops exactly those: no row
+lost, none repeated, under `effectively_once` as under `at_least_once`. The checkpoint also
+records the transaction's id, and a restart that finds another transaction there fails rather
+than drop rows of it. If `table_include_list` or `table_exclude_list` changed in between, the
+transaction is replayed whole and a WARN says why.
+
+*Limits:* MySQL writes a transaction's commit time only at its XID, so an event released before
+it carries the time of its BEGIN as `source.timestamp`, and one held to the XID the commit's.
+Without GTIDs a transaction's id comes from the binlog coordinate, which is server-local: after a
+failover onto another server's binlog, a replayed transaction has another id.
 
 ## 3. Setting up MySQL
 
@@ -189,7 +204,7 @@ conn_timeout_secs       = 10
 stream_poll_interval_ms = 100
 max_events_per_poll     = 1000
 
-# Exact "database.table" names (case-insensitive); no glob patterns
+# "database.table" names or globs ("mydb.*"), case-insensitive
 table_include_list = ["mydb.orders", "mydb.customers"]
 table_exclude_list = []
 
@@ -349,9 +364,10 @@ binlog_format_check = true      # verify binlog_format = ROW at connect time
 # Polling
 stream_poll_interval_ms = 100
 max_events_per_poll     = 1000
+transaction_buffer_bytes = 268435456  # one transaction's events, until its XID
 
-# Table filtering (exact "database.table" names, case-insensitive;
-# include takes precedence — no glob patterns)
+# Table filtering ("database.table" names or globs, case-insensitive;
+# include takes precedence)
 table_include_list = ["mydb.orders", "mydb.customers"]
 table_exclude_list = []
 
@@ -368,9 +384,7 @@ mode = "plaintext"    # plaintext | tls
 
 **Embedding the library with TLS.** The MySQL driver takes its rustls crypto provider from the
 process default. If none is installed at the first TLS connection, the connector installs
-`ring`. To use `aws-lc-rs` (for FIPS, say), install it before connecting:
-`rustls::crypto::aws_lc_rs::default_provider().install_default()`. The server binary installs
-`aws-lc-rs` at startup.
+`aws-lc-rs`. To use another provider, install it before connecting.
 
 ### Field details
 
@@ -385,8 +399,9 @@ process default. If none is installed at the first TLS connection, the connector
 | `binlog_format_check` | `true` | Verify `binlog_format = ROW` at connect time |
 | `stream_poll_interval_ms` | `50` | Binlog poll interval |
 | `max_events_per_poll` | `1000` | Maximum events yielded per poll cycle |
-| `table_include_list` | empty (= all) | Exact `database.table` names; takes precedence over the exclude list |
-| `table_exclude_list` | empty | Exact `database.table` names to suppress; ignored when the include list is non-empty |
+| `transaction_buffer_bytes` | `268435456` | One transaction's events held until its XID, by estimated serialized size. Past it they are released with `total_events: null`. Must be > 0. See [Large transactions](#large-transactions) |
+| `table_include_list` | empty (= all) | `database.table` names or [globs](@/docs/config-reference.md#table-filter-patterns); takes precedence over the exclude list |
+| `table_exclude_list` | empty | `database.table` names or [globs](@/docs/config-reference.md#table-filter-patterns) to suppress; ignored when the include list is non-empty |
 | `auth_mode` | `password` | `password` or `aws_iam_token` (short-lived IAM auth; requires TLS) |
 
 

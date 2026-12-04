@@ -81,6 +81,7 @@ struct Delivered {
     schema: Option<String>,
     table: String,
     shape: Option<Arc<RowShape>>,
+    children: super::datasets::ChildOutcomes,
 }
 
 /// How many recent flows a new row is compared against before it is recorded again. Rows
@@ -98,6 +99,7 @@ pub(crate) struct BatchFlows {
 impl BatchFlows {
     /// Record a row the router delivered to `target`. `event` is the row as delivered (after
     /// transforms); `shape` the complete shape it was delivered with, if it kept one.
+    #[cfg(test)]
     pub fn record(
         &mut self,
         origin: Origin,
@@ -105,8 +107,22 @@ impl BatchFlows {
         event: &rustcdc::Event,
         shape: Option<&Arc<RowShape>>,
     ) {
+        self.record_through(origin, target, event, shape, Vec::new());
+    }
+
+    /// As [`record`](Self::record), with what each chained fan-out child's own transforms
+    /// made of the row.
+    pub fn record_through(
+        &mut self,
+        origin: Origin,
+        target: RouteTarget,
+        event: &rustcdc::Event,
+        shape: Option<&Arc<RowShape>>,
+        children: super::datasets::ChildOutcomes,
+    ) {
         let repeat = self.delivered.iter().rev().take(RECENT).any(|seen| {
             seen.target == target
+                && seen.children == children
                 && seen.table == event.table
                 && seen.schema.as_deref() == event.schema.as_deref()
                 && seen.shape.as_ref().map(|s| s.id()) == shape.map(|s| s.id())
@@ -119,6 +135,7 @@ impl BatchFlows {
                 schema: event.schema.clone(),
                 table: event.table.clone(),
                 shape: shape.cloned(),
+                children,
             });
         }
     }
@@ -245,6 +262,7 @@ impl Tracker {
             delivered.target,
             delivered.schema.as_deref(),
             &delivered.table,
+            &delivered.children,
             &mut outputs,
         );
         let destinations: Vec<Option<&Output>> = if outputs.is_empty() {

@@ -2,8 +2,11 @@
 
 use futures_util::future::join_all;
 
+use std::borrow::Cow;
+
 use crate::core::{Error, Event, Result};
 use crate::sink::{BoxedSink, SinkAdapter, SinkDeliveryGuarantee};
+use crate::transform::Transform;
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -85,6 +88,56 @@ where
 /// ```
 pub struct FanOutSinkAdapter {
     sinks: Vec<BoxedSink>,
+    /// One slot per child; `None` delivers the event as the fan-out received it.
+    transforms: Vec<Option<Box<dyn Transform>>>,
+}
+
+/// One child of a [`FanOutSinkAdapter`], optionally with a transform of its own.
+///
+/// The transform shapes this child's copy of each event and no other child's: an outbox
+/// unwrapped for a Kafka topic while a lakehouse table keeps the change log as captured.
+/// Returning `false` from [`Transform::apply`] drops the event for this child only.
+///
+/// ```rust
+/// use rustcdc::outbox::OutboxTransform;
+/// use rustcdc::sink::{BoxedSink, FanOutChild, FanOutSinkAdapter, MemorySinkAdapter};
+///
+/// let fan = FanOutSinkAdapter::from_children(vec![
+///     // The change log, as captured.
+///     FanOutChild::new(BoxedSink::new(MemorySinkAdapter::new("lakehouse"))),
+///     // The domain events the outbox rows carry.
+///     FanOutChild::new(BoxedSink::new(MemorySinkAdapter::new("kafka")))
+///         .with_transform(OutboxTransform::new("outbox_events")),
+/// ])?;
+/// # Ok::<(), rustcdc::Error>(())
+/// ```
+#[derive(Debug)]
+pub struct FanOutChild {
+    sink: BoxedSink,
+    transform: Option<Box<dyn Transform>>,
+}
+
+impl FanOutChild {
+    /// A child that receives every event unchanged.
+    pub fn new(sink: BoxedSink) -> Self {
+        Self {
+            sink,
+            transform: None,
+        }
+    }
+
+    /// Shape this child's copy of each event with `transform`.
+    #[must_use]
+    pub fn with_transform(mut self, transform: impl Transform + 'static) -> Self {
+        self.transform = Some(Box::new(transform));
+        self
+    }
+}
+
+impl From<BoxedSink> for FanOutChild {
+    fn from(sink: BoxedSink) -> Self {
+        Self::new(sink)
+    }
 }
 
 impl std::fmt::Debug for FanOutSinkAdapter {
@@ -109,14 +162,27 @@ impl FanOutSinkAdapter {
     /// configuration, and an empty one is a misconfiguration to report, not a reason to
     /// abort the embedder's process.
     pub fn new(sinks: Vec<BoxedSink>) -> Result<Self> {
-        if sinks.is_empty() {
+        Self::from_children(sinks.into_iter().map(FanOutChild::new).collect())
+    }
+
+    /// Create a fan-out adapter whose children may each carry a transform.
+    ///
+    /// # Errors
+    ///
+    /// As [`FanOutSinkAdapter::new`]: an empty child list is refused.
+    pub fn from_children(children: Vec<FanOutChild>) -> Result<Self> {
+        if children.is_empty() {
             return Err(Error::ConfigError(
                 "FanOutSinkAdapter requires at least one child sink; a fan-out with none \
                  would accept and discard every event while reporting success"
                     .into(),
             ));
         }
-        Ok(Self { sinks })
+        let (sinks, transforms) = children
+            .into_iter()
+            .map(|child| (child.sink, child.transform))
+            .unzip();
+        Ok(Self { sinks, transforms })
     }
 
     /// Number of child sinks. Always at least one — see [`FanOutSinkAdapter::new`].
@@ -156,10 +222,41 @@ impl SinkAdapter for FanOutSinkAdapter {
 
     /// Send `event` to every child sink **concurrently**.
     ///
-    /// All children receive the event regardless of individual failures.
+    /// Every child's transform runs first, each on its own copy. If one fails, its error
+    /// is returned before any child is sent anything, so a transform failure never leaves
+    /// the event in some children and not others. A child whose transform drops the event
+    /// is skipped.
+    ///
+    /// All children receive the event regardless of individual send failures.
     /// Returns the first error by input position after all children complete.
     async fn send(&mut self, event: &Event) -> Result<()> {
-        join_first_err(self.sinks.iter_mut().map(|s| s.send(event))).await
+        if self.transforms.iter().all(Option::is_none) {
+            return join_first_err(self.sinks.iter_mut().map(|s| s.send(event))).await;
+        }
+        let mut copies: Vec<Option<Cow<'_, Event>>> = Vec::with_capacity(self.sinks.len());
+        for (index, transform) in self.transforms.iter().enumerate() {
+            copies.push(match transform {
+                None => Some(Cow::Borrowed(event)),
+                Some(transform) => {
+                    let mut copy = event.clone();
+                    let keep = transform.apply(&mut copy).map_err(|e| {
+                        e.context(format!(
+                            "fan-out child [{index}] ({}) transform {}",
+                            self.sinks[index].name(),
+                            transform.name()
+                        ))
+                    })?;
+                    keep.then_some(Cow::Owned(copy))
+                }
+            });
+        }
+        join_first_err(
+            self.sinks
+                .iter_mut()
+                .zip(copies.iter())
+                .filter_map(|(sink, copy)| copy.as_deref().map(|event| sink.send(event))),
+        )
+        .await
     }
 
     /// Flush every child sink **concurrently**.
@@ -433,5 +530,118 @@ mod tests {
     fn transactional_barrier_capable_requires_all_children() {
         let (fan, _) = make_fan(2);
         assert!(!fan.transactional_checkpoint_barrier_capable());
+    }
+
+    /// Records what it was sent, readable after the fan-out has boxed it.
+    struct Recording {
+        name: &'static str,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<Event>>>,
+    }
+
+    impl Recording {
+        fn new(name: &'static str) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<Event>>>) {
+            let seen = std::sync::Arc::default();
+            (
+                Self {
+                    name,
+                    seen: std::sync::Arc::clone(&seen),
+                },
+                seen,
+            )
+        }
+    }
+
+    impl SinkAdapter for Recording {
+        async fn send(&mut self, event: &Event) -> crate::core::Result<()> {
+            self.seen.lock().expect("lock").push(event.clone());
+            Ok(())
+        }
+        async fn flush(&mut self) -> crate::core::Result<()> {
+            Ok(())
+        }
+        async fn close(&mut self) -> crate::core::Result<()> {
+            Ok(())
+        }
+        fn name(&self) -> &str {
+            self.name
+        }
+    }
+
+    /// Renames the table; drops `skip`; fails on `poison`.
+    #[derive(Debug)]
+    struct Rename;
+
+    impl crate::transform::Transform for Rename {
+        fn apply(&self, event: &mut Event) -> crate::core::Result<bool> {
+            match event.table.as_str() {
+                "skip" => Ok(false),
+                "poison" => Err(crate::core::Error::TransformError("poison row".into())),
+                _ => {
+                    event.table = format!("renamed_{}", event.table);
+                    Ok(true)
+                }
+            }
+        }
+        fn name(&self) -> &str {
+            "rename"
+        }
+    }
+
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<Event>>>;
+
+    fn shaped_fan() -> (FanOutSinkAdapter, Seen, Seen) {
+        use crate::sink::FanOutChild;
+        let (plain, plain_seen) = Recording::new("plain");
+        let (shaped, shaped_seen) = Recording::new("shaped");
+        let fan = FanOutSinkAdapter::from_children(vec![
+            FanOutChild::new(BoxedSink::new(plain)),
+            FanOutChild::new(BoxedSink::new(shaped)).with_transform(Rename),
+        ])
+        .expect("children");
+        (fan, plain_seen, shaped_seen)
+    }
+
+    fn tables(seen: &std::sync::Mutex<Vec<Event>>) -> Vec<String> {
+        seen.lock()
+            .expect("lock")
+            .iter()
+            .map(|e| e.table.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_child_transform_shapes_only_its_child() {
+        let (mut fan, plain, shaped) = shaped_fan();
+        fan.send(&make_event("orders")).await.expect("send");
+        fan.send(&make_event("skip")).await.expect("send");
+        assert_eq!(tables(&plain), ["orders", "skip"]);
+        assert_eq!(
+            tables(&shaped),
+            ["renamed_orders"],
+            "renamed for this child, and `skip` dropped for this child only"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_child_transform_delivers_to_no_child() {
+        let (mut fan, plain, shaped) = shaped_fan();
+        let error = fan
+            .send(&make_event("poison"))
+            .await
+            .expect_err("the second child's transform fails");
+        assert!(error.is_transform_error(), "{error}");
+        assert!(
+            error
+                .report()
+                .to_string()
+                .contains("fan-out child [1] (shaped)"),
+            "{}",
+            error.report()
+        );
+        assert!(
+            tables(&plain).is_empty(),
+            "the first child must not hold an event the second never got"
+        );
+        assert!(tables(&shaped).is_empty());
     }
 }

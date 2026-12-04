@@ -60,11 +60,11 @@ pub async fn preflight_check(router: &mut TableRouter) -> Result<(), AppError> {
 // Delivery counters are **not** read through the router.
 //
 // `TableRouter<BoxedSink>` exposes `SinkAdapter::delivery_metrics()`, which carries four
-// generic fields. This server exports thirty families that have no room in those four —
+// generic fields. This server exports families that have no room in those four —
 // HTTP status classes, batch-size and retry-delay histograms, pending bytes, Iceberg
-// orphaned files and lock contention, Kafka OAUTHBEARER token health. A helper here used
+// orphaned files, Kafka OAUTHBEARER token health. A helper here used
 // to map the one field that survived into a local struct and leave the rest at their
-// defaults, so those thirty families rendered a constant zero and the four alert rules
+// defaults, so those families rendered a constant zero and the four alert rules
 // watching them could never fire.
 //
 // The counters now travel out through `crate::sink::SinkMetricsRegistry`, whose handles

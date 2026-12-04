@@ -153,9 +153,10 @@ groups:
         annotations:
           summary: >
             Iceberg orphaned data files detected — storage cleanup required.
-            Files were written to the object store but never committed to a
-            snapshot (due to a terminal commit failure).  Run a compaction or
-            manual cleanup pass before they accumulate and inflate storage costs.
+            A commit was refused and the sink could not delete the data files it
+            had written, or a commit whose outcome the catalog did not report
+            turned out not to have landed; no snapshot references them. Remove them
+            with your engine's orphan-file cleanup before they inflate storage costs.
 
       - alert: CDCEventDeliveryLatencyHigh
         expr: histogram_quantile(0.99, rate(rustcdc_runtime_batch_delivery_latency_seconds_bucket[5m])) > 30
@@ -167,6 +168,19 @@ groups:
             CDC event delivery P99 latency exceeds 30 s — sink back-pressure,
             slow catalog commits, or network congestion suspected.
 
+      - alert: RUSTCDCResumeBoundaryMismatch
+        expr: increase(rustcdc_sink_resume_boundary_mismatches_total[15m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: >
+            A restart's replay did not reproduce the event the destination (a
+            Snowflake channel, an Iceberg table) committed last: the source replayed
+            from before the checkpoint, or a transform dropped a different set of
+            events. Rows near the resume point may be duplicated, or skipped if the
+            replay was shorter. Check the source's replay and the transforms.
+
       - alert: RUSTCDCEventsQuarantined
         expr: increase(rustcdc_dlq_events_total[5m]) > 0
         for: 1m
@@ -176,9 +190,11 @@ groups:
           summary: >
             Events are being quarantined to the dead-letter queue. Each one was NOT
             delivered to the sink and the checkpoint advanced past it — this is
-            recorded data loss, not a retry. Drain the DLQ, establish why the events
-            were undeliverable (oversized payload, codec/schema mismatch), and replay
-            them with `rustcdc replay` once the cause is fixed.
+            recorded data loss, not a retry. Each record's stage says why: "sink"
+            (oversized payload, codec/schema mismatch) or "transform" (a rule failed
+            under transform_error_policy = "dead_letter"). Replay sink-stage events
+            with `rustcdc replay` once the cause is fixed; transform-stage records
+            hold no row, so backfill those tables with `rustcdc snapshot`.
 
       - alert: RUSTCDCAuditLogDropDetected
         expr: increase(rustcdc_audit_log_drop_total[5m]) > 0
@@ -309,20 +325,6 @@ groups:
       # here as a *diagnostic* to pair with poll age, not as a condition:
       # paging on a quiet database is how an alert gets muted, and a muted
       # stall alert is worse than no stall alert.
-
-      - alert: RUSTCDCEventsSkippedDataLoss
-        expr: increase(rustcdc_runtime_events_skipped_total[5m]) > 0
-        for: 0m
-        labels:
-          severity: critical
-        annotations:
-          summary: >
-            Events were permanently dropped by TransformErrorPolicy::Skip.
-            A skipped event is dropped AND the checkpoint advances past it,
-            so it will never be replayed — any increase of this counter is
-            confirmed data loss.  Identify the failing transform from the
-            server logs and decide whether to replay from an earlier
-            checkpoint after fixing it.
 
       - alert: RUSTCDCReplicationSlotLagHigh
         expr: rustcdc_replication_slot_lag_bytes > 1073741824

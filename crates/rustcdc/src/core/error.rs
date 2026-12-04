@@ -448,6 +448,28 @@ impl Error {
         }
     }
 
+    /// Did a transform raise this, rather than a sink, a source or the environment?
+    ///
+    /// Transparent through [`context`](Self::context), like [`kind`](Self::kind). A
+    /// pipeline that applies its own error policy to transforms needs to tell a transform's
+    /// failure from a sink's when both surface from one `send`, as they do from a
+    /// [`FanOutSinkAdapter`](crate::sink::FanOutSinkAdapter) whose children transform.
+    ///
+    /// ```rust
+    /// use rustcdc::Error;
+    ///
+    /// let failed = Error::TransformError("after.payload is missing".into()).context("child 1");
+    /// assert!(failed.is_transform_error());
+    /// assert!(!Error::SourceError("reset".into()).is_transform_error());
+    /// ```
+    pub fn is_transform_error(&self) -> bool {
+        match self {
+            Self::Context { source, .. } => source.is_transform_error(),
+            Self::TransformError(_) => true,
+            _ => false,
+        }
+    }
+
     /// Is this failure a property of **this event**, rather than of the environment?
     ///
     /// [`kind`](Self::kind) answers "should I retry?". This answers the second question,

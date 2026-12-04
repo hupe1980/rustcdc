@@ -299,9 +299,8 @@ deployments — configure `TransportConfig::tls_with_ca_cert_path(...)` or
 
 Every connector, SQL Server included, negotiates TLS on the same `rustls` 0.23 stack as the rest
 of the crate; a test holds every feature combination to one `rustls` and one `rustls-webpki`.
-The crate's own connections use the `ring` crypto provider (or a process-wide default you
-install). `sqlserver` additionally compiles `aws-lc-rs`, which its driver selects for its own
-connections when no process default is installed — one TLS implementation, two crypto backends.
+Every connection uses the `aws-lc-rs` crypto provider, which negotiates post-quantum key
+exchange, unless you install a process-wide default.
 
 ## Examples
 

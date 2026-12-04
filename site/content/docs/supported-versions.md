@@ -1,6 +1,6 @@
 +++
 title = "Supported versions"
-description = "The database and broker versions every release is tested against, and the support windows they follow."
+description = "The database, broker and lakehouse versions every release is tested against, and the support windows they follow."
 weight = 15
 +++
 
@@ -16,6 +16,8 @@ other version runs connect, capture and close.
 | SQL Server | 2025 | 2017, 2019, 2022 | [Fixed lifecycle](https://learn.microsoft.com/lifecycle/products/?terms=sql%20server), extended support: 2017 to 2027-10-12 … 2025 to 2036-01-06 |
 | Apache Kafka | 4.4.0 | — | The newest release (sink) |
 | Redpanda | 26.2.6 | — | The newest release (sink); not tracked by the window check |
+| Iceberg REST catalog | rustberg 0.5.0 | — | The Iceberg sink's suite, with authentication on; any REST catalog is supported |
+| S3-compatible store | RustFS 1.0.7 | — | The Iceberg suite's warehouse; AWS S3, GCS and ADLS Gen2 are supported |
 
 MySQL Innovation releases (26.x) and MariaDB rolling releases (13.x) are supported by their vendors
 for months, not years, and are not tested.

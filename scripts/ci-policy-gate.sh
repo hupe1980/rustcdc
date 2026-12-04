@@ -773,6 +773,9 @@ run_relational_image_drift_check() {
       sqlserver) label="SQL Server" ;;
       kafka) label="Apache Kafka" ;;
       redpanda) label="Redpanda" ;;
+      rustberg) label="Iceberg REST catalog" ;;
+      rustfs) label="S3-compatible store" ;;
+      awscli) continue ;; # creates the Iceberg suite's bucket; tooling, not a supported version
       *) echo "FAIL: unknown engine '${engine}' in ${matrix}" >&2; exit 1 ;;
     esac
     row="$(grep -E "^\| ${label} \|" "$page" || true)"

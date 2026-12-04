@@ -10,3 +10,6 @@ mariadb     12.3                    10.11 11.4 11.8 12.3
 sqlserver   2025-CU10-ubuntu-24.04  2017-CU31-ubuntu-18.04 2019-CU32-ubuntu-20.04 2022-CU27-ubuntu-22.04 2025-CU10-ubuntu-24.04
 kafka       4.4.0                   4.4.0
 redpanda    v26.2.6                 v26.2.6
+rustfs      1.0.7                   1.0.7
+awscli      2.27.0                  2.27.0
+rustberg    0.5.0                   0.5.0

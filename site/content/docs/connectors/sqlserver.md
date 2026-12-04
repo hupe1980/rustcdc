@@ -214,7 +214,7 @@ stream_poll_interval_ms = 500
 max_events_per_poll     = 1000
 prereq_pool_size        = 4
 
-# Exact "schema.table" names (case-insensitive); no glob patterns
+# "schema.table" names or globs ("dbo.*"), case-insensitive
 table_include_list = ["dbo.orders", "dbo.customers"]
 table_exclude_list = []
 
@@ -326,7 +326,7 @@ prereq_pool_size        = 4        # metadata connection pool size
 # table, because SQL Server CDC alone cannot log TRUNCATE
 capture_truncate_events = false
 
-# Table filtering (exact "schema.table" names; include takes precedence — no globs)
+# Table filtering ("schema.table" names or globs; include takes precedence)
 table_include_list = ["dbo.orders", "dbo.customers"]
 table_exclude_list = []
 
@@ -352,8 +352,8 @@ mode = "tls"
 | `max_events_per_poll` | `10000` | Maximum rows fetched per poll per table |
 | `prereq_pool_size` | `4` | Number of concurrent metadata connections |
 | `capture_truncate_events` | `false` | Opt-in TRUNCATE capture via DDL trigger + shadow table; the connector reports the `truncate` capability only when enabled |
-| `table_include_list` | empty (= all CDC-enabled) | Exact `schema.table` names; takes precedence over the exclude list |
-| `table_exclude_list` | empty | Exact `schema.table` names to suppress; ignored when the include list is non-empty |
+| `table_include_list` | empty (= all CDC-enabled) | `schema.table` names or [globs](@/docs/config-reference.md#table-filter-patterns); takes precedence over the exclude list |
+| `table_exclude_list` | empty | `schema.table` names or [globs](@/docs/config-reference.md#table-filter-patterns) to suppress; ignored when the include list is non-empty |
 
 
 ## 7. Monitoring

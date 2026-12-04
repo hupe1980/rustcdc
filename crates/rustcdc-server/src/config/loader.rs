@@ -298,7 +298,7 @@ fn debezium_json_codecs(
         let codec = match sink {
             SinkConfig::Fan(fan) => {
                 for (i, child) in fan.sinks.iter_mut().enumerate() {
-                    collect(format!("{path}.sinks[{i}]"), child, out);
+                    collect(format!("{path}.sinks[{i}]"), &mut child.sink, out);
                 }
                 return;
             }
@@ -422,7 +422,7 @@ fn resolve_sink_registry_refs(
 ) -> Result<(), ConfigError> {
     if let SinkConfig::Fan(fan) = sink {
         for (i, child) in fan.sinks.iter_mut().enumerate() {
-            resolve_sink_registry_refs(&format!("{path}.sinks[{i}]"), child, pool)?;
+            resolve_sink_registry_refs(&format!("{path}.sinks[{i}]"), &mut child.sink, pool)?;
         }
         return Ok(());
     }
@@ -655,6 +655,19 @@ fn enforce_deferred_secret_literals(raw: &serde_json::Value) -> Result<(), Confi
                     )));
                 }
             }
+            let properties = sink
+                .get("catalog")
+                .and_then(|c| c.get("rest"))
+                .and_then(|r| r.get("properties"))
+                .and_then(serde_json::Value::as_object);
+            for (key, value) in properties.into_iter().flatten() {
+                if value.is_string() && crate::config::sink::iceberg_property_is_secret(key) {
+                    return Err(ConfigError::Invalid(format!(
+                        "{path}.catalog.rest.properties.\"{key}\" holds a credential and must use \
+                         a deferred secret reference (for example {{ env = \"VAR\" }})"
+                    )));
+                }
+            }
         }
     }
 
@@ -728,6 +741,20 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
 
     validate_source_config(config)?;
     validate_debezium_json(config)?;
+
+    // A dead-lettered transform failure advances the checkpoint past a row that reached no
+    // sink. Without a target that is a log line and nothing else; the operator who asked
+    // for it would find out at the next audit.
+    if config.runtime.transform_error_policy
+        == super::schema::RuntimeTransformErrorPolicy::DeadLetter
+        && !config.dlq.enabled
+    {
+        return Err(ConfigError::Invalid(
+            "runtime.transform_error_policy = \"dead_letter\" needs a dead-letter target: \
+             set [dlq] enabled = true, or use \"halt\""
+                .to_string(),
+        ));
+    }
 
     // State dir must be a non-empty path.
     if config.state.offset.dir.as_os_str().is_empty() {
@@ -1205,8 +1232,9 @@ enum EffectivelyOnceMechanism {
     /// be the **only** such sink in the pipeline.
     KafkaTransaction,
 
-    /// A destination-side offset token the sink advances before `flush` returns, so a
-    /// replayed batch is filtered at the destination rather than duplicated.
+    /// A destination-side position the sink advances before `flush` returns — Snowflake's
+    /// channel offset token, the marker in each Iceberg snapshot — so a replayed batch is
+    /// filtered at the destination rather than duplicated.
     DestinationOffsetToken,
 }
 
@@ -1217,7 +1245,9 @@ fn effectively_once_mechanism(sink: &SinkConfig) -> Option<EffectivelyOnceMechan
             super::schema::KafkaDeliveryMode::Transactional
         )
         .then_some(EffectivelyOnceMechanism::KafkaTransaction),
-        SinkConfig::Snowflake(_) => Some(EffectivelyOnceMechanism::DestinationOffsetToken),
+        SinkConfig::Snowflake(_) | SinkConfig::Iceberg(_) => {
+            Some(EffectivelyOnceMechanism::DestinationOffsetToken)
+        }
         // Fan-out is excluded even when every child is transactional: the children are
         // erased to `BoxedSink`, so no child's producer is reachable and no transaction can
         // span them. `BuiltSink::transaction_handle` returns `None` for that reason, and a
@@ -1261,8 +1291,9 @@ fn validate_delivery_contract(config: &AppConfig) -> Result<(), ConfigError> {
     {
         return Err(ConfigError::Invalid(format!(
             "runtime.checkpoint_interval_ms={interval_ms} cannot be used with \
-             delivery_contract=\"effectively_once\": the checkpoint is written in each Kafka \
-             transaction. Remove it, or set 0"
+             delivery_contract=\"effectively_once\": the checkpoint is written with every \
+             batch, in the Kafka transaction or right after the destination committed it. \
+             Remove it, or set 0"
         )));
     }
 
@@ -1294,8 +1325,8 @@ fn validate_delivery_contract(config: &AppConfig) -> Result<(), ConfigError> {
                     "delivery_contract='effectively_once' is incompatible with \
                      {path}.type='{}'. Reaching it needs either a Kafka sink with \
                      delivery_mode=\"transactional\", so the records and the checkpoint \
-                     commit in one transaction, or a sink with a destination-side offset \
-                     token (snowflake). Either change that sink, or set \
+                     commit in one transaction, or a sink that records its position at the \
+                     destination (snowflake, iceberg). Either change that sink, or set \
                      delivery_contract=\"at_least_once\".",
                     sink_name(sink)
                 )));
@@ -1414,7 +1445,7 @@ fn validate_durability_waits_fit_the_flush_timeout(config: &AppConfig) -> Result
     while let Some(sink) = queue.pop() {
         let (field, wait) = match sink {
             SinkConfig::Fan(fan) => {
-                queue.extend(fan.sinks.iter());
+                queue.extend(fan.sinks.iter().map(|child| &child.sink));
                 continue;
             }
             SinkConfig::Snowflake(snowflake) => (
@@ -1464,7 +1495,7 @@ fn validate_sink_config(path: &str, sink: &SinkConfig) -> Result<(), ConfigError
         SinkConfig::Fan(fan) => {
             validate_fan_sink_config(path, fan)?;
             for (i, child) in fan.sinks.iter().enumerate() {
-                validate_sink_config(&format!("{path}.sinks[{i}]"), child)?;
+                validate_sink_config(&format!("{path}.sinks[{i}]"), &child.sink)?;
             }
         }
         SinkConfig::Kafka(kafka) => kafka.validate().map_err(relabel)?,
@@ -1498,7 +1529,7 @@ fn validate_sink_codec(path: &str, sink: &SinkConfig) -> Result<(), ConfigError>
     match sink {
         SinkConfig::Fan(fan) => {
             for (i, child) in fan.sinks.iter().enumerate() {
-                validate_sink_codec(&format!("{path}.sinks[{i}]"), child)?;
+                validate_sink_codec(&format!("{path}.sinks[{i}]"), &child.sink)?;
             }
             Ok(())
         }
@@ -1528,7 +1559,7 @@ fn validate_fan_sink_config(
         )));
     }
     for (i, child) in fan.sinks.iter().enumerate() {
-        if matches!(child, SinkConfig::Fan(_)) {
+        if matches!(child.sink, SinkConfig::Fan(_)) {
             return Err(ConfigError::Invalid(format!(
                 "{path}.sinks[{i}]: nested fan-out sinks are not supported"
             )));

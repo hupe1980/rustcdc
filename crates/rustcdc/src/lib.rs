@@ -213,6 +213,6 @@ pub use crate::pipeline::{
     table_matches,
 };
 pub use crate::sink::{
-    BoxedSink, FanOutSinkAdapter, FileJsonlSink, FileJsonlSinkConfig, MemorySinkAdapter,
-    SinkAdapter, SinkDeliveryGuarantee, SinkDeliveryMetrics, StdoutSink,
+    BoxedSink, FanOutChild, FanOutSinkAdapter, FileJsonlSink, FileJsonlSinkConfig,
+    MemorySinkAdapter, SinkAdapter, SinkDeliveryGuarantee, SinkDeliveryMetrics, StdoutSink,
 };

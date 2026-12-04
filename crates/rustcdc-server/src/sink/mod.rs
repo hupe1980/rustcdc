@@ -1,6 +1,7 @@
 mod http;
 mod iceberg;
 mod kafka;
+mod resume;
 mod snowflake;
 mod zerobus;
 
@@ -9,12 +10,13 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use rustcdc::sink::BoxedSink;
 
+use crate::pipeline::transform::{ChildChain, RuleChain};
 pub use http::HttpSink;
 pub use iceberg::IcebergSink;
 pub(crate) use kafka::enforce_durable_confirmation;
 pub(crate) use kafka::kafka_builder;
 pub use kafka::{KafkaSink, KafkaTransactionHandle};
-pub use rustcdc::sink::{FanOutSinkAdapter as FanOutSink, FileJsonlSink, StdoutSink};
+pub use rustcdc::sink::{FanOutChild, FanOutSinkAdapter as FanOutSink, FileJsonlSink, StdoutSink};
 pub use snowflake::SnowflakeSink;
 pub use zerobus::ZerobusSink;
 
@@ -73,9 +75,6 @@ pub struct SinkDeliveryMetrics {
     /// `RUSTCDCIcebergOrphanedDataFiles` alert referenced a metric that did not exist
     /// and could never fire. Orphaned files cost storage silently and forever.
     pub iceberg_orphaned_data_files_total: u64,
-    pub iceberg_flush_lock_contention_events_total: u64,
-    pub iceberg_flush_lock_contention_ms_total: u64,
-    pub iceberg_flush_lock_contention_ms_max: u64,
     /// SASL/OAUTHBEARER token fetches performed by the Kafka producer.
     ///
     /// Counted only when an `[.oidc]` provider is configured — a static token is
@@ -112,13 +111,13 @@ pub struct SinkDeliveryMetrics {
     pub kafka_unkeyed_deletes_total: u64,
     /// Rows appended to a Snowpipe Streaming channel.
     pub snowflake_rows_appended_total: u64,
-    /// Rows dropped on resume because the channel's committed offset token already
-    /// covered them.
+    /// Rows dropped on resume because the destination's committed position (Snowflake's
+    /// offset token, an Iceberg snapshot marker) already covered them.
     ///
     /// Non-zero after a crash between a committed flush and the checkpoint write, which is
     /// the window this sink's exactly-once handling exists for. Persistently non-zero means
     /// the checkpoint is not advancing.
-    pub snowflake_rows_skipped_on_resume_total: u64,
+    pub rows_skipped_on_resume_total: u64,
     /// Channel opens, including reopens after a stale continuation token.
     ///
     /// A steadily climbing count means another writer is using the same channel name — the
@@ -129,10 +128,10 @@ pub struct SinkDeliveryMetrics {
     /// This is the sink's dominant latency and it is *deliberate*: returning before the
     /// commit would let the checkpoint advance past rows a channel reopen discards.
     pub snowflake_commit_wait_ms_total: u64,
-    /// Resumes whose replay did not reproduce the event Snowflake committed last.
+    /// Resumes whose replay did not reproduce the event the destination committed last.
     ///
     /// Rows near that resume point may be duplicated. Alert on any increase.
-    pub snowflake_resume_boundary_mismatches_total: u64,
+    pub resume_boundary_mismatches_total: u64,
     /// Records queued to a Zerobus ingest stream.
     pub zerobus_records_ingested_total: u64,
     /// Total time `flush` spent waiting for Databricks to acknowledge durability.
@@ -253,17 +252,6 @@ impl SinkDeliveryMetrics {
             other.iceberg_orphaned_data_files_total,
         );
         add(
-            &mut self.iceberg_flush_lock_contention_events_total,
-            other.iceberg_flush_lock_contention_events_total,
-        );
-        add(
-            &mut self.iceberg_flush_lock_contention_ms_total,
-            other.iceberg_flush_lock_contention_ms_total,
-        );
-        self.iceberg_flush_lock_contention_ms_max = self
-            .iceberg_flush_lock_contention_ms_max
-            .max(other.iceberg_flush_lock_contention_ms_max);
-        add(
             &mut self.kafka_oauth_token_fetches_total,
             other.kafka_oauth_token_fetches_total,
         );
@@ -288,8 +276,8 @@ impl SinkDeliveryMetrics {
             other.snowflake_rows_appended_total,
         );
         add(
-            &mut self.snowflake_rows_skipped_on_resume_total,
-            other.snowflake_rows_skipped_on_resume_total,
+            &mut self.rows_skipped_on_resume_total,
+            other.rows_skipped_on_resume_total,
         );
         add(
             &mut self.snowflake_channel_reopens_total,
@@ -300,8 +288,8 @@ impl SinkDeliveryMetrics {
             other.snowflake_commit_wait_ms_total,
         );
         add(
-            &mut self.snowflake_resume_boundary_mismatches_total,
-            other.snowflake_resume_boundary_mismatches_total,
+            &mut self.resume_boundary_mismatches_total,
+            other.resume_boundary_mismatches_total,
         );
         add(
             &mut self.zerobus_records_ingested_total,
@@ -402,20 +390,44 @@ pub enum BuiltSink {
 /// names, which no `SinkConfig` carries. Threading a second positional argument through
 /// `build`, `build_binding` and every fan-out child is how the two get passed in the
 /// wrong order; a named struct cannot be.
+/// The fan-out child chains a build produced, shared by every context cloned from one.
+pub type ChildChains = std::sync::Arc<
+    std::sync::Mutex<
+        Vec<(
+            String,
+            std::sync::Arc<crate::pipeline::transform::RuleChain>,
+        )>,
+    >,
+>;
+
 #[derive(Debug, Clone)]
 pub struct SinkBuildContext {
     /// `runtime.max_event_bytes`, enforced against the payload the transport will send.
     pub max_event_bytes: usize,
 
-    /// Concrete tables this configuration already names, for preflighting a templated
-    /// Kafka topic. Glob patterns are excluded — they are not topics anyone can describe.
+    /// What this sink will be sent, for preflighting a templated Kafka topic: one probe
+    /// per concrete table the configuration names and per operation, already through the
+    /// transforms ahead of this sink. Glob patterns are excluded — they are not topics
+    /// anyone can describe.
     ///
     /// Empty is legitimate and common: a stream-only pipeline names no tables up front.
-    pub known_tables: Vec<crate::topic::QualifiedTable>,
+    pub preflight: crate::pipeline::transform::PreflightProbes,
+
+    /// Where the sink sits in the configuration (`sink`, `sinks.warehouse`), for labels.
+    pub path: String,
+
+    /// Every fan-out child chain built so far, labelled with its configuration path, so
+    /// their never-matched rules are reported with the pipeline's.
+    pub child_chains: ChildChains,
 
     /// The durable checkpoint, for a sink whose destination records its own position
-    /// relative to it (Snowflake). A context built outside a pipeline gets a fresh one at 0.
+    /// relative to it (Snowflake, Iceberg). A context built outside a pipeline gets a fresh
+    /// one at 0.
     pub durable_checkpoint: crate::state::DurableCheckpoint,
+
+    /// What only this pipeline reads from its source (`postgres://db:5432/app/cdc_slot`):
+    /// with `path`, the default name an Iceberg sink writes its snapshots under.
+    pub source_identity: String,
 }
 
 impl SinkBuildContext {
@@ -423,9 +435,23 @@ impl SinkBuildContext {
     pub fn new(max_event_bytes: usize) -> Self {
         Self {
             max_event_bytes,
-            known_tables: Vec::new(),
+            preflight: Default::default(),
+            path: "sink".to_string(),
+            child_chains: ChildChains::default(),
             durable_checkpoint: crate::state::DurableCheckpoint::default(),
+            source_identity: "rustcdc".to_string(),
         }
+    }
+
+    pub fn with_source_identity(mut self, identity: impl Into<String>) -> Self {
+        self.source_identity = identity.into();
+        self
+    }
+
+    /// The name a sink records its position under when the configuration gives none: unique
+    /// per pipeline through the source, and per sink through the path.
+    pub fn default_writer_id(&self) -> String {
+        format!("{}#{}", self.source_identity, self.path)
     }
 
     pub fn with_durable_checkpoint(mut self, durable: crate::state::DurableCheckpoint) -> Self {
@@ -433,8 +459,18 @@ impl SinkBuildContext {
         self
     }
 
-    pub fn with_known_tables(mut self, tables: Vec<crate::topic::QualifiedTable>) -> Self {
-        self.known_tables = tables;
+    pub fn with_preflight(mut self, probes: crate::pipeline::transform::PreflightProbes) -> Self {
+        self.preflight = probes;
+        self
+    }
+
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.path = path.into();
+        self
+    }
+
+    pub fn with_child_chains(mut self, chains: ChildChains) -> Self {
+        self.child_chains = chains;
         self
     }
 
@@ -525,11 +561,18 @@ fn build<'a>(
                 let sink = KafkaSink::new(cfg)
                     .await
                     .map_err(|e| AppError::Other(format!("failed to build Kafka sink: {e}")))?
-                    .with_preflight_tables(ctx.known_tables.clone());
+                    .with_preflight_tables(kafka_preflight_tables(config, &ctx.preflight));
                 Ok(BuiltSink::Kafka(Box::new(sink)))
             }
             SinkConfig::Iceberg(cfg) => {
-                let sink = IcebergSink::open(cfg)
+                let writer = iceberg::Writer {
+                    id: cfg
+                        .writer_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.default_writer_id()),
+                    durable: ctx.durable_checkpoint.clone(),
+                };
+                let sink = IcebergSink::open(cfg, writer)
                     .await
                     .map_err(|e| AppError::Other(format!("failed to build Iceberg sink: {e}")))?;
                 Ok(BuiltSink::Iceberg(Box::new(sink)))
@@ -540,20 +583,38 @@ fn build<'a>(
                         "fan-out sink requires at least one child sink in `sinks`".to_string(),
                     ));
                 }
-                let mut children: Vec<BoxedSink> = Vec::with_capacity(cfg.sinks.len());
+                let mut children: Vec<FanOutChild> = Vec::with_capacity(cfg.sinks.len());
                 let mut child_metrics: Vec<SinkMetricsHandle> = Vec::with_capacity(cfg.sinks.len());
                 for (i, child_cfg) in cfg.sinks.iter().enumerate() {
-                    // `usize::MAX`: a fan-out child is only ever reached through the
-                    // parent binding's direct path, which has already enforced the
-                    // limit. Enforcing it again per child would reject the same event
-                    // twice and report the child's name for the parent's decision.
-                    let child = build_binding(child_cfg, ctx).await.map_err(|e| {
-                        AppError::Other(format!("failed to build fan-out child sink [{i}]: {e}"))
-                    })?;
+                    let path = format!("{}.sinks[{i}]", ctx.path);
+                    let chain = std::sync::Arc::new(
+                        RuleChain::compile(child_cfg.transforms.clone())
+                            .map_err(|e| AppError::Other(format!("{path}.transforms: {e}")))?,
+                    );
+                    let child_ctx = ctx
+                        .clone()
+                        .with_preflight(ctx.preflight.through(&chain))
+                        .with_path(path.clone());
+                    let child = build_binding(&child_cfg.sink, &child_ctx)
+                        .await
+                        .map_err(|e| {
+                            AppError::Other(format!(
+                                "failed to build fan-out child sink [{i}]: {e}"
+                            ))
+                        })?;
                     child_metrics.push(child.metrics_handle());
-                    children.push(BoxedSink::new(child));
+                    let child = FanOutChild::new(BoxedSink::new(child));
+                    children.push(if chain.is_empty() {
+                        child
+                    } else {
+                        ctx.child_chains
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push((path, std::sync::Arc::clone(&chain)));
+                        child.with_transform(ChildChain(chain))
+                    });
                 }
-                let fan = FanOutSink::new(children)
+                let fan = FanOutSink::from_children(children)
                     .map_err(|e| AppError::Other(format!("failed to build fan-out sink: {e}")))?;
                 Ok(BuiltSink::Fan(Box::new(fan), child_metrics))
             }
@@ -801,6 +862,21 @@ fn enforce_size_limit(size: usize, max_event_bytes: usize) -> Result<(), AppErro
     Ok(())
 }
 
+/// The topics a Kafka sink will be asked for: every row table, and the schema-event tables
+/// unless its codec has no record for a schema change.
+fn kafka_preflight_tables(
+    config: &SinkConfig,
+    probes: &crate::pipeline::transform::PreflightProbes,
+) -> Vec<crate::topic::QualifiedTable> {
+    let mut tables = probes.row_tables();
+    if !config.codec_skips_schema_changes() {
+        tables.extend(probes.schema_event_tables());
+    }
+    tables.sort();
+    tables.dedup();
+    tables
+}
+
 /// Build a [`SinkBinding`] (codec + transport) from configuration.
 pub fn build_binding<'a>(
     config: &'a SinkConfig,
@@ -1039,41 +1115,38 @@ impl BuiltSink {
                     terminal_error_timeout_total: accounting.terminal_error_timeout,
                     terminal_error_other_total: accounting.terminal_error_other,
                     iceberg_orphaned_data_files_total: 0,
-                    iceberg_flush_lock_contention_events_total: 0,
-                    iceberg_flush_lock_contention_ms_total: 0,
-                    iceberg_flush_lock_contention_ms_max: 0,
                     kafka_oauth_token_fetches_total: 0,
                     kafka_oauth_token_fetch_failures_total: 0,
                     kafka_oauth_token_expiry_epoch_ms: 0,
                     kafka_tombstones_total: 0,
                     kafka_unkeyed_deletes_total: 0,
                     snowflake_rows_appended_total: 0,
-                    snowflake_rows_skipped_on_resume_total: 0,
+                    rows_skipped_on_resume_total: 0,
                     snowflake_channel_reopens_total: 0,
                     snowflake_commit_wait_ms_total: 0,
-                    snowflake_resume_boundary_mismatches_total: 0,
+                    resume_boundary_mismatches_total: 0,
                     zerobus_records_ingested_total: 0,
                     zerobus_ack_wait_ms_total: 0,
                     zerobus_stream_opens_total: 0,
                 }
             }
-            BuiltSink::Iceberg(sink) => SinkDeliveryMetrics {
-                iceberg_orphaned_data_files_total: sink.orphaned_data_files_total(),
-                iceberg_flush_lock_contention_events_total: sink
-                    .flush_lock_contention_events_total(),
-                iceberg_flush_lock_contention_ms_total: sink.flush_lock_contention_ms_total(),
-                iceberg_flush_lock_contention_ms_max: sink.flush_lock_contention_ms_max(),
-                ..SinkDeliveryMetrics::default()
-            },
+            BuiltSink::Iceberg(sink) => {
+                let (skipped, mismatches) = sink.resume_counts();
+                SinkDeliveryMetrics {
+                    iceberg_orphaned_data_files_total: sink.orphaned_data_files_total(),
+                    rows_skipped_on_resume_total: skipped,
+                    resume_boundary_mismatches_total: mismatches,
+                    ..SinkDeliveryMetrics::default()
+                }
+            }
             BuiltSink::Snowflake(sink) => {
                 let accounting = sink.accounting();
                 SinkDeliveryMetrics {
                     snowflake_rows_appended_total: accounting.rows_appended,
-                    snowflake_rows_skipped_on_resume_total: accounting.rows_skipped_on_resume,
+                    rows_skipped_on_resume_total: sink.resume_counts().0,
                     snowflake_channel_reopens_total: accounting.channel_reopens,
                     snowflake_commit_wait_ms_total: accounting.commit_wait_ms_total,
-                    snowflake_resume_boundary_mismatches_total: accounting
-                        .resume_boundary_mismatches,
+                    resume_boundary_mismatches_total: sink.resume_counts().1,
                     retries_total: accounting.retries,
                     ..SinkDeliveryMetrics::default()
                 }
@@ -1118,7 +1191,9 @@ impl BuiltSink {
             BuiltSink::FileJsonl(_) => SinkDeliveryGuarantee::AtLeastOnce,
             BuiltSink::Http(_) => SinkDeliveryGuarantee::AtLeastOnce,
             BuiltSink::Kafka(sink) => sink.delivery_guarantee(),
-            BuiltSink::Iceberg(_) => SinkDeliveryGuarantee::AtLeastOnce,
+            // Each snapshot carries the writer's position, and a restart skips what the table
+            // has — see `sink/iceberg.rs`.
+            BuiltSink::Iceberg(_) => SinkDeliveryGuarantee::EffectivelyOnce,
             // The channel's committed offset token, plus a `flush` that waits for it, plus
             // resume filtering — see `sink/snowflake.rs`.
             BuiltSink::Snowflake(_) => SinkDeliveryGuarantee::EffectivelyOnce,
@@ -1131,7 +1206,7 @@ impl BuiltSink {
 
     pub fn idempotent_delivery_capable(&self) -> bool {
         match self {
-            BuiltSink::Kafka(_) | BuiltSink::Snowflake(_) => true,
+            BuiltSink::Kafka(_) | BuiltSink::Snowflake(_) | BuiltSink::Iceberg(_) => true,
             BuiltSink::Fan(sink, _) => sink.idempotent_delivery_capable(),
             _ => false,
         }

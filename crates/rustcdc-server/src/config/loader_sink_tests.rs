@@ -268,7 +268,7 @@ fn a_fan_out_kafka_child_is_validated_like_the_default_one() {
         dir.path(),
         r#"
 [sink]
-type = "fan"
+type = "fan_out"
 
 [[sink.sinks]]
 type = "stdout"
@@ -568,7 +568,7 @@ fn a_fan_out_http_child_is_validated_like_the_default_one() {
         dir.path(),
         r#"
 [sink]
-type = "fan"
+type = "fan_out"
 
 [[sink.sinks]]
 type = "stdout"

@@ -38,7 +38,7 @@ pub mod fan_out;
 pub mod file_jsonl;
 pub mod stdout;
 
-pub use fan_out::FanOutSinkAdapter;
+pub use fan_out::{FanOutChild, FanOutSinkAdapter};
 pub use file_jsonl::{FileJsonlSink, FileJsonlSinkConfig};
 pub use stdout::StdoutSink;
 

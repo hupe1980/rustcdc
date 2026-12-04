@@ -114,16 +114,14 @@ async fn run_pipeline(
         transaction_handle,
         durable_checkpoint,
         sink_metrics,
+        child_chains,
     } = crate::pipeline::binding::build_router(&app_config).await?;
-    let transform_pipeline = transform::TransformPipeline::from_config(
-        app_config.pipeline.transform_runtime.clone(),
-        app_config.pipeline.transforms.clone(),
-    )?
-    .with_row_shapes(crate::runtime::row_shapes::RowShapeDeliveryPlan::new(
-        app_config.runtime.row_shape,
-        admin_state.delivered_shapes(),
-    ))
-    .with_lineage(admin_state.lineage().cloned());
+    let transform_pipeline = transform::TransformPipeline::for_run(&app_config, child_chains)?
+        .with_row_shapes(crate::runtime::row_shapes::RowShapeDeliveryPlan::new(
+            app_config.runtime.row_shape,
+            admin_state.delivered_shapes(),
+        ))
+        .with_lineage(admin_state.lineage().cloned());
 
     // ── Backend dispatch ──────────────────────────────────────────────────
     let state =
@@ -151,10 +149,9 @@ fn runtime_options(app_config: &AppConfig) -> Result<RuntimeOptions, AppError> {
             app_config.checkpoint_interval_ms(),
         ))
         .with_checkpoint_max_events(app_config.runtime.checkpoint_max_events)
-        .with_transform_error_policy(match app_config.runtime.transform_error_policy {
-            config::schema::RuntimeTransformErrorPolicy::Halt => TransformErrorPolicy::Halt,
-            config::schema::RuntimeTransformErrorPolicy::Skip => TransformErrorPolicy::Skip,
-        })
+        // The server's transforms run in its own batch loop, which applies
+        // `runtime.transform_error_policy`; nothing transforms inside the library runtime.
+        .with_transform_error_policy(TransformErrorPolicy::Halt)
         .with_post_commit_source_confirm_policy(
             match app_config.runtime.post_commit_source_confirm_policy {
                 config::schema::RuntimePostCommitSourceConfirmPolicy::Continue => {
@@ -641,6 +638,71 @@ pub(crate) mod tests {
             .build()
     }
 
+    /// A startup that fails after the sink is built leaves no broker connection behind, so
+    /// a supervisor retrying it does not accumulate them on the broker.
+    #[tokio::test]
+    async fn a_failed_startup_leaves_no_broker_connection() {
+        let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
+        let broker = krafka::testing::FakeBroker::start()
+            .await
+            .expect("fake broker");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("cdc.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+api_version = "v1"
+
+[source]
+require_primary = false
+
+[source.postgres]
+host = "localhost"
+user = "cdc_user"
+password = {{ env = "CDC_TEST_SOURCE_PASSWORD" }}
+database = "mydb"
+replication_slot_name = "cdc_slot"
+publication_name = "cdc_pub"
+table_include_list = ["public.orders"]
+
+[source.postgres.transport]
+mode = "plaintext"
+
+[sink]
+type = "kafka"
+brokers = "{}"
+topic = "cdc.${{schema}}.${{table}}"
+
+[admin]
+enabled = false
+
+[state]
+dir = "{}"
+"#,
+                broker.bootstrap_servers(),
+                dir.path().join("state").display()
+            ),
+        )
+        .expect("write config");
+        let config = crate::config::load(&config_path).expect("config loads");
+
+        let error = super::run_pipeline(config, super::CheckpointParityMode::Auto)
+            .await
+            .expect_err("no topic exists");
+        assert!(error.to_string().contains("not found"), "{error}");
+        assert!(
+            broker.request_count(krafka::testing::ApiKey::Metadata) > 0,
+            "the sink never reached the broker"
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while broker.open_connections() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(broker.open_connections(), 0, "the producer was left open");
+    }
+
     /// The limit is enforced against the payload the transport actually sends — for a
     /// non-JSON codec, a JSON rendering would measure bytes never transmitted. These tests
     /// drive a real `SinkBinding`, where the limit lives.
@@ -776,9 +838,6 @@ pub(crate) mod tests {
             7,
             8,
             12, // sink_iceberg_orphaned_data_files_total
-            9,
-            10,
-            11,
         );
         assert!(metrics.contains("rustcdc_sink_send_ops_total{sink=\"stdout\"} 10"));
         assert!(metrics.contains("rustcdc_iceberg_orphaned_data_files_total{sink=\"stdout\"} 12"));
@@ -888,18 +947,6 @@ pub(crate) mod tests {
         assert!(metrics.contains("rustcdc_sink_terminal_status_other_total{sink=\"stdout\"} 6"));
         assert!(metrics.contains("rustcdc_sink_terminal_error_timeout_total{sink=\"stdout\"} 7"));
         assert!(metrics.contains("rustcdc_sink_terminal_error_other_total{sink=\"stdout\"} 8"));
-        assert!(metrics.contains(
-            "rustcdc_sink_iceberg_flush_lock_contention_events_total{sink=\"stdout\"} 9"
-        ));
-        assert!(
-            metrics.contains(
-                "rustcdc_sink_iceberg_flush_lock_contention_ms_total{sink=\"stdout\"} 10"
-            )
-        );
-        assert!(
-            metrics
-                .contains("rustcdc_sink_iceberg_flush_lock_contention_ms_max{sink=\"stdout\"} 11")
-        );
         assert!(metrics.contains("cdc_data_events_total{sink=\"stdout\"} 0"));
         assert!(metrics.contains("cdc_data_duplicate_rate{sink=\"stdout\"} 0"));
         assert!(metrics.contains("cdc_data_reorder_rate{sink=\"stdout\"} 0"));
@@ -944,9 +991,6 @@ pub(crate) mod tests {
             0,
             15,
             0.0,
-            0,
-            0,
-            0,
             0,
             0,
             0,

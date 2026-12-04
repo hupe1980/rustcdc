@@ -272,8 +272,9 @@ Rules for transforms:
 - **Validation is enforced.** After every native rule or WASM transform, the
   server validates the envelope (rustcdc `Event::validate()`). An event whose op,
   payloads, and availability lists contradict each other is rejected and handled
-  by `transform_error_policy` (`halt` stops the pipeline; `skip` drops the event
-  and **counts it in `rustcdc_runtime_events_skipped_total` — data loss**).
+  by `transform_error_policy` (`halt` stops the pipeline; `dead_letter` records the
+  row's position in `[dlq]`, without the row, and counts it in
+  `rustcdc_dlq_events_total` — **recorded data loss**).
 
 ### Redact a column
 
@@ -503,8 +504,9 @@ transform returns `0`:
    ```
 2. Check `/metrics` for `rustcdc_runtime_events_committed_total` — if it's growing but
    nothing arrives at the sink, the transform is dropping events.
-3. Set `transform_error_policy = "skip"` temporarily to see if trapping/OOM is
-   the cause.
+3. Set `transform_error_policy = "dead_letter"` (with `[dlq]`) temporarily: a
+   trap or an out-of-memory then becomes a DLQ record naming the error and the
+   row's offset, instead of a halt.
 
 
 ### Transform timeout

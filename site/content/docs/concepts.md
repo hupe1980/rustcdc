@@ -52,7 +52,7 @@ change history.
 | `table` | string | yes | Source table name |
 | `primary_key` | string[] \| null | no | Primary-key column names, when available |
 | `snapshot` | object \| null | no | Snapshot metadata present only during an initial table scan |
-| `transaction` | object \| null | no | Transaction metadata (`tx_id`, `total_events`, `event_index`) when the event belongs to a transaction. `total_events` is `null` when the source released the event before it knew the size, as PostgreSQL does for a transaction larger than `transaction_buffer_bytes`; the events released at the commit, the transaction's last always among them, carry it |
+| `transaction` | object \| null | no | Transaction metadata (`tx_id`, `total_events`, `event_index`) when the event belongs to a transaction. `total_events` is `null` when the source released the event before it knew the size, as PostgreSQL, MySQL and MariaDB do for a transaction larger than `transaction_buffer_bytes`; the events released at the commit, the transaction's last always among them, carry it |
 | `envelope_version` | u16 | yes | Canonical envelope version for compatibility checks |
 | `before_is_key_only` | bool | yes | `true` when `before` holds only primary-key columns (PostgreSQL `REPLICA IDENTITY DEFAULT`) — `before` is then not a complete row snapshot |
 | `unavailable_columns` | string[] | omitted when empty | Columns that exist on the table but are **absent** from `after` because the source could not supply them (PostgreSQL unchanged-TOAST). Absent ≠ `NULL` — see below |
@@ -198,7 +198,7 @@ nothing. Set `checkpoint_interval_ms = 0` to write per batch, at a throughput co
 | Duplicates during steady-state retries | impossible |
 | Duplicates after a crash | impossible on PostgreSQL, MySQL and MariaDB, including for a transaction delivered across several batches: the checkpoint inside it records how much was delivered. On SQL Server a transaction delivered in several batches (`transaction_boundary = "split"`, or larger than `max_buffer_size` under either policy) replays from its start, so its batches already committed arrive twice |
 | Data gaps | impossible |
-| Compatible sinks | Kafka (transactional), or Snowflake |
+| Compatible sinks | Kafka (transactional), Snowflake, or Iceberg |
 
 Two mechanisms reach this contract, and a pipeline may use either.
 
@@ -208,11 +208,13 @@ Two mechanisms reach this contract, and a pipeline may use either.
 - a unique `sink.transactional_id` per pipeline
 - `state.offset.backend = "kafka_topic"`, on the **same** Kafka cluster as the sink
 
-**A destination-side offset token** — `sink.type = "snowflake"`, which needs no Kafka at
-all and places no requirement on the state backend. Each batch's token names its last row
-as "the `n`th event after durable checkpoint `K`", so after a crash the sink skips exactly
-the rows Snowflake committed past the checkpoint, and nothing after an ordinary restart. See
-[the Snowflake sink](@/docs/configuration.md#snowflake-type-snowflake).
+**A position recorded at the destination** — `sink.type = "snowflake"` (the channel's offset
+token) or `sink.type = "iceberg"` (a marker in each snapshot's summary), which need no Kafka at
+all and place no requirement on the state backend. Each commit names its last row as "the `n`th
+event after durable checkpoint `K`", so after a crash the sink skips exactly the rows the
+destination committed past the checkpoint, and nothing after an ordinary restart. See
+[the Snowflake sink](@/docs/configuration.md#snowflake-type-snowflake) and
+[the Iceberg sink](@/docs/configuration.md#apache-iceberg).
 
 Whichever mechanism you use, the contract is a property of the **whole pipeline**, so the
 loader also requires:
@@ -386,11 +388,12 @@ transform(ptr: i32, len: i32) -> i64
 
 ```toml
 [runtime]
-transform_error_policy = "halt"   # halt (default) | skip
+transform_error_policy = "halt"   # halt (default) | dead_letter
 ```
 
 - `halt` — pipeline stops on transform error (safe default; prevents silent data loss)
-- `skip` — logs the error, drops the event, continues
+- `dead_letter` — records the row's table, source offset and error in `[dlq]` (required),
+  without the row, and continues
 
 
 ## 5. State backends

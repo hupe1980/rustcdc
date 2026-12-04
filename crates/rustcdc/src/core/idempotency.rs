@@ -219,11 +219,11 @@ pub fn fingerprint_event_transient(event: &Event) -> std::result::Result<u128, F
     event.primary_key.hash(&mut hasher);
 
     // Different events can share a source offset inside a transaction; include
-    // sequence metadata and payload shape so they remain unique.
+    // sequence metadata and payload shape so they remain unique. Not `total_events`: whether
+    // an event carries it depends on the source's buffer, not on the event.
     if let Some(tx) = &event.transaction {
         tx.tx_id.hash(&mut hasher);
         tx.event_index.hash(&mut hasher);
-        tx.total_events.unwrap_or(0).hash(&mut hasher);
     }
 
     // Hash JSON payloads without allocating an intermediate String.
@@ -297,8 +297,10 @@ fn dual_hash_states() -> &'static (ahash::RandomState, ahash::RandomState) {
 /// for the same event regardless of which process or restart generated it.  Safe
 /// to persist in Redis, a database, or a dedup log across restarts.
 ///
-/// The digest covers: `source_name`, `offset`, `table`, `op`, `primary_key`,
-/// optional transaction metadata, and the full `before`/`after` JSON payloads.
+/// The digest covers: `source_name`, `offset`, `table`, `op`, `primary_key`, the
+/// transaction id and the event's index in it, and the full `before`/`after` JSON payloads.
+/// Not `total_events`: a transaction released before its commit gives it only to the events
+/// held until then, so the same event replayed under another buffer limit would differ.
 ///
 /// # Performance
 /// SHA-256 is ~3–5× slower than `AHasher` on the same input.  For the runtime's
@@ -341,7 +343,6 @@ pub fn fingerprint_event_stable(event: &Event) -> std::result::Result<String, Fi
         digest.update(1u8.to_le_bytes());
         digest.update(tx.tx_id.to_le_bytes());
         digest.update(tx.event_index.to_le_bytes());
-        digest.update(tx.total_events.unwrap_or(0).to_le_bytes());
     } else {
         digest.update(0u8.to_le_bytes());
     }
@@ -678,6 +679,34 @@ mod canonical_ordering_tests {
         assert_eq!(
             fingerprint_event_transient(&one).expect("hash"),
             fingerprint_event_transient(&other).expect("hash"),
+        );
+    }
+
+    #[test]
+    fn a_fingerprint_does_not_depend_on_total_events() {
+        let in_transaction = |event_index, total_events| {
+            let mut event = event_with(serde_json::json!({ "id": "1" }));
+            event.transaction = Some(crate::core::TransactionMetadata {
+                tx_id: 7,
+                total_events,
+                event_index,
+            });
+            event
+        };
+        let released_early = in_transaction(3, None);
+        let held = in_transaction(3, Some(7));
+        assert_eq!(
+            fingerprint_event_stable(&released_early).expect("digest"),
+            fingerprint_event_stable(&held).expect("digest"),
+        );
+        assert_eq!(
+            fingerprint_event_transient(&released_early).expect("hash"),
+            fingerprint_event_transient(&held).expect("hash"),
+        );
+        assert_ne!(
+            fingerprint_event_stable(&held).expect("digest"),
+            fingerprint_event_stable(&in_transaction(4, Some(7))).expect("digest"),
+            "the index still distinguishes two events of one transaction"
         );
     }
 

@@ -14,12 +14,9 @@
 //! `restart_lsn` and every poll re-reads the WAL gap between the two. The streaming
 //! protocol pays that once per connection.
 //!
-//! A published crate does implement this, but it declares `rustls` without
-//! `default-features = false`, which force-enables rustls's `aws-lc-rs` provider across the
-//! whole dependency graph — a second crypto backend beside the `ring` one this crate
-//! standardises on, and not something a dependent can opt out of, because Cargo unifies
-//! features. The wire protocol here is well-specified and stable; a second TLS stack is not
-//! worth avoiding it.
+//! A published crate does implement this, but it fixes rustls's default features for every
+//! dependent, because Cargo unifies features. The wire protocol is well-specified and stable,
+//! so it is implemented here.
 //!
 //! # Scope
 //!

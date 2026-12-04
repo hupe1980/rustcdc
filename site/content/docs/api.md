@@ -568,14 +568,15 @@ both the durable checkpoint and the source-side confirmation. For PostgreSQL:
   outgrew `transaction_buffer_bytes`. A transaction larger than one batch is checkpointed
   part-way through, and a crash must not skip its rest.
 
-MySQL and MariaDB need the same: every event of a binlog transaction carries the coordinate
-after its commit, which skips the whole transaction on a restart. Their handle answers the
-transaction's start for every event but its last.
+MySQL and MariaDB answer the same way: every event of a binlog transaction carries its start
+coordinate as `source.offset`, and the handle answers that for every event but the last, which
+resumes after the commit.
 
 `StreamHandle::resume_within` completes the position. For an event that is not its
 transaction's last it returns a `checkpoint::TransactionResume`: how many of the transaction's
 data events were delivered through it, the transaction id where the source has a stable one
-(a PostgreSQL xid; a MySQL transaction id is a counter of the session), and a fingerprint of
+(a PostgreSQL xid; a MySQL or MariaDB id derived from the transaction's GTID or binlog
+coordinate), and a fingerprint of
 the capture filter. The runtime stores it in the `PostgresOffset` or `MysqlOffset`, and a
 restart decodes the transaction again and drops that many — so a split transaction arrives
 once, under every delivery contract. The default returns `None`: the transaction replays

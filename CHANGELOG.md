@@ -5,6 +5,290 @@ All notable changes to this project are documented here.
 The project is pre-1.0. Minor version bumps may contain breaking changes; each one lists
 what breaks and what to do about it.
 
+## 0.25.0
+
+A MySQL or MariaDB transaction larger than memory is captured with bounded memory, as on
+PostgreSQL, and a replayed MySQL transaction keeps its id. The Iceberg sink is exactly once,
+flushes more than once without destroying data, renews its catalog token, and writes a table the
+way the table says. Each fan-out child can shape its own copy of an event, a failing transform
+can be dead-lettered, and outbox events are keyed by their aggregate.
+
+### Changed: a large MySQL or MariaDB transaction is bounded in memory (#35)
+
+The decoder held a binlog transaction's events until its XID, however large. Past
+`transaction_buffer_bytes` (256 MiB, `[source.mysql]` and `[source.mariadb]`) they are now
+released as they come with `total_events: null`, all but the newest; the events held at the XID
+carry the total. A checkpoint inside the transaction resumes before it and records how much was
+delivered, as on PostgreSQL.
+
+- Every row event of a transaction carries its start coordinate as `source.offset`: the commit's
+  is not known before the XID. An event released early carries its BEGIN's timestamp.
+- With GTIDs, an event's `source.offset` ends in its transaction's own GTID, which the
+  incremental snapshot's watermark bracket tests; a resume inside the transaction starts from
+  the executed set before it.
+- *Evidence*: `a_transaction_past_the_buffer_is_released_before_its_xid` (planted: offsets
+  rewritten to the commit, early releases dropped).
+  `mysql_split_transaction_integration` adds MySQL and MariaDB with a 4 KiB buffer: the first
+  batch of a 300-row transaction arrives without a total, and after a stop every row arrives once
+  under the first session's `tx_id`. With the configured limit ignored it fails; with a
+  per-session id the restart stops at the resume guard.
+
+### Fixed: a replayed MySQL transaction got another `tx_id`
+
+`transaction.tx_id` was a counter of the session, starting at 1 on every connect. A restart gave
+a replayed transaction another id, and with it another CloudEvents `id`, dedup-transform key and
+Iceberg `fingerprint_hex`, so consumers deduplicating on them received it twice; two transactions in
+two sessions could share one. It is now derived from the transaction: its GTID, else the binlog
+coordinate of its first event. A checkpoint inside a transaction records it, and a restart that
+finds another transaction there stops instead of dropping that transaction's rows.
+
+- *Limit*: without GTIDs the id is server-local; after a failover onto another server's binlog a
+  replayed transaction has another id.
+- *Evidence*: `the_same_transaction_gets_the_same_id_in_two_sessions`,
+  `a_resume_into_another_transaction_fails` (planted: a per-session id, the guard passed `None`).
+
+### Fixed: a MySQL checkpoint named only the last transaction's GTID
+
+With `gtid_mode = ON`, each commit replaced the stream's executed set with that transaction's
+single GTID, so the checkpoint claimed the server had sent only that one. A restart asked for
+everything before it again, or failed once those transactions were purged. The checkpoint
+keeps the executed set.
+
+- *Evidence*: `a_commit_keeps_the_executed_set_and_events_carry_their_gtid` (planted: the
+  set replaced at the XID; each event's offset carrying the set instead of its GTID, which
+  `mysql_gtid_watermark_integration` also catches against MySQL).
+
+### Changed: the stable fingerprint leaves out `total_events`
+
+Whether an event carries `total_events` depends on the source's buffer, not on the event, so a
+replay under another `transaction_buffer_bytes` changed its fingerprint.
+`fingerprint_event_stable` and the in-process guard now identify an event in a transaction by its
+id and index. Events outside a transaction keep their digest.
+
+- *Evidence*: `a_fingerprint_does_not_depend_on_total_events` (planted).
+
+### Fixed: an Iceberg sink's second flush overwrote its first
+
+Each flush numbered its data files from zero under one prefix per sink, so the second flush
+wrote over the file the first snapshot referenced; the commit was then refused ("already
+referenced") and the cleanup deleted that path, the committed file. Every flush now has its own
+prefix.
+
+- *Evidence*: `a_second_flush_keeps_the_first_flushs_rows` (planted: one prefix per sink). The
+  sink's tests run in the gate against an in-process catalog.
+
+### Fixed: the Iceberg sink stopped once its catalog token expired
+
+With `credential`, iceberg-rust exchanges once and keeps the token for the catalog's lifetime.
+The sink now renews it when a fifth of its lifetime is left (`expires_in`, else the JWT `exp`),
+at `oauth2_server_uri` (default `<uri>/v1/oauth/tokens`) with `oauth2_scope` (default `catalog`).
+
+- *Evidence*: `a_credential_token_is_renewed_before_it_expires` against a catalog issuing
+  one-second tokens (planted: never renew); `a_refused_credential_is_reported_without_the_secret`.
+
+### Fixed: S3 Tables, and any cloud warehouse, got a table on the server's disk
+
+The sink created its table at the canonicalised local `table_path`. S3 Tables refuses any
+location from the writer, so the sink could not create its table there at all; a REST catalog
+placed it under `file://`. The catalog now places it, and `table_path` is gone.
+
+### Changed: the Iceberg sink writes the table the way the table says
+
+- Data files follow the table's `write.parquet.*` and `write.target-file-size-bytes`, and its
+  default partition spec, one partition's file closed before the next opens.
+  `table_properties` sets properties on a table the sink creates.
+- At start and before every commit the sink refuses a table whose schema is not the event log's,
+  or that sets `encryption.key-id` (on a format version 2 table iceberg-rust would write
+  plaintext), and deletes the files a refused commit wrote. `rustcdc_iceberg_orphaned_data_files_total`
+  counts only files it could not delete.
+- `event_ts` and `source_ts` are `timestamptz`, so the log can be partitioned by `day(event_ts)`.
+- Snapshot expiry skips a table with `gc.enabled = false`, quietly, instead of failing every
+  interval.
+- *Evidence*: `the_tables_write_properties_reach_the_data_files`,
+  `a_partitioned_table_gets_one_file_per_partition`, `a_schema_changed_after_open_is_refused_before_the_commit`,
+  `an_encrypted_table_is_refused`, `expiry_leaves_a_table_with_gc_disabled_alone_and_says_nothing`
+  (each planted); `a_v3_table_records_row_lineage` pins iceberg-rust's row lineage.
+
+### Changed: Iceberg storage follows the table's location
+
+The sink read and wrote its files through the backend named in `[sink.storage]`, whatever the
+catalog put the table on; an S3-compatible endpoint could be set only in the process
+environment, and `type = "adls"` failed to start at all. The backend is now chosen by the scheme of
+the table's location (`s3://`, `gs://`, `abfss://`, `file://`), and
+`[sink.catalog.rest.properties]` passes catalog and file IO properties through (`s3.endpoint`,
+`s3.path-style-access`, `header.*`, …). A credential among them must be `{ env = "VAR" }`; a
+property that a field already sets is refused. `warehouse` is optional, for a catalog with a
+default.
+
+- *Evidence*: the new `integration_iceberg` suite runs the sink against rustberg, a REST catalog
+  with authentication on, and RustFS, an S3-compatible store: create, append across runs, a
+  day-partitioned table, a refused table and a refused key, read back with a table scan (planted:
+  properties ignored, the schema check removed). CI runs it.
+  `iceberg_catalog_properties_take_an_endpoint_and_refuse_a_literal_secret` and
+  `every_credential_file_io_property_must_be_deferred` (each planted) pin the loader rule against
+  every credential key iceberg defines.
+
+### Added: exactly once into Iceberg
+
+Each commit's snapshot summary carries `rustcdc.writer`, `rustcdc.position` (the batch's last
+event as "the `n`th after durable checkpoint `K`", the position the Snowflake sink already used)
+and `rustcdc.commit`. On start the sink walks back to its writer's newest snapshot and skips the
+replayed events it covers, so a crash between the commit and the checkpoint write leaves each row
+once, and `delivery_contract = "effectively_once"` accepts an Iceberg sink. `writer_id` defaults
+to the source's slot or `server_id` plus the sink's path, so other writers' snapshots are passed
+over; a second sink committing under the same id is refused rather than left to skip the
+other's rows. A marker naming a newer checkpoint than the one resumed from stops delivery.
+
+- *Limit*: the replay must reproduce the events after the checkpoint, and a writer's newest
+  snapshot expired by other writers before a restart makes that resume at least once.
+
+- *Evidence*: `a_restart_after_an_unrecorded_checkpoint_appends_nothing_twice`,
+  `another_writers_marker_is_ignored`, `a_marker_from_a_newer_checkpoint_stops_delivery`,
+  `a_writer_id_shared_with_another_sink_is_refused`, `the_writer_id_names_the_slot_and_the_path`
+  and `effectively_once_accepts_an_iceberg_sink`, against an in-process catalog (planted: no
+  marker written, the filter not armed, the writer not compared, the shared id not detected, the
+  slot left out, the loader's mechanism removed).
+
+### Fixed: an Iceberg commit with an unknown outcome deleted its data files
+
+A REST catalog answers 500, 502 and 504 with "the commit state is unknown". The sink treated
+that as a refusal and deleted the data files it had written; when the commit had landed, the
+table referenced files that no longer existed and every scan of it failed. Only a definite
+refusal deletes the files now. Any other failure keeps them and fails the flush as transient,
+and before the retried batch is buffered the sink reads the table: a landed commit's rows are
+skipped, and a commit that did not land has its files counted as orphaned. Before each retry
+attempt the sink also checks whether the previous one landed, so a retryable error after the
+catalog applied the commit no longer appends the batch twice.
+
+- *Evidence*: reproduced: the scan failed with `Failed to open file … No such file or
+  directory`. `a_commit_whose_outcome_is_unknown_keeps_its_files_and_counts_once` drives a
+  catalog that applies the commit and answers 500 (planted: the files deleted; the table not
+  re-read), and `a_definite_refusal_deletes_the_files` (planted: the files kept).
+
+### Added: each fan-out child shapes its own copy
+
+`[[sink.sinks.transforms]]` give a `type = "fan_out"` child a transform chain of its own, run
+after `[[pipeline.transforms]]` on that child's copy: Iceberg keeps the change log as captured
+while Kafka gets the domain events an outbox carries, under one checkpoint. A filter in a child's
+chain drops the event for that child only. Every child's chain runs before any child is sent the
+event, so a chain that fails leaves it in no sink. Startup preflight and lineage follow each
+child's chain; lineage claims no column lineage through one. The library's
+`FanOutSinkAdapter::from_children` takes `FanOutChild::new(sink).with_transform(t)`.
+
+- *Evidence*: `fan_out_children_take_their_own_transform_chain` runs the configuration guide's
+  example through `build_router` and the batch loop into two file sinks (planted: the child's
+  chain ignored). The library's `a_failing_child_transform_delivers_to_no_child` (planted: one
+  child sent before the chains ran). `a_child_preflights_only_the_tables_its_chain_lets_through`
+  against a fake broker, `lineage_names_a_child_output_through_its_chain`, and
+  `child_chain_unmatched_rules_are_reported_with_the_child` (each planted).
+
+### Fixed: `transform_error_policy = "skip"` could not start
+
+The server handed `skip` to the library runtime, which refuses it without a dead-letter handler,
+and told the operator to call `RuntimeOptions::with_dead_letter_handler`. It could not have
+worked anyway: `[[pipeline.transforms]]` run in the server's batch loop, which halted on any
+failure. The policy is now `halt` or `dead_letter`, applied by that loop to the pipeline's rules
+and every child chain. `dead_letter` needs `[dlq]` and writes the row's table, source offset and
+error **without the row**: before the transforms is before masking. A DLQ record carries `stage`
+(`sink` or `transform`), also as the Kafka header `__rustcdc.dlq.stage`.
+
+A per-row failure of `unwrap`, `flatten`, the after-object check or the envelope validation after
+the rules was a configuration error; it is a transform error. The DLQ guide listed that last one
+as quarantined, which it was not. The `RUSTCDCEventsSkippedDataLoss` alert watched a counter the
+server cannot increase and is removed; `RUSTCDCEventsQuarantined` covers transform failures.
+
+- *Evidence*: reproduced against PostgreSQL 17 with the release binary.
+  `dead_letter_quarantines_a_failing_rule_and_continues`,
+  `a_failing_child_chain_is_dead_lettered_without_its_row`, `halt_stops_on_a_failing_rule`,
+  `dead_letter_requires_a_dlq`, `a_missing_unwrap_field_is_a_transform_error` and
+  `a_dead_lettered_transform_failure_is_counted_with_the_sinks` (planted: the policy ignored, the
+  row written to the DLQ, the loader rule removed, the old error kind, the count left out of
+  `rustcdc_dlq_events_total`).
+
+### Fixed: outbox events had no key
+
+The outbox unwrap put the aggregate id's *value* into `primary_key`, which names key columns, so
+a sink looking that column up in the payload found nothing and published every domain event
+unkeyed: no per-aggregate ordering. `primary_key` is now `["aggregate_id"]`, and the payload
+carries `aggregate_id`, added when the application did not write it. A `text` payload holding a
+JSON object is parsed; any other payload is a transform error.
+
+- *Evidence*: `the_aggregate_id_is_the_record_key` asserts the key `JsonEncoder` derives, for an
+  empty, a populated and a text payload; it failed before the change.
+
+### Fixed: `rustcdc replay` transformed recorded events again
+
+Replay ran `[[pipeline.transforms]]` over files that already went through them, the DLQ and a
+`file_jsonl` sink's output alike: an HMAC'd column was hashed again, a strict rename failed. It
+delivers events as recorded. Its help text named a `--replay-output` flag that does not exist.
+
+- *Evidence*: `replay_does_not_transform_again` (planted: the configuration's rules applied).
+
+### Fixed: a sink preflighted topics its transforms never send to
+
+A Kafka sink demanded a topic for every configured table, including one `[[pipeline.transforms]]`
+filter out or route elsewhere, and failed startup over a topic nothing writes to. A sink now
+preflights the tables its transforms let through, under the names they give; a Debezium-JSON
+Kafka child of a fan-out no longer demands schema-event topics its codec never writes.
+
+- *Evidence*: `pipeline_filter_narrows_preflight_tables` against a fake broker (planted: the rules
+  skipped), `the_pipelines_rules_narrow_and_rename_the_preflight_tables`.
+
+### Changed: the library negotiates TLS with `aws-lc-rs`
+
+rustls 0.23.48 deprecates its `ring` provider, which has no post-quantum key exchange. The
+library's connections, and the MySQL driver's process default, use `aws-lc-rs`, as the server
+and the SQL Server driver already did; a build no longer links two providers for rustls.
+
+### Removed: Iceberg flush-lock contention
+
+`flush` takes the sink exclusively, so its lock was never contended; the wait was measured in
+microseconds and reported as milliseconds, logging a contention warning on almost every flush.
+The lock and `rustcdc_sink_iceberg_flush_lock_contention_{events_total,ms_total,ms_max}` are
+removed.
+
+### Breaking
+
+- Iceberg: `table_path`, `parquet_compression` and `parquet_row_group_rows` are removed (the
+  loader names them as unknown keys); `event_ts_ms` / `source_ts_ms` (long, ms) are now
+  `event_ts` / `source_ts` (timestamptz). The sink refuses a table created by an earlier version.
+- Iceberg: `[sink.storage]` is removed; storage follows the table's location, and an endpoint or
+  key goes in `[sink.catalog.rest.properties]`.
+- `[sink] type = "fan"` is now `type = "fan_out"`, the name its errors and metrics already used.
+- `runtime.transform_error_policy = "skip"` is removed; `"dead_letter"` needs `[dlq]`.
+- DLQ records gain `stage`; `sink` is the sink the event was bound for.
+- Outbox events: `primary_key` is `["aggregate_id"]` and the payload carries `aggregate_id`; a
+  payload that is not a JSON object, or text holding one, is a transform error.
+- `rustcdc replay` no longer applies the configuration's transforms.
+- Alert rule `RUSTCDCEventsSkippedDataLoss` is removed; `RUSTCDCResumeBoundaryMismatch` is new.
+- `rustcdc_sink_snowflake_rows_skipped_on_resume_total` and
+  `rustcdc_sink_snowflake_resume_boundary_mismatches_total` are now
+  `rustcdc_sink_rows_skipped_on_resume_total` and
+  `rustcdc_sink_resume_boundary_mismatches_total`, reported by the Snowflake and Iceberg sinks.
+- The Iceberg sink reports `effectively_once`, writes `rustcdc.*` snapshot-summary properties,
+  and an Iceberg commit with an unknown outcome is a transient error the runtime retries.
+- `MysqlSourceConfig` gains `transaction_buffer_bytes`; struct literals use `..Default::default()`.
+- MySQL and MariaDB row events: `source.offset` is the transaction's start coordinate, not its
+  commit coordinate; `tx_id` values change.
+- `fingerprint_event_stable` changes for every event inside a transaction, on every source.
+- The library's `tls` feature builds `aws-lc-rs` instead of `ring`, which needs a C compiler and
+  CMake on some targets.
+
+### Migrating
+
+- `transform_error_policy = "skip"` becomes `"dead_letter"` with `[dlq] enabled = true`.
+- Dashboards and alerts on the two `rustcdc_sink_snowflake_*resume*` metrics use the new names.
+- Two pipelines writing one Iceberg table from one SQL Server database each set `writer_id`.
+- A consumer of outbox domain events that rejects unknown fields accepts `aggregate_id`.
+- A dedup store keyed on the stable fingerprint, the CloudEvents id or the Iceberg `fingerprint_hex`
+  column treats in-flight transactions as new once after the upgrade: drain the pipeline first,
+  or accept one duplicate delivery of them.
+- Consumers that read a MySQL event's `source.offset` as its commit position read the
+  checkpoint (`/status`) instead.
+- Iceberg: point the sink at a new table (`table_name`); `long` cannot be promoted to
+  `timestamptz`, so the old table stays as history. Move `parquet_compression` to
+  `table_properties."write.parquet.compression-codec"`.
+
 ## 0.24.0
 
 A transaction larger than a batch arrives once and loses nothing across a restart, on PostgreSQL,

@@ -203,8 +203,8 @@ test returns immediately and the job passes having tested nothing. `integration_
 must run against both Apache Kafka and Redpanda: they differ in how new-topic metadata
 propagates and when a group coordinator is elected.
 
-**Does not catch:** a test inside a suite that skips on its own. Those exist for Iceberg
-REST and for pointing at an external cluster.
+**Does not catch:** a test inside a suite that skips on its own, such as one pointed at an
+external cluster.
 
 
 ## 10. The guard on a guard

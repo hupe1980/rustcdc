@@ -19,14 +19,6 @@ impl MysqlStreamHandle {
         })
     }
 
-    fn source_meta(&self) -> SourceMetadata {
-        SourceMetadata {
-            source_name: self.source_name.clone(),
-            offset: format!("{}:{}", self.stream.binlog_file, self.stream.binlog_pos),
-            timestamp: self.current_commit_ts,
-        }
-    }
-
     fn source_meta_at(
         &self,
         binlog_file: &str,
@@ -54,7 +46,13 @@ impl MysqlStreamHandle {
                 .map_or(BeforeImage::Unavailable, BeforeImage::full),
             after: change.after,
             op,
-            source: self.source_meta(),
+            // The start coordinate, known before any event is released: the commit's is
+            // not known until the XID.
+            source: SourceMetadata {
+                source_name: self.source_name.clone(),
+                offset: self.tx_event_offset.clone(),
+                timestamp: self.current_commit_ts,
+            },
             ts: self.current_commit_ts,
             schema: change.schema,
             table: change.table,
@@ -89,7 +87,12 @@ impl MysqlStreamHandle {
     ) -> crate::core::Result<Vec<Event>> {
         self.current_commit_ts = timestamp_ms;
         self.current_tx_id = Some(tx_id);
-        let effective_gtid = gtid.clone().unwrap_or_else(|| self.stream.gtid.clone());
+        // The XID names the transaction's own GTID, already merged at its GTID event; a
+        // union keeps the executed set whichever the caller passed.
+        let effective_gtid = match gtid {
+            Some(gtid) => merge_gtid_into_set(&self.stream.gtid, &gtid),
+            None => self.stream.gtid.clone(),
+        };
         let end = format_mysql_source_offset(&binlog_file, binlog_pos, &effective_gtid);
         let (mut events, layout) = self.tx_buffer.commit(&format!(
             "starting at {}",
@@ -99,10 +102,11 @@ impl MysqlStreamHandle {
                 self.tx_start.as_str()
             }
         ))?;
+        // MySQL writes the commit time only at the XID: events released before it keep
+        // their BEGIN's.
         for event in &mut events {
             event.ts = timestamp_ms;
             event.source.timestamp = timestamp_ms;
-            event.source.offset.clone_from(&end);
         }
         self.tx_boundaries.push_back(super::MysqlTxBoundary {
             tx_id,
@@ -125,11 +129,11 @@ impl MysqlStreamHandle {
         Ok(events)
     }
 
-    /// Hold an event of the open transaction.
-    fn hold(&mut self, event: Event) {
-        // Unbounded on MySQL (see `tx_buffer`), so nothing is ever released here.
-        let released = self.tx_buffer.push(event);
-        debug_assert!(released.is_empty());
+    /// Hold an event of the open transaction, releasing what the buffer gives back.
+    fn hold(&mut self, event: Event, released: &mut Vec<Event>) {
+        let early = self.tx_buffer.push(event);
+        self.events_polled = self.events_polled.saturating_add(early.len() as u64);
+        released.extend(early);
     }
 
     pub(super) async fn process_messages(
@@ -146,17 +150,23 @@ impl MysqlStreamHandle {
                 } => {
                     self.current_tx_id = Some(tx_id);
                     self.current_commit_ts = timestamp_ms;
+                    let before = self.gtid_before_tx.take();
                     self.tx_start = format_mysql_source_offset(
                         &self.stream.binlog_file,
                         self.stream.binlog_pos,
-                        self.gtid_before_tx.as_deref().unwrap_or(&self.stream.gtid),
+                        before.as_deref().unwrap_or(&self.stream.gtid),
+                    );
+                    self.tx_event_offset = format_mysql_source_offset(
+                        &self.stream.binlog_file,
+                        self.stream.binlog_pos,
+                        self.tx_gtid.take().as_deref().unwrap_or(""),
                     );
                     // The checkpoint's in-transaction position belongs to the first
                     // transaction decoded: the stream resumed from just before it.
                     let skip = match self.pending_resume.take() {
                         Some(resume) => match crate::source::transaction::decide_resume(
                             &resume,
-                            None,
+                            Some(tx_id),
                             &self.capture_filter,
                             "mysql",
                         )? {
@@ -176,7 +186,7 @@ impl MysqlStreamHandle {
                     ) {
                         let shape = self.row_shape(&change).await;
                         let event = self.build_event(Operation::Insert, change, shape);
-                        self.hold(event);
+                        self.hold(event, &mut committed);
                     }
                 }
                 MysqlBinlogMessage::UpdateRows(change) => {
@@ -188,7 +198,7 @@ impl MysqlStreamHandle {
                     ) {
                         let shape = self.row_shape(&change).await;
                         let event = self.build_event(Operation::Update, change, shape);
-                        self.hold(event);
+                        self.hold(event, &mut committed);
                     }
                 }
                 MysqlBinlogMessage::DeleteRows(change) => {
@@ -200,7 +210,7 @@ impl MysqlStreamHandle {
                     ) {
                         let shape = self.row_shape(&change).await;
                         let event = self.build_event(Operation::Delete, change, shape);
-                        self.hold(event);
+                        self.hold(event, &mut committed);
                     }
                 }
                 MysqlBinlogMessage::Xid {
@@ -231,6 +241,7 @@ impl MysqlStreamHandle {
                     // replica has executed only that one transaction, so resuming from
                     // it replays everything before it.
                     self.gtid_before_tx = Some(self.stream.gtid.clone());
+                    self.tx_gtid = Some(gtid.clone());
                     self.stream.gtid = merge_gtid_into_set(&self.stream.gtid, &gtid);
                 }
                 MysqlBinlogMessage::Ddl {

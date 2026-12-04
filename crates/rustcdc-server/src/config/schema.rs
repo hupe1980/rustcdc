@@ -814,9 +814,11 @@ impl Default for RuntimeIdempotencyConfig {
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeTransformErrorPolicy {
+    /// Stop the pipeline; the checkpoint stays before the row.
     #[default]
     Halt,
-    Skip,
+    /// Record the row's position and the error in `[dlq]`, without the row, and continue.
+    DeadLetter,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
@@ -2000,12 +2002,14 @@ topic = "cdc-checkpoint-state"
     #[test]
     fn iceberg_sink_validate_accepts_append_mode() {
         let cfg = IcebergSinkConfig {
-            table_path: std::path::PathBuf::from("/tmp/iceberg-table"),
             catalog: IcebergCatalogConfig::Rest(IcebergRestCatalogConfig {
                 uri: "http://127.0.0.1:8181".to_string(),
-                warehouse: "file:///tmp/iceberg-warehouse".to_string(),
+                warehouse: Some("file:///tmp/iceberg-warehouse".to_string()),
                 token: None,
                 credential: None,
+                oauth2_server_uri: None,
+                oauth2_scope: None,
+                properties: Default::default(),
             }),
             schema_mode: IcebergSchemaMode::Normalized,
             namespace: "cdc".to_string(),
@@ -2013,12 +2017,11 @@ topic = "cdc-checkpoint-state"
             max_commit_retries: 5,
             retry_backoff_ms: 50,
             retry_backoff_max_ms: 1_000,
-            parquet_compression: Default::default(),
-            parquet_row_group_rows: 1_048_576,
+            table_properties: Default::default(),
             snapshot_expiry: Default::default(),
+            writer_id: None,
             max_pending_events: 100_000,
             max_pending_bytes: 256 * 1024 * 1024,
-            storage: Default::default(),
         };
 
         cfg.validate()
@@ -2032,12 +2035,14 @@ topic = "cdc-checkpoint-state"
     #[test]
     fn iceberg_sink_validate_rejects_empty_catalog_secret() {
         let cfg = IcebergSinkConfig {
-            table_path: std::path::PathBuf::from("/tmp/iceberg-table"),
             catalog: IcebergCatalogConfig::Rest(IcebergRestCatalogConfig {
                 uri: "http://127.0.0.1:8181".to_string(),
-                warehouse: "file:///tmp/iceberg-warehouse".to_string(),
+                warehouse: Some("file:///tmp/iceberg-warehouse".to_string()),
                 token: Some(SecretString::new("   ")),
                 credential: None,
+                oauth2_server_uri: None,
+                oauth2_scope: None,
+                properties: Default::default(),
             }),
             schema_mode: IcebergSchemaMode::Normalized,
             namespace: "cdc".to_string(),
@@ -2045,12 +2050,11 @@ topic = "cdc-checkpoint-state"
             max_commit_retries: 5,
             retry_backoff_ms: 50,
             retry_backoff_max_ms: 1_000,
-            parquet_compression: Default::default(),
-            parquet_row_group_rows: 1_048_576,
+            table_properties: Default::default(),
             snapshot_expiry: Default::default(),
+            writer_id: None,
             max_pending_events: 100_000,
             max_pending_bytes: 256 * 1024 * 1024,
-            storage: Default::default(),
         };
 
         let err = cfg

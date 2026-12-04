@@ -112,9 +112,9 @@ test asserts it against the resolved dependency graph of both the default build 
 `--all-features` build the container image is made from, so a dependency that adds a second
 stack fails the build rather than shipping.
 
-The crypto backend under it is `aws-lc-rs` in the server, installed as the process default at
-startup. The library uses `ring` unless you install a process default; its `sqlserver` feature
-also compiles `aws-lc-rs`, which the SQL Server driver selects when you have not.
+The crypto backend under it is `aws-lc-rs`, which negotiates post-quantum key exchange. The
+server installs it as the process default at startup; the library uses it unless you install
+another default.
 
 ## What `deny.toml` still suppresses
 
