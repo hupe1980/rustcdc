@@ -812,9 +812,14 @@ pub struct MysqlStreamHandle {
     tx_buffer: crate::source::transaction::TransactionBuffer,
     /// The GTID set before the open transaction's GTID was merged into it.
     gtid_before_tx: Option<String>,
-    /// Where the stream stood before the open transaction: every event of it carries this
-    /// as `source.offset`, and every event but its last resumes here.
+    /// The GTID announced for the next transaction.
+    tx_gtid: Option<String>,
+    /// Where the stream stood before the open transaction: every event but its last
+    /// resumes here.
     tx_start: String,
+    /// The open transaction's `source.offset`: its start position and its own GTID, which
+    /// the incremental snapshot's bracket tests against the watermarks' executed sets.
+    tx_event_offset: String,
     /// Boundaries of committed transactions whose events may still be checkpointed.
     tx_boundaries: VecDeque<MysqlTxBoundary>,
     /// The checkpoint's in-transaction position, applied to the first transaction decoded.
@@ -857,7 +862,9 @@ impl MysqlStreamHandle {
                 MysqlSourceConfig::default_transaction_buffer_bytes(),
             ),
             gtid_before_tx: None,
+            tx_gtid: None,
             tx_start: String::new(),
+            tx_event_offset: String::new(),
             tx_boundaries: VecDeque::new(),
             pending_resume: None,
             capture_filter: crate::source::transaction::capture_filter_fingerprint(&[
@@ -3503,6 +3510,60 @@ mod tests {
         assert_eq!(restored.binlog_file, "mysql-bin.000003");
         assert_eq!(restored.binlog_pos, 12345);
         assert_eq!(restored.gtid, "uuid:20-21");
+    }
+
+    /// The decoder's XID names its transaction's own GTID, not the executed set. The
+    /// checkpoint keeps the set, a resume inside the transaction starts before its GTID, and
+    /// each event carries the GTID the incremental snapshot's bracket tests.
+    #[tokio::test]
+    async fn a_commit_keeps_the_executed_set_and_events_carry_their_gtid() {
+        let mut handle = make_stream_handle(
+            "mysql-bin.000001",
+            4,
+            "uuid:1-7",
+            MockBinlogProvider::new(vec![vec![
+                MysqlBinlogMessage::Gtid {
+                    gtid: "uuid:8".into(),
+                },
+                MysqlBinlogMessage::Begin {
+                    tx_id: 9,
+                    timestamp_ms: 1,
+                },
+                MysqlBinlogMessage::WriteRows(row_change("users", None, Some(json!({"id": 1})))),
+                MysqlBinlogMessage::WriteRows(row_change("users", None, Some(json!({"id": 2})))),
+                MysqlBinlogMessage::Xid {
+                    tx_id: 9,
+                    timestamp_ms: 2,
+                    binlog_file: "mysql-bin.000001".into(),
+                    binlog_pos: 500,
+                    gtid: Some("uuid:8".into()),
+                },
+            ]]),
+        );
+
+        let events = handle.next_events(50).await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.source.offset == "mysql-bin.000001:4#gtid=uuid:8"),
+            "{:?}",
+            events.iter().map(|e| &e.source.offset).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            handle.resume_offset_for(&events[0]).as_deref(),
+            Some("mysql-bin.000001:4#gtid=uuid:1-7")
+        );
+        assert_eq!(
+            handle.resume_offset_for(&events[1]).as_deref(),
+            Some("mysql-bin.000001:500#gtid=uuid:1-8")
+        );
+
+        let mut checkpoint = InMemoryCheckpoint::default();
+        handle.save_position(&mut checkpoint).await.unwrap();
+        let offset = checkpoint.load().await.unwrap().expect("offset saved");
+        let restored = MysqlOffset::from_bytes(&offset.encode().unwrap()).unwrap();
+        assert_eq!(restored.gtid, "uuid:1-8");
     }
 
     #[test]

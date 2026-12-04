@@ -97,10 +97,11 @@ server must have `gtid_mode = ON` / `enforce_gtid_consistency = ON`). With
 | Mode | `source.offset` format | Failover support |
 |---|---|---|
 | Binlog position | `mysql-bin.000001:1234` | Manual (update host + offset) |
-| GTID | `mysql-bin.000001:1234#gtid=3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5` | Automatic (GTID set is server-global) |
+| GTID | `mysql-bin.000001:1234#gtid=3E11FA47-71CA-11E1-9E33-C80AA9429562:6` | Automatic (GTID set is server-global) |
 
-A row event's `source.offset` is where its transaction starts: the coordinate a restart reads
-the transaction again from. Every event of one transaction carries the same one.
+A row event's `source.offset` is where its transaction starts, plus that transaction's own GTID.
+Every event of one transaction carries the same one. The checkpoint stores the executed GTID set
+instead, so a restart reads the transaction again from before it.
 `transaction.tx_id` is derived from the transaction: from its GTID when it has one, else from
 the binlog coordinate of its first event. So a replayed transaction keeps its id, and with it
 its CloudEvents id and its idempotency fingerprint.

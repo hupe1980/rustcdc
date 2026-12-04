@@ -23,6 +23,9 @@ delivered, as on PostgreSQL.
 
 - Every row event of a transaction carries its start coordinate as `source.offset`: the commit's
   is not known before the XID. An event released early carries its BEGIN's timestamp.
+- With GTIDs, an event's `source.offset` ends in its transaction's own GTID, which the
+  incremental snapshot's watermark bracket tests; a resume inside the transaction starts from
+  the executed set before it.
 - *Evidence*: `a_transaction_past_the_buffer_is_released_before_its_xid` (planted: offsets
   rewritten to the commit, early releases dropped).
   `mysql_split_transaction_integration` adds MySQL and MariaDB with a 4 KiB buffer: the first
@@ -43,6 +46,17 @@ finds another transaction there stops instead of dropping that transaction's row
   replayed transaction has another id.
 - *Evidence*: `the_same_transaction_gets_the_same_id_in_two_sessions`,
   `a_resume_into_another_transaction_fails` (planted: a per-session id, the guard passed `None`).
+
+### Fixed: a MySQL checkpoint named only the last transaction's GTID
+
+With `gtid_mode = ON`, each commit replaced the stream's executed set with that transaction's
+single GTID, so the checkpoint claimed the server had sent only that one. A restart asked for
+everything before it again, or failed once those transactions were purged. The checkpoint
+keeps the executed set.
+
+- *Evidence*: `a_commit_keeps_the_executed_set_and_events_carry_their_gtid` (planted: the
+  set replaced at the XID; each event's offset carrying the set instead of its GTID, which
+  `mysql_gtid_watermark_integration` also catches against MySQL).
 
 ### Changed: the stable fingerprint leaves out `total_events`
 
