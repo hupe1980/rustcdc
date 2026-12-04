@@ -396,15 +396,14 @@ impl MysqlSourceConfig {
 }
 
 /// `mysql_async` builds its TLS client from rustls's process-default provider and takes no
-/// other. rustls installs that default itself when exactly one provider is linked, but a
-/// build with `sqlserver` or `glue` links both `ring` and `aws-lc-rs`, and the first MySQL TLS
-/// connection then panics. Installing `ring` — the provider every other connector uses — only
-/// when nothing is installed is what rustls would have done, and leaves an embedder's earlier
-/// choice in place.
+/// other. rustls installs that default itself only when exactly one provider is linked, and a
+/// dependent that also enables `ring` makes the first MySQL TLS connection panic. Installing
+/// `aws-lc-rs` — the provider every other connector uses — only when nothing is installed
+/// leaves an embedder's earlier choice in place.
 #[cfg(feature = "tls")]
 fn ensure_process_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         // Losing a race to another installer is fine: a default exists either way.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 }

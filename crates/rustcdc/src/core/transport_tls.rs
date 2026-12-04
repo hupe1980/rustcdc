@@ -72,8 +72,8 @@ pub(crate) fn build_tls_root_store(ca_cert_path: Option<&str>) -> Result<rustls:
 
 /// Return the process-level `CryptoProvider` if the embedder has registered one
 /// via [`rustls::crypto::CryptoProvider::install_default`], otherwise fall back
-/// to `ring`. Using a registered default lets embedders choose `aws-lc-rs` (e.g.
-/// for FIPS) without requiring source-level changes in rustcdc.
+/// to `aws-lc-rs`. A registered default lets an embedder choose another provider (a
+/// FIPS build, say) without source-level changes in rustcdc.
 ///
 /// This function never calls `install_default()`: process-global state belongs to the
 /// embedder. The MySQL connector is the one exception, because its driver reads only the
@@ -81,7 +81,7 @@ pub(crate) fn build_tls_root_store(ca_cert_path: Option<&str>) -> Result<rustls:
 fn resolve_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     rustls::crypto::CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| rustls::crypto::ring::default_provider().into())
+        .unwrap_or_else(|| rustls::crypto::aws_lc_rs::default_provider().into())
 }
 
 /// Build a `rustls::ClientConfig` with optional mTLS client certificate.

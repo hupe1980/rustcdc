@@ -24,10 +24,9 @@ const BUILD_TARGET: &str = env!("BUILD_TARGET");
 #[tokio::main]
 async fn main() {
     // Install the process-wide rustls crypto provider before anything can open a
-    // TLS endpoint or connection. The dependency graph links more than one rustls
-    // backend (aws-lc-rs via rustcdc, ring via transitive deps), so rustls cannot
-    // pick a default on its own — without this, the first TLS use (e.g. the
-    // admin server with `[admin.tls]`) panics at startup.
+    // TLS endpoint or connection. Transitive dependencies link `ring` beside
+    // aws-lc-rs, so rustls cannot pick a default on its own — without this, the
+    // first TLS use (e.g. the admin server with `[admin.tls]`) panics at startup.
     if rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .is_err()

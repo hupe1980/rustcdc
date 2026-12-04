@@ -383,9 +383,7 @@ mode = "plaintext"    # plaintext | tls
 
 **Embedding the library with TLS.** The MySQL driver takes its rustls crypto provider from the
 process default. If none is installed at the first TLS connection, the connector installs
-`ring`. To use `aws-lc-rs` (for FIPS, say), install it before connecting:
-`rustls::crypto::aws_lc_rs::default_provider().install_default()`. The server binary installs
-`aws-lc-rs` at startup.
+`aws-lc-rs`. To use another provider, install it before connecting.
 
 ### Field details
 

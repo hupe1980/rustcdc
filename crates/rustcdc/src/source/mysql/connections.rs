@@ -183,8 +183,7 @@ mod tests {
     }
 
     /// The MySQL driver reads only rustls's process default, and rustls cannot pick one when
-    /// both `ring` and `aws-lc-rs` are linked (`--all-features`, or `mysql` with `sqlserver`):
-    /// the first TLS connection panicked inside the driver.
+    /// two providers are linked: the first TLS connection would panic inside the driver.
     #[cfg(feature = "tls")]
     #[test]
     fn tls_options_leave_a_process_crypto_provider_for_the_driver() {

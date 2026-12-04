@@ -220,6 +220,12 @@ Kafka child of a fan-out no longer demands schema-event topics its codec never w
 - *Evidence*: `pipeline_filter_narrows_preflight_tables` against a fake broker (planted: the rules
   skipped), `the_pipelines_rules_narrow_and_rename_the_preflight_tables`.
 
+### Changed: the library negotiates TLS with `aws-lc-rs`
+
+rustls 0.23.48 deprecates its `ring` provider, which has no post-quantum key exchange. The
+library's connections, and the MySQL driver's process default, use `aws-lc-rs`, as the server
+and the SQL Server driver already did; a build no longer links two providers for rustls.
+
 ### Removed: Iceberg flush-lock contention
 
 `flush` takes the sink exclusively, so its lock was never contended; the wait was measured in
@@ -251,6 +257,8 @@ removed.
 - MySQL and MariaDB row events: `source.offset` is the transaction's start coordinate, not its
   commit coordinate; `tx_id` values change.
 - `fingerprint_event_stable` changes for every event inside a transaction, on every source.
+- The library's `tls` feature builds `aws-lc-rs` instead of `ring`, which needs a C compiler and
+  CMake on some targets.
 
 ### Migrating
 
