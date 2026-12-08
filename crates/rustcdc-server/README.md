@@ -2,10 +2,12 @@
 
 # 🔄 rustcdc-server
 
-**Change Data Capture — built in Rust.**
+**Change data capture (CDC) server, built in Rust.**
 
-Capture every row-level change from your databases and stream it anywhere,  
-with configurable delivery semantics, a pluggable WASM transform pipeline, and a cryptographically signed audit trail.
+Streams row-level changes from PostgreSQL, MySQL, MariaDB and SQL Server to Kafka, Apache Iceberg,
+Snowflake, Databricks, HTTP or files — one binary or container image configured by TOML, with
+explicit delivery contracts, WASM transforms and a signed audit trail. For teams that want CDC
+running without a JVM or Kafka Connect.
 
 [![CI](https://github.com/hupe1980/rustcdc/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/rustcdc/actions/workflows/ci.yml)
 [![Docker](https://github.com/hupe1980/rustcdc/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/rustcdc/actions/workflows/ci.yml)
@@ -66,7 +68,7 @@ Versions: [Supported versions](https://hupe1980.github.io/rustcdc/docs/supported
 | Kafka | ✅ | **Apache Kafka and Redpanda**, both — ordering through the real router, keyless partitioning, delivery counters |
 | stdout · JSONL | ✅ | Covered by the delivery-contract suite, which crash-injects |
 | HTTP | ⚠️ unit-tested only | Status-class and retry behaviour against a refused socket; no container suite |
-| Iceberg | ✅ REST · ⚠️ S3 Tables | A **REST catalog with authentication** (rustberg) and its warehouse in an **S3-compatible store** (RustFS): create, append across runs, a day-partitioned table, a refused table, a refused key. Read back with a table scan. S3 Tables is not run in CI |
+| Iceberg | ✅ REST · ⚠️ S3 Tables | A **REST catalog with authentication** (rustberg) and its warehouse in an **S3-compatible store** (RustFS): create, append across runs, a day-partitioned table, a refused table, a refused key, and a PostgreSQL outbox through the binary into typed tables, killed between commit and checkpoint: each event once. Read back with a table scan. S3 Tables is not run in CI |
 | Snowflake | ⚠️ contract-tested | The commit wait, stale-sequencer recovery, resume filtering and NDJSON framing are asserted against a **local fake** of the Snowpipe Streaming API on every build. No account-backed suite |
 | Databricks (Zerobus) | ⚠️ contract-tested | The durability wait, failure path, JSON framing and advertised contract are asserted against an in-process fake built from the SDK's **own generated gRPC server trait**, so a contract change stops it compiling. No workspace-backed suite |
 
@@ -307,7 +309,7 @@ a pooler.
 | **file_jsonl** | at_least_once | Rotatable, append-only |
 | **HTTP** | at_least_once | Batched, configurable retry |
 | **Apache Kafka** | at_least_once · effectively_once | Pure-Rust client (krafka), idempotent + transactional producers, pipelined sends with per-record delivery confirmation and per-partition ordering, PK-keyed partitioning with per-table fallback, SASL + mTLS + OIDC |
-| **Apache Iceberg** | at_least_once · effectively_once | REST catalog (OAuth2 token renewal) or S3 Tables, S3/GCS/ADLS storage, the table's own write properties and partition spec, optional snapshot expiry |
+| **Apache Iceberg** | at_least_once · effectively_once | A typed table per captured table, outbox events typed by JSON Schema, a dead-letter table for rows that do not fit, or one event-log table. REST catalog (OAuth2 token renewal) or S3 Tables, S3/GCS/ADLS storage, the table's own write properties and partition spec, optional snapshot expiry. [Iceberg sink](https://hupe1980.github.io/rustcdc/docs/iceberg/) |
 | **Snowflake** | at_least_once · effectively_once | Snowpipe Streaming high-performance REST API; `flush` waits for the channel's offset token |
 | **Databricks** (`zerobus`) | at_least_once | Unity Catalog Delta tables via Zerobus Ingest |
 | **fan** | weakest child | Delivers each event to every child sink, each through its own `[[sink.sinks.transforms]]`; all must flush before the checkpoint advances |
@@ -385,8 +387,8 @@ name = "redact_pii"
 Mask rules match by **exact** path, so a typo or a renamed column disables one
 silently and the field keeps flowing in clear text. Every rule carries a hit
 counter and the ones that never fired are named in a WARN at shutdown. Masking
-keys must be `{ env = "VAR" }` references — a literal in the config file is
-rejected at load, because it makes every value it masked re-identifiable for as
+keys must be `{ env = "VAR" }` or `{ file = "path" }` references — a literal in
+the config file is rejected at load, because it makes every value it masked re-identifiable for as
 long as that file exists.
 
 ### WASM modules
@@ -431,7 +433,7 @@ mode = "wasm"
   instance_pool_size = 4         # parallel instances
 ```
 
-Every module runs in a **deterministic sandbox** — no network, no filesystem, no side effects. A configurable fuel budget prevents runaway transforms from stalling the pipeline.
+Every module runs in a **deterministic sandbox** — no network, no filesystem, no side effects. `timeout_ms` interrupts a call that runs too long, so a runaway transform cannot stall the pipeline.
 
 → [WASM transforms guide](https://hupe1980.github.io/rustcdc/docs/transforms/)
 
@@ -470,7 +472,7 @@ rustcdc snapshot public.invoices --admin-write-token-env RUSTCDC_WRITE_TOKEN
 docker pull ghcr.io/hupe1980/rustcdc-server:latest
 
 # Pin to a specific version
-docker pull ghcr.io/hupe1980/rustcdc-server:0.25.0
+docker pull ghcr.io/hupe1980/rustcdc-server:0.26.0
 ```
 
 Images are built on distroless/cc (no shell, no package manager), signed with SLSA provenance, and include a software bill of materials (SBOM). [See the Dockerfile](../../Dockerfile) for build details.
@@ -485,7 +487,7 @@ Images are built on distroless/cc (no shell, no package manager), signed with SL
 | **OTLP traces** | `otlp_endpoint` in `[observability]` (gRPC or HTTP) |
 | **OTLP metrics** | Same or separate `otlp_metrics_endpoint` |
 | **Structured logs** | `log_format = "json"` → ships to any log aggregator |
-| **SLO alert rules** | [monitoring/rustcdc_slo_alerts.yml](../../monitoring/rustcdc_slo_alerts.yml) — 40 rules, `promtool`-validated |
+| **SLO alert rules** | [monitoring/rustcdc_slo_alerts.yml](../../monitoring/rustcdc_slo_alerts.yml) — `promtool`-validated |
 | **OpenAPI** | `GET /openapi.json` (unauthenticated) serves an OpenAPI 3.1 document of the admin API; a test fails the build if it and the router disagree |
 | **Kafka OAuth health** | `rustcdc_sink_kafka_oauth_token_fetch_failures_total` and `..._expiry_epoch_ms` — a failing OIDC refresh loop is otherwise indistinguishable from an unreachable broker |
 
@@ -498,13 +500,13 @@ Images are built on distroless/cc (no shell, no package manager), signed with SL
 - **Per-IP rate limiting** — configurable RPS + burst on the admin API
 - **IP pseudonymisation** — GDPR-compliant SHA-256 pseudonymisation of actor IPs (on by default)
 - **Field-level masking** — keyed HMAC-SHA256 pseudonymisation and AES-256-GCM encryption bound to `table + path`, so a value relocated to another column fails authentication instead of decrypting as authentic
-- **Kafka SASL** — PLAIN, SCRAM-SHA-256/512, OAUTHBEARER (with a built-in OIDC `client_credentials` provider that refreshes per connection), AWS MSK IAM — every mechanism composes with TLS, so `sasl_ssl` + SCRAM-SHA-512 (the default on Redpanda Cloud, Aiven and Strimzi) is a supported combination
+- **Kafka SASL** — PLAIN, SCRAM-SHA-256/512, OAUTHBEARER (with a built-in OIDC `client_credentials` provider that refreshes per connection), AWS MSK IAM (credentials from the AWS SDK chain, renewed before they expire) — every mechanism composes with TLS, so `sasl_ssl` + SCRAM-SHA-512 (the default on Redpanda Cloud, Aiven and Strimzi) is a supported combination
 - **mTLS with hot reload** — client certificates re-read on an interval (KIP-1288), so a rotated cert does not need a restart
-- **Secrets are references, never literals** — registry credentials, SASL passwords and masking keys must be `{ env = "VAR" }`; a literal in the config file is rejected at load
+- **Secrets are references, never literals** — registry credentials, SASL passwords and masking keys must be `{ env = "VAR" }` or `{ file = "path" }` (a mounted secret); a literal in the config file is rejected at load
 - **`GET /config`** — the configuration this instance is *actually* running, after env-var layering and migration, with three independent redaction rules: enumerated paths, secret-looking key names (separator-insensitive, so `x-api-key` matches), and a value-driven URL rule that strips userinfo *and* secret-named query parameters under any key. Held by a property test that generates names rather than listing them
 - **Control-plane panic guard** — a panic in any admin handler becomes a logged `500`, not a bare connection reset; the payload never reaches the caller
 - **TLS everywhere** — admin API and all outbound connections use rustls (no OpenSSL). A TLS-configured source is TLS on *every* connection, including the replication-slot lag sampler; a server with `ssl = off` fails the connection rather than silently downgrading it
-- **No `unsafe` in the shipped binary** — `src/main.rs` carries `#![forbid(unsafe_code)]`, which no inner `#[allow]` can override. The library is `forbid` too. The one allowlisted site is the server's `test_env` (the `std::env::set_var` a few tests need), held to that list by [an architecture guard](https://hupe1980.github.io/rustcdc/docs/engineering/)
+- **No `unsafe` anywhere** — every crate root carries `#![forbid(unsafe_code)]`, which no inner `#[allow]` can override, and [an architecture guard](https://hupe1980.github.io/rustcdc/docs/engineering/) fails the build if one drops it. Tests that need an environment variable get it from `.cargo/config.toml` rather than `std::env::set_var`
 
 ---
 

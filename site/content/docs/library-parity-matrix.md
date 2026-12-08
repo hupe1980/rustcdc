@@ -1,18 +1,15 @@
 +++
 title = "Comparison & scope"
-description = "How rustcdc compares to Debezium, Supabase etl, go-mysql and Flink CDC, and which capabilities are explicit non-goals."
+description = "How rustcdc compares to Debezium Engine, Supabase etl, go-mysql and pglogrepl: capabilities it implements, its known limits, and its non-goals."
 weight = 150
 +++
 
-This document defines how rustcdc evaluates feature completeness against other embeddable CDC libraries, while explicitly excluding full platform/daemon expectations.
+rustcdc is an embeddable CDC library, so it is compared with other embeddable CDC libraries —
+Debezium Engine, Supabase `etl`, go-mysql and pglogrepl — not with managed CDC platforms. This
+page lists what it implements, where it is behind, its architectural limits, and what it
+deliberately does not do.
 
-## Purpose
-
-Use this matrix to answer:
-- Is rustcdc complete enough for library use in production?
-- Which missing features are true gaps versus intentional non-goals?
-
-## Baseline Comparison Set
+## Which libraries is rustcdc compared with?
 
 Primary comparators (library/protocol-level):
 - Debezium Engine (embedded Java mode) — the reference implementation for CDC semantics, and the
@@ -24,10 +21,9 @@ Primary comparators (library/protocol-level):
 - pglogrepl (Go)
 - wal2json (PostgreSQL output plugin in C)
 
-### Where Supabase `etl` sits
+### How does rustcdc compare with Supabase `etl`?
 
-Checked against the repository, not its marketing, because it is the comparison a Rust reader
-will actually make:
+The comparison a Rust reader will make, checked against `etl`'s repository:
 
 | | Supabase `etl` | rustcdc |
 |---|---|---|
@@ -37,21 +33,17 @@ will actually make:
 | Destinations | A catalogue it owns — BigQuery stable, ClickHouse/DuckLake/Snowflake in progress | `SinkAdapter`: you write the destination, the runtime owns ordering and acknowledgement |
 | Delivery | at-least-once | at-least-once |
 
-The fork is the load-bearing difference, and it is a consequence rather than a choice: stock
-`tokio-postgres` exposes no replication-mode API, so a project that wants one either patches the
-client — which forecloses crates.io, since a published crate may not depend on a Git revision —
-or implements the protocol. rustcdc took the second path, which is why it installs as an
-ordinary dependency.
-
-The destination model is the other split, and it is a genuine trade rather than a deficit on
-either side: `etl` ships warehouse sinks you do not have to write, and rustcdc ships a sink
-contract for the systems nobody ships. Pick accordingly.
+Stock `tokio-postgres` exposes no replication-mode API, so a project either patches the client —
+which rules out crates.io, since a published crate may not depend on a Git revision — or
+implements the protocol, as rustcdc does. The destination model is a trade, not a deficit:
+`etl` ships warehouse sinks you do not have to write; rustcdc ships a sink contract for the
+systems nobody ships.
 
 Out-of-scope comparators for parity gating:
 - Managed CDC platforms and control planes
 - Standalone daemons as end-state products (for example, Maxwell)
 
-## Scoring Model
+## How is each capability scored?
 
 Each capability is assigned one of:
 - Must-have: required for library-grade release confidence
@@ -64,7 +56,7 @@ Status values:
 - Missing
 - Non-goal
 
-## Must-Have Capabilities (Release Gate)
+## Must-have capabilities (release gate)
 
 | Capability | Why this is mandatory for a library | rustcdc status | Evidence |
 |---|---|---|---|
@@ -76,7 +68,7 @@ Status values:
 | Capability reporting matches connector behavior | Prevents control-plane and operational misconfiguration | Implemented | crates/rustcdc/src/core/runtime.rs, crates/rustcdc/src/source/postgres.rs, crates/rustcdc/src/source/mysql.rs, crates/rustcdc/src/source/sqlserver.rs |
 | Public docs/API contract aligned with implementation | Prevents integration failures caused by stale guidance | **Implemented** — every Rust block in `README.md` and `site/content/docs/` is compiled and run by `cargo test --doc --all-features`, gated in CI. Blocks that cannot run are marked `ignore` with a stated reason. | `markdown_doctests` in crates/rustcdc/src/lib.rs, .github/workflows/ci.yml |
 
-## Should-Have Capabilities
+## Should-have capabilities
 
 | Capability | Why it matters | rustcdc status | Evidence |
 |---|---|---|---|
@@ -84,7 +76,7 @@ Status values:
 | Runtime health/admin introspection depth | Faster incident response and safer operations | Implemented | crates/rustcdc/src/core/runtime.rs |
 | Structured observability (metrics/tracing/logging) | Production diagnosis and SLO ownership | Implemented | tests/otel_metrics_integration.rs, tests/otel_tracing_integration.rs, tests/logging_structured.rs |
 | Built-in field mapping transform primitives (copy/rename/set/remove) | Covers common schema-alignment workloads without mandatory custom/WASM code | Implemented | crates/rustcdc/src/transform/field_mapping.rs, crates/rustcdc/src/transform/mod.rs, site/content/docs/config-reference.md |
-| Example/build matrix across sources | Prevents connector-specific integration drift | Implemented | .github/workflows/ci.yml, scripts/ci-policy-gate.sh, examples/ |
+| Example/build matrix across sources | Prevents connector-specific integration drift | Implemented | .github/workflows/ci.yml, scripts/ci-policy-gate.sh, crates/rustcdc/examples/ |
 | Connector version-compatibility test depth | Reduces production surprises on engine upgrades | Implemented (connector-specific depth varies) | tests/postgres_version_matrix.rs |
 | Resume-coordinate correctness under non-default server options | The coordinate a checkpoint records is only as good as the server option it was captured under, and the defaults hide the failures | Implemented | tests/mysql_binlog_compression_integration.rs (`binlog_transaction_compression = ON`), tests/sqlserver_window_truncation_integration.rs (two capture instances, truncated window), crates/rustcdc/src/checkpoint/mod.rs (`stream_position_regression`) |
 | PostgreSQL streaming replication protocol (`START_REPLICATION ... LOGICAL`) | The mechanism logical replication was designed around; the SQL alternative re-reads WAL on every poll and cannot be pushed | Implemented | crates/rustcdc/src/source/postgres/wire/, tests/postgres_wal_transport_parity_integration.rs (parity with `SqlPeek`, SCRAM-SHA-256, MD5, checkpoint resume) |
@@ -119,7 +111,7 @@ Status values:
 | One value representation across every connector and capture path | A snapshot row and a stream row for the same column arriving with different JSON types forces every sink to branch on which path delivered it — and a JSON number silently corrupts `numeric(38,4)` and `bigint` past 2^53 | Implemented — every scalar is a JSON string rendered by the column type's own output function, so a snapshot and the stream agree character for character | tests/postgres_value_representation_integration.rs, crates/rustcdc/src/source/postgres/query.rs (`row_as_text_json`), crates/rustcdc/src/source/sqlserver/parser.rs (`decode_row_json_as_text`) |
 | Delivery loop supplied by the library | `poll → send → flush → acknowledge` has exactly one safe order, and reversing the last two is silent data loss that surfaces months later | Implemented — `CdcRuntime::run_to_completion` | crates/rustcdc/src/core/runtime/runtime_lifecycle.rs (`run_to_completion_flushes_the_sink_before_acknowledging`) |
 
-## Intentional Non-Goals (Do Not Gate Library Releases)
+## Intentional non-goals
 
 | Capability | Classification rationale |
 |---|---|
@@ -127,10 +119,10 @@ Status values:
 | Turnkey sink ecosystem with hundreds of connectors | Platform distribution concern; library exposes traits/APIs instead |
 | Full orchestration and fleet management | Application/platform responsibility |
 
-## Known Architectural Limits
+## Known architectural limits
 
-These are not gaps against the comparison set so much as consequences of the Rust ecosystem, and
-they belong in an honest matrix because they shape the operational envelope:
+Consequences of the mechanism or the Rust ecosystem rather than gaps against the comparison set;
+they shape the operational envelope:
 
 | Limit | Consequence | Why it stands |
 |---|---|---|
@@ -145,8 +137,6 @@ they belong in an honest matrix because they shape the operational envelope:
 
 ## Where the comparison still favours the alternatives
 
-Recorded here rather than left implicit, because a matrix that only lists wins is not evidence:
-
 | Gap | Consequence |
 |---|---|
 | No Oracle, Db2, MongoDB or Cassandra connector | Debezium covers engines rustcdc does not, and Oracle in particular is where a large share of real CDC demand sits |
@@ -157,16 +147,14 @@ checkpoint — and reports events per second, with the database excluded on purp
 number measures the library rather than someone's laptop. Figures and method:
 [end-to-end runtime throughput](@/docs/reliability-testing.md#end-to-end-runtime-throughput).
 
-## Current Completeness Verdict
+## Is rustcdc complete enough for production library use?
 
-For embedded-library scope, rustcdc is release-viable with conditions:
-- Must-have set is implemented for the primary connector paths, and each release
-	must confirm connector-specific restart evidence remains current.
-- Should-have set is broadly implemented; remaining risk is concentrated in deployment-specific policy tuning and continuous evidence rigor.
-- The architectural limits above are documented rather than closed, and a deployment whose
-	workload sits against one of them (a latency SLO below the SQL Server poll interval, a
-	PostgreSQL server that requires SCRAM channel binding) should be evaluated against it
-	explicitly.
+For embedded-library scope, yes, with conditions:
+- The must-have set is implemented for every relational connector, and pinned by restart evidence.
+- The should-have set is implemented; the remaining risk is deployment-specific policy tuning.
+- The architectural limits above are open. Evaluate a workload that sits against one of them (a
+  latency SLO below the SQL Server poll interval, a PostgreSQL server that requires SCRAM
+  channel binding) explicitly.
 
 ## How to read a row
 
@@ -175,5 +163,5 @@ prevents — if a row cannot state one, it does not belong here. **Status** is `
 `Partial` with the limit named, or `Non-goal` with the reason. **Evidence** points at the
 code and the test that pins it; a status with no evidence is an opinion.
 
-Rows are added when a capability is genuinely comparable across projects. Where rustcdc is
-behind, the row says so — a comparison that only lists strengths is marketing.
+A row exists only where a capability is comparable across projects. Where rustcdc is behind,
+the row says so.

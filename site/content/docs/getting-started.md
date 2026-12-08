@@ -1,6 +1,6 @@
 +++
 title = "Getting started"
-description = "Install rustcdc, write a minimal configuration, and stream your first row-level change from PostgreSQL, MySQL, MariaDB or SQL Server in about ten minutes."
+description = "Install the rustcdc server with Homebrew, Cargo or Docker, configure PostgreSQL logical replication, and stream your first row change in about ten minutes."
 weight = 10
 +++
 
@@ -10,11 +10,13 @@ weight = 10
 > It streams live PostgreSQL changes to your terminal in under two minutes:
 > `cd demo && docker compose up`
 
-You need a database you can enable replication on, and either Rust or Docker. Pick the
-install path that matches where this will run — a binary for local development, VMs and
-bare metal, or the container image for Kubernetes and CI.
+To start with rustcdc, install the `rustcdc` binary (Homebrew, Cargo or Docker), give a
+replication user access to your database, write a `cdc.toml`, and run `rustcdc run`. You need
+a database you can enable replication on, and either Rust or Docker. This page uses PostgreSQL
+and the stdout sink; the [connector guides](@/docs/connectors/_index.md) cover MySQL, MariaDB and
+SQL Server.
 
-## Install with Homebrew
+## How do I install rustcdc with Homebrew?
 
 On macOS (Apple Silicon) and Linux (x86_64, arm64):
 
@@ -25,7 +27,7 @@ rustcdc --version
 
 The formula installs the release binary built with every connector and sink.
 
-## Install the binary
+## How do I build the binary from source?
 
 Requires Rust 1.97.0 or later (`rustup update stable`).
 
@@ -40,7 +42,7 @@ rustcdc --version
 Building from source needs `cmake`, `clang` and `perl` on the build host — they are
 required by `aws-lc-sys`, the cryptography backend used for TLS.
 
-### Choosing connectors
+### Which connectors does a build include?
 
 **A source build captures PostgreSQL only.** Connectors are cargo features, and the
 default is `postgres`:
@@ -50,7 +52,6 @@ default is `postgres`:
 | `postgres` | PostgreSQL logical replication | **yes** |
 | `mysql` | MySQL and MariaDB binlog | no |
 | `sqlserver` | SQL Server CDC | no |
-| `glue` | AWS Glue Schema Registry codec | no |
 
 ```bash
 # MySQL and MariaDB instead of PostgreSQL
@@ -60,21 +61,16 @@ cargo build --release --locked --no-default-features --features mysql
 cargo build --release --locked --all-features
 ```
 
-At least one connector is required; a build with none fails to compile rather than
-producing a binary that rejects every configuration.
-
-A connector you leave out is a driver you do not link, audit or patch. Every build links
-exactly one TLS stack — one `rustls`, one `rustls-webpki` — whichever connectors it has, and a
-test asserts it for the default build and for the all-features build the image ships.
-
-A config naming a connector the binary lacks is rejected at startup with the feature to
-rebuild with — it never loads silently.
+Sinks, codecs and schema registries are always built in. At least one connector is required;
+a build with none fails to compile. A connector you leave out is a driver you do not link,
+audit or patch, and a config naming a connector the binary lacks is rejected at startup with
+the feature to rebuild with.
 
 **The container image is built with `--all-features`** and carries every connector, so
 none of this applies if you deploy the image.
 
 
-## Run with Docker
+## How do I run rustcdc with Docker?
 
 The official image is multi-arch (`linux/amd64`, `linux/arm64`), runs as a
 non-root user, and is based on `distroless/cc` — no shell, no package manager.
@@ -92,7 +88,7 @@ docker run --rm ghcr.io/hupe1980/rustcdc-server:latest --version
 ```
 
 
-## Prepare PostgreSQL
+## How do I prepare PostgreSQL?
 
 rustcdc reads from the PostgreSQL logical replication stream. You need a replication user,
 and — before PostgreSQL 19 — `wal_level = logical`. **On 19 and later, skip step 1**: the default
@@ -118,7 +114,7 @@ CREATE PUBLICATION cdc_pub FOR TABLE public.orders, public.customers;
 > [PostgreSQL connector guide](@/docs/connectors/postgres.md#4-cloud-databases).
 
 
-## Create your config
+## Create your configuration file
 
 Generate a starter file:
 
@@ -168,7 +164,7 @@ rustcdc validate-config --config-file cdc.toml
 ```
 
 
-## First run
+## Start streaming
 
 ### Binary
 
@@ -231,7 +227,7 @@ docker compose up
 ```
 
 
-## Verify it's working
+## How do I verify it is working?
 
 Events stream to stdout as JSON lines — the full rustcdc event envelope
 (abridged; real events also carry `source`, `ts`, `transaction`, and
@@ -261,13 +257,12 @@ Or open `http://localhost:8080/ui` for the [console](@/docs/console.md). The ima
 Homebrew binary include it; a build from source needs `cargo xtask console` first.
 
 
-## Add a transform (optional)
+## How do I transform events? (optional)
 
-rustcdc can modify, filter, or enrich every event before it reaches the sink.
-Two modes are available:
+rustcdc can modify, filter or enrich every event before it reaches the sink, in one of two
+ways.
 
-**Native rules** — zero-code, declared in TOML. Good for filtering and simple
-field operations:
+**Native rules** — declared in TOML, no code:
 
 ```toml
 # Drop audit-log events and stamp provenance metadata onto customer events
@@ -291,13 +286,12 @@ name = "stamp-metadata"
   fields       = ["source_name", "offset", "table", "operation"]
 ```
 
-Available native actions: `unwrap`, `flatten`, `filter`, `route`,
-`metadata_projection`, `key_shaping`. For column redaction/masking, use a WASM
-module (below).
+Native actions: `unwrap`, `flatten`, `filter`, `route`, `metadata_projection`,
+`key_shaping`, `mask` (redact, hash or encrypt fields), `field_mapping` and `outbox`
+([transform rules](@/docs/configuration.md#transform-rules)).
 
-**WASM module** — arbitrary logic compiled from Rust, AssemblyScript, TinyGo,
-or any `wasm32` target. Use this for enrichment, complex routing, custom
-pseudonymisation, and anything native rules cannot express:
+**WASM module** — arbitrary logic compiled to `wasm32` from Rust, AssemblyScript or another
+language, for anything native rules cannot express:
 
 ```toml
 [pipeline.transform_runtime]
@@ -314,21 +308,19 @@ mode = "wasm"
 and Kubernetes deployment.
 
 
-## Production checklist
+## What to change before production
 
-Before going to production, work through these items:
-
-- [ ] **Sink** — swap `stdout` for `kafka`, `http`, or `iceberg`
+- [ ] **Sink** — swap `stdout` for `kafka`, `http`, `iceberg` or another sink
   ([sink configuration](@/docs/configuration.md#3-sink-sink-sinks))
 - [ ] **Kafka topic layout** — one topic, or `topic = "cdc.${schema}.${table}"` for one per
   table. Create them first; rustcdc does not
   ([topic naming](@/docs/configuration.md#topic-naming))
 - [ ] **Delivery contract** — set `delivery_contract = "at_least_once"` (default)
-  or `"effectively_once"` for Kafka
+  or `"effectively_once"` for Kafka or Iceberg
   ([delivery contracts](@/docs/concepts.md#3-delivery-contracts))
 - [ ] **State backend** — replace `local_fs` with `kafka_topic`, `redis`, or
   `postgresql` for HA ([state backends](@/docs/configuration.md#4-state-backends-state))
-- [ ] **Secrets** — all passwords via `{ env = "VAR" }`, never inline
+- [ ] **Secrets** — all passwords via `{ env = "VAR" }` or `{ file = "path" }`, never inline
 - [ ] **Audit trail** — enable signing and IP pseudonymisation
   ([security hardening](@/docs/configuration.md#7-admin-api-admin))
 - [ ] **Health probes** — wire `/livez` and `/readyz` to your orchestrator

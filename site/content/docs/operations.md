@@ -1,11 +1,14 @@
 +++
 title = "Operations"
-description = "Run rustcdc in production: CLI commands, health and readiness probes, Prometheus metrics, OpenTelemetry, replay, tuning profiles and Kubernetes deployment."
+description = "Run the rustcdc server in production: CLI commands, liveness and readiness probes, key metrics, replay, state migration, tuning and Kubernetes manifests."
 weight = 60
 +++
 
-Day-2 operations for rustcdc — keeping it running, diagnosing problems,
-and recovering from failures.
+Running the `rustcdc` server in production comes down to probing `/livez` and `/readyz`,
+alerting on `rustcdc_runtime_health` and its stall cause, shutting down with `SIGTERM`, and
+deploying one replica with `strategy: Recreate`. This page is the reference for each, plus the
+CLI, replay, state migration and tuning. Incident procedures are in the
+[runbook](@/docs/runbook.md).
 
 
 ## 1. CLI reference
@@ -140,9 +143,7 @@ The same answers are in the browser at `/ui` — see [Console](@/docs/console.md
 > These families are rendered by the library, so an embedder and this server export the
 > same names with the same labels, because one implementation renders them.
 
-### What the probes actually decide
-
-The three answer different questions, and the difference is the whole design:
+### What do the probes decide? {#what-the-probes-actually-decide}
 
 | Probe | Question | 503 means |
 |---|---|---|
@@ -150,13 +151,9 @@ The three answer different questions, and the difference is the whole design:
 | `/livez` | Should this process be **restarted**? | `error`, `source-degraded-timeout` or `poll-loop-stalled` |
 | `/readyz` | Should this replica take **traffic**, and should a rollout proceed? | `not ready`, `source-degraded` or `stalled:<cause>` |
 
-Both probes read the runtime's health verdict. That matters for one failure in
-particular: **a poll blocked inside the source produces no error.** A TCP connection that
-was accepted and then went silent, a database that stopped answering mid-query, a future
-that never completes — nothing fails, nothing changes state, and the two error-driven
-conditions stay quiet. Before the verdict was wired in, `/livez` answered `200 alive` for
-the life of such a process. The pipeline was dead and every signal Kubernetes had said it
-was fine.
+Both probes read the runtime's health verdict, because **a poll blocked inside the source
+produces no error**: a TCP connection that went silent, a database that stopped answering
+mid-query. Nothing fails and nothing changes state; only the verdict sees it.
 
 **Liveness restarts on one stall cause only, and the exclusions are deliberate:**
 
@@ -168,14 +165,11 @@ was fine.
 | `consumer_not_acknowledging` | 200 | 503 | The sink is not draining; restarting thrashes against an already-unhealthy downstream |
 | `delivery_failing` | 200 | 503 | The sink refuses the held batch — a missing topic, a revoked ACL. A restart creates neither, and replays the batch |
 
-Readiness excludes no cause because it costs nothing — it takes the pod out of rotation
-and stops a rollout rather than destroying in-flight work, and a stalled replica that
-reports itself ready is how a broken deploy reaches every pod. Its body carries the cause
-(`stalled:poll_loop_not_turning`), which is what `kubectl describe` shows you.
+Readiness fails on every cause: it only takes the pod out of rotation and stops a rollout,
+so a broken deploy does not reach every pod. Its body carries the cause
+(`stalled:poll_loop_not_turning`), which `kubectl describe` shows.
 
-**An idle pipeline is ready and alive.** A quiet source is the most common reason for a
-pipeline to be producing nothing, and treating it as a fault would take every healthy
-deployment out of rotation the moment its database went quiet.
+**An idle pipeline is ready and alive.** A quiet source is not a fault.
 
 `/livez` waits out `LIVEZ_STALL_TIMEOUT` on top of the runtime's own 30 s threshold, so
 with the recommended `failureThreshold: 3` / `periodSeconds: 10` a wedged pod restarts at
@@ -184,15 +178,10 @@ replays from the last checkpoint — so the delay is intentional.
 
 ### Control-plane liveness
 
-`/healthz` and `/livez` answer for the HTTP surface and the pipeline task. Neither answers
-for the **signal-action worker** — the single background task that executes every
-`execute_snapshot`, `pause_snapshot`, `resume_snapshot` and `stop_snapshot`.
-
-That distinction matters because the failure is quiet. If the worker exits, the pipeline
-keeps capturing, `/status` keeps reporting `snapshot_requests_available: true`, and `POST
-/signals` keeps answering `STARTED` — while every queued action is silently never executed.
-
-Two metrics make it visible:
+`/healthz` and `/livez` do not cover the **signal-action worker**, the background task that
+executes every `execute_snapshot`, `pause_snapshot`, `resume_snapshot` and `stop_snapshot`. If
+it exits, the pipeline keeps capturing and `POST /signals` keeps answering `STARTED` while no
+queued action runs. Two metrics make it visible:
 
 | Metric | Meaning |
 |---|---|
@@ -216,10 +205,8 @@ curl -s http://localhost:8080/openapi.json > admin.json
 npx @openapitools/openapi-generator-cli generate -i admin.json -g go -o ./client
 ```
 
-It is unauthenticated by design — it describes the *shape* of the API rather than any of
-this instance's state, and requiring a credential to discover how to authenticate is a
-loop. It carries no configuration; `/config` is the endpoint for that, and it needs a read
-token.
+It is unauthenticated: it describes the API's shape, not this instance's state, and carries no
+configuration (`/config` does, behind a read token).
 
 The document is **generated from the same crate as the handlers**, and
 `tests/architecture.rs` fails the build if the router serves a path the document omits, or
@@ -241,13 +228,14 @@ rustcdc status --admin-read-token-env RUSTCDC_READ_TOKEN --require-running
 
 | Metric | Alert threshold | Description |
 |---|---|---|
-| `rustcdc_runtime_health{verdict="stalled"}` | == 1 | Runtime is running but progress stopped. One-hot gauge: exactly one verdict label is 1. `verdict="idle"` is deliberately not alertable — a quiet database is not an incident, and is a verdict a healthy pipeline reaches whenever its source goes quiet. Logged once at WARN on entry, once at INFO on recovery |
+| `rustcdc_runtime_health{verdict="stalled"}` | == 1 | Runtime is running but progress stopped. One-hot gauge: exactly one verdict label is 1. `verdict="idle"` is not alertable — a quiet database is not an incident. Logged once at WARN on entry, once at INFO on recovery |
 | `rustcdc_runtime_stall_cause{cause=…}` | present | Which signal stalled: `source_position_lost` (the database invalidated the slot), `unconfirmed_source_position` (the database is retaining log), `poll_loop_not_turning` (this process or the source socket), `consumer_not_acknowledging` (the commit path), `delivery_failing` (the sink refuses the held batch). Emitted only while stalled, so presence is the condition — route pages on this rather than fanning one alert out to every team |
 | `rustcdc_runtime_poll_age_ms` | see runbook | Milliseconds since `poll_event_batch` last returned, empty batches included. Stays low on an idle source; growth means the loop itself has stopped turning |
 | `rustcdc_runtime_delivery_age_ms` | **do not alert** | Milliseconds since events last arrived. High on its own is a quiet database. A diagnostic to read beside the poll age, never a condition |
 | `rustcdc_runtime_idempotency_evictions_total` | sustained growth | The dedup window is too small for this deployment's replay distance, so duplicates older than the window stop being suppressed. Raise `runtime.idempotency.capacity` |
 | `rustcdc_runtime_idempotency_unidentifiable_total` | growth on a keyed table | Events with neither transaction metadata nor a resolvable primary key are deliberately **not** deduplicated. Expected for keyless tables; unexpected growth means a key is missing from the row image |
 | `rustcdc_dlq_events_total` | any increase | Events quarantined to `[dlq]`: refused by a sink, or failed by a transform under `transform_error_policy = "dead_letter"`. The checkpoint advances past them, so **any increase is recorded data loss** |
+| `rustcdc_iceberg_dead_letter_rows_total{reason=…}` | any increase | Rows the Iceberg sink wrote to its dead-letter table instead of their typed table, by [reason](@/docs/iceberg.md#the-dead-letter-table). Not lost: each row holds the event. `reason` says what to fix — the source, the table or the JSON Schema |
 | `rustcdc_replication_slot_lag_bytes` | > 1 GiB sustained | PostgreSQL slot WAL retention; growth risks slot invalidation (`max_slot_wal_keep_size`) or a full WAL volume |
 | `rustcdc_replication_slot_wal_status{status=…}` | `status="unreserved"` == 1 | The slot's `wal_status`, one-hot over `reserved`, `extended`, `unreserved`, `lost`. `unreserved` means the slot is lost at the next checkpoint unless the pipeline catches up — the one alert that fires while the slot can still be saved. `extended` does not page |
 | `rustcdc_replication_slot_safe_wal_size_bytes` | — | The slot's `safe_wal_size`: WAL that can still be written before the slot is endangered; negative once `unreserved`. Absent when `max_slot_wal_keep_size` is unlimited |
@@ -276,12 +264,10 @@ histogram_quantile(
 )
 ```
 
-`rustcdc_end_to_end_ack_lag_seconds_avg` and `_last` are also exported and are useful on a
-dashboard, but neither can express a freshness SLO. A pipeline delivering 99% of events in
-200 ms and 1% ten minutes late reports a healthy average and a `_last` that depends on
-which event happened to be most recent. The histogram bounds run from 100 ms to one hour,
-so the quantile stays meaningful while a pipeline works through a backlog rather than
-collapsing into `+Inf`.
+`rustcdc_end_to_end_ack_lag_seconds_avg` and `_last` are also exported for dashboards, but
+neither can express a freshness SLO: 1% of events ten minutes late barely moves the average.
+The histogram bounds run from 100 ms to one hour, so the quantile stays meaningful through a
+backlog.
 
 A recovering pipeline breaches this legitimately and clears on its own; sustained breach
 with no restart behind it means the sink cannot keep up with the source.
@@ -292,7 +278,7 @@ SLO alert rules for Prometheus are in
 
 ## 3. Graceful shutdown
 
-rustcdc handles `SIGTERM` and `SIGINT` gracefully:
+On `SIGTERM` or `SIGINT`, rustcdc:
 
 1. Stops accepting new events from the source
 2. Flushes the current in-flight batch to the sink
@@ -342,16 +328,14 @@ Schema history
 
 ### Checkpoint integrity
 
-Checkpoint files carry a `content_checksum` (SHA-256 over the other fields)
-that is verified on every load, and must be owner-only
-(`chmod 600`). This closes a silent-corruption path: a flipped bit in an LSN
-does not fail to parse — it resumes capture from a *wrong* position, skipping
-events with no error raised anywhere.
+Checkpoint files carry a `content_checksum` (SHA-256 over the other fields), verified on
+every load, and must be owner-only (`chmod 600`). A flipped bit in an LSN would otherwise
+parse and resume capture from a wrong position, skipping events silently.
 
 Consequences:
 
 - **Never edit a checkpoint file by hand.** A hand-edited file fails the
-  integrity check and the runtime refuses to start — by design.
+  integrity check and the runtime refuses to start.
 - `inspect-checkpoint` surfaces integrity failures as
   `Checkpoint error: … integrity check …` instead of printing a value.
 - To seed or repair a checkpoint (disaster recovery), use the official restore
@@ -435,7 +419,7 @@ verified by loading them through the runtime's own integrity gates.
    `rustcdc init-state --config-file cdc.toml` to seed the topic.
 3. Start the pipeline — on first start with seeded Kafka state it restores from
    the topic and continues from the checkpoint it finds there.
-5. Verify with `rustcdc inspect-checkpoint --config-file cdc.toml` and the
+4. Verify with `rustcdc inspect-checkpoint --config-file cdc.toml` and the
    Prometheus metrics.
 
 
@@ -484,10 +468,8 @@ curl -N -H "Authorization: Bearer $RUSTCDC_READ_TOKEN" \
 ```
 
 The terminal notification carries `tables_enqueued` — the number of tables the
-runtime actually took. Expect a delay of up to `runtime.max_poll_wait_ms` before it
-arrives: the pipeline services requests between polls rather than interrupting one,
-because cancelling a poll mid-transform would drop the events already taken from the
-source buffer.
+runtime took. Expect a delay of up to `runtime.max_poll_wait_ms`: requests are serviced
+between polls, so no poll is cancelled mid-transform.
 
 | Situation | Result |
 |---|---|
@@ -526,14 +508,12 @@ RUSTCDC_INTEGRATION=1 cargo test -p rustcdc-server --all-features --test integra
 RUSTCDC_INTEGRATION=1 cargo test -p rustcdc-server --all-features --test integration_mysql    -- --test-threads=1
 ```
 
-`--test-threads=1` is required: each suite binds a fixed host port and a fixed container
-name, deliberately, so a killed run leaves exactly one thing to clean up.
+`--test-threads=1` is required: each suite binds a fixed host port and container name.
 
 Requires a working Docker daemon. Without `RUSTCDC_INTEGRATION=1` every test returns
-immediately — and `tests/architecture.rs::every_integration_suite_is_run_by_ci` enumerates
-`tests/integration_*.rs` from disk and asserts each one is named in the workflow. A suite
-that CI does not run is not merely unrun: it is env-gated, so it *reports success*. Adding
-a suite and forgetting to wire it up fails the unit suite.
+immediately and reports `ok`, so check the duration.
+`tests/architecture.rs::every_integration_suite_is_run_by_ci` fails if a
+`tests/integration_*.rs` suite is not named in the CI workflow.
 
 What it covers:
 
@@ -621,9 +601,9 @@ windows), relax the thresholds to avoid unnecessary restarts:
 
 ```toml
 [runtime]
-recoverable_error_breaker_consecutive_threshold = 30     # was 10
-recoverable_error_breaker_cooldown_ms           = 60000  # 1 min was 30s
-recoverable_error_breaker_max_open_cycles       = 10     # was 3
+recoverable_error_breaker_consecutive_threshold = 30     # default 10
+recoverable_error_breaker_cooldown_ms           = 60000  # default 30000
+recoverable_error_breaker_max_open_cycles       = 10     # default 3
 ```
 
 
@@ -734,11 +714,11 @@ If the container OOMs:
 
 ### Credentials
 
-All secrets support inline env-var references:
+A secret is a reference to an environment variable or a file (read relative to the config file, without its trailing newline — a mounted Kubernetes or Docker secret):
 
 ```toml
 password    = { env = "POSTGRES_PASSWORD" }
-bearer_token = { env = "INGEST_TOKEN" }
+bearer_token = { file = "/run/secrets/ingest_token" }
 ```
 
 Credentials backed by `SecretString` are never emitted in logs, config snapshots
@@ -766,16 +746,9 @@ than listing them, so a spelling no enumerated test thought of is still covered.
 
 ### Control-plane panic guard
 
-Every admin handler runs behind a panic guard: a panic becomes a logged `500` rather than
-an aborted task, which is what a client would otherwise see as a bare connection reset
-with no status, no body and nothing in the log. The panic payload is logged but never
-returned — it can carry file paths and internal state.
-
-This is defence in depth, not a licence to panic. It exists because a panic *was* reachable
-from outside: the audit-trail detail was capped with a byte slice, which aborted the task
-whenever the budget landed inside a multi-byte character. Any write-scope token could
-trigger it, and doing so killed the signal-action worker for the life of the process —
-after which every asynchronous signal was accepted, answered `STARTED`, and never run.
+Every admin handler runs behind a panic guard: a panic becomes a logged `500` rather than a
+bare connection reset. The panic payload is logged but never returned, because it can carry
+file paths and internal state.
 
 ### Transport encryption
 
@@ -783,28 +756,23 @@ after which every asynchronous signal was accepted, answered `STARTED`, and neve
 source, including the replication-slot lag sampler behind
 `rustcdc_replication_slot_lag_bytes`.
 
-That inclusion matters: a sampler exempt from the transport setting would put the
-replication password on the wire in the clear every 15 seconds for the life of the
-process, with nothing in the logs to say so. It builds its TLS client from the same
-`ca_cert_path` / `client_cert_path` / `client_key_path` as the capture connection, and a
-transport it cannot honour fails the sample rather than downgrading it.
+The sampler builds its TLS client from the same `ca_cert_path` / `client_cert_path` /
+`client_key_path` as the capture connection, and a transport it cannot honour fails the
+sample rather than downgrading it.
 
-The connector does not accept `sslmode=prefer` semantics either: a TLS transport
-against a server with `ssl = off` fails to connect. If you need plaintext,
-say so — the configuration is the audit record.
+There is no `sslmode=prefer`: a TLS transport against a server with `ssl = off` fails to
+connect. Plaintext must be configured explicitly.
 
 ### Metric units
 
 Every duration and latency family is exported in **seconds**, per the Prometheus
 base-unit convention, and captured at microsecond resolution.
 
-Microsecond resolution matters because per-event work is measured in microseconds: capture
-it with millisecond truncation against bounds starting at 1 ms and every sample lands in
-the same bucket, making all quantiles identical — a tenfold regression would produce no
-visible change at all.
+Per-event work takes microseconds, so millisecond truncation would put every sample in one
+bucket.
 
-`rustcdc_runtime_checkpoint_age_ms` is deliberately unchanged; use
-`rustcdc_slo_checkpoint_age_seconds` for alerting, which is what the shipped rules do.
+The exception is `rustcdc_runtime_checkpoint_age_ms`, a millisecond gauge rendered by the
+library; alert on `rustcdc_slo_checkpoint_age_seconds`, as the shipped rules do.
 
 ### Alert rules
 
@@ -814,13 +782,9 @@ visible change at all.
 * `tests/alert_rules.rs` — that every metric a rule references is one the server
   actually **emits**.
 
-The second exists because promtool cannot know which metrics exist. Eighteen of the
-twenty-nine metrics the rules referenced turned out not to exist at all, so two thirds of
-the alerting was silent while looking configured — including the checkpoint-age,
-delivery-latency, revoked-token and crash-window-detection alerts. A rule that cannot
-fire is worse than no rule: its silence reads as health.
-
-If you add a rule, run `cargo test --test alert_rules`.
+promtool cannot know which metrics exist, and a rule on a metric that is never emitted stays
+silent while looking configured. If you add a rule, run
+`cargo test -p rustcdc-server --test alert_rules`.
 
 ### Audit trail
 
@@ -852,13 +816,10 @@ openssl rand -hex 16
 When `audit_ip_salt_env` is unset, a random salt is generated at startup —
 pseudonyms are not correlatable across restarts.
 
-**Verify signing is actually on.** Both settings degrade to "no signature" /
-"ephemeral salt" rather than refusing to start, because an audit-trail
-misconfiguration should not take a running pipeline down. That makes the failure
-quiet by design, so check for it: an unset or malformed
-`audit_signing_key_env` variable logs at `warn` on startup, and exports carry no
-signature. Grep the first seconds of the log after any change to these settings —
-an unsigned audit trail found during an incident is an audit trail you do not have.
+**Verify signing is on.** Both settings degrade to "no signature" / "ephemeral salt"
+rather than refusing to start, so an audit-trail misconfiguration does not stop the
+pipeline. An unset or malformed `audit_signing_key_env` variable logs at `warn` on startup
+and exports carry no signature: check the log after any change to these settings.
 
 ### Admin API hardening
 
@@ -866,18 +827,17 @@ an unsigned audit trail found during an incident is an audit trail you do not ha
 [admin]
 # Bind to localhost only (default); expose externally via ingress/proxy
 bind = "127.0.0.1:8080"
+# Rate limits for /metrics (defaults 20 rps, burst 40)
+metrics_rate_limit_rps   = 10
+metrics_rate_limit_burst = 20
 
 # TLS between ingress and rustcdc
 [admin.tls]
 cert_file = "/etc/rustcdc/tls/server.pem"
 key_file  = "/etc/rustcdc/tls/server-key.pem"
-
-# mTLS (require client cert)
-ca_file = "/etc/rustcdc/tls/ca.pem"
-
-# Rate limits
-metrics_rate_limit_rps   = 10
-metrics_rate_limit_burst = 20
+# mTLS: require a client certificate signed by this CA
+client_ca_file      = "/etc/rustcdc/tls/ca.pem"
+require_client_cert = true
 ```
 
 **Only name a proxy in `trusted_proxy_ips` if the admin listener is genuinely behind it.**
@@ -891,13 +851,11 @@ why the direction matters.
 
 The `rustcdc_sink_*` and `rustcdc_iceberg_*` families report the transport's own view of
 delivery — HTTP status classes, batch-size and retry-delay histograms, pending bytes,
-Iceberg orphaned files, Kafka OAUTHBEARER token health. They are
-sampled once per batch from the sink bindings directly, not through the routing layer,
-because the router's generic adapter interface has room for four counters and these are
-thirty. With `[[pipeline.routes]]` configured they are the **sum across every route**, so a
+Iceberg orphaned files and dead-lettered rows, Kafka OAUTHBEARER token health. They are
+sampled once per batch from the sink bindings directly, not through the routing layer. With `[[pipeline.routes]]` configured they are the **sum across every route**, so a
 per-sink breakdown needs one process per sink.
 
-Four of these back shipped alert rules — `CDCIcebergOrphanedFiles`,
+Five of these back shipped alert rules — `CDCIcebergOrphanedFiles`, `CDCIcebergDeadLetterRows`,
 `RUSTCDCHttpBatchOldestEventAgeHigh`, `RUSTCDCKafkaOAuthTokenFetchFailing` and
 `RUSTCDCKafkaOAuthTokenNearExpiry` — so a dashboard showing them flat at zero under real
 traffic is a bug report, not a healthy pipeline.
@@ -932,20 +890,11 @@ metadata:
   name: rustcdc
 spec:
   replicas: 1
-  # `Recreate`, not the default `RollingUpdate` — this is load-bearing, not tidiness.
-  #
-  # A Deployment with replicas: 1 and no strategy gets maxSurge 25% (→ 1) and
-  # maxUnavailable 25% (→ 0). Kubernetes therefore starts the new pod and waits for it
-  # to become Ready *before* terminating the old one, so every `kubectl rollout restart`
-  # runs two instances against one pipeline's state. With a remote state backend they
-  # both write checkpoints and the durable position can move backwards; with local_fs
-  # the owner lease correctly refuses the second pod, which never becomes Ready, and the
-  # rollout deadlocks because maxUnavailable is 0.
-  #
-  # `Recreate` terminates the old pod first. That means a visible gap in capture during
-  # the rollout — bounded by terminationGracePeriodSeconds plus startup. For a
-  # single-writer system that gap is the correct trade, and the source retains the
-  # changes: the pipeline resumes from its checkpoint.
+  # `Recreate`, not the default `RollingUpdate`. With replicas: 1 a rolling update starts
+  # the new pod before stopping the old one (maxSurge 1, maxUnavailable 0): two instances
+  # against one pipeline's state. The owner lease refuses the second, which never becomes
+  # Ready, and the rollout deadlocks. `Recreate` stops the old pod first; capture pauses for
+  # terminationGracePeriodSeconds plus startup, and the source retains the changes.
   strategy:
     type: Recreate
   selector:
@@ -1080,24 +1029,20 @@ crashed owner's lease expires after 60 s, so recovery needs no manual step, and 
 whose lease is stolen while it was partitioned discovers this on its next heartbeat and
 stops writing rather than continuing blind.
 
-`local_fs` gets one refinement the others cannot: if the recorded owner is a process **on
-this host** whose PID is no longer running, the lease is taken over immediately rather than
-after the TTL. That is the ordinary crash-and-restart case — systemd or a container runtime
-bringing the process back seconds later — and waiting a minute for a directory nobody holds
-would be worse than the problem the lease solves. A lease from another host is never
-second-guessed this way: a foreign PID means nothing locally, and treating it as stale is
-precisely how two hosts came to share one NFS state directory.
+`local_fs` adds one refinement: if the recorded owner is a process **on this host** whose
+PID is no longer running, the lease is taken over immediately rather than after the TTL — the
+ordinary crash-and-restart case. A lease from another host is never taken over early, because
+a foreign PID means nothing locally.
 
 **What this does not do.** Acquisition is read-then-write, not compare-and-swap, so two
-instances starting inside the same millisecond-scale window can both see a free slot. It
-converts the common silent interleave — two writers, last-write-wins, the durable position
-sliding backwards — into a loud refusal. It is not a substitute for a store with real CAS,
-and on a filesystem that does not honour write visibility across hosts it guarantees
-nothing. `strategy: Recreate` and `ReadWriteOnce` are still the right things to configure — the
-lease is a second line of defence, not a replacement for them.
+instances starting inside the same millisecond-scale window can both see a free slot. It turns
+the common case — two writers, last-write-wins, the durable position sliding backwards — into a
+loud refusal, but it is not compare-and-swap, and on a filesystem that does not honour write
+visibility across hosts it guarantees nothing. Configure `strategy: Recreate` and
+`ReadWriteOnce` regardless.
 
 Deleting `owner_lease.json` by hand forces a takeover. Do that only when you are certain no
-other process is running, because it is exactly the safety this file provides.
+other process is running.
 
 ### ConfigMap
 
@@ -1163,16 +1108,14 @@ data:
 2. `kubectl rollout restart deployment/rustcdc` (triggers graceful shutdown).
 3. The connector resumes from the last checkpoint automatically.
 
-With `strategy: Recreate` (see the manifest above — it is required, not optional) the
-old pod is fully terminated before the new one starts. Capture pauses for roughly
+With `strategy: Recreate` (required; see the manifest above) the old pod is fully terminated before the new one starts. Capture pauses for roughly
 `terminationGracePeriodSeconds` plus startup time; the source retains the changes and
 the new pod resumes from the checkpoint. Watch `rustcdc_slo_checkpoint_age_seconds`
 return to baseline to confirm the resume.
 
 ### State format changes
 
-If a new version introduces an incompatible state format, the release notes will
-say so explicitly. In that case:
+The release notes name any incompatible state-format change. For one:
 
 1. Run `rustcdc migrate-state` with the old binary to export state.
 2. Update the binary.
@@ -1180,8 +1123,7 @@ say so explicitly. In that case:
 
 ### Replication slot recreation
 
-If a new version requires a fresh replication slot (rare; only after major
-connector reworks):
+If the release notes call for a fresh replication slot:
 
 1. Stop the pipeline.
 2. Drop the existing slot: `SELECT pg_drop_replication_slot('cdc_slot');`

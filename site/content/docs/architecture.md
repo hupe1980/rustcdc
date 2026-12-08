@@ -1,23 +1,15 @@
 +++
 title = "Architecture"
-description = "How capture, the commit barrier, checkpointing and the snapshot-to-stream handoff fit together in rustcdc."
+description = "rustcdc architecture: the commit barrier, checkpoint invariants, DBLog incremental snapshots with watermarks, PostgreSQL WAL transports and extension points."
 weight = 20
 +++
 
-This document describes the runtime architecture, safety properties, and extension boundaries of rustcdc.
+rustcdc is a runtime that reads a source's change log, hands events to a consumer in batches,
+and advances the durable checkpoint, and then the source's own position, only after the consumer
+acknowledges them. This page covers that ordering, the invariants it rests on, how snapshots hand
+off to the stream, and where you can extend it.
 
-## Design Goals
-
-rustcdc is designed for:
-
-- deterministic change-event delivery
-- restart-safe progress tracking
-- source-agnostic event processing
-- embeddable runtime operation
-
-## System Overview
-
-At a high level, the runtime executes the following pipeline:
+## How does an event reach the sink and the checkpoint? {#system-overview}
 
 1. source connector emits snapshot or stream records
 2. runtime converts records into canonical `Event` envelopes
@@ -26,32 +18,23 @@ At a high level, the runtime executes the following pipeline:
 5. checkpoint backend persists offsets
 6. source confirmation advances only after durable checkpoint commit
 
-This ordering preserves replay safety under failure and restart.
+This ordering is what makes a restart replay rather than lose.
 
-## Component Map
+## Where is each part in the code? {#component-map}
 
 - `crates/rustcdc/src/core/`: runtime lifecycle, event model, commit barrier, errors, observability
-- `crates/rustcdc/src/source/`: PostgreSQL, MySQL, SQL Server source implementations
+- `crates/rustcdc/src/source/`: PostgreSQL, MySQL, MariaDB, SQL Server and Snowflake sources
 - `crates/rustcdc/src/checkpoint/`: checkpoint traits and concrete persistence backends
 - `crates/rustcdc/src/schema_history/`: schema-history abstraction and backends
 - `crates/rustcdc/src/transform/`: transform interfaces and transform pipeline logic
 - `crates/rustcdc/src/wasm/`: sandboxed WASM transform runtime
 - `crates/rustcdc/src/testkit/`: fixtures and conformance harnesses
 
-## Runtime Model
+## What does the runtime guarantee? {#safety-invariants}
 
-`CdcRuntime` is the orchestrator and owns:
-
-- source connector state
-- in-memory delivery buffers
-- checkpoint commit coordination
-- runtime health and metrics surfaces
-
-The runtime consumer boundary is batch-based and ack-driven.
-
-## Safety Invariants
-
-The following invariants define correctness:
+`CdcRuntime` owns the source connector, the in-memory delivery buffers, checkpoint commit
+coordination, and health and metrics. Its consumer boundary is batch-based and ack-driven, and
+these invariants define correctness:
 
 1. no checkpoint advancement without explicit ack
 2. no source confirmation beyond checkpointed progress
@@ -60,16 +43,11 @@ The following invariants define correctness:
 5. runtime lifecycle transitions are explicit and validated
 6. a durable checkpoint never moves the **stream position** backwards
 
-Invariant 6 is enforced by `FileCheckpoint`, independently of any connector, and exists because
-the other five are all expressed in terms of the committed-event *count*. A count keeps rising
-while a connector hands the checkpoint a position it cannot have reached, which is strictly
-worse than forgetting progress: the counters say the pipeline is healthy while the recorded
-resume point sits before data the sink has already accepted. `FileCheckpoint::save`
-therefore compares the connector-native coordinate against the record it is replacing and
-refuses a regression with an error naming both positions.
-
-**How strictly it can compare depends on what the source guarantees**, and the guard is only as
-strict as each one allows:
+Invariant 6 is enforced by `FileCheckpoint`, independently of any connector, because the other
+five count committed events, and a count keeps rising even when a connector hands over a
+position it cannot have reached. `FileCheckpoint::save` compares the connector-native
+coordinate with the record it replaces and refuses a regression, naming both positions. How
+strictly it can compare depends on the source:
 
 | Source | Compared | Why not more |
 |---|---|---|
@@ -81,7 +59,7 @@ strict as each one allows:
 
 A renamed replication slot is never comparable to the old one, in any source.
 
-## Snapshot And Stream Handoff
+## How do snapshots hand off to the stream? {#snapshot-and-stream-handoff}
 
 There are two ways to load rows that already exist when capture starts.
 
@@ -174,7 +152,7 @@ the snapshot with `table_conditions` to rows that are not being written.
 The in-flight transaction id is one way to identify what a chunk read could not see. It is not the
 only one, and MySQL supports a different one — which is what this connector uses.
 
-`SHOW MASTER STATUS`'s file-and-position advances at the binlog **flush** stage, before the InnoDB
+The binary log status's file-and-position advances at the binlog **flush** stage, before the InnoDB
 engine commit that makes rows visible, and that is what opens the race. `Executed_Gtid_Set` is
 updated **after** the engine commit, so a GTID present in it belongs to a transaction whose rows
 are already visible. The bracket is therefore a set difference:
@@ -190,8 +168,8 @@ absent from `high`'s set committed *after* that read, and suppressing it would d
 value.
 
 This is the mechanism Debezium's read-only incremental snapshot uses, and it requires
-`gtid_mode = ON`. The set is the last column of `SHOW MASTER STATUS`, so it costs no extra round
-trip.
+`gtid_mode = ON`. The set is the last column of `SHOW MASTER STATUS` (`SHOW BINARY LOG STATUS` on
+MySQL 8.4 and later), so it costs no extra round trip.
 
 **How the driver accommodates it.** The bracket decision belongs to the backend rather than to the
 driver, because only the backend knows whether its watermark is an ordered coordinate or a set —
@@ -249,34 +227,24 @@ is the correct thing to apply. If a column genuinely cannot be filled — a sche
 the chunk window naming a column the table no longer has — the driver logs a WARN with the table,
 key and columns rather than staying silent.
 
-An event **past** the high watermark is deliberately not suppressed: it committed after the
-`SELECT` finished, so the chunk row is still needed as that row's base state. What the
-algorithm requires instead is that the chunk goes out **at** the high watermark, ahead of any
-later event. DBLog gets that for free by emitting the buffered chunk the moment it reads the
-high-watermark marker out of the log; rustcdc reads the log in batches, and one batch
-routinely straddles the watermark — an event at LSN 900 and one at 1200 arrive together. Such
-a batch is split at the first event past the watermark: head, chunk, tail. Returning it whole
-and the chunk afterwards would apply the 1200 value and then the chunk's older value on top,
-which is the stale-row resurrection step 5 exists to prevent, moved one step later.
+An event **past** the high watermark is not suppressed: it committed after the `SELECT`, so
+the chunk row is its base state, and the chunk must go out **at** the high watermark, ahead of
+it. rustcdc reads the log in batches, and one batch can straddle the watermark (an event at LSN
+900 and one at 1200 together), so such a batch is split at the first event past the watermark:
+head, chunk, tail. Otherwise the chunk's older value would land on top of the newer one.
 
 While the tail is held back the driver reports **no** durable position, because the inner
 stream has already consumed events the consumer has not been given; the snapshot rows in
 between become non-persistent barrier entries and the held-back events carry the position
 forward with their own offsets a moment later.
 
-The keyset cursor is persisted **inside the checkpoint offset** — the same atomic, fsynced,
-checksummed record as the stream position — so a restart resumes at the chunk boundary rather
-than re-reading the table. The coupling is deliberate: a chunk cursor is only meaningful
-relative to the stream position it was captured against, and two separately written files
-could disagree after a crash between them.
+The keyset cursor is persisted **inside the checkpoint offset**, the same atomic, fsynced,
+checksummed record as the stream position, because a chunk cursor means something only next to
+the stream position it was captured against. A restart resumes at the chunk boundary rather than
+re-reading the table.
 
-Because that record is written on **every** commit — including commits of the live stream
-events that flow past while a chunk is in its collect phase — the cursor advances only once a
-chunk has been fully handed to the consumer, never when it is read. A restart therefore re-reads
-at most one chunk, which is the at-least-once behaviour the rest of the pipeline already
-guarantees. Advancing at read time instead would make a cursor durable before its rows existed
-anywhere, and a restart would resume *after* rows that were never emitted — up to `chunk_size`
-rows missing from the snapshot, with no error and no counter to notice it by.
+The cursor advances only once a chunk has been fully handed to the consumer, never when it is
+read, so a restart re-reads at most one chunk and never skips one.
 
 #### A re-snapshot must not look like a replay
 
@@ -302,7 +270,7 @@ the offset encoding. The three
 built-in connectors go through that interface, and so can yours — see
 [Incremental snapshot for a custom source](@/docs/api.md#incremental-snapshot-for-a-custom-source).
 
-## Source-Specific Notes
+## How does each source connector work? {#source-specific-notes}
 
 ### PostgreSQL
 
@@ -325,9 +293,8 @@ Updates.
   upgrade, SCRAM-SHA-256 / MD5 / cleartext authentication, the `CopyBoth` loop, and feedback.
   `tokio-postgres` exposes no `CopyBoth` or replication-mode API, so the protocol is
   unreachable through it; the published crate that does implement it declares `rustls` without
-  `default-features = false`, which would force `aws-lc-rs` on every PostgreSQL-only build — and
-  Cargo unifies features, so a dependent cannot opt out. Roughly 900 lines of stable, well-specified protocol was the cheaper
-  side of that trade.
+  `default-features = false`, which would force `aws-lc-rs` on every PostgreSQL-only build that
+  a dependent could not opt out of.
 - On PostgreSQL 14+ `proto_version '2'` with `streaming 'on'` is negotiated (unless
   `stream_in_progress_transactions = false`), otherwise `proto_version '1'`. The client holds a
   streamed transaction until `Stream Commit` and drops it on `Stream Abort`, so the decoder only
@@ -343,6 +310,10 @@ Updates.
 - `confirm_lsn` sends its Standby Status Update immediately when the position advances rather
   than deferring to the status interval. `confirmed_flush_lsn` is what releases WAL, and that is
   the one thing a replication slot must not sit on.
+- A **heartbeat** sends the status update when one is due and no poll is reading the socket.
+  The runtime polls, then waits on the sink; without it a sink stalled past
+  `wal_sender_timeout` ends the connection. It reports the durable position only, so the
+  commit barrier is untouched, and holds the stream weakly so it ends with it.
 
 `WalTransport::SqlPeek` reads the same slot with `pg_logical_slot_peek_binary_changes` over an
 ordinary connection. It needs neither the `REPLICATION` role attribute nor a direct connection,
@@ -354,12 +325,10 @@ which makes it the fallback where those cannot be arranged — at a real cost:
   pins `restart_lsn` and widens that span, so it is worth watching against `pg_current_wal_lsn()`
   — though how expensive the re-read becomes depends on whether that WAL is still cached, which
   [measured performance](@/docs/reliability-testing.md#measured-performance) does not settle
-- delivery latency is bounded by the poll interval rather than pushed by the server. **Note
-  this does not make it slower in every case:** measured on a small backlog with no
-  long-running transaction, `SqlPeek` shows a *lower* p50 than streaming, because it polls in
-  tight, small batches. Its disadvantage is structural rather than constant — the re-scan cost
-  grows with the gap between `restart_lsn` and `confirmed_flush_lsn`, and that gap is set by
-  the source's workload, not by rustcdc. See
+- delivery latency is bounded by the poll interval rather than pushed by the server. On a
+  small backlog with no long-running transaction `SqlPeek` measures a *lower* p50 than
+  streaming; its cost is the re-scan, which grows with the gap between `restart_lsn` and
+  `confirmed_flush_lsn` that the source's workload sets. See
   [measured performance](@/docs/reliability-testing.md#measured-performance)
 - each poll is bounded by a server-side `statement_timeout` so the connection is always returned
   to a ready state, and a poll that exceeds its budget **halves** the decode window rather than
@@ -371,12 +340,15 @@ which makes it the fallback where those cannot be arranged — at a real cost:
   PostgreSQL refuses to advance a slot an active walsender holds
 
 The two transports share the decoder, event construction, table filtering and checkpointing;
-only the route the bytes take differs, and `SqlPeek` always negotiates `proto_version '1'`. `tests/postgres_wal_transport_parity_integration.rs`
-captures one workload through both and asserts the resulting events — including each change's
-LSN — are identical, so their checkpoints stay interchangeable.
-- runtime tracks in-memory and persisted LSN progress
-- replication slot advancement follows durable commit progression
-- startup guards detect slot/checkpoint divergence
+only the route the bytes take differs, and `SqlPeek` always negotiates `proto_version '1'`.
+`tests/postgres_wal_transport_parity_integration.rs` captures one workload through both and
+asserts the resulting events, each change's LSN included, are identical, so their checkpoints
+are interchangeable. On either transport the slot advances only with durable commit progress,
+and startup detects a slot and checkpoint that diverge.
+
+A server error is classified by its SQLSTATE on every connection: `28…` is `AuthFailed`,
+`42704` (a dropped slot or publication) `SlotNotFound`, `53…` `QuotaExceeded`, a broken
+connection or a server shutting down `NetworkTransient`. The first two are not retried.
 
 ### MySQL / MariaDB
 
@@ -398,9 +370,9 @@ LSN — are identical, so their checkpoints stay interchangeable.
 - each capture instance is read from its own capture floor, so enabling CDC on a new table
   while the stream is running is a normal operation rather than a retention error
 
-## Extension Points
+## How can rustcdc be extended? {#extension-points}
 
-rustcdc is designed to be extended through typed interfaces:
+Through typed interfaces:
 
 - `Source` for capture connectors the crate does not ship, driven via `register_source`
 - `IncrementalSnapshotBackend` for non-blocking DBLog snapshots on a custom source
@@ -409,69 +381,47 @@ rustcdc is designed to be extended through typed interfaces:
 - `SinkAdapter` for sink-side delivery adapters; `BoxedSink` for type-erased storage; `FanOutSinkAdapter` for concurrent multi-sink fan-out
 - WASM transform ABI for sandboxed transform logic
 
-## Observability Model
+## Observability
 
-The runtime provides structured operational state through:
+The runtime exposes its state through admin snapshots, Prometheus-style metrics and
+structured log fields.
 
-- admin snapshots
-- Prometheus-style metric export
-- structured logging fields
+## What delivery does the library guarantee? {#delivery-guarantees}
 
-These surfaces are intended to integrate directly with service control planes and monitoring stacks.
+### At-least-once at the `commit_ack` boundary {#at-least-once-boundary}
 
-## Failure Semantics
-
-rustcdc provides at-least-once delivery semantics at the runtime boundary.
-
-Operationally:
-
-- ack after durable sink write minimizes data loss risk
-- delayed ack may replay previously delivered events
-- destination-side idempotency is recommended for strict correctness under retries
-
-## Delivery Guarantees
-
-### At-Least-Once Boundary
-
-The runtime guarantees **at-least-once delivery** between the source connector and the consumer callback. The guarantee boundary works as follows:
+The runtime guarantees **at-least-once delivery** between the source connector and the
+consumer:
 
 1. Events are polled from the source and buffered in `CommitBarrier`.
 2. The consumer calls `runtime.commit_ack(token)` after writing all events in the acknowledged batch to the destination.
 3. The runtime persists the checkpoint and then calls `stream.confirm_lsn(...)` when the connector supports source-side confirmation.
 4. **Failure window**: if source confirmation fails (network partition, connector restart), the source may replay events already delivered to the consumer.
 
-Consumers **must** tolerate duplicate delivery. Monitor replay windows via destination-side deduplication signals and runtime checkpoint age/lag metrics.
+Consumers **must** tolerate duplicate delivery. Acknowledge only after the destination write
+is durable; a later ack widens the replay window, never loses data.
 
-### Idempotent Consumer Design Patterns
+### How can a consumer absorb duplicates? {#idempotent-consumer-design-patterns}
 
-Recommended patterns for consumers to absorb duplicate events:
 
 - **Event deduplication table**: maintain a `processed_lsn` / `event_id` set in the destination and skip rows already present.
 - **Upsert by primary key**: for row-level CDC, use INSERT … ON CONFLICT DO UPDATE semantics so replaying the same row is idempotent.
 - **Outbox pattern**: pair rustcdc with a transactional outbox in the destination; the outbox write and the commit become one transaction.
 - **Sequence-gated apply**: checkpoint the last-applied LSN in the destination table; skip events with `lsn ≤ last_applied`.
 
-### Exactly-Once Patterns
+### Exactly once {#exactly-once-patterns}
 
-rustcdc does not provide a built-in exactly-once transport protocol at the runtime boundary.
-Exactly-once behavior is achieved by destination-side design, such as transactional outbox,
-deduplication keys, or idempotent upserts.
+The `commit_ack` boundary itself is at-least-once. Exactly-once comes from the destination: a
+sink that commits its records and its position together (the server's transactional Kafka,
+Snowflake and Iceberg sinks, see [delivery contracts](@/docs/concepts.md#3-delivery-contracts)),
+or a consumer that deduplicates by position or upserts by key. Writing to two destinations at
+once needs both durable before `commit_ack`; a failure in either leaves the batch to replay.
 
-### Two-Phase Commit Patterns
+## Related documentation
 
-For heterogeneous destinations (e.g., Kafka + relational DB), use two-phase commit:
-
-1. **Prepare phase**: write events to both destinations speculatively.
-2. **Commit phase**: call `runtime.commit_ack(token)` only after both destinations confirm durability.
-3. **Abort / rollback**: if either destination fails, abort and allow the runtime to replay.
-
-This is not built into rustcdc directly; it requires the consumer to coordinate the two-phase protocol around batch ack and runtime checkpoint commit boundaries.
-
-## Related Documentation
-
-- [API Guide](@/docs/api.md)
-- [Configuration Reference](@/docs/config-reference.md)
-- [Schema Evolution and DDL Capture](@/docs/schema-evolution.md)
-- [Reliability Testing Guide](@/docs/reliability-testing.md)
-- [Operator Runbook](@/docs/embedded-operations.md)
-- [Troubleshooting Guide](@/docs/troubleshooting.md)
+- [API guide](@/docs/api.md)
+- [Library configuration reference](@/docs/config-reference.md)
+- [Schema evolution](@/docs/schema-evolution.md)
+- [Reliability testing](@/docs/reliability-testing.md)
+- [Embedded pipeline operations](@/docs/embedded-operations.md)
+- [Troubleshooting](@/docs/troubleshooting.md)

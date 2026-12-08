@@ -1,18 +1,19 @@
 +++
 title = "Snowflake source"
-description = "Capture changes from Snowflake with the CHANGES clause: setup, the transport you supply, what the event stream can and cannot carry, and why Streams are unsafe for an external reader."
+description = "Capture Snowflake table changes with rustcdc through the CHANGES clause: setup, the query executor you supply, snapshot handoff, limits, and why not Streams."
 weight = 160
 +++
 
-rustcdc reads Snowflake through the **`CHANGES` clause**: read-only, no server-side cursor,
-the durable position in your checkpoint with every other connector's. Feature `snowflake`,
-which adds **no dependencies**.
+rustcdc captures Snowflake changes by polling each table with the **`CHANGES` clause** over a
+query executor you implement: read-only, no server-side cursor, and the durable position in
+rustcdc's checkpoint like every other connector's. It is a library-only source behind the
+`snowflake` feature, which adds **no dependencies**.
 
 ```bash
 cargo add rustcdc --features snowflake
 ```
 
-## Setup
+## How do I set up Snowflake for capture?
 
 ```sql
 ALTER TABLE analytics.public.orders SET CHANGE_TRACKING = TRUE;
@@ -26,11 +27,9 @@ next section is about.
 
 ## You supply the transport
 
-Snowflake speaks neither the PostgreSQL nor the MySQL wire protocol. Reaching it means HTTPS
-plus RSA key-pair JWT signing or OAuth — a dependency tree this crate does not carry, and one
-that could never be tested in CI, because there is no self-hostable Snowflake to test it
-against. So the transport is a trait, the same shape every other connector here uses
-internally:
+Reaching Snowflake means HTTPS plus key-pair JWT signing or OAuth — a dependency tree this
+crate does not carry and could not test, since there is no self-hostable Snowflake. So the
+transport is a trait you implement:
 
 ```rust
 use async_trait::async_trait;
@@ -55,11 +54,10 @@ impl SnowflakeQueryExecutor for RestExecutor {
 }
 ```
 
-### Authentication: every method, because rustcdc implements none
+### Which authentication methods work?
 
-The executor owns the session, so whichever method Snowflake supports, this connector
-supports — there is no credential type in `SnowflakeSourceConfig` to constrain you, and no
-auth code here to fall behind Snowflake's roadmap.
+All of them: the executor owns the session, and `SnowflakeSourceConfig` has no credential
+type.
 
 | Method | Where it lives |
 |---|---|
@@ -68,10 +66,8 @@ auth code here to fall behind Snowflake's roadmap.
 | OAuth (external IdP or Snowflake OAuth) | your token endpoint |
 | Programmatic access tokens (PAT) | your secret store |
 
-That matters more than it looks: Snowflake is retiring single-factor passwords, and by the
-end of 2026 a service user may authenticate only by key-pair, OAuth, PAT or WIF. A connector
-that had hard-coded one of them would be a migration problem; one that holds none of them is
-not.
+Snowflake is retiring single-factor passwords for service users; every method above is one
+it keeps.
 
 > **The executor must refresh its own credentials.** Every method above is short-lived — a
 > key-pair JWT lasts at most an hour, WIF attestations and OAuth tokens less. Unlike the
@@ -92,7 +88,7 @@ Three rules make an implementation correct:
 - **Return the server's error message intact.** rustcdc inspects it to tell a time-travel
   retention failure — data loss, and terminal — from an ordinary transient error.
 
-## Wiring it up
+## Registering the source with the runtime
 
 There is no `RuntimeSourceConfig::Snowflake`: that enum holds fully serializable
 configuration and a transport object is not. Register the source instead, which is the same
@@ -125,7 +121,7 @@ Every field is in the [configuration reference](@/docs/config-reference.md#snowf
 > `orders` is `ORDERS` on the server: `["ORDERS"]` finds it, `["orders"]` does not. Declared
 > key columns are matched against result-set column names, which are folded the same way.
 
-## How it works
+## How does a poll read changes?
 
 Each poll reads the server's current instant, then asks each table what changed since the last
 committed window:
@@ -194,9 +190,9 @@ A shorter poll interval collapses less. It also costs more: every poll runs quer
 warehouse that bills by the second it is awake, unlike a log-based connector, where an idle
 stream costs nothing.
 
-## Why not Snowflake Streams
+## Why not Snowflake Streams?
 
-The obvious mechanism, and it cannot be read safely from outside Snowflake.
+A stream cannot be read safely from outside Snowflake.
 
 A stream advances its offset **only when it is consumed inside a DML transaction**. Querying it
 does nothing. An external reader therefore has to `INSERT`, `CREATE TABLE AS SELECT` or `COPY
@@ -225,13 +221,12 @@ durable positions to reconcile. `CHANGES` gives the same thing away for free.
 
 Statement construction and identifier quoting, window arithmetic and boundary joins, the
 update-pair collapse, the text-value contract, retention-failure classification, keyset
-advance, and the snapshot-to-stream handoff are covered by 35 unit tests driven through a
+advance, and the snapshot-to-stream handoff are covered by unit tests driven through a
 scripted executor — no account, no network, no warehouse.
 
 **What no test here establishes** is that a real Snowflake agrees with the statements: that
 `AT`/`END` bracket the interval as documented, that `DATE_PART(EPOCH_NANOSECOND, …)` and
 `TO_TIMESTAMP_LTZ(…, 9)` round-trip, and that `METADATA$ISUPDATE` arrives spelled as expected.
 Snowflake has no self-hostable implementation, so unlike PostgreSQL, MySQL, MariaDB and SQL
-Server — each pinned against a container in CI — that part is unverified here. It is stated
-rather than implied away. If you run this against a live account, an issue reporting what the
+Server — each pinned against a container in CI — that part is unverified. If you run this against a live account, an issue reporting what the
 server actually did is the most useful thing you can contribute.

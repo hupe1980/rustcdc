@@ -1,10 +1,13 @@
 +++
 title = "Performance"
-description = "Rows per second and latency from a real PostgreSQL through the release binary to a real Kafka, under both delivery contracts, and the command that measures it on your machine."
+description = "rustcdc throughput and latency from PostgreSQL to Kafka: measured rows per second under both delivery contracts, and the one command that reproduces it."
 weight = 135
 +++
 
-One command measures the whole pipeline on your machine: a real PostgreSQL, the release `rustcdc`
+On a laptop, one run of `cargo xtask pipeline-bench` moved 32 805 rows per second from
+PostgreSQL to Kafka under `at_least_once` and 25 972 under `effectively_once`; runs vary, see
+[below](#what-these-numbers-do-not-say). That
+one command measures the whole pipeline on your machine: a real PostgreSQL, the release `rustcdc`
 binary built the way the container image builds it, and a real Apache Kafka, under each delivery
 contract.
 
@@ -17,7 +20,7 @@ long transaction: 100 000 rows updated three times, held open about 20 s. It rea
 (`read_committed` for `effectively_once`) and **fails rather than reporting a rate if any row never
 arrives**.
 
-## Measured
+## What was measured? {#measured}
 
 ```text
 rustcdc pipeline bench · 2026-11-14 · Apple M4 Pro, 14 cores · Darwin 27.2.0 · rustcdc 0.23.0
@@ -100,7 +103,7 @@ writes the checkpoint in each Kafka transaction either way, so it does not move.
   the long transaction's last row from +8.0 to +8.2 s; a compile running alongside halved
   `at_least_once`. Compare several runs on one quiet machine, not single numbers.
 
-## Trying a setting
+## How do I measure a setting? {#trying-a-setting}
 
 Two variables put TOML lines into the server's configuration, separated by `;`:
 

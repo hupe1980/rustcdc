@@ -439,20 +439,7 @@ fn production_lines(src: &str) -> Vec<(usize, &str)> {
 // `unsafe` in the library
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The library may use `unsafe` only where this list says it may.
-///
-/// `[workspace.lints.rust] unsafe_code = "forbid"` was declared for the whole life of this
-/// project and applied to **nothing**: workspace lints only take effect for a package that
-/// opts in with `[lints] workspace = true`, and this package never did. Underneath a README
-/// line claiming `#![deny(unsafe_code)]` was "enforced workspace-wide" sat six `unsafe`
-/// blocks and one gratuitous `unsafe fn` that wrapped a call to `kill(1)`.
-///
-/// The lint is real now, at `deny`, with exactly one exemption: `test_env::write_env`, the
-/// single place the crate mutates process environment. `src/main.rs` carries `forbid`,
-/// which cannot be overridden, so the **binary** genuinely contains none.
-///
-/// Checked in both directions, like the panic allowlist: an entry whose `unsafe` has been
-/// removed also fails, so the list cannot rot into a standing licence.
+/// Whether `code` contains the `unsafe` keyword as a whole word.
 fn uses_unsafe_keyword(code: &str) -> bool {
     let bytes = code.as_bytes();
     let mut from = 0usize;
@@ -474,25 +461,25 @@ fn uses_unsafe_keyword(code: &str) -> bool {
     false
 }
 
+/// No crate in this workspace contains `unsafe`.
+///
+/// Every crate root carries `#![forbid(unsafe_code)]` and `[workspace.lints]` sets the lint
+/// to `forbid`, which no inner `#[allow]` can override, so the compiler already refuses it.
+/// This test holds the *attribute* in place: a crate root that loses it, or a new crate added
+/// without it, would fall back to the workspace lint alone, and a package that forgets
+/// `[lints] workspace = true` gets nothing at all.
 #[test]
-fn unsafe_code_appears_only_where_the_allowlist_says_it_may() {
-    /// `(file, why)`, relative to the workspace root, for both crates. A new entry needs an
-    /// argument, in code review, here.
-    const ALLOWED: &[(&str, &str)] = &[(
-        "crates/rustcdc-server/src/test_env.rs",
-        "the one place the server mutates process environment, serialised by EnvGuard",
-    )];
-
+fn no_workspace_crate_uses_unsafe_and_every_root_forbids_it() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .expect("the server crate sits two levels below the workspace root")
         .to_path_buf();
-    let mut found: Vec<String> = Vec::new();
-    let mut stack = vec![
-        root.join("crates/rustcdc-server/src"),
-        root.join("crates/rustcdc/src"),
-    ];
+    let mut uses_unsafe: Vec<String> = Vec::new();
+    let mut roots_without_forbid: Vec<String> = Vec::new();
+    let mut roots = 0usize;
+    let crates = fs::read_dir(root.join("crates")).expect("crates/ is readable");
+    let mut stack: Vec<_> = crates.flatten().map(|entry| entry.path()).collect();
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -500,7 +487,9 @@ fn unsafe_code_appears_only_where_the_allowlist_says_it_may() {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                stack.push(path);
+                if path.file_name().is_some_and(|name| name != "target") {
+                    stack.push(path);
+                }
                 continue;
             }
             if path.extension().map(|e| e != "rs").unwrap_or(true) {
@@ -509,39 +498,42 @@ fn unsafe_code_appears_only_where_the_allowlist_says_it_may() {
             let Ok(src) = fs::read_to_string(&path) else {
                 continue;
             };
-            // Comments discuss `unsafe` constantly in this crate, and the lint attributes
-            // themselves are spelled `unsafe_code` — so match the *keyword*, with both
-            // boundaries, over code only.
-            if !uses_unsafe_keyword(&code_only(&src)) {
-                continue;
+            let relative = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            // Comments discuss `unsafe` constantly, and the lint itself is spelled
+            // `unsafe_code`, so match the keyword, with both boundaries, over code only.
+            if uses_unsafe_keyword(&code_only(&src)) {
+                uses_unsafe.push(relative.clone());
             }
-            found.push(
-                path.strip_prefix(&root)
-                    .unwrap_or(&path)
-                    .display()
-                    .to_string(),
-            );
+            let is_root = matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("lib.rs" | "main.rs")
+            ) && path.parent().is_some_and(|p| p.ends_with("src"))
+                || path.parent().is_some_and(|p| p.ends_with("src/bin"));
+            if is_root {
+                roots += 1;
+                if !src.contains("#![forbid(unsafe_code)]") {
+                    roots_without_forbid.push(relative);
+                }
+            }
         }
     }
 
-    let unexpected: Vec<&String> = found
-        .iter()
-        .filter(|file| !ALLOWED.iter().any(|(allowed, _)| file.as_str() == *allowed))
-        .collect();
     assert!(
-        unexpected.is_empty(),
-        "these files use `unsafe` and are not on the allowlist in this test. Both crates deny \
-         `unsafe_code` and the binary forbids it; if a new site is genuinely unavoidable, \
-         add it here with the argument:\n{unexpected:#?}"
+        roots >= 8,
+        "found only {roots} crate roots; the walk no longer reaches the workspace"
     );
-
-    for (file, why) in ALLOWED {
-        assert!(
-            found.iter().any(|f| f == file),
-            "the allowlist still exempts {file} ({why}), but it no longer uses `unsafe`. \
-             Remove the entry."
-        );
-    }
+    assert!(
+        uses_unsafe.is_empty(),
+        "these files use `unsafe`, which this workspace forbids:\n{uses_unsafe:#?}"
+    );
+    assert!(
+        roots_without_forbid.is_empty(),
+        "these crate roots do not carry `#![forbid(unsafe_code)]`:\n{roots_without_forbid:#?}"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -755,15 +747,8 @@ fn no_tool_generated_fixme_survives_in_the_tree() {
 
 /// Every place that restates the release version must agree with `Cargo.toml`.
 ///
-/// `site/config.toml` carries `version`, shown in the site header and in the page's
-/// structured data, with a comment telling a human to "bump with the release". That is
-/// exactly the arrangement the MSRV was in before it drifted — the manifest said `1.94`
-/// while CI pinned `1.94.0`, and when a dependency raised its requirement the build broke
-/// with no indication which number was wrong.
-///
-/// A stale version in the site header is less dangerous than a stale MSRV, but it is the
-/// number a reader trusts to tell them what they are looking at, and nothing was checking
-/// it. Now something is.
+/// `site/config.toml` carries `version`, shown in the site header and the page's structured
+/// data and bumped by hand: it is the number a reader trusts to say what they are looking at.
 ///
 /// The OpenAPI document is deliberately **not** checked here: it reads
 /// `env!("CARGO_PKG_VERSION")` at compile time, so it cannot drift, and its tests pass an
@@ -783,7 +768,7 @@ fn every_statement_of_the_release_version_matches_cargo_toml() {
 
 /// Read a string key from the workspace manifest's `[workspace.package]` table.
 ///
-/// Scoped to that table on purpose. Both members now inherit with
+/// Scoped to that table on purpose. Both members inherit with
 /// `rust-version.workspace = true`, and a scan of the whole file matches that line first
 /// — `strip_prefix("rust-version")` succeeds on it, `find_map` short-circuits, and the
 /// value comes back empty. Anchoring to the table is also what makes the answer
@@ -1397,7 +1382,7 @@ fn every_configuration_setting_is_read_by_something() {
     let declared = declared_settings();
     let mut inert = Vec::new();
 
-    // An allowlist entry for a field that no longer exists, or that now has an ordinary
+    // An allowlist entry for a field that does not exist, or that has an ordinary
     // external reader, is a standing exemption nobody asked for. The next field to take
     // that name inherits it silently — which is precisely how a check like this stops
     // catching anything. Each entry must still be doing work.
@@ -1540,7 +1525,7 @@ fn every_library_container_suite_is_run_by_ci() {
 /// A check that names one file cannot notice a second file going unrun.
 ///
 /// So it enumerates `tests/integration_*.rs` from disk and requires each to appear in the
-/// workflow. Adding a suite and forgetting to wire it up now fails the unit suite.
+/// workflow, so a suite nobody wired up fails the unit suite.
 #[test]
 fn every_integration_suite_is_run_by_ci() {
     let workflow = read_repo(".github/workflows/ci.yml");
@@ -1841,4 +1826,73 @@ fn the_library_enables_float_roundtrip_itself() {
             .any(|f| f.as_str() == Some("float_roundtrip")),
         "crates/rustcdc/Cargo.toml must enable serde_json's float_roundtrip: {features:?}"
     );
+}
+
+/// Cache writes a later run cannot read. GitHub scopes a cache to the ref that wrote it, and a
+/// pull request or a tag is read by nothing after it, while every write counts against the
+/// repository's 10 GB and evicts main's caches, the only ones every run can restore. So a
+/// `rust-cache` step names `save-if` on main (or `false`), and a `type=gha` `cache-to` is written
+/// only on main.
+fn cache_writes_outside_main(workflow: &str) -> Vec<String> {
+    let lines: Vec<&str> = workflow.lines().collect();
+    let mut findings = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let at = index + 1;
+        if line.contains("uses: Swatinem/rust-cache@") {
+            let indent = line.len() - line.trim_start().len();
+            let step: Vec<&str> = lines[index + 1..]
+                .iter()
+                .take_while(|next| {
+                    let trimmed = next.trim_start();
+                    next.len() - trimmed.len() > indent && !trimmed.starts_with("- ")
+                        || trimmed.is_empty()
+                })
+                .copied()
+                .collect();
+            let restricted = step.iter().any(|next| {
+                let next = next.trim();
+                next.starts_with("save-if:")
+                    && (next.contains("refs/heads/main") || next.ends_with("false"))
+            });
+            if !restricted {
+                findings.push(format!("line {at}: rust-cache without `save-if` on main"));
+            }
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("cache-to:")
+            && trimmed.contains("type=gha")
+            && !trimmed.contains("refs/heads/main")
+        {
+            findings.push(format!("line {at}: a gha `cache-to` written off main"));
+        }
+    }
+    findings
+}
+
+#[test]
+fn every_workflow_writes_caches_on_main_only() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
+    let mut findings = Vec::new();
+    for entry in fs::read_dir(&dir)
+        .expect("workflows must be readable")
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let text = fs::read_to_string(entry.path()).unwrap_or_default();
+        findings.extend(
+            cache_writes_outside_main(&text)
+                .into_iter()
+                .map(|finding| format!(".github/workflows/{name} {finding}")),
+        );
+    }
+    assert!(findings.is_empty(), "{}", findings.join("\n"));
+}
+
+#[test]
+fn the_cache_check_fires_on_a_write_off_main() {
+    let planted = "    steps:\n      - uses: Swatinem/rust-cache@v2\n      - run: cargo test\n      - uses: Swatinem/rust-cache@v2\n        with:\n          save-if: ${{ github.ref == 'refs/heads/main' }}\n      - uses: docker/build-push-action@v6\n        with:\n          cache-to: type=gha,scope=x,mode=max\n";
+    let findings = cache_writes_outside_main(planted);
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(findings[0].starts_with("line 2:"), "{findings:?}");
+    assert!(findings[1].starts_with("line 9:"), "{findings:?}");
 }

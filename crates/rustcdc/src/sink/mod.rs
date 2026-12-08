@@ -279,22 +279,20 @@ pub trait SinkAdapter: Send {
 
     // ── Checkpoint barrier ────────────────────────────────────────────────────
 
-    /// Begin a transactional checkpoint barrier.
+    /// Open a transaction for one batch, before its first [`send`](SinkAdapter::send).
     ///
-    /// Called before the pipeline commits a checkpoint offset to durable
-    /// storage.  The adapter should hold new sends buffered until
-    /// [`commit_checkpoint_barrier`](SinkAdapter::commit_checkpoint_barrier) or
-    /// [`abort_checkpoint_barrier`](SinkAdapter::abort_checkpoint_barrier) is called.
+    /// Every send until [`commit_checkpoint_barrier`](SinkAdapter::commit_checkpoint_barrier)
+    /// or [`abort_checkpoint_barrier`](SinkAdapter::abort_checkpoint_barrier) belongs to it.
     ///
     /// Default: no-op `Ok(())`.
     fn begin_checkpoint_barrier(&mut self) -> impl std::future::Future<Output = Result<()>> + Send {
         std::future::ready(Ok(()))
     }
 
-    /// Commit the in-flight checkpoint barrier.
+    /// Commit the batch's transaction, with its source position in it.
     ///
-    /// The adapter should atomically make buffered events durable and release
-    /// the barrier.
+    /// The checkpoint is committed only after this returns, so a crash in between replays the
+    /// batch; a sink that skips positions it already committed delivers it once.
     ///
     /// Default: no-op `Ok(())`.
     fn commit_checkpoint_barrier(
@@ -303,10 +301,7 @@ pub trait SinkAdapter: Send {
         std::future::ready(Ok(()))
     }
 
-    /// Abort the in-flight checkpoint barrier and discard buffered events.
-    ///
-    /// Called when a downstream failure makes the current checkpoint
-    /// uncompletable.
+    /// Roll back the batch's transaction after a failure before it committed.
     ///
     /// Default: no-op `Ok(())`.
     fn abort_checkpoint_barrier(&mut self) -> impl std::future::Future<Output = Result<()>> + Send {

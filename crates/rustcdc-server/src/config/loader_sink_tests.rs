@@ -228,9 +228,8 @@ allow_insecure = true
     load(&path).expect("a literal topic is a subject");
 }
 
-/// `[[sinks]]` entries reached the codec check but never `KafkaSinkConfig::validate`, so
-/// every Kafka rule — timeouts, compression levels, and now topic templates — was
-/// enforced for the default sink only.
+/// A `[[sinks]]` Kafka entry goes through `KafkaSinkConfig::validate` like the default sink,
+/// so timeouts, compression levels and topic templates hold for every sink, not only `[sink]`.
 #[test]
 fn a_named_kafka_sink_is_validated_like_the_default_one() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -602,10 +601,6 @@ key = { env = "CDC_TEST_WEBHOOK_SIGNING_KEY" }
 "#,
     );
 
-    let _env = crate::test_env::EnvGuard::set(&[(
-        "CDC_TEST_WEBHOOK_SIGNING_KEY",
-        "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
-    )]);
     let cfg = load(&path).expect("a deferred signing key is the supported form");
 
     let crate::config::schema::SinkConfig::Http(http) = &cfg.sink else {
@@ -640,12 +635,8 @@ previous_keys = [{ env = "CDC_TEST_WEBHOOK_PREVIOUS" }]
 "#,
     );
 
-    let active = "whsk_YWN0aXZlLWtleS1leGFjdGx5LTMyLWJ5dGVzLWxvbmc=";
-    let previous = "whsk_cHJldmlvdXMta2V5LWV4YWN0bHktMzItYnl0ZXNsbmc=";
-    let _env = crate::test_env::EnvGuard::set(&[
-        ("CDC_TEST_WEBHOOK_ACTIVE", active),
-        ("CDC_TEST_WEBHOOK_PREVIOUS", previous),
-    ]);
+    let active = env!("CDC_TEST_WEBHOOK_ACTIVE");
+    let previous = env!("CDC_TEST_WEBHOOK_PREVIOUS");
 
     let cfg = load(&path).expect("config should load");
     let json = serde_json::to_string(&cfg).expect("serialize");
@@ -771,7 +762,6 @@ exclude_ops = ["schema_change"]
 #[test]
 #[cfg(feature = "mysql")]
 fn debezium_json_rejects_a_source_other_than_postgresql() {
-    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "mysql-secret")]);
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cdc.toml");
     std::fs::write(
@@ -825,10 +815,9 @@ fn an_ipv6_loopback_http_sink_url_is_accepted_like_the_ipv4_one() {
     );
 }
 
-/// A named HTTP sink's URL error names the sink as the operator wrote it. The relabelling
-/// strips a `sink.http.` prefix, and the message used to arrive already wrapped in
-/// "invalid configuration: ", so it never matched and the error said `sink.http.url` — the
-/// default sink — while the offending URL was in `[[sinks]]`.
+/// A named HTTP sink's URL error names the sink as the operator wrote it, not the default
+/// sink's `sink.http.url`. The relabelling strips a `sink.http.` prefix, so it must see the
+/// message before it is wrapped in "invalid configuration: ".
 #[test]
 fn a_named_http_sink_url_error_names_the_named_sink() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -853,8 +842,8 @@ sink = "hooks"
 }
 
 /// A Zerobus endpoint is loopback only when it parses as a URL naming loopback. A
-/// scheme-less `localhost:50051` used to pass as loopback and so reached the client with TLS
-/// off; it is refused now, with the scheme to write.
+/// scheme-less `localhost:50051` is refused, naming the scheme to write, rather than reaching
+/// the client with TLS off.
 #[test]
 fn a_zerobus_endpoint_is_loopback_only_as_a_url() {
     let config = |endpoint: &str| -> crate::config::sink::ZerobusSinkConfig {

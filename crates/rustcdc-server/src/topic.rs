@@ -433,6 +433,43 @@ impl TopicTemplate {
             .map(|rendered| rendered.name)
     }
 
+    /// The literal text between placeholders.
+    pub fn literals(&self) -> impl Iterator<Item = &str> {
+        self.segments.iter().filter_map(|segment| match segment {
+            Segment::Literal(text) => Some(text.as_str()),
+            Segment::Placeholder(_) => None,
+        })
+    }
+
+    /// Substitute the placeholders and nothing else: a destination with its own naming
+    /// rules (an Iceberg table) applies them to the result.
+    pub fn substitute(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<String, TopicRenderError> {
+        let mut out = String::with_capacity(self.source.len() + table.len());
+        for segment in &self.segments {
+            match segment {
+                Segment::Literal(text) => out.push_str(text),
+                Segment::Placeholder(Placeholder::Table) => out.push_str(table),
+                Segment::Placeholder(Placeholder::Schema) => {
+                    // A template that asks for a schema the event does not carry has no
+                    // honest name to fall back to: dropping the segment yields
+                    // `cdc..orders`, and a placeholder word merges every schemaless table.
+                    let schema = schema.filter(|s| !s.is_empty()).ok_or_else(|| {
+                        TopicRenderError::MissingSchema {
+                            template: self.source.clone(),
+                            table: table.to_string(),
+                        }
+                    })?;
+                    out.push_str(schema);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Render, reporting whether the name had to be altered to become legal.
     ///
     /// The flag is not cosmetic. A template that maps two tables onto one topic *by
@@ -447,29 +484,7 @@ impl TopicTemplate {
         table: &str,
         naming: &TopicNamingConfig,
     ) -> Result<Rendered, TopicRenderError> {
-        let mut out = String::with_capacity(self.source.len() + table.len());
-
-        for segment in &self.segments {
-            match segment {
-                Segment::Literal(text) => out.push_str(text),
-                Segment::Placeholder(Placeholder::Table) => out.push_str(table),
-                Segment::Placeholder(Placeholder::Schema) => {
-                    // `Event::schema` is `Option`, and `qualified_table_name` treats an
-                    // empty string as absent too. A template that asks for a schema the
-                    // event does not carry has no honest name to fall back to: dropping
-                    // the segment yields `cdc..orders`, and substituting a placeholder
-                    // word merges every schemaless table into one namespace.
-                    let schema = schema.filter(|s| !s.is_empty()).ok_or_else(|| {
-                        TopicRenderError::MissingSchema {
-                            template: self.source.clone(),
-                            table: table.to_string(),
-                        }
-                    })?;
-                    out.push_str(schema);
-                }
-            }
-        }
-
+        let out = self.substitute(schema, table)?;
         self.finish(out, table, naming)
     }
 

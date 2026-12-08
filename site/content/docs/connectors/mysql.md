@@ -1,18 +1,17 @@
 +++
 title = "MySQL / MariaDB connector"
-description = "Capture changes from MySQL and MariaDB via the binary log: GTID positioning, row image settings, schema history, required grants and managed cloud databases."
+description = "Capture MySQL and MariaDB changes with rustcdc from the binlog: my.cnf settings, grants, GTID positioning, value formats, RDS, Aurora and Cloud SQL."
 weight = 52
 +++
 
-The rustcdc MySQL and MariaDB connector reads row-level changes from the database
-binary log (binlog) and streams them as structured events to your configured sink.
-It acts as a **replica** — connecting to the server using the MySQL replication
-protocol — so it captures changes in real time with no polling, triggers, or
-schema modifications required.
+rustcdc captures MySQL and MariaDB changes by connecting as a **replica** and reading the
+binary log (binlog): every committed `INSERT`, `UPDATE` and `DELETE` becomes an event for your
+sink, with no triggers or schema changes. It needs `binlog_format = ROW`,
+`binlog_row_image = FULL`, a unique `server_id` and a user with replication grants.
 
-MySQL and MariaDB are both supported — the tested releases are on
-[Supported versions](@/docs/supported-versions.md). The configuration is identical except for
-`type = "mysql"` vs `type = "mariadb"`.
+The configuration is identical for both except `type = "mysql"` vs `type = "mariadb"`. Tested
+releases: MySQL 8.4 and 9.7, MariaDB 10.11, 11.4, 11.8 and 12.3
+([Supported versions](@/docs/supported-versions.md)).
 
 
 ## 1. Overview
@@ -37,7 +36,7 @@ replica with a unique `server_id`.
 
 | Requirement | MySQL | MariaDB |
 |---|---|---|
-| Version | 5.7+ | 10.3+ |
+| Version | 8.4, 9.7 tested; older not refused, not tested | 10.11–12.3 tested; older not refused, not tested |
 | `binlog_format` | `ROW` | `ROW` |
 | `binlog_row_image` | `FULL` | `FULL` |
 | User privilege | `REPLICATION SLAVE`, `REPLICATION CLIENT`, `SELECT` | same |
@@ -47,9 +46,7 @@ replica with a unique `server_id`.
 
 ### Schema history
 
-Unlike PostgreSQL's logical decoding (which carries schema information inline),
-the MySQL binlog only contains column positions — not column names or types. The
-connector maintains a **schema history** in the state backend, which it uses to
+The binlog carries column positions, not column names. The connector maintains a **schema history** in the state backend, which it uses to
 decode binlog events correctly.
 
 On the first run, the connector:
@@ -80,6 +77,21 @@ Types come from `information_schema.COLUMNS`, read at stream start for the confi
 database and again for a table after DDL names it, on resume, and at the first row of a table
 the start read did not cover. `COLUMN_TYPE` is MySQL's own spelling and is already complete —
 `decimal(12,4)`, `int unsigned`, `enum('a','b')` — and `IS_NULLABLE` is the real nullability.
+
+### How values are written
+
+The snapshot reads a result set and the stream a binlog, which encode a value differently. Both
+are written in one form:
+
+| Type | Written as |
+|---|---|
+| `DATE` | `2024-01-02` |
+| `DATETIME` | `2024-01-02T03:04:05`, with `.ffffff` only when there is a fraction; no zone, as stored |
+| `TIMESTAMP` | `2024-01-02T03:04:05Z`, the instant in UTC. The snapshot session runs with `time_zone = '+00:00'` |
+| `TIME` | `838:59:59`: a duration, hours not wrapped at 24 |
+| `BIT(n)` | the unsigned number: `BIT(1)` is `0` or `1` |
+| `JSON` | compact JSON text (`{"a":1}`) |
+| binary types | the text when it is UTF-8, else lowercase hex |
 
 ### GTID mode
 
@@ -138,7 +150,7 @@ failover onto another server's binlog, a replayed transaction has another id.
 log_bin               = mysql-bin
 binlog_format         = ROW
 binlog_row_image      = FULL
-expire_logs_days      = 7          # retain at least as long as max connector downtime
+binlog_expire_logs_seconds = 604800   # 7 days; at least the longest connector downtime
 
 # Server identity (must be unique across all servers in the topology)
 server_id             = 1
@@ -164,7 +176,7 @@ Verify:
 SHOW VARIABLES LIKE 'binlog_format';      -- must be ROW
 SHOW VARIABLES LIKE 'binlog_row_image';   -- must be FULL
 SHOW VARIABLES LIKE 'gtid_mode';          -- ON if using GTIDs
-SHOW MASTER STATUS;                       -- shows current binlog position
+SHOW BINARY LOG STATUS;                   -- current binlog position (SHOW MASTER STATUS on MariaDB)
 ```
 
 ### Step 2 — create a replication user
@@ -216,7 +228,7 @@ mode = "plaintext"   # plaintext | tls
 
 ```bash
 export MYSQL_PASSWORD="changeme"
-rustcdc run --config cdc.toml
+rustcdc run --config-file cdc.toml
 # (only the kafka_topic state backend needs a one-time `rustcdc init-state` first)
 ```
 
@@ -239,8 +251,6 @@ MariaDB is configured identically to MySQL. Use `type = "mariadb"` in `cdc.toml`
   binlog flush and the engine commit, affecting only a row *both* modified in that gap *and*
   present in the chunk being read. To close it, snapshot from a quiesced replica or narrow the
   snapshot with `incremental_snapshot.table_conditions`.
-- **Binlog row annotations:** if `binlog_annotate_row_events = ON`, rustcdc logs
-  the SQL statement that triggered each row event in structured log output.
 - **TLS:** some MariaDB test/development images do not have SSL capability.
   Use `[source.transport] mode = "plaintext"` in those environments.
 
@@ -252,7 +262,6 @@ binlog_format              = ROW
 binlog_row_image           = FULL
 server_id                  = 1
 gtid_strict_mode           = ON
-binlog_annotate_row_events = ON
 ```
 
 ```toml
@@ -391,7 +400,7 @@ process default. If none is installed at the first TLS connection, the connector
 | Field | Default | Description |
 |---|---|---|
 | `type` | — | `"mysql"` or `"mariadb"` |
-| `host` / `user` / `password` / `database` | — | Connection parameters; `password` accepts `{ env = "VAR" }` |
+| `host` / `user` / `password` / `database` | — | Connection parameters; `password` accepts `{ env = "VAR" }` or `{ file = "path" }` |
 | `port` | `3306` | Server port |
 | `conn_timeout_secs` | `30` | Connection timeout in seconds |
 | `server_id` | — | **Required.** Unique replica server ID. Must not collide with any other replica. |
@@ -422,17 +431,16 @@ process default. If none is installed at the first TLS connection, the connector
 
 ### Binlog not available for stored offset
 
-**Symptom:** connector fails with an error indicating the binlog position is no
-longer available (e.g., `Could not find first log file name in binary log index file`).
+**Symptom:** connector fails because the stored binlog position has been purged (e.g., `Could not find first log file name in binary log index file`).
 
 **Cause:** the binlog was rotated/purged before the connector could consume it.
-This happens when `expire_logs_days` is too short or the connector was stopped
+This happens when `binlog_expire_logs_seconds` is too short or the connector was stopped
 for longer than the retention window.
 
 **Resolution:** the stored offset is unrecoverable — the connector must
 re-snapshot. Remove the checkpoint state (for `local_fs`: delete the
 `checkpoint/` directory under `state.dir`; for `kafka_topic`: re-seed with
-`rustcdc init-state --config cdc.toml --force`), then start with
+`rustcdc init-state --config-file cdc.toml --force`), then start with
 `snapshot_tables` configured so the tables are re-read before streaming.
 Increase `binlog_expire_logs_seconds` to be longer than your maximum expected
 connector downtime.

@@ -1,21 +1,21 @@
 +++
 title = "SQL Server connector"
-description = "Capture changes from Microsoft SQL Server via CDC change tables: capture instances, cleanup jobs, schema evolution and Always On availability groups."
+description = "Capture SQL Server changes with rustcdc from CDC change tables: setup, capture instances, retention cleanup, Azure SQL, RDS and Always On."
 weight = 53
 +++
 
-The rustcdc SQL Server connector reads row-level changes from Microsoft SQL
-Server's built-in **CDC feature** and streams them as structured events to your
-configured sink. No third-party plugins or server extensions are required —
-SQL Server CDC is a native enterprise feature available in SQL Server 2016+.
+rustcdc captures SQL Server changes by polling the change tables of SQL Server's built-in
+**CDC feature** and turning each row into a rustcdc event. It needs CDC enabled on the database
+and each table, SQL Server Agent running, and a user that can read the `cdc` schema — no plugins
+or server extensions. Tested on SQL Server 2017, 2019, 2022 and 2025
+([Supported versions](@/docs/supported-versions.md)).
 
 
 ## 1. Overview
 
-SQL Server's built-in CDC feature captures row-level changes from the transaction
-log into dedicated **change tables** (one per tracked source table). The connector
-polls these change tables at a configurable interval and converts the captured
-rows into the rustcdc event envelope.
+SQL Server CDC copies row-level changes from the transaction log into one **change table** per
+tracked source table. The connector polls these tables and converts their rows into the
+rustcdc event envelope.
 
 ### What is captured
 
@@ -32,7 +32,7 @@ rows into the rustcdc event envelope.
 
 | Requirement | Value |
 |---|---|
-| SQL Server version | 2016 (13.x) or later |
+| SQL Server version | 2016 (13.x) or later is accepted; 2017–2025 are tested. Earlier versions are refused at startup |
 | Edition | Enterprise, Developer, Standard, Web (not Express) |
 | SQL Server Agent | must be running (drives the CDC cleanup and capture jobs) |
 | User privilege | `db_datareader` on CDC change tables + `EXECUTE` on CDC system procedures |
@@ -49,7 +49,7 @@ captured change, with columns:
 | Column | Description |
 |---|---|
 | `__$start_lsn` | Log Sequence Number of the committed transaction |
-| `__$end_lsn` | Always `NULL` for now (reserved) |
+| `__$end_lsn` | Always `NULL` (reserved) |
 | `__$seqval` | Sequence within a transaction |
 | `__$operation` | `1` = delete, `2` = insert, `3` = before-update, `4` = after-update |
 | `__$update_mask` | Bitmask of changed columns |
@@ -69,6 +69,11 @@ reports its own name. `cdc.captured_columns` alone carries only the base type na
 why it is not the source.
 
 No extra privilege beyond the `db_datareader` the connector already needs.
+
+### How values are written
+
+A row carries every captured column. A NULL is written as `null` in the snapshot and in the
+stream alike; a missing key would read as a column that was not captured.
 
 ### Changing a captured table
 
@@ -97,9 +102,9 @@ The connector periodically polls each change table using
 1. Reads changes since the last confirmed LSN
 2. Converts them into rustcdc events
 3. Delivers them to the sink
-4. Advances the checkpoint to the highest LSN processed
+4. Advances the checkpoint to the highest LSN the sink acknowledged
 
-The polling interval is controlled by `stream_poll_interval_ms` (default: 500 ms).
+The polling interval is `stream_poll_interval_ms` (default 5000 ms).
 
 ### Initial snapshot
 
@@ -255,8 +260,8 @@ host = "myserver.database.windows.net"
 port = 1433
 ```
 
-**Authentication:** Azure SQL supports SQL authentication (username/password) and
-Azure AD authentication. rustcdc currently supports SQL authentication.
+**Authentication:** rustcdc supports SQL authentication (username and password). Azure AD
+(Entra ID) authentication is not supported.
 
 ### Amazon RDS for SQL Server
 
@@ -342,7 +347,7 @@ mode = "tls"
 
 | Field | Default | Description |
 |---|---|---|
-| `host` / `user` / `password` / `database` | — | Connection parameters; `password` accepts `{ env = "VAR" }` |
+| `host` / `user` / `password` / `database` | — | Connection parameters; `password` accepts `{ env = "VAR" }` or `{ file = "path" }` |
 | `port` | `1433` | Server port |
 | `instance_name` | none | Named SQL Server instance (`host\instance`) |
 | `conn_timeout_secs` | `30` | TCP connection timeout in seconds |
@@ -390,8 +395,7 @@ the oldest available LSN in the change tables.
 **Cause:** the SQL Server CDC cleanup job has purged old change table rows, and
 the connector's checkpoint points to a LSN that no longer exists.
 
-**Resolution:** the stored LSN is unrecoverable — re-snapshot to get back in
-sync. Remove the checkpoint state (for `local_fs`: delete the `checkpoint/`
+**Resolution:** the stored LSN is unrecoverable — re-snapshot. Remove the checkpoint state (for `local_fs`: delete the `checkpoint/`
 directory under `state.dir`; for `kafka_topic`: re-seed with
 `rustcdc init-state --config-file cdc.toml --force`), then start with
 `snapshot_tables` configured so the tables are re-read before streaming.

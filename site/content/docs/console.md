@@ -1,19 +1,19 @@
 +++
 title = "Console"
-description = "The operator console at /ui: is the pipeline healthy, whose problem is it if not, and incremental snapshots — in the browser."
+description = "The rustcdc operator console at /ui: pipeline health and who owns a stall, replication slot headroom, incremental snapshots, activity, shapes and lineage."
 weight = 65
 +++
 
-`rustcdc run` serves a console on the admin listener at **`/ui`** — `http://127.0.0.1:8080/ui` by
-default. It answers the first question about a pipeline, *is it working, and if not, whose problem
-is it?*, in one sentence, and drives incremental snapshots without a `curl` in sight.
+The rustcdc console is a browser UI that `rustcdc run` serves on the admin listener at **`/ui`**
+(`http://127.0.0.1:8080/ui` by default). It answers *is the pipeline working, and if not, whose
+problem is it?* in one sentence, and drives incremental snapshots without `curl`.
 
 <picture>
   <source srcset="../../console/health-dark.webp" media="(prefers-color-scheme: dark)">
   <img src="../../console/health-light.webp" alt="The Health place: a healthy verdict, the source → rustcdc → destination strip, throughput and the last batch" width="1280" height="800" loading="lazy">
 </picture>
 
-## Health
+## Is the pipeline healthy? {#health}
 
 A sentence first, then the evidence: the verdict, the pipeline strip from source to destination,
 events per second over the last minutes, the last batch, source lag and uptime. When the pipeline
@@ -46,7 +46,7 @@ The owner and whether a restart helps come from the server (`/status` → `healt
 `health.restart_helps`), the same routing `/livez` acts on; the console only words it. The browser
 tab follows the verdict too — `● Healthy`, `▲ Stalled` — so it can be watched from another tab.
 
-## Snapshots
+## How do I run an incremental snapshot from the console? {#snapshots}
 
 Pick tables, or name them, and start an incremental snapshot; pause, resume or stop the one in
 flight and watch each table's rows and chunks. **Only some rows** takes a SQL condition per table —
@@ -65,7 +65,7 @@ a second snapshot. **The request this sends** shows the `curl`, with the token a
 
 Snapshots need an `[incremental_snapshot]` section in the configuration; without it the page says so.
 
-## Activity and Shapes
+## Activity and shapes {#activity-and-shapes}
 
 **Activity** is the live notification stream and the audit trail, newest first, filterable.
 **Mark** writes a marker — *deploy 4.2 starts* — into the stream and the audit trail, so the moment
@@ -98,7 +98,7 @@ section the page shows the two lines that turn it on. See [Lineage](@/docs/linea
 
 `⌘K` goes anywhere; `⌘1`–`⌘5` switch places.
 
-## Access
+## Who can use the console? {#access}
 
 The console is a client of the [admin API](@/docs/operations.md) and nothing more: it has no
 endpoint, session or privilege of its own.
@@ -110,7 +110,7 @@ endpoint, session or privilege of its own.
 - Its files are served under their own Content-Security-Policy (this origin only, never framed);
   API responses carry `default-src 'none'`.
 
-## Turning it off
+## How do I turn the console off? {#turning-it-off}
 
 ```toml
 [admin.ui]
@@ -120,7 +120,7 @@ enabled = false
 Or build the server without the `ui` feature. A build compiled without the console bundle serves a
 page at `/ui` saying how to build it.
 
-## Building it from source
+## How do I build the console from source? {#building-it-from-source}
 
 The release binaries, the container image and Homebrew include it. From a checkout, with Node 24:
 

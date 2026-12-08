@@ -226,6 +226,36 @@ impl SlotState {
     }
 }
 
+/// What a server error means for the pipeline, by its SQLSTATE.
+///
+/// The kinds that need an operator stop the retry loop: a refused password, a dropped slot or
+/// publication. Retrying them reconnects forever and pages nobody. `55000` is left to
+/// [`classify_slot_failure`], which needs the slot's state to decide it.
+pub(super) fn source_kind_of(sqlstate: &str) -> SourceErrorKind {
+    match sqlstate {
+        // invalid_authorization_specification, invalid_password
+        code if code.starts_with("28") => SourceErrorKind::AuthFailed,
+        // undefined_object: the slot or the publication is gone
+        "42704" => SourceErrorKind::SlotNotFound,
+        // insufficient_resources: too many connections, out of memory or disk
+        code if code.starts_with("53") => SourceErrorKind::QuotaExceeded,
+        // connection_exception; admin_shutdown, crash_shutdown, cannot_connect_now
+        code if code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03") => {
+            SourceErrorKind::NetworkTransient
+        }
+        _ => SourceErrorKind::Unknown,
+    }
+}
+
+/// A server error as the crate's error: classified when its SQLSTATE says what it means,
+/// unclassified (and so retried) when it does not.
+pub(super) fn server_error(sqlstate: Option<&str>, message: String) -> Error {
+    match sqlstate.map(source_kind_of) {
+        Some(SourceErrorKind::Unknown) | None => Error::SourceError(message),
+        Some(kind) => Error::source_error(kind, message),
+    }
+}
+
 /// SQLSTATE `object_not_in_prerequisite_state`, which PostgreSQL raises for a slot it has
 /// invalidated — and for much else, which is why the slot state has to confirm it.
 pub(super) const SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE: &str = "55000";
@@ -287,6 +317,25 @@ mod tests {
             invalidation_reason: reason.map(str::to_string),
             decoding: None,
         }
+    }
+
+    /// The docs promise that a refused password and a missing slot are not retried; only a
+    /// classified error can keep that promise.
+    #[test]
+    fn a_server_error_is_classified_by_its_sqlstate() {
+        let kind = |code| server_error(Some(code), String::new()).source_kind();
+        assert_eq!(kind("28P01"), Some(SourceErrorKind::AuthFailed));
+        assert_eq!(kind("28000"), Some(SourceErrorKind::AuthFailed));
+        assert_eq!(kind("42704"), Some(SourceErrorKind::SlotNotFound));
+        assert_eq!(kind("53300"), Some(SourceErrorKind::QuotaExceeded));
+        assert_eq!(kind("57P01"), Some(SourceErrorKind::NetworkTransient));
+        assert_eq!(kind("08006"), Some(SourceErrorKind::NetworkTransient));
+        // Unknown stays unclassified and is retried; 55000 needs the slot's state.
+        assert_eq!(kind("55006"), None);
+        assert_eq!(kind("55000"), None);
+        assert_eq!(server_error(None, String::new()).source_kind(), None);
+        assert!(!server_error(Some("28P01"), String::new()).is_recoverable());
+        assert!(server_error(Some("57P01"), String::new()).is_recoverable());
     }
 
     #[test]

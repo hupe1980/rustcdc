@@ -865,7 +865,7 @@ pub use postgres::PostgresConnection;
 #[cfg(feature = "postgres")]
 pub use postgres::incremental_snapshot::IncrementalSnapshotHandle;
 #[cfg(feature = "postgres")]
-pub use postgres::{PostgresSourceConfig, WalTransport};
+pub use postgres::{PostgresOrigin, PostgresSourceConfig, WalTransport};
 #[cfg(feature = "sqlserver")]
 pub use sqlserver::incremental_snapshot::SqlServerIncrementalSnapshotHandle;
 

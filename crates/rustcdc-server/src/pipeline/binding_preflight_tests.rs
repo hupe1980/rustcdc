@@ -62,7 +62,6 @@ async fn preflight(config_path: &Path) -> Result<(), String> {
 /// it until the delivery timeout, and the pipeline would exit — so startup demands it.
 #[tokio::test]
 async fn preflight_demands_the_schema_event_topic_of_each_configured_table() {
-    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
     let broker = krafka::testing::FakeBroker::start()
         .await
         .expect("fake broker");
@@ -94,7 +93,6 @@ async fn preflight_demands_the_schema_event_topic_of_each_configured_table() {
 /// against a schema event, not a second reading of the configuration.
 #[tokio::test]
 async fn a_pipeline_that_drops_schema_events_is_not_asked_for_their_topic() {
-    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
     let broker = krafka::testing::FakeBroker::start()
         .await
         .expect("fake broker");
@@ -124,7 +122,6 @@ name = "drop-schema-events"
 /// its sink must not be asked for their topic; they fall through to the default sink.
 #[tokio::test]
 async fn schema_event_topics_follow_the_routes_that_would_carry_them() {
-    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
     let broker = krafka::testing::FakeBroker::start()
         .await
         .expect("fake broker");
@@ -160,7 +157,6 @@ async fn schema_event_topics_follow_the_routes_that_would_carry_them() {
 /// looking for `exclude_ops`.
 #[tokio::test]
 async fn a_route_action_that_renames_schema_events_moves_the_topic_checked() {
-    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
     let broker = krafka::testing::FakeBroker::start()
         .await
         .expect("fake broker");
@@ -201,7 +197,6 @@ name = "one-topic-for-schema-events"
 /// rule fail, count the event as dropped, and leave the topic unchecked.
 #[tokio::test]
 async fn a_rule_that_reads_the_schema_payload_still_leaves_the_topic_checked() {
-    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
     let broker = krafka::testing::FakeBroker::start()
         .await
         .expect("fake broker");
@@ -237,7 +232,6 @@ name = "columns-only"
 /// one and must not be failed over that topic: a pipeline replacing Debezium has none.
 #[tokio::test]
 async fn a_codec_without_schema_change_records_is_not_asked_for_their_topic() {
-    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
     let broker = krafka::testing::FakeBroker::start()
         .await
         .expect("fake broker");

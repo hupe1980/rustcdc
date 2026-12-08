@@ -742,14 +742,9 @@ dir = "/tmp/cdc-state"
     );
 }
 
-/// `write_mode` was a single-variant enum whose validator could never fire — serde
-/// rejected everything but `"append"` before `validate()` ever ran. It has been removed:
-/// a configuration knob with exactly one legal value is documentation pretending to be
-/// configuration, and it invited operators to believe an upsert mode existed.
-///
-/// The key is now simply unrecognised, which produces a better message — it names the
-/// key and points at the reference — and this test pins that, so reintroducing the field
-/// when the Iceberg sink actually gains upsert is a deliberate act.
+/// `write_mode` is not a key: a knob with one legal value invited operators to believe an
+/// upsert mode existed. It is refused as unrecognised, naming the key and the reference, so
+/// reintroducing it when the sink gains upsert is a deliberate act.
 #[test]
 fn rejects_iceberg_write_mode_key() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1478,12 +1473,6 @@ fn resolves_env_secret_references_at_load_time() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path: PathBuf = dir.path().join("cdc.toml");
 
-    // Unique names to avoid collisions with parallel tests.
-    let _env = crate::test_env::EnvGuard::set(&[
-        ("CDC_LOADER_TEST_PG_PASSWORD", "pg-secret-from-env"),
-        ("CDC_LOADER_TEST_BEARER", "bearer-from-env"),
-    ]);
-
     std::fs::write(
         &config_path,
         r#"
@@ -1522,7 +1511,7 @@ dir = "/tmp/cdc-state"
     let pg = expect_postgres(&config);
     assert_eq!(
         pg.password.resolve().expect("resolve password"),
-        "pg-secret-from-env"
+        env!("CDC_LOADER_TEST_PG_PASSWORD")
     );
     let crate::config::schema::SinkConfig::Http(http) = &config.sink else {
         panic!("expected http sink");
@@ -1533,7 +1522,97 @@ dir = "/tmp/cdc-state"
             .expect("bearer token present")
             .resolve()
             .expect("resolve bearer token"),
-        "bearer-from-env"
+        env!("CDC_LOADER_TEST_BEARER")
+    );
+}
+
+/// `{ file = "…" }` reads a mounted secret, relative to the config file, without the trailing
+/// line break `echo` and secret stores write: a password ending in `\n` would fail
+/// authentication with an error that never mentions it.
+#[test]
+fn file_referenced_secrets_load_relative_to_the_config_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("secrets")).expect("secrets dir");
+    std::fs::write(dir.path().join("secrets/pg"), "pg-secret-from-file\n").expect("write");
+    std::fs::write(dir.path().join("secrets/bearer"), "bearer-from-file\r\n").expect("write");
+    let config_path = dir.path().join("cdc.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+api_version = "v1"
+
+[source.postgres]
+host = "localhost"
+user = "postgres"
+password = { file = "secrets/pg" }
+database = "app"
+replication_slot_name = "cdc_slot"
+publication_name = "cdc_pub"
+
+[sink]
+type = "http"
+url = "http://127.0.0.1:8080/events"
+bearer_token = { file = "secrets/bearer" }
+
+[state]
+dir = "/tmp/cdc-state"
+"#,
+    )
+    .expect("write config");
+
+    let config = load(&config_path).expect("file-referenced secrets must load");
+
+    let pg = expect_postgres(&config);
+    assert_eq!(
+        pg.password.resolve().expect("resolve password"),
+        "pg-secret-from-file"
+    );
+    let crate::config::schema::SinkConfig::Http(http) = &config.sink else {
+        panic!("expected http sink");
+    };
+    assert_eq!(
+        http.bearer_token
+            .as_ref()
+            .expect("bearer token present")
+            .resolve()
+            .expect("resolve bearer token"),
+        "bearer-from-file"
+    );
+}
+
+/// A missing secret file fails the load naming the file and the field, never its contents.
+#[test]
+fn rejects_an_unreadable_secret_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join("cdc.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+api_version = "v1"
+
+[source.postgres]
+host = "localhost"
+user = "postgres"
+password = { file = "/nonexistent/rustcdc/pg" }
+database = "app"
+replication_slot_name = "cdc_slot"
+publication_name = "cdc_pub"
+
+[sink]
+type = "stdout"
+
+[state]
+dir = "/tmp/cdc-state"
+"#,
+    )
+    .expect("write config");
+
+    let error = load(&config_path)
+        .expect_err("a missing secret file must fail the load")
+        .to_string();
+    assert!(
+        error.contains("/nonexistent/rustcdc/pg") && error.contains("source.password"),
+        "the error must name the file and the field: {error}"
     );
 }
 
@@ -1617,7 +1696,6 @@ mode = "plaintext"
 [sink]
 type = "iceberg"
 namespace = "cdc"
-table_name = "events"
 
 [sink.catalog.rest]
 uri = "http://127.0.0.1:8181"
@@ -1754,7 +1832,6 @@ mode = "plaintext"
 [sink]
 type = "iceberg"
 namespace = "cdc"
-table_name = "events"
 
 [sink.catalog.s3tables]
 table_bucket_arn = "{arn}"
@@ -1764,8 +1841,6 @@ dir = "/tmp/cdc-state"
 "#
         )
     };
-
-    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
 
     std::fs::write(
         &config_path,
@@ -1850,21 +1925,13 @@ commit_timeout_ms = {commit_timeout_ms}
 
 [sink.auth]
 type = "key_pair"
-private_key = {{ env = "CDC_TEST_SNOWFLAKE_KEY" }}
+private_key = {{ file = "key.pem" }}
 
 [state]
 dir = "/tmp/cdc-state"
 "#
         )
     };
-
-    let _env = crate::test_env::EnvGuard::set(&[
-        ("CDC_TEST_SOURCE_PASSWORD", "pg-secret"),
-        (
-            "CDC_TEST_SNOWFLAKE_KEY",
-            include_str!("../../tests/fixtures/snowflake_test_key.pem"),
-        ),
-    ]);
 
     // Equal timeouts — the shape that shipped, and the one that races.
     std::fs::write(&config_path, toml(60_000, 60_000)).expect("write config");
@@ -1957,7 +2024,6 @@ dir = "{}"
     // Scoped to the `load` call that needs it: a variable left set leaks into every later
     // test in the binary, which is how a test that depends on an ambient variable passes
     // locally and fails in isolation.
-    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
     load(&config_path).expect("config should load")
 }
 
@@ -2159,18 +2225,15 @@ commit_timeout_ms = 30000
 
 [sink.auth]
 type = "key_pair"
-private_key = { env = "CDC_TEST_SNOWFLAKE_KEY" }
+private_key = { file = "key.pem" }
 "#,
         "",
     );
-
-    let _env = crate::test_env::EnvGuard::set(&[
-        ("CDC_TEST_SOURCE_PASSWORD", "pg-secret"),
-        (
-            "CDC_TEST_SNOWFLAKE_KEY",
-            include_str!("../../tests/fixtures/snowflake_test_key.pem"),
-        ),
-    ]);
+    std::fs::write(
+        dir.path().join("key.pem"),
+        include_str!("../../tests/fixtures/snowflake_test_key.pem"),
+    )
+    .expect("write key");
 
     load(&path).expect("the documented Snowflake exception must load");
 }
@@ -2192,7 +2255,6 @@ uri = "http://localhost:8181"
 "#,
         "",
     );
-    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
 
     load(&path).expect("an Iceberg sink reaches effectively_once");
 }
@@ -2261,7 +2323,6 @@ bearer_token = "super-secret-literal-token"
 "#,
         "",
     );
-    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
 
     let error = load(&path)
         .expect_err("a literal bearer token must be refused in a fan-out child")
@@ -2299,7 +2360,6 @@ key = "whsec_bGl0ZXJhbHNlY3JldGxpdGVyYWxzZWNyZXQ="
 "#,
         "",
     );
-    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
 
     let error = load(&path)
         .expect_err("a literal signing key must be refused in a fan-out child")
@@ -2332,7 +2392,6 @@ bearer_token = "super-secret-literal-token"
 "#,
         "\n[[pipeline.routes]]\ntable_pattern = \"public.x\"\nsink = \"webhook\"\n",
     );
-    let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
 
     let error = load(&path)
         .expect_err("a literal bearer token must be refused")
@@ -2427,6 +2486,37 @@ fn postgres_capture_logical_messages_round_trips_and_is_optional() {
     );
 }
 
+/// `origin` reaches the connector as the documented lowercase words, defaults to `any`, and
+/// a misspelling is refused rather than read as the default.
+#[test]
+fn postgres_origin_round_trips_and_defaults_to_any() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+
+    let default_cfg = write_postgres_config(dir.path(), "default.toml", &state_dir, "");
+    assert_eq!(
+        expect_postgres(&default_cfg).origin,
+        rustcdc::PostgresOrigin::Any
+    );
+    let none = write_postgres_config(dir.path(), "none.toml", &state_dir, "origin = \"none\"\n");
+    assert_eq!(expect_postgres(&none).origin, rustcdc::PostgresOrigin::None);
+
+    let path = dir.path().join("bad.toml");
+    let text = std::fs::read_to_string(dir.path().join("none.toml")).expect("read");
+    std::fs::write(
+        &path,
+        text.replace("origin = \"none\"", "origin = \"local\""),
+    )
+    .expect("write");
+    let err = load(&path)
+        .expect_err("`local` is not an origin")
+        .to_string();
+    assert!(
+        err.contains("source.origin: unknown variant `local`"),
+        "{err}"
+    );
+}
+
 /// A Kafka pipeline under `contract`, transactional when it is `effectively_once`, with
 /// `runtime` appended as the `[runtime]` table.
 fn checkpoint_cadence_config(contract: &str, runtime: &str) -> Result<AppConfig, String> {
@@ -2502,4 +2592,126 @@ fn effectively_once_refuses_a_checkpoint_interval() {
         .expect("0 is per batch, which is what effectively_once does");
     checkpoint_cadence_config("at_least_once", "checkpoint_max_events = 0")
         .expect_err("a cap of zero events is meaningless");
+}
+
+/// An Iceberg sink beside `extra` (sink keys) and `runtime` (a `[runtime]` body), written
+/// to `dir/cdc.toml` with `files` beside it, then loaded.
+fn load_iceberg(
+    dir: &std::path::Path,
+    extra: &str,
+    runtime: &str,
+    files: &[(&str, &str)],
+) -> Result<AppConfig, crate::error::ConfigError> {
+    for (name, text) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        std::fs::write(path, text).expect("write");
+    }
+    let config_path = dir.join("cdc.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+api_version = "v1"
+
+[source.postgres]
+host = "localhost"
+user = "postgres"
+password = {{ env = "CDC_TEST_SOURCE_PASSWORD" }}
+database = "app"
+replication_slot_name = "cdc_slot"
+publication_name = "cdc_pub"
+
+[runtime]
+{runtime}
+
+[sink]
+type = "iceberg"
+{extra}
+
+[sink.catalog.rest]
+uri = "http://127.0.0.1:8181"
+
+[state]
+dir = "/tmp/cdc-state"
+"#
+        ),
+    )
+    .expect("write config");
+    load(&config_path)
+}
+
+#[test]
+fn a_json_schema_file_loads_relative_to_the_config_and_an_unsupported_one_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let schema = r#"{ "type": "object", "properties": { "amount": { "type": "number" } } }"#;
+    let config = load_iceberg(
+        dir.path(),
+        "[sink.json_schemas]\n\"order.placed\" = { file = \"schemas/order-placed.json\" }",
+        "",
+        &[("schemas/order-placed.json", schema)],
+    )
+    .expect("a schema file beside the configuration loads");
+    let crate::config::sink::SinkConfig::Iceberg(iceberg) = &config.sink else {
+        panic!("expected an iceberg sink");
+    };
+    assert_eq!(iceberg.json_schemas["order.placed"], schema);
+
+    let refused = load_iceberg(
+        dir.path(),
+        "[sink.json_schemas]\n\"order.placed\" = { file = \"schemas/ref.json\" }",
+        "",
+        &[(
+            "schemas/ref.json",
+            r#"{ "type": "object", "properties": { "amount": { "$ref": "https://example.com/m.json" } } }"#,
+        )],
+    )
+    .expect_err("a $ref is refused at load");
+    let message = refused.to_string();
+    assert!(
+        message.contains("json_schemas.\"order.placed\"") && message.contains("$ref"),
+        "{message}"
+    );
+}
+
+#[test]
+fn table_per_source_refuses_row_shapes_delivered_as_ids() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let error = load_iceberg(dir.path(), "", "row_shape = \"id\"", &[])
+        .expect_err("typed tables need the shape's columns");
+    assert!(
+        error.to_string().contains("row_shape") && error.to_string().contains("event_log"),
+        "{error}"
+    );
+    load_iceberg(
+        dir.path(),
+        "layout = \"event_log\"",
+        "row_shape = \"id\"",
+        &[],
+    )
+    .expect("the event log needs no shape");
+}
+
+#[test]
+fn schema_mode_is_refused_as_an_unknown_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let error = load_iceberg(dir.path(), "schema_mode = \"normalized\"", "", &[])
+        .expect_err("schema_mode no longer exists");
+    assert!(error.to_string().contains("sink.schema_mode"), "{error}");
+}
+
+#[test]
+fn the_event_log_is_one_literal_table() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let error = load_iceberg(
+        dir.path(),
+        "layout = \"event_log\"\ntable = \"${schema}_events\"",
+        "",
+        &[],
+    )
+    .expect_err("a templated event log is refused");
+    assert!(
+        error.to_string().contains("event log is one table"),
+        "{error}"
+    );
 }

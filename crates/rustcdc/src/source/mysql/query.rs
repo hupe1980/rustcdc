@@ -328,64 +328,127 @@ pub(super) fn mysql_value_to_json_typed(
     value: &MysqlValue,
     column_type: Option<ColumnType>,
 ) -> serde_json::Value {
-    if let MysqlValue::Date(year, month, day, hour, minute, second, micros) = value {
-        match column_type {
-            // A calendar date with no time component. Emitting a midnight timestamp here
-            // invents information the source never carried.
-            //
-            // `MYSQL_TYPE_NEWDATE` is what actually appears in the binlog: MySQL has
-            // written the 3-byte packed form since 5.0 and reserves `MYSQL_TYPE_DATE`
-            // for the legacy wire protocol. Matching only the latter is why the first
-            // attempt at this fix changed nothing.
-            Some(ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE) => {
-                return serde_json::Value::String(format!("{year:04}-{month:02}-{day:02}"));
-            }
-            // Whole-second precision types: a fractional part would be fabricated.
-            // The `2` spellings are the binlog's fractional-second-capable encodings.
-            Some(
-                ColumnType::MYSQL_TYPE_DATETIME
-                | ColumnType::MYSQL_TYPE_TIMESTAMP
-                | ColumnType::MYSQL_TYPE_DATETIME2
-                | ColumnType::MYSQL_TYPE_TIMESTAMP2,
-            ) if *micros == 0 => {
-                return serde_json::Value::String(format!(
-                    "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
-                ));
-            }
-            _ => {}
+    let text = |text: String| serde_json::Value::String(text);
+    match (value, column_type) {
+        (MysqlValue::NULL, _) => serde_json::Value::Null,
+        // A calendar date with no time component: a midnight timestamp would invent
+        // information the source never carried. `MYSQL_TYPE_NEWDATE` is what the binlog
+        // writes; `MYSQL_TYPE_DATE` is the result-set spelling.
+        (
+            MysqlValue::Date(year, month, day, ..),
+            Some(ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE),
+        ) => text(format!("{year:04}-{month:02}-{day:02}")),
+        // A `TIMESTAMP` is an instant. The snapshot reads it in the session time zone, which
+        // the connection pins to UTC, so it is written with `Z`, as the binlog's form is.
+        (
+            MysqlValue::Date(year, month, day, hour, minute, second, micros),
+            Some(ColumnType::MYSQL_TYPE_TIMESTAMP | ColumnType::MYSQL_TYPE_TIMESTAMP2),
+        ) => text(format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{}Z",
+            fraction(*micros)
+        )),
+        // The binlog carries a `TIMESTAMP` as seconds since the epoch, which `mysql_common`
+        // hands over as the text `"1700000000.123000"`.
+        (
+            MysqlValue::Bytes(bytes),
+            Some(ColumnType::MYSQL_TYPE_TIMESTAMP | ColumnType::MYSQL_TYPE_TIMESTAMP2),
+        ) => epoch_timestamp(bytes).map_or_else(|| lossy(bytes), text),
+        // A `BIT(n)` is a number up to 64 bits wide, sent big-endian. Rendered as its
+        // unsigned value, so `BIT(1)` reads `0` or `1` and no value depends on whether its
+        // bytes happen to be valid UTF-8.
+        (MysqlValue::Bytes(bytes), Some(ColumnType::MYSQL_TYPE_BIT)) if bytes.len() <= 8 => text(
+            bytes
+                .iter()
+                .fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
+                .to_string(),
+        ),
+        // The result set returns the server's own JSON text (`{"a": 1}`), the binlog a
+        // binary document `mysql_common` writes compactly (`{"a":1}`). Re-serialised so a
+        // row reads the same from either path.
+        (MysqlValue::Bytes(bytes), Some(ColumnType::MYSQL_TYPE_JSON)) => {
+            serde_json::from_slice::<serde_json::Value>(bytes)
+                .map(|json| text(json.to_string()))
+                .unwrap_or_else(|_| lossy(bytes))
         }
-    }
-    match value {
-        MysqlValue::NULL => serde_json::Value::Null,
         // Reached only when the column's charset is unknown or the column is not binary.
         // A binary column is hex-encoded by `mysql_value_to_json_for_column` before it gets
         // here; this fallback exists for paths with no column metadata at all, where
         // guessing from the bytes is the only option left.
-        MysqlValue::Bytes(bytes) => String::from_utf8(bytes.clone())
-            .map(serde_json::Value::String)
-            .unwrap_or_else(|_| serde_json::Value::String(hex_encode(bytes))),
+        (MysqlValue::Bytes(bytes), _) => lossy(bytes),
         // Numerics render as text like every other value. A JSON number is an IEEE-754
         // double once it reaches most consumers, which rounds `BIGINT` past 2^53 and
         // `DOUBLE` at the last digits — and it disagreed with the connectors whose values
         // are text, so the same column changed JSON type depending on the capture path.
-        MysqlValue::Int(value) => serde_json::Value::String(value.to_string()),
-        MysqlValue::UInt(value) => serde_json::Value::String(value.to_string()),
-        MysqlValue::Float(value) => serde_json::Value::String(value.to_string()),
-        MysqlValue::Double(value) => serde_json::Value::String(value.to_string()),
-        MysqlValue::Date(year, month, day, hour, minute, second, micros) => {
-            serde_json::Value::String(format!(
-                "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{:06}",
-                micros
-            ))
-        }
-        MysqlValue::Time(neg, days, hours, minutes, seconds, micros) => {
-            let sign = if *neg { "-" } else { "" };
-            serde_json::Value::String(format!(
-                "{sign}{days}:{hours:02}:{minutes:02}:{seconds:02}.{:06}",
-                micros
+        (MysqlValue::Int(value), _) => text(value.to_string()),
+        (MysqlValue::UInt(value), _) => text(value.to_string()),
+        (MysqlValue::Float(value), _) => text(value.to_string()),
+        (MysqlValue::Double(value), _) => text(value.to_string()),
+        // `DATETIME` is a wall-clock time with no zone, and stays without one.
+        (MysqlValue::Date(year, month, day, hour, minute, second, micros), _) => text(format!(
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{}",
+            fraction(*micros)
+        )),
+        // `TIME` is a duration of up to 838 hours, not a clock time: hours are not wrapped
+        // at 24, and the days `mysql_common` splits off are folded back into them.
+        (MysqlValue::Time(negative, days, hours, minutes, seconds, micros), _) => {
+            let hours = u64::from(*days) * 24 + u64::from(*hours);
+            text(format!(
+                "{}{hours:02}:{minutes:02}:{seconds:02}{}",
+                if *negative { "-" } else { "" },
+                fraction(*micros)
             ))
         }
     }
+}
+
+/// `.ffffff` when there are microseconds, nothing when there are none: a fractional part on
+/// a whole-second value would be fabricated.
+fn fraction(micros: u32) -> String {
+    if micros == 0 {
+        String::new()
+    } else {
+        format!(".{micros:06}")
+    }
+}
+
+/// Text as text when it is UTF-8, hex when it is not.
+fn lossy(bytes: &[u8]) -> serde_json::Value {
+    serde_json::Value::String(
+        String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| hex_encode(bytes)),
+    )
+}
+
+/// `"1700000000.123000"` (seconds since the epoch) as `2023-11-14T22:13:20.123Z`.
+fn epoch_timestamp(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (seconds, micros) = match text.split_once('.') {
+        Some((seconds, micros)) => (seconds.parse::<i64>().ok()?, micros.parse::<u32>().ok()?),
+        None => (text.parse::<i64>().ok()?, 0),
+    };
+    let days = seconds.div_euclid(86_400);
+    let of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{}Z",
+        of_day / 3_600,
+        of_day % 3_600 / 60,
+        of_day % 60,
+        fraction(micros)
+    ))
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
 }
 
 #[cfg(test)]
@@ -465,16 +528,78 @@ mod temporal_tests {
                 &date(2026, 7, 20, 1, 2, 3, 0),
                 Some(ColumnType::MYSQL_TYPE_TIMESTAMP)
             ),
-            serde_json::Value::String("2026-07-20T01:02:03".to_string())
+            serde_json::Value::String("2026-07-20T01:02:03Z".to_string())
+        );
+    }
+
+    /// The binlog carries a `TIMESTAMP` as epoch seconds and the snapshot as a UTC wall
+    /// time: both must reach a consumer as the same instant, written the same way.
+    #[test]
+    fn a_binlog_timestamp_reads_as_the_snapshot_does() {
+        let column = Some(ColumnType::MYSQL_TYPE_TIMESTAMP2);
+        let snapshot = mysql_value_to_json_typed(&date(2026, 7, 20, 12, 34, 56, 789_000), column);
+        let binlog =
+            mysql_value_to_json_typed(&MysqlValue::Bytes(b"1784550896.789000".to_vec()), column);
+        assert_eq!(snapshot, serde_json::json!("2026-07-20T12:34:56.789000Z"));
+        assert_eq!(binlog, snapshot);
+        assert_eq!(
+            mysql_value_to_json_typed(&MysqlValue::Bytes(b"0".to_vec()), column),
+            serde_json::json!("1970-01-01T00:00:00Z")
         );
     }
 
     #[test]
-    fn without_column_metadata_the_widest_form_is_used() {
-        // Lossless, just less precise about intent — better than guessing.
+    fn a_time_beyond_a_day_keeps_its_hours() {
+        assert_eq!(
+            mysql_value_to_json_typed(
+                &MysqlValue::Time(false, 1, 2, 3, 4, 500_000),
+                Some(ColumnType::MYSQL_TYPE_TIME2)
+            ),
+            serde_json::json!("26:03:04.500000")
+        );
+        assert_eq!(
+            mysql_value_to_json_typed(
+                &MysqlValue::Time(true, 34, 22, 59, 59, 0),
+                Some(ColumnType::MYSQL_TYPE_TIME2)
+            ),
+            serde_json::json!("-838:59:59")
+        );
+    }
+
+    /// `BIT(8)` holding `0x31` is valid UTF-8 (`"1"`) and `0xFF` is not: rendering by
+    /// value would write one as text and the other as hex.
+    #[test]
+    fn a_bit_column_is_its_unsigned_value_whatever_its_bytes() {
+        let bit = Some(ColumnType::MYSQL_TYPE_BIT);
+        for (bytes, want) in [
+            (vec![0x01], "1"),
+            (vec![0x31], "49"),
+            (vec![0xFF], "255"),
+            (vec![0x01, 0x00], "256"),
+        ] {
+            assert_eq!(
+                mysql_value_to_json_typed(&MysqlValue::Bytes(bytes), bit),
+                serde_json::json!(want)
+            );
+        }
+    }
+
+    #[test]
+    fn json_text_reads_as_the_binlogs_compact_form() {
+        assert_eq!(
+            mysql_value_to_json_typed(
+                &MysqlValue::Bytes(br#"{"nested": {"array": [1, 2, 3]}}"#.to_vec()),
+                Some(ColumnType::MYSQL_TYPE_JSON)
+            ),
+            serde_json::json!(r#"{"nested":{"array":[1,2,3]}}"#)
+        );
+    }
+
+    #[test]
+    fn without_column_metadata_a_datetime_is_written_as_one() {
         assert_eq!(
             mysql_value_to_json_typed(&date(2026, 7, 20, 0, 0, 0, 0), None),
-            serde_json::Value::String("2026-07-20T00:00:00.000000".to_string())
+            serde_json::Value::String("2026-07-20T00:00:00".to_string())
         );
     }
 

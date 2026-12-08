@@ -1158,9 +1158,9 @@ fn bool_true() -> bool {
 mod tests {
     use super::{
         AdminSignalIngressKafkaConfig, IcebergCatalogConfig, IcebergRestCatalogConfig,
-        IcebergSchemaMode, IcebergSinkConfig, KafkaCompression, KafkaDeliveryMode, KafkaOidcConfig,
-        KafkaSaslConfig, KafkaSaslMechanism, KafkaSecurityConfig, KafkaSecurityProtocol,
-        KafkaSinkConfig, KafkaStateDurabilityProfile, KafkaTopicStateConfig, PostgresStateConfig,
+        IcebergSinkConfig, KafkaCompression, KafkaDeliveryMode, KafkaOidcConfig, KafkaSaslConfig,
+        KafkaSaslMechanism, KafkaSecurityConfig, KafkaSecurityProtocol, KafkaSinkConfig,
+        KafkaStateDurabilityProfile, KafkaTopicStateConfig, PostgresStateConfig,
         RuntimeConnectionRetryConfig, RuntimeTuningConfig, TransformActionConfig,
         TransformRuleConfig, TransformRuntimeConfig, TransformRuntimeMode, WasmTransformConfig,
     };
@@ -1412,12 +1412,6 @@ mod tests {
     /// cluster unreachable.
     #[test]
     fn msk_iam_keeps_sasl_ssl_and_takes_our_tls_settings() {
-        let _env = crate::test_env::EnvGuard::set(&[
-            ("AWS_ACCESS_KEY_ID", "AKIA_TEST"),
-            ("AWS_SECRET_ACCESS_KEY", "secret"),
-            ("AWS_REGION", "eu-central-1"),
-        ]);
-
         let dir = tempfile::tempdir().expect("tempdir");
         let ca = dir.path().join("ca.pem");
         std::fs::write(&ca, b"-----BEGIN CERTIFICATE-----\n").expect("write ca");
@@ -1429,6 +1423,7 @@ mod tests {
         security.ssl_ca_location = Some(ca.clone());
 
         security.validate().expect("valid");
+        // Builds without credentials: the chain is read at the first connection.
         let auth = security.to_auth_config().expect("auth config");
 
         assert!(auth.requires_tls(), "MSK IAM must stay on SASL_SSL");
@@ -1439,31 +1434,89 @@ mod tests {
         );
     }
 
-    /// Applying an explicit `region` must not drop `AWS_SESSION_TOKEN`. Assumed
-    /// roles, instance profiles and EKS web identities all issue temporary
-    /// credentials, and MSK rejects a SigV4 signature made without the token.
-    #[test]
-    fn msk_region_override_preserves_the_session_token() {
-        let _env = crate::test_env::EnvGuard::set(&[
-            ("AWS_ACCESS_KEY_ID", "AKIA_TEST"),
-            ("AWS_SECRET_ACCESS_KEY", "secret"),
-            ("AWS_SESSION_TOKEN", "session-token"),
-        ]);
-
-        let mut security = sasl_ssl(KafkaSaslMechanism::AwsMskIam);
-        let sasl_cfg = security.sasl.as_mut().expect("sasl");
-        sasl_cfg.username = None;
-        sasl_cfg.password = None;
-        sasl_cfg.region = Some("eu-central-1".to_string());
-
-        let auth = security.to_auth_config().expect("auth config");
-        let credentials = auth.aws_msk_iam_credentials().expect("msk credentials");
-
-        assert_eq!(credentials.region(), "eu-central-1");
-        assert!(
-            credentials.has_session_token(),
-            "the region override must not discard AWS_SESSION_TOKEN"
+    /// The SDK's credential, with its session token, signs for the configured region: MSK
+    /// rejects a SigV4 signature made without the token of a temporary credential.
+    #[tokio::test]
+    async fn msk_credentials_carry_the_session_token_and_region() {
+        use krafka::auth::CredentialProvider as _;
+        let provider = aws_credential_types::provider::SharedCredentialsProvider::new(
+            aws_credential_types::Credentials::new(
+                "AKIA_TEST",
+                "secret",
+                Some("session-token".to_string()),
+                None,
+                "test",
+            ),
         );
+        let chain = super::super::sink::MskCredentialChain::with_provider("eu-central-1", provider);
+        let credentials = chain.credentials().await.expect("credentials");
+        assert_eq!(credentials.region(), "eu-central-1");
+        assert!(credentials.has_session_token());
+    }
+
+    /// A temporary credential is renewed before it lapses, and reused while it holds: an
+    /// instance role or web identity outlives its first credential.
+    #[tokio::test]
+    async fn msk_credentials_are_renewed_before_they_expire() {
+        use krafka::auth::CredentialProvider as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, SystemTime};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        let provider = aws_credential_types::provider::SharedCredentialsProvider::new(
+            aws_credential_types::credential_fn::provide_credentials_fn(move || {
+                let call = counted.fetch_add(1, Ordering::SeqCst);
+                // The first expires within the renewal window, the next an hour out.
+                let lifetime = if call == 0 { 60 } else { 3600 };
+                async move {
+                    Ok(aws_credential_types::Credentials::new(
+                        "AKIA_TEST",
+                        "secret",
+                        Some("token".to_string()),
+                        Some(SystemTime::now() + Duration::from_secs(lifetime)),
+                        "test",
+                    ))
+                }
+            }),
+        );
+        let chain = super::super::sink::MskCredentialChain::with_provider("eu-central-1", provider);
+        for _ in 0..3 {
+            chain.credentials().await.expect("credentials");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "renewed once, then reused");
+    }
+
+    /// The broker's own rejection would name neither the setting nor where the SDK looked;
+    /// and a failure is not cached, so the next connection asks again.
+    #[tokio::test]
+    async fn a_missing_msk_credential_names_the_setting_and_is_asked_again() {
+        use krafka::auth::CredentialProvider as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        let provider = aws_credential_types::provider::SharedCredentialsProvider::new(
+            aws_credential_types::credential_fn::provide_credentials_fn(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err(
+                        aws_credential_types::provider::error::CredentialsError::not_loaded(
+                            "no providers in chain",
+                        ),
+                    )
+                }
+            }),
+        );
+        let chain = super::super::sink::MskCredentialChain::with_provider("eu-central-1", provider);
+        for _ in 0..2 {
+            let error = chain
+                .credentials()
+                .await
+                .expect_err("no credential")
+                .to_string();
+            assert!(error.contains("sink.kafka.security.sasl"), "{error}");
+            assert!(error.contains("web identity"), "{error}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a failure is not cached");
     }
 
     /// A certificate without its key falls back to a server-only handshake, and
@@ -2011,9 +2064,11 @@ topic = "cdc-checkpoint-state"
                 oauth2_scope: None,
                 properties: Default::default(),
             }),
-            schema_mode: IcebergSchemaMode::Normalized,
             namespace: "cdc".to_string(),
-            table_name: "events".to_string(),
+            layout: Default::default(),
+            table: None,
+            dead_letter_table: "dead_letters".to_string(),
+            json_schemas: Default::default(),
             max_commit_retries: 5,
             retry_backoff_ms: 50,
             retry_backoff_max_ms: 1_000,
@@ -2044,9 +2099,11 @@ topic = "cdc-checkpoint-state"
                 oauth2_scope: None,
                 properties: Default::default(),
             }),
-            schema_mode: IcebergSchemaMode::Normalized,
             namespace: "cdc".to_string(),
-            table_name: "events".to_string(),
+            layout: Default::default(),
+            table: None,
+            dead_letter_table: "dead_letters".to_string(),
+            json_schemas: Default::default(),
             max_commit_retries: 5,
             retry_backoff_ms: 50,
             retry_backoff_max_ms: 1_000,

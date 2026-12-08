@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 #[cfg(feature = "mariadb")]
 use std::{path::PathBuf, time::Duration};
 

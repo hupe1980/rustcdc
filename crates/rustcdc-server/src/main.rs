@@ -1,11 +1,5 @@
-// The binary this project ships contains no `unsafe`, and this enforces it.
-//
-// `forbid` cannot be overridden by any inner `#[allow]`, so this crate refuses to compile
-// the moment `unsafe` appears anywhere in it. The library is one step weaker — `deny` with
-// a single allowlisted site in `test_env`, which needs `std::env::set_var` for tests whose
-// subject reads the process environment. See the note in `Cargo.toml`.
 #![forbid(unsafe_code)]
-// The dispatch future now nests the AWS SDK's own client stack (SQS for the dead-letter
+// The dispatch future nests the AWS SDK's own client stack (SQS for the dead-letter
 // queue, S3 Tables for the Iceberg catalog) inside the pipeline future, and the default
 // 128-deep type-layout query gives up on it. This raises the compiler's limit; it says
 // nothing about runtime recursion.

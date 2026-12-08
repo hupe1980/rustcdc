@@ -255,12 +255,9 @@ impl<'de> Deserialize<'de> for SecretString {
             ));
         }
 
-        tracing::warn!(
-            target: "rustcdc::security",
-            "SecretString deserialized from inline plaintext value. \
-             Prefer SecretString::from_provider or SecretString::from_callback for production \
-             deployments to avoid embedding plaintext credentials in configuration files."
-        );
+        // No warning here: a deserializer sees a string, not where it came from, and a
+        // configuration loader that resolved `{ env = "…" }` first hands over the same string
+        // as one written inline. The policy belongs where the source is visible.
         Ok(SecretString::new(inline))
     }
 }
@@ -274,6 +271,37 @@ mod tests {
 
     use super::{SecretProvider, SecretString};
     use crate::core::Error;
+
+    /// A loader that resolved `{ env = "…" }` hands the deserializer the same string as one
+    /// written inline, so a warning here would fire for every correctly deferred secret.
+    #[test]
+    fn deserializing_a_secret_logs_nothing() {
+        #[derive(Clone, Default)]
+        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let _: SecretString = serde_json::from_str("\"resolved-from-env\"").expect("a secret");
+        });
+        let logged = captured.0.lock().expect("log").clone();
+        assert!(logged.is_empty(), "{}", String::from_utf8_lossy(&logged));
+    }
 
     struct StaticProvider;
 

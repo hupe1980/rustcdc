@@ -1,12 +1,14 @@
 +++
-title = "Operations runbook"
-description = "Alert thresholds, disaster recovery, secret rotation and per-connector maintenance for rustcdc."
+title = "Embedded pipeline operations"
+description = "Operate an application that embeds rustcdc: slot, binlog and CDC maintenance, health verdicts, alert thresholds, credential rotation and disaster recovery."
 weight = 100
 +++
 
-**Audience:** Platform operators and SREs managing rustcdc in production
-
----
+Operating an application that embeds the rustcdc library means maintaining the source's capture
+state (PostgreSQL slots, MySQL binlogs, SQL Server CDC), alerting on the runtime's health verdict
+rather than on flat counters, rotating credentials, and recovering by re-snapshot when the source
+has discarded what the checkpoint needs. For the `rustcdc` server, see the
+[incident runbook](@/docs/runbook.md) and [Operations](@/docs/operations.md).
 
 ## Table of Contents
 
@@ -20,21 +22,11 @@ weight = 100
 
 ---
 
-## Integration Scaffolding Assumptions
+## What the examples assume {#integration-scaffolding-assumptions}
 
-This runbook assumes rustcdc is embedded into an application/runtime wrapper that provides:
-
-- A service manager command for start/stop/restart (examples use `systemctl`)
-- A metrics endpoint path and port (examples use `http://localhost:9090/metrics`)
-- A deployment-specific checkpoint storage path (examples use `/var/rustcdc/...`)
-
-Replace these placeholders with your environment equivalents:
-
-- Service manager: `systemctl` or `docker compose` or Kubernetes rollout/exec commands
-- Metrics endpoint: your runtime/admin endpoint bound by the embedder
-- Checkpoint path: your configured persistent volume or mount path
-
-If your deployment does not provide these wrappers, see [Deployment](@/docs/deployment.md) first and wire health/metrics/service controls before applying this runbook verbatim.
+The examples use `systemctl` for your service, `http://localhost:9090/metrics` for the metrics
+endpoint your application serves, and `/var/rustcdc` for the `FileCheckpoint` directory. Replace
+them with your own; [Deployment](@/docs/deployment.md) shows how to wire health and metrics.
 
 > **The `rustcdc` crate ships no binary.** `systemctl stop rustcdc` and
 > `curl localhost:9090/metrics` below refer to **your** wrapper; [`rustcdc-server`](@/docs/_index.md)
@@ -51,7 +43,7 @@ If your deployment does not provide these wrappers, see [Deployment](@/docs/depl
 > keeps a walsender attached for the life of the stream, and PostgreSQL refuses
 > `pg_replication_slot_advance` and `pg_drop_replication_slot` on an active slot
 > (`SQLSTATE 55006`, *"replication slot is active for PID N"*). Every slot procedure below
-> therefore stops the pipeline first — that ordering is load-bearing, not tidiness. The server
+> therefore stops the pipeline first. The server
 > reaps the walsender a moment after the socket closes, so retry briefly if the first attempt
 > still reports the slot active. `SELECT slot_name, active, active_pid FROM
 > pg_replication_slots;` shows the holder.
@@ -91,9 +83,10 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO cdc_user;
 ### Replication Slot Lifecycle
 
 **Creation:**
-- rustcdc automatically creates a replication slot on first `start_stream()` call
-- Slot name: taken from `PostgresSourceConfig.replication_slot_name`
-- Slot is logical replication type (pgoutput plugin)
+- Create the slot yourself (`pg_create_logical_replication_slot('<slot>', 'pgoutput')`), or set
+  `PostgresSourceConfig::create_replication_slot_if_missing = true` (default `false`) to let the
+  connector create it at startup
+- Slot name: `PostgresSourceConfig::replication_slot_name`
 
 **Monitoring Slot Health:**
 
@@ -114,10 +107,9 @@ FROM pg_replication_slots WHERE slot_name = 'your_slot_name';
 ERROR: source error: postgres checkpoint/slot divergence for slot '...'
 ```
 
-**Root Causes:**
-1. **Slot was dropped manually** → Operator accidentally dropped the slot
-2. **WAL was pruned** → checkpoint_lsn is older than current oldest WAL available
-3. **Slot became inactive** → rustcdc didn't consume for >24 hours (typical WAL retention)
+The checkpoint's LSN is ahead of the slot's `confirmed_flush_lsn`. Root causes:
+1. **The slot was dropped and recreated**, so it starts at the current WAL position
+2. **The checkpoint belongs to another slot or server**, for example after a restore
 
 **Recovery Steps:**
 
@@ -177,7 +169,7 @@ psql -U cdc_user -d your_database -c "SELECT slot_name, active, confirmed_flush_
 
 **Option B: Force Reset (Data Loss Risk)**
 
-⚠️ **WARNING:** This discards uncommitted events and may cause data loss if not coordinated with downstream systems.
+**Warning:** this discards uncommitted events and loses data unless coordinated with downstream systems.
 
 Before executing force reset, record and confirm this checklist in the incident/change ticket:
 
@@ -300,17 +292,17 @@ SHOW MASTER STATUS\G
 
 ### MysqlOffset Resume Priority
 
-`MysqlOffset` tracks two parallel position fields: `gtid` (a GTID set string), and `binlog_file` + `binlog_pos` (a traditional file/position pair). Understanding which takes precedence on restart is important for recovery operations.
+`MysqlOffset` tracks two position fields: `gtid` (a GTID set string), and `binlog_file` + `binlog_pos`. Which one a restart uses:
 
 **Resume order:**
 
 1. **GTID-mode servers** — When the server has `gtid_mode=ON` and the stored `gtid` field is non-empty, the connector resumes using the GTID set. This is the preferred path because GTID positions are server-globally unique and survive binlog rotation without ambiguity.
 
-2. **Non-GTID or empty GTID field** — When `gtid` is empty (GTID mode off, or a legacy checkpoint written before GTID support), the connector falls back to `binlog_file` + `binlog_pos`. This requires the named binlog file to still be present on the server (see [Binlog Retention Strategy](#binlog-retention-strategy)).
+2. **Non-GTID or empty GTID field** — When `gtid` is empty (GTID mode off, or a checkpoint written while it was off), the connector falls back to `binlog_file` + `binlog_pos`. This requires the named binlog file to still be present on the server (see [Binlog Retention Strategy](#binlog-retention-strategy)).
 
 **Operational implications:**
 
-- If you migrate a server from non-GTID to GTID mode, existing checkpoints will have an empty `gtid` field. The runtime will use the file/position fallback until at least one new checkpoint is written in GTID mode.
+- After switching a server from non-GTID to GTID mode, existing checkpoints have an empty `gtid` field, so the runtime uses file/position until a checkpoint is written in GTID mode.
 - If binlog files have been purged and the checkpoint references a rotated-away file, restart will fail with a `SourceError` indicating the position is unavailable. Remedy: reset the checkpoint to an empty offset and trigger a fresh snapshot.
 - For cross-server failover (primary → replica promotion), GTID-mode checkpoints are portable; file/position checkpoints are not — they are specific to the binlog sequence of the original primary.
 
@@ -323,7 +315,7 @@ SHOW MASTER STATUS\G
 **Prerequisites:**
 - A supported SQL Server ([Supported versions](@/docs/supported-versions.md))
 - SQL Server Agent running
-- Database recovery model: FULL (not SIMPLE)
+- A login in `sysadmin`, `db_owner` or `db_ddladmin` — the connector checks this at startup
 
 **Enable CDC on Database:**
 
@@ -358,18 +350,17 @@ CREATE LOGIN cdc_user WITH PASSWORD = '<provision-from-secret-manager>';
 USE your_database;
 CREATE USER cdc_user FOR LOGIN cdc_user;
 
--- Grant minimal required permissions
-GRANT SELECT ON sys.cdc_lsn_time_mapping TO cdc_user;
-GRANT SELECT ON cdc.lsn_time_mapping TO cdc_user;
-GRANT SELECT ON cdc.fn_cdc_get_all_changes_dbo_users TO cdc_user;  -- Per table
-ALTER ROLE cdc_admin ADD MEMBER cdc_user;  -- Or custom role
+-- The connector's startup check requires sysadmin, db_owner or db_ddladmin
+ALTER ROLE db_ddladmin ADD MEMBER cdc_user;
+-- Read access to the change tables, through the gating role named at sp_cdc_enable_table
+ALTER ROLE cdc_role ADD MEMBER cdc_user;
 ```
 
 ### LSN Progression Monitoring
 
 ```sql
--- Check current LSN
-SELECT @@DBTS AS current_lsn;
+-- Highest LSN available in the change tables
+SELECT sys.fn_varbintohexstr(sys.fn_cdc_get_max_lsn()) AS max_lsn;
 
 -- Check change table progress (used by rustcdc)
 SELECT TOP (10)
@@ -391,7 +382,7 @@ GO
 
 ### SQL Server TRUNCATE Capture — DDL Trigger Management
 
-`SqlServerSourceConfig::capture_truncate_events` controls whether `TRUNCATE TABLE` operations are captured as `Operation::Truncate` events. SQL Server's native CDC change tables do **not** record `TRUNCATE TABLE`; capture requires an opt-in DDL trigger that `rustcdc` installs automatically.
+`SqlServerSourceConfig::capture_truncate_events` controls whether `TRUNCATE TABLE` is captured as `Operation::Truncate`. SQL Server's CDC change tables do **not** record it, so the connector installs a DDL trigger when the option is on.
 
 #### Required permissions
 
@@ -498,7 +489,7 @@ First response actions:
 
 ## Structured Log Field Schema
 
-All connector events emitted by `StructuredLogger` use the `tracing` framework and include a consistent set of structured fields. This schema is stable and suitable for log aggregation pipeline alert rules.
+Connector log records from `StructuredLogger` are `tracing` events with stable structured fields, suitable for log-aggregation alert rules.
 
 ### Common fields (present on every log record)
 
@@ -555,13 +546,10 @@ Metrics reach you two ways, and the names below work for both:
 - **OpenTelemetry**, under the `metrics` feature, exported through a collector.
 
 Every OTel instrument is named so the standard OTel → Prometheus translation (dots to underscores,
-`_total` appended to counters) produces **the same series name** as the text exposition. So a
+`_total` appended to counters) produces **the same series name** as the text exposition, so a
 threshold below applies whichever path you scrape.
 
-One name per signal is the whole point: two spellings for one measurement means a
-threshold that matches nothing on one of the two paths, and nothing to see it by.
-
-**The two surfaces still carry different quantities**, which is a separate matter from naming.
+**The two surfaces carry different quantities.**
 Only the text exposition has `rustcdc_runtime_health`, `_liveness`, `_readiness`, the idempotency
 counters and `_events_skipped_total`. Only OTel has replication lag in events, the checkpoint
 offset, snapshot progress and the event-processing and checkpoint-commit duration histograms. For
@@ -581,9 +569,8 @@ alert on it expecting the runtime's own filtering, which is `_events_skipped_tot
 |--------|-----------|--------|
 | **`rustcdc_replication_slot_lag_bytes`** (PostgreSQL) | **Sustained growth over 15 min, or > 25% of free `pg_wal` volume** | **The single most operationally critical PostgreSQL CDC signal.** A slot pins WAL *and* catalog xmin; unbounded growth ends in a full `pg_wal` volume or, in the extreme, a transaction-ID-wraparound shutdown of the **primary**. See [PostgreSQL WAL retention](#postgresql-source-management). Distinguish *idle-nonzero* (normal) from *monotonically growing* (act now) — alert on the derivative, not the level. |
 | `rustcdc_runtime_replication_lag_ms` | > 30000 ms | Investigate source/database lag, downstream throughput, and checkpoint commits |
-| `rustcdc_runtime_events_committed_total` | No increase for 5 min | Check stream connectivity; may indicate stalled progress |
 | `rustcdc_runtime_liveness` | == 0 | Runtime stopped or unhealthy; investigate process and startup logs |
-| `rustcdc_runtime_health{verdict="stalled"}` | == 1 | The runtime's own verdict that progress has stopped. Join `rustcdc_runtime_stall_cause` for which of the three signals fired — they have three different owners. See [Health verdict](#health-verdict-idle-vs-stalled). |
+| `rustcdc_runtime_health{verdict="stalled"}` | == 1 | The runtime's own verdict that progress has stopped. Join `rustcdc_runtime_stall_cause` for which of the five causes fired — they have different owners. See [Health verdict](#health-verdict-idle-vs-stalled). |
 | **`rustcdc_runtime_events_skipped_total`** | **Any increase** | **Data was lost.** `TransformErrorPolicy::Skip` drops the event *and* the checkpoint advances past it, so it is never replayed. Recover it from the dead-letter handler; if none was configured the runtime refuses to start under `Skip`, so one exists. |
 
 **Warning (ticket, not a page):**
@@ -646,9 +633,6 @@ which moves only when events actually arrive:
 | low | low | `Healthy` | No |
 | low | high | `Idle` — the database is quiet | **No.** Never page on this |
 | high | any | `Stalled { PollLoopNotTurning }` | **Yes** |
-
-This distinction is the reason the verdict exists: a quiet database is the most common
-benign state a pipeline has, and it must never page.
 
 ### Comparing verdicts in your own code
 
@@ -737,12 +721,12 @@ groups:
           summary: "rustcdc runtime is not live"
           action: "Check process health, startup logs, and source connectivity"
 
-      - alert: CdcCheckpointStalled
-        expr: increase(rustcdc_runtime_events_committed_total[5m]) == 0
+      - alert: CdcRuntimeStalled
+        expr: rustcdc_runtime_health{verdict="stalled"} == 1
         for: 5m
         annotations:
-          summary: "rustcdc checkpoint not advancing"
-          action: "Check connectivity to source; verify no transform errors"
+          summary: "rustcdc stalled"
+          action: "Read rustcdc_runtime_stall_cause and route to its owner"
 ```
 
 ---
@@ -815,11 +799,9 @@ you have confirmed its owner is gone.
 # 1. Create new credential in PostgreSQL (value supplied from secret manager)
 psql -U postgres -d your_database -v new_password="$NEW_CDC_PASSWORD" -c "ALTER ROLE cdc_user WITH PASSWORD :'new_password';"
 
-# 2. Update rustcdc configuration (new connection string with new password)
-# Edit: /etc/rustcdc/config.toml or environment variable
-# Update configured secret source for `PostgresSourceConfig.password`
+# 2. Update the secret your application reads into `PostgresSourceConfig.password`
 
-# 3. Gracefully restart rustcdc (will drain pending events before restart)
+# 3. Restart (drains pending events if your wrapper calls drain_and_stop on SIGTERM)
 systemctl restart rustcdc
 
 # 4. Verify new connection is active
@@ -855,9 +837,8 @@ mysql --defaults-extra-file=/etc/rustcdc/mysql-admin.cnf -e "DROP USER 'cdc_user
 ### Scenario 0: Forcing a Re-Snapshot
 
 Several procedures below end in "re-snapshot the affected tables". This is that procedure.
-It is needed whenever the source can no longer supply the changes the checkpoint says we
-still need — the connector detects each of these and stops with an `Unrecoverable` error
-naming the cause:
+It is needed whenever the source can no longer supply the changes the checkpoint needs. The
+connector detects each case and stops with a non-retryable error naming the cause:
 
 - PostgreSQL: replication slot dropped or invalidated (`invalidation_reason` non-NULL).
 - MySQL/MariaDB: binlogs purged past the checkpointed GTID position.
@@ -865,8 +846,7 @@ naming the cause:
 
 **Steps:**
 
-1. **Stop the pipeline.** Do not skip this — a running connector will re-create state
-   underneath you.
+1. **Stop the pipeline.** A running connector re-creates state underneath you.
 
 2. **Remove BOTH checkpoint files for the source.** A stream checkpoint and a snapshot
    checkpoint coexist, and deleting only the stream one leaves the snapshot checkpoint to
@@ -893,8 +873,7 @@ naming the cause:
    performs a fresh snapshot, then hands off to streaming at the snapshot watermark.
 
 5. **Expect duplicates downstream, not gaps.** The re-snapshot re-emits every row of the
-   affected tables. Sinks must be idempotent (upsert on primary key); this is the
-   at-least-once contract, not a bug.
+   affected tables. Sinks must be idempotent (upsert on primary key).
 
 > **Prevention is retention.** Every trigger above is "the source discarded data before we
 > read it". Size retention against your worst-case downtime:
@@ -965,46 +944,24 @@ rm -f /var/rustcdc/checkpoint_postgres.json \
 # 4. Restart
 systemctl start rustcdc
 
-# ⚠️ WARNING: This may cause duplicate events if consumer is already processing data beyond this point
-# Coordinate with downstream systems to handle duplicates
+# WARNING: the restart resumes from the live head, skipping changes since the last durable
+# position, unless snapshot_tables re-reads the tables. Coordinate with downstream systems.
 ```
 
 ### Scenario 3: Metric Exporter Unavailable
 
-If metrics are critical for operations:
-
-```bash
-# Verify metrics endpoint is responding
-curl -v http://localhost:9090/metrics
-
-# If OTel collector is unreachable, rustcdc will:
-# 1. Log warning message
-# 2. Continue processing (metrics are not critical to CDC correctness)
-# 3. Retry connection periodically
-
-# No action needed; CDC processing continues
-```
+Capture does not depend on metrics export: an unreachable OTel collector does not stop the
+pipeline, and the text exposition from `admin_snapshot()` stays available.
 
 ---
 
 ## Maintenance Windows
 
-### Planned Maintenance Schedule
+### Routine checks {#planned-maintenance-schedule}
 
-**Weekly (off-hours):**
-- [ ] Verify checkpoint files are readable
-- [ ] Check replication lag is healthy (< 10000 ms steady-state target)
-- [ ] Confirm no errors in recent logs
-
-**Monthly:**
-- [ ] Rotate credentials (if policy requires)
-- [ ] Verify backup/disaster recovery procedure
-- [ ] Review metric alert thresholds vs. actual baseline
-
-**Quarterly:**
-- [ ] Test failover to secondary source (if applicable)
-- [ ] Review and update this runbook
-- [ ] Capacity planning based on data growth
+- Weekly: checkpoint files readable, replication lag at its steady-state level, no new errors.
+- Monthly: rotate credentials if policy requires; rehearse the disaster-recovery procedure.
+- Quarterly: test failover to a secondary source, if you have one.
 
 ### Backfill load during business hours
 
@@ -1041,10 +998,9 @@ including for tables named in the static config — otherwise the next deploy wo
 restart the whole backfill. Re-request the tables with
 `request_incremental_snapshot()` to start over.
 
-The stop is recorded as an explicit flag in the snapshot state and becomes durable with the next
-checkpoint write, so a crash in that narrow window resumes the snapshot — stop it again. A
-synchronous checkpoint is deliberately not forced here: it would let an operator action rewrite
-the stream position, which is the worse trade.
+The stop becomes durable with the next checkpoint write, so a crash before then resumes the
+snapshot — stop it again. No checkpoint is forced, because that would let an operator action
+rewrite the stream position.
 
 ---
 

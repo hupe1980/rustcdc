@@ -171,8 +171,16 @@ fn every_runbook_link_in_the_console_lands_on_a_section() {
         std::fs::read_to_string(format!("{root}/ui/src/lib/health.ts")).expect("health.ts");
     let runbook = std::fs::read_to_string(format!("{root}/../../site/content/docs/runbook.md"))
         .expect("runbook.md");
-    // Zola's anchors: lower case, punctuation dropped, runs of anything else become one '-'.
+    // Zola's anchors: an explicit `{#id}` wins; otherwise lower case, punctuation dropped, runs
+    // of anything else become one '-'.
     let slug = |heading: &str| {
+        if let Some((_, id)) = heading
+            .trim_end()
+            .strip_suffix('}')
+            .and_then(|h| h.rsplit_once("{#"))
+        {
+            return id.to_string();
+        }
         let kept: String = heading
             .to_lowercase()
             .chars()

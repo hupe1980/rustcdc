@@ -428,11 +428,20 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
 
         let mut decoded = Vec::with_capacity(rows.len());
         for row in rows {
-            let json = mysql_row_to_json(&row);
+            // The row a consumer sees is rendered by the connector's one typed rule, as the
+            // stream and the bulk snapshot are. The cursor is bound back into the next
+            // chunk's `WHERE`, so it keeps the untyped form `mysql_json_value_to_param` reads.
+            let json = super::query::mysql_row_to_json(&row);
+            let untyped = untyped_row(&row);
             let cursor: Vec<serde_json::Value> = table
                 .pk_columns
                 .iter()
-                .map(|column| json.get(column).cloned().unwrap_or(serde_json::Value::Null))
+                .map(|column| {
+                    untyped
+                        .get(column)
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null)
+                })
                 .collect();
             if cursor.iter().any(serde_json::Value::is_null) {
                 return Err(Error::SourceError(format!(
@@ -474,7 +483,7 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
 
 // ─── Row decoding ─────────────────────────────────────────────────────────────
 
-fn mysql_row_to_json(row: &mysql_async::Row) -> serde_json::Value {
+fn untyped_row(row: &mysql_async::Row) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for (idx, col) in row.columns_ref().iter().enumerate() {
         let name = col.name_str().to_string();

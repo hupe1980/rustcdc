@@ -351,7 +351,7 @@ pub(super) fn build_snapshot_fetch_sql(
     format!(
         "SELECT TOP (@P{limit_param_index}) \
          (SELECT {cursor_projection} FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) AS cursor_json, \
-         (SELECT {row_projection} FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) AS row_json \
+         (SELECT {row_projection} FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES) AS row_json \
          FROM {table_ref} AS t \
          {where_clause} \
          ORDER BY {order_by}"
@@ -474,7 +474,7 @@ pub(super) fn build_cdc_poll_sql(
          c.__$operation AS operation, \
          DATEDIFF_BIG(MILLISECOND, '1970-01-01T00:00:00', \
              COALESCE(sys.fn_cdc_map_lsn_to_time(c.__$start_lsn), SYSUTCDATETIME())) AS ts_ms, \
-         (SELECT {row_projection} FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) AS row_json \
+         (SELECT {row_projection} FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES) AS row_json \
          FROM cdc.fn_cdc_get_all_changes_{capture_instance}(\
              CONVERT(binary(10), '{start_lsn_hex}', 1), \
              CONVERT(binary(10), '{end_lsn_hex}', 1), 'all update old') AS c\
@@ -615,6 +615,25 @@ mod tests {
         assert!(
             sql.contains("AND (tenant = 1 OR legacy = 1)"),
             "the filter must be parenthesised and ANDed onto the seek: {sql}"
+        );
+    }
+
+    /// `FOR JSON` drops a NULL column's key unless told otherwise, and an absent column means
+    /// "not captured" (as an unchanged TOAST value does), not NULL. The stream writes explicit
+    /// nulls, so the snapshot must too, or one row reads two ways.
+    #[test]
+    fn a_snapshot_row_keeps_its_null_columns() {
+        let sql = build_snapshot_fetch_sql(
+            "[dbo].[orders]",
+            &["id".to_string()],
+            &["id".to_string(), "note".to_string()],
+            1,
+            false,
+            None,
+        );
+        assert!(
+            sql.contains("WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES) AS row_json"),
+            "{sql}"
         );
     }
 

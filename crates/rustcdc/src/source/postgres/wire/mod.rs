@@ -31,7 +31,7 @@ mod tests;
 
 pub(in crate::source::postgres) use framing::ServerError;
 pub(in crate::source::postgres) use stream::{
-    OpenError, PgOutputProtocol, ReplicationParams, ReplicationStream, WalMessage,
+    OpenError, PgOutputProtocol, ReplicationParams, ReplicationStream, SharedStream, WalMessage,
 };
 
 /// PostgreSQL's epoch for protocol timestamps: 2000-01-01 00:00:00 UTC, as seconds since

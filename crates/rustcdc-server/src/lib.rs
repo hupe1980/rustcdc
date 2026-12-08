@@ -1,9 +1,4 @@
-// `unsafe` is denied crate-wide by `[workspace.lints]`, `deny` rather than `forbid` because
-// `test_env::write_env` needs `std::env::set_var` (unsafe in Rust 2024): `SecretString`'s
-// deferred form reads `{ env = "VAR" }`, and `tests/` is a separate crate, so the helper
-// cannot be `#[cfg(test)]`. `src/main.rs` carries `forbid`, so the shipped binary contains no
-// `unsafe`. `tests/architecture.rs::unsafe_code_appears_only_where_the_allowlist_says_it_may`
-// holds both crates to their allowlist, in both directions.
+#![forbid(unsafe_code)]
 
 //! # Connector features
 //!
@@ -62,12 +57,6 @@ pub(crate) mod text;
 
 pub mod state;
 pub mod telemetry;
-/// Process-environment mutation for tests, and the crate's only `unsafe`.
-///
-/// `pub` because `tests/config_roundtrip.rs` is a separate crate and cannot reach a
-/// `#[cfg(test)]` item; duplicating the `unsafe` there is exactly what this prevents. The
-/// crate is `publish = false`, so this widens no external API.
-pub mod test_env;
 pub mod token_manifest_policy;
 /// How a Kafka topic name is derived from an event: literal names and `${schema}` /
 /// `${table}` templates, with one parser shared by config validation, preflight and the

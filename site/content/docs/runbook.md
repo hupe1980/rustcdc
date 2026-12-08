@@ -1,15 +1,12 @@
 +++
 title = "Runbook"
-description = "Incident procedures for rustcdc: replication slot growth, checkpoint corruption, quarantined events, lease conflicts, disaster recovery, upgrade and rollback."
+description = "Incident procedures for a rustcdc pipeline: stalls, slot growth, quarantined events, lease conflicts, failing sinks, disaster recovery and rollback."
 weight = 70
 +++
 
-Operational procedures for rustcdc. Written to be usable at 3 a.m. by someone who did
-not build it.
-
-Each entry states the **symptom** you will actually see, what it means, and what to do.
-Diagnosis first, action second, and where an action loses data it says so in the step
-rather than in a footnote.
+When a rustcdc pipeline misbehaves, start with §1: `/livez`, `/status` and three metrics tell
+you whether the process or the data is the problem and who owns it. Each later entry names the
+**symptom** you see, what it means, and what to do; where a step loses data, the step says so.
 
 > **One rule above all others.** Never hand-edit a checkpoint file. It carries a
 > `content_checksum` and the runtime refuses to start on a mismatch — by design. A
@@ -17,10 +14,7 @@ rather than in a footnote.
 > events with no error anywhere.
 
 
-## 1. First response
-
-Three commands, in this order. They separate "the process is unhealthy" from "the
-process is fine and the data is not".
+## 1. First response: is it the process or the data? {#1-first-response}
 
 ```bash
 # 1. Is it alive and does it think it is healthy?
@@ -43,17 +37,17 @@ curl -sk -H "Authorization: Bearer $READ_TOKEN" https://<host>:8080/metrics \
 | `healthy` | Progressing | — |
 | `idle` | Connected, no changes upstream | **No.** A quiet database is not an incident |
 | `stalled` | Running but not progressing | **Yes.** Go to §3 |
+| `not_running` | Not started, stopping or stopped | Only if it should be running |
 
-There are exactly these four — the gauge has four series and the enum has four variants.
-There is no `degraded`. Accumulating recoverable errors show up as
+There is no `degraded` verdict. Accumulating recoverable errors show up as
 `rustcdc_source_consecutive_poll_errors` and
 `rustcdc_runtime_recoverable_breaker_open_consecutive` instead; see §7.
 
 `idle` is reachable at any point in a run, not only before the first event: a pipeline that
 delivered a million rows this morning and has been quiet since lunch reports `idle`.
 
-While the verdict is `stalled`, a second gauge says **which** signal fired. It has three
-different owners, so it is what an alert should route on:
+While the verdict is `stalled`, a second gauge says **which** signal fired. Route alerts on it:
+the causes have different owners.
 
 | `rustcdc_runtime_stall_cause{cause=…}` | What it means | Where to look |
 |---|---|---|
@@ -65,8 +59,7 @@ different owners, so it is what an alert should route on:
 
 The series is absent when healthy, so presence is the condition.
 
-Two ages feed the verdict, and reading them together is what separates a quiet database
-from a dead one:
+Two ages feed the verdict; together they separate a quiet database from a dead one:
 
 | `rustcdc_runtime_poll_age_ms` | `rustcdc_runtime_delivery_age_ms` | Verdict |
 |---|---|---|
@@ -78,12 +71,11 @@ The server logs **one** WARN on entry to a stall — `runtime health degraded to
 carrying `cause=` and the measurements — and one INFO on recovery. A stall that changes
 cause logs again, because that is a different problem with a different owner.
 
-`last_terminal_reason_code` in `/status` is the single most useful field after a crash:
-it names the subsystem that ended the run (`batch_delivery_error`,
+After a crash, `last_terminal_reason_code` in `/status` names the subsystem that ended the run (`batch_delivery_error`,
 `checkpoint_barrier_commit_error`, `runtime_poll_error`, …) without needing logs.
 
 
-## 2. Pipeline will not start
+## 2. Why will the pipeline not start? {#2-pipeline-will-not-start}
 
 ### `another rustcdc process is already running against state directory`
 
@@ -104,14 +96,12 @@ its lock is somewhere this process cannot check (another kernel, another mount o
 a filesystem that refused locks), and its lease blocks a successor until it expires (60 s). A
 crashed owner on the same kernel and device is replaced at once and never produces this error.
 
-**The overwhelmingly common cause is a Kubernetes rolling update.** A `Deployment`
-without `strategy: Recreate` starts the new pod before stopping the old one, so both
-claim the state. Fix the Deployment — see
-[operations.md §11](@/docs/operations.md#11-kubernetes-deployment). This is not optional.
+**The usual cause is a Kubernetes rolling update.** A `Deployment` without
+`strategy: Recreate` starts the new pod before stopping the old one, so both claim the state.
+Fix the Deployment — see [operations.md §11](@/docs/operations.md#11-kubernetes-deployment).
 
-If the previous owner is genuinely gone, the lease expires by itself after **60 s**;
-just wait. Do not delete the lease key to hurry it along unless you have confirmed the
-other process is dead — that is precisely the check being bypassed.
+If the previous owner is gone, the lease expires by itself after **60 s**. Delete the lease key
+only after confirming the other process is dead.
 
 ### `failed to initialize the kafka state producer's transactional state`
 
@@ -125,28 +115,35 @@ Rate limiting runs **before** authentication, so a `429` says nothing about your
 credentials. Buckets are per client IP (or per `X-Forwarded-For` client behind a trusted
 proxy), default 20 rps with a burst of 40 per endpoint.
 
-A first-time client gets the full configured burst. If you are seeing `429` at low
-request rates, check whether the limiter is tracking a very large number of distinct
-client keys — under that pressure new keys are deliberately admitted with a single token
-to stop an address-rotating attacker multiplying their allowance. That is the attack
-signature, not a misconfiguration.
+A new client gets the full burst. A `429` at low request rates means the limiter is tracking
+very many distinct client keys and admitting new ones with a single token, so an
+address-rotating client cannot multiply its allowance. That is an attack signature, not a
+misconfiguration.
 
 ### `source password must use a deferred secret reference`
 
-By design. Put the credential in a secret manager and reference it:
-`password = { env = "POSTGRES_PASSWORD" }`.
+A literal password is refused. Reference it instead:
+`password = { env = "POSTGRES_PASSWORD" }`, or a mounted secret file,
+`password = { file = "/run/secrets/postgres_password" }`.
+
+### `password authentication failed` or `lacks the REPLICATION attribute` (PostgreSQL)
+
+A refused login, a role without `REPLICATION`, and a missing publication or slot are
+classified by SQLSTATE and stop the pipeline instead of retrying; the message names the fix.
+Correct the credential, `ALTER ROLE … WITH REPLICATION`, or create the publication or slot,
+then start again.
 
 ### `unrecognised configuration key(s): ...`
 
-A typo, or a key under the wrong table. The message names the full path. This is
-deliberate: a misspelled `table_include_lst` leaves the include list empty, which
-captures **every table in the database**.
+A typo, or a key under the wrong table; the message names the full path. Unknown keys are
+refused because a misspelled `table_include_lst` would leave the include list empty and
+capture **every table in the database**. A key with a wrong value fails with its path first:
+`source.origin: unknown variant …`.
 
 ### `postgres at '<host>' refused TLS (the server replied 'N')`
 
 The connector is configured with `transport.mode = "tls"` and the server has
-`ssl = off`. The connection fails rather than downgrading to plaintext, because a silent
-downgrade is detectable only with a packet capture.
+`ssl = off`. The connection fails rather than silently downgrading to plaintext.
 
 Enable TLS on the server, or state the trade-off explicitly:
 
@@ -162,17 +159,16 @@ against a slot a live pipeline holds. Under the default
 `wal_transport = "streaming_replication"` a walsender holds the slot for the life of
 the stream, and PostgreSQL refuses both operations on an active slot.
 
-Stop the pipeline first, run the operation, then start it again. This did not apply
-under `sql_peek`, where nothing held the slot persistently — an operator script
-carried over from that transport is the usual source.
+Stop the pipeline first, run the operation, then start it again. Under `sql_peek` nothing
+holds the slot between polls, so a script written for that transport is the usual source.
 
 
-## 3. Checkpoint is not advancing
+## 3. Why is the checkpoint not advancing? {#3-checkpoint-is-not-advancing}
 
 **Symptom:** `rustcdc_slo_checkpoint_age_seconds` climbing;
 `rustcdc_runtime_health{verdict="stalled"} 1`.
 
-Work down this list — it is ordered by how often each is the cause.
+Work down this list, ordered by how often each is the cause.
 
 0. **Which cause?** `rustcdc_runtime_stall_cause` names it directly, and they go to
    different places. Everything below is the `consumer_not_acknowledging` and
@@ -200,10 +196,8 @@ consumer is the problem — check lag on the sink side, not here.
 ### `refusing checkpoint write ... the stream position moved backwards`
 
 The connector offered a resume position **behind** the one already stored while the
-committed-event count kept rising. That is not a replay: a replay forgets progress,
-and this reports progress while recording a position before data the sink has already
-committed. The write is refused rather than accepted, so the pipeline halts loudly
-instead of resuming from a position the stream never reached.
+committed-event count kept rising: progress reported at a position before data the sink has
+already committed. The write is refused and the pipeline halts.
 
 Three causes, in order of likelihood:
 
@@ -217,19 +211,16 @@ Three causes, in order of likelihood:
 3. **A connector defect.** If neither of the above applies, the message names both
    positions — report it with that pair.
 
-The guard is deliberately narrow and does not fire on legitimate movement: PostgreSQL
-LSNs go backwards routinely under concurrent writers (pgoutput emits in *commit*
-order while each change keeps its own WAL position), so only a zero LSN is caught
-there.
+On PostgreSQL only a zero LSN trips the guard: LSNs go backwards routinely under concurrent
+writers, because pgoutput emits in *commit* order while each change keeps its own WAL position.
 
 
 ## 4. Replication slot growth (PostgreSQL)
 
 **Symptom:** `rustcdc_replication_slot_lag_bytes` growing steadily.
 
-This is the failure that takes the **source database** down, so it outranks almost
-everything else. An unconsumed slot pins WAL forever; the disk fills; PostgreSQL stops
-accepting writes.
+This failure takes the **source database** down: an unconsumed slot pins WAL, the disk fills,
+and PostgreSQL stops accepting writes.
 
 ```sql
 SELECT slot_name, active, restart_lsn,
@@ -249,9 +240,9 @@ FROM pg_replication_slots;
   Dropping the slot **discards every change since the last confirmed position**. If the
   pipeline will return, it will need a fresh snapshot.
 
-Set `max_slot_wal_keep_size` on the server so PostgreSQL invalidates a runaway slot
-rather than exhausting the volume. An invalidated slot loses data and needs a
-re-snapshot — bad, but survivable, unlike a full WAL volume.
+Set `max_slot_wal_keep_size` on the server so PostgreSQL invalidates a runaway slot rather
+than exhausting the volume. An invalidated slot needs a re-snapshot; a full WAL volume stops
+the database.
 
 **`rustcdc_replication_slot_wal_status{status="unreserved"}` is 1** → the slot is past
 `max_slot_wal_keep_size` and is lost at the next checkpoint. Unblock the pipeline now
@@ -275,7 +266,7 @@ re-snapshots on its own.
    it is reconciled against the source — truncate and reload it, or diff by key.
 
 
-## 5. Events are being quarantined
+## 5. Why are events being quarantined? {#5-events-are-being-quarantined}
 
 **Symptom:** `rustcdc_dlq_events_total` increasing;
 `RUSTCDCEventsQuarantined` firing.
@@ -291,8 +282,7 @@ tail -n 50 /var/lib/rustcdc/dlq.jsonl | jq -r '[.ts_ms, .stage, .table, .source_
 jq -r '[.stage, .error] | @tsv' /var/lib/rustcdc/dlq.jsonl | sort | uniq -c | sort -rn
 ```
 
-With the `kafka` target the same questions are answerable from the record headers, without
-deserialising anything — the record key is the source table, and
+With the `kafka` target the record headers answer the same questions: the record key is the source table, and
 `__rustcdc.dlq.source.table`, `__rustcdc.dlq.source.offset`, `__rustcdc.dlq.stage`,
 `__rustcdc.dlq.sink` and `__rustcdc.dlq.exception.message` carry the rest:
 
@@ -322,12 +312,18 @@ A transform-stage record holds no row, because the row before the transforms is 
 before masking. After fixing the rule, backfill the table with `rustcdc snapshot
 <schema.table>`, or re-read the rows by the offsets in the records.
 
+**Iceberg dead-letter rows are not this.** `rustcdc_iceberg_dead_letter_rows_total{reason}` and
+`CDCIcebergDeadLetterRows` count rows the Iceberg sink could not type and wrote to its
+[dead-letter table](@/docs/iceberg.md#the-dead-letter-table) with the event intact. Nothing is
+lost; fix what `reason` names (the source, the table or the JSON Schema) and re-write the rows
+from `event_json`.
+
 Replay delivers to the configured sink and does **not** move the checkpoint. Under
 `at_least_once` a replayed event that had partially succeeded may duplicate; that is
 within contract. Truncate the DLQ only after you have confirmed the replay landed.
 
 
-## 6. Sink is failing
+## 6. What to do when the sink is failing {#6-sink-is-failing}
 
 **Symptom:** batch delivery errors in the log; the pipeline retries and may terminate.
 
@@ -335,25 +331,27 @@ Recoverable sink failures are retried under `[runtime]`'s backoff and circuit-br
 policy — the *same* policy the source uses. A terminal exit means either the breaker
 escalated (§7) or the failure was classified non-recoverable.
 
-Non-recoverable means "the same attempt will fail identically": an oversized event, a
+Non-recoverable means the same attempt will fail identically: an oversized event, a
 config error. Those go to the DLQ if `[dlq]` is configured (§5) and halt the pipeline if
 it is not.
 
+A stalled sink does not cost the PostgreSQL replication connection: while the pipeline waits
+on the sink, a heartbeat sends the walsender the durably checkpointed position every 6 s. A
+`wal_sender_timeout` below 10 s can still end the connection during a long stall.
+
 ```bash
 # Is it the sink or the network?
-rustcdc dry-run --config-file /etc/rustcdc/config.toml --events 10
+rustcdc dry-run --config-file /etc/rustcdc/config.toml --event-count 10
 ```
 
 `dry-run` pushes synthetic events through the real sink. If it succeeds, the sink is
 reachable and the problem is data-shaped, not connectivity.
 
-**Known limitation.** A transient failure surfacing during a sink *flush* rather than a
-send is currently treated as terminal, because the router flattens per-sink flush errors
-into one string and loses the classification. The pipeline restarts and resumes from the
-checkpoint; no data is lost, but the restart is avoidable noise.
+With several routed sinks, a flush that fails on more than one takes the most severe
+classification among them: one terminal failure makes the flush terminal.
 
 
-## 7. Circuit breaker keeps opening
+## 7. Why does the circuit breaker keep opening? {#7-circuit-breaker-keeps-opening}
 
 **Symptom:** `rustcdc_runtime_recoverable_breaker_open_consecutive` rising, and
 `rustcdc_source_consecutive_poll_errors` above zero. The health verdict does **not**
@@ -361,9 +359,8 @@ change for this — it has no `degraded` state, and a pipeline whose poll loop i
 turning and still committing reads as `healthy` while the breaker cycles underneath.
 These two counters are the signal.
 
-The breaker exists to convert an endless retry loop into a loud failure. Repeated
-opening means the underlying dependency is genuinely unhealthy — the answer is upstream,
-not in these settings.
+The breaker turns an endless retry loop into a loud failure. Repeated opening means the
+dependency is unhealthy; the fix is upstream, not in these settings.
 
 Widen the policy only when the dependency is *known* to be slow-but-recovering (a
 failover in progress, say):
@@ -378,7 +375,7 @@ recoverable_error_breaker_max_open_cycles       = 10     # was 3
 Widening it while the dependency is actually down just delays the page.
 
 
-## 8. Duplicate events downstream
+## 8. Why are there duplicate events downstream? {#8-duplicate-events-downstream}
 
 Expected under `at_least_once` — that is the contract. Consumers must be idempotent.
 
@@ -388,8 +385,7 @@ replays a committed batch. See [delivery contracts](@/docs/concepts.md#3-deliver
 If you are seeing duplicates under that contract, check first:
 
 1. Is the consumer reading `read_committed`? A `read_uncommitted` consumer sees records
-   from aborted transactions, and no producer-side guarantee prevents that. This is by far
-   the most common cause.
+   from aborted transactions. This is the most common cause.
 2. Is the duplicate actually a *retry* of an aborted batch? Compare the producer epoch in
    the record headers; an aborted attempt and its replay are distinct transactions and only
    the second is committed.
@@ -403,7 +399,7 @@ different. Check:
    known position from your logs.
 
 
-## 9. Disaster recovery
+## 9. How do I recover from lost state or a lost source? {#9-disaster-recovery}
 
 ### Lost state directory, source intact
 
@@ -429,8 +425,7 @@ Deliberate choice, in order of preference:
 Checkpoint error: … integrity check …
 ```
 
-Working as designed — the checksum caught a damaged file rather than resuming from a
-wrong position. Do not edit it. Restore from backup, or re-snapshot as above.
+The checksum caught a damaged file. Do not edit it. Restore from backup, or re-snapshot as above.
 
 ### Lost source (database rebuilt / failed over)
 
@@ -444,7 +439,7 @@ that no longer exists.
 4. Start with a snapshot.
 
 
-## 10. Upgrade and rollback
+## 10. How do I upgrade and roll back? {#10-upgrade-and-rollback}
 
 ### Upgrade
 
@@ -452,7 +447,7 @@ that no longer exists.
 2. Update the image tag.
 3. `kubectl rollout restart deployment/rustcdc`.
 
-**What CI already checked for you.** `tests/state_compatibility.rs` holds frozen state
+**What CI checks.** `tests/state_compatibility.rs` holds frozen state
 artefacts — a real checkpoint file with its `content_checksum`, snapshot state in the shape
 a previous release wrote, every version of the Kafka state-topic record, the `local_fs`
 owner lease, and the processed-signal ledger — and asserts this build reads all of them
@@ -507,7 +502,8 @@ your secret references actually resolve in the target environment.
 
 ### Source password
 
-Referenced by env var, so rotation is a restart, not a config change:
+The password is a reference to a variable or file, so rotation is a restart, not a config
+change:
 
 1. Update the secret.
 2. Restart the pod. Capture pauses for the restart and resumes from the checkpoint.
@@ -521,12 +517,12 @@ validity and revocation.
 
 ### Audit signing key
 
-Rotating `admin.audit_signing_key_env` invalidates signatures on **previously exported**
-audit trails — verify and archive before rotating. Confirm the new key is in effect:
+Rotating `admin.audit_signing_key_env` invalidates signatures on audit trails **already
+exported** — verify and archive before rotating. Confirm the new key is in effect:
 an unset or malformed key logs at `warn` on startup and exports go out **unsigned**.
 
 ### Masking HMAC key
 
-Rotating a `mask_hash` key changes every pseudonym it has ever produced, so
-previously-emitted values will no longer join to newly-emitted ones. Treat it as a
+Rotating a `mask_hash` key changes every pseudonym it produces, so values emitted before the
+rotation do not join to values emitted after it. Treat it as a
 data-model change, not a credential rotation.

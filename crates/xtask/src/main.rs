@@ -8,10 +8,13 @@
 //!
 //! CI invokes the scripts directly, so its jobs do not pay for building this crate.
 
+#![forbid(unsafe_code)]
+
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 mod cargo_profile;
+mod notes;
 mod support_window;
 
 /// A task, its one-line description, and how to run it.
@@ -51,6 +54,11 @@ const TASKS: &[Task] = &[
         name: "bench",
         about: "Build (--no-run) or run the workspace benchmarks. Extra args go to cargo.",
         run: bench,
+    },
+    Task {
+        name: "notes",
+        about: "Do the gitignored design notes still match the tree? Skips where they are absent.",
+        run: notes::run,
     },
     Task {
         name: "support-window",
@@ -222,6 +230,7 @@ const GATE: &[GateStep] = &[
         ],
     ),
     ("policy-gate", &[], &["bash", "scripts/ci-policy-gate.sh"]),
+    ("notes", &[], &["cargo", "xtask", "notes"]),
 ];
 
 /// Run the gate, stop at the first failing step, and end with one line per step.

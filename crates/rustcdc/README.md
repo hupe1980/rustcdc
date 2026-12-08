@@ -6,9 +6,11 @@
 [![Rust 1.97.0+](https://img.shields.io/badge/rust-1.97.0%2B-orange?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/crates/l/rustcdc.svg)](#license)
 
-**Change data capture you embed, not deploy.** PostgreSQL, MySQL, MariaDB, SQL Server and
-Snowflake behind one `Source` trait, one event envelope and one checkpoint model — as an
-ordinary Rust crate that links into your binary and runs on your Tokio runtime.
+**rustcdc is an embeddable change data capture (CDC) library for Rust.** It reads row-level
+changes from PostgreSQL logical replication, the MySQL and MariaDB binlog, SQL Server CDC tables
+and Snowflake, behind one `Source` trait, one event envelope and one checkpoint model. It is for
+Rust services that need database changes in-process: an ordinary crate that links into your
+binary and runs on your Tokio runtime, with no JVM and no Kafka Connect.
 
 📖 **[Documentation](https://hupe1980.github.io/rustcdc/docs/)** ·
 🚀 **[Getting started](https://hupe1980.github.io/rustcdc/docs/embedding/)** ·
@@ -279,12 +281,15 @@ as `rustcdc_runtime_health{verdict="stalled"} == 1`. See the
 | `postgres` *(default)* | PostgreSQL connector (pulls in `tls`) |
 | `tls` *(default)* | TLS transport surface |
 | `mysql` / `mariadb` | MySQL and MariaDB connectors (shared transport stack, distinct source identity) |
-| `sqlserver` | SQL Server connector. Same `rustls` stack; also compiles `aws-lc-rs` — see the note below |
+| `sqlserver` | SQL Server connector (`tiberius`), on the same `rustls` stack |
 | `snowflake` | Snowflake source over the `CHANGES` clause. **No dependencies** — you supply the transport |
-| `wasm` | WASM transform sandbox via wasmtime (~15 MB release overhead; opt-in by design) |
+| `wasm` | WASM transform sandbox via wasmtime (core modules only; opt-in) |
 | `outbox` | Outbox pattern helpers and transforms |
 | `encryption` | Encryption-oriented transforms and helpers |
 | `metrics` | OpenTelemetry metrics and tracing |
+| `avro` / `protobuf` | Avro and Protocol Buffers binary encoding |
+| `cloudevents` | CloudEvents 1.0 structured JSON encoding |
+| `debezium-json` | Experimental Debezium-compatible JSON for PostgreSQL rows |
 | `schemreg` | Confluent Schema Registry — Avro, JSON Schema, Protobuf |
 | `apicurio` | Apicurio Registry v3 native REST API |
 | `glue` | AWS Glue Schema Registry — `GlueAvroEncoder`/`Decoder` (18-byte wire header, UUID schema identity) |

@@ -15,7 +15,14 @@
         "headline": {{ page.title | json_encode | safe }},
         "description": {{ page.description | default(value=config.description) | json_encode | safe }},
         "url": {{ page.permalink | json_encode | safe }},
-        "inLanguage": "en",
+        "mainEntityOfPage": {{ page.permalink | json_encode | safe }},
+        "image": {{ get_url(path=config.extra.og_image) | json_encode | safe }},
+        "inLanguage": {{ page.lang | default(value=config.default_language) | json_encode | safe }},
+        {% if page.updated %}"dateModified": {{ page.updated | json_encode | safe }},{% endif %}
+        "about": { "@type": "SoftwareSourceCode", "name": "rustcdc",
+                   "codeRepository": {{ config.extra.repo | json_encode | safe }},
+                   "programmingLanguage": "Rust",
+                   "version": {{ config.extra.version | json_encode | safe }} },
         "isPartOf": {
           "@type": "WebSite",
           "name": {{ config.title | json_encode | safe }},

@@ -43,21 +43,33 @@ pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
 
     // Token-like credentials must never appear as plaintext literals in the
     // config file. This is checked on the raw document because after
-    // `resolve_env_secret_references` an env-sourced value and a hardcoded one
+    // `resolve_secret_references` an env-sourced value and a hardcoded one
     // are indistinguishable.
     enforce_deferred_secret_literals(&migrated_raw)?;
 
-    // Resolve `{ env = "VAR" }` references into their environment values so
-    // every secret-bearing field can be populated without embedding plaintext
-    // credentials in the file.
-    resolve_env_secret_references(&mut migrated_raw, "")?;
+    // Resolve `{ env = "VAR" }` and `{ file = "path" }` references so every
+    // secret-bearing field can be populated without embedding plaintext credentials in
+    // the file.
+    let base_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+    resolve_secret_references(&mut migrated_raw, "", base_dir)?;
 
     reject_uncompiled_source_driver(&migrated_raw)?;
     reject_removed_delivery_contracts(&migrated_raw)?;
     reject_relocated_http_dlq(&migrated_raw)?;
 
-    let mut config: AppConfig = serde_json::from_value(migrated_raw).map_err(|e| {
-        ConfigError::Invalid(format!("failed to deserialize migrated configuration: {e}"))
+    // The path names the key; serde's own message names only the value it disliked.
+    let source_path = source_key_path(&migrated_raw);
+    let mut config: AppConfig = serde_path_to_error::deserialize(migrated_raw).map_err(|e| {
+        let path = match e.path().to_string() {
+            path if path == "source" => source_path.unwrap_or(path),
+            path => path,
+        };
+        let inner = e.into_inner();
+        if path == "." {
+            ConfigError::Invalid(inner.to_string())
+        } else {
+            ConfigError::Invalid(format!("{path}: {inner}"))
+        }
     })?;
 
     // Typo detection runs against the *file*, never the env-merged document. The
@@ -71,7 +83,7 @@ pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
     {
         // Errors here were already reported by the merged pass above; a file that only
         // parses with the env overlay applied simply skips the check.
-        if resolve_env_secret_references(&mut file_raw, "").is_ok() {
+        if resolve_secret_references(&mut file_raw, "", base_dir).is_ok() {
             reject_unknown_config_keys(&file_raw, &config)?;
         }
     }
@@ -205,6 +217,36 @@ fn reject_relocated_http_dlq(raw: &serde_json::Value) -> Result<(), ConfigError>
     )))
 }
 
+/// The key under `[source]` that fails to deserialize, as `source.<key>`.
+///
+/// `[source]` is one flattened table tagged by `type`, so serde reports any error inside it
+/// at `source`. Deserializing the fields again as the named driver's own configuration
+/// finds the key. Only called on the failure path.
+fn source_key_path(raw: &serde_json::Value) -> Option<String> {
+    fn failing_key<T: serde::de::DeserializeOwned>(fields: serde_json::Value) -> Option<String> {
+        serde_path_to_error::deserialize::<_, T>(fields)
+            .err()
+            .map(|error| error.path().to_string())
+    }
+    let source = raw.get("source")?.as_object()?;
+    let mut fields = source.clone();
+    fields.remove("type");
+    fields.remove("require_primary");
+    let fields = serde_json::Value::Object(fields);
+    let key = match source.get("type")?.as_str()? {
+        #[cfg(feature = "postgres")]
+        "postgres" => failing_key::<rustcdc::PostgresSourceConfig>(fields),
+        #[cfg(feature = "mysql")]
+        "mysql" => failing_key::<rustcdc::MysqlSourceConfig>(fields),
+        #[cfg(feature = "mysql")]
+        "mariadb" => failing_key::<rustcdc::MariaDbSourceConfig>(fields),
+        #[cfg(feature = "sqlserver")]
+        "sqlserver" | "mssql" => failing_key::<super::source::SqlServerProfileConfig>(fields),
+        _ => None,
+    }?;
+    Some(format!("source.{key}"))
+}
+
 /// Reject a `[source]` naming a connector this binary was not built with.
 ///
 /// Connectors are cargo features (see the `[features]` block in `Cargo.toml`), so
@@ -335,6 +377,42 @@ fn resolve_debezium_json_database(config: &mut AppConfig) {
     }
 }
 
+/// A typed Iceberg table takes its columns from each row's shape, which `row_shape = "id"`
+/// delivers without columns: every row would be dead-lettered. Refused here instead.
+fn validate_iceberg_typed_tables(config: &AppConfig) -> Result<(), ConfigError> {
+    fn find(path: String, sink: &SinkConfig, out: &mut Vec<String>) {
+        match sink {
+            SinkConfig::Fan(fan) => {
+                for (i, child) in fan.sinks.iter().enumerate() {
+                    find(format!("{path}.sinks[{i}]"), &child.sink, out);
+                }
+            }
+            SinkConfig::Iceberg(iceberg)
+                if iceberg.layout == super::sink::IcebergLayout::TablePerSource =>
+            {
+                out.push(path);
+            }
+            _ => {}
+        }
+    }
+    if config.runtime.row_shape != super::schema::RowShapeDelivery::Id {
+        return Ok(());
+    }
+    let mut typed = Vec::new();
+    find("sink".to_string(), &config.sink, &mut typed);
+    for named in &config.sinks {
+        find(format!("sinks.{}", named.name), &named.sink, &mut typed);
+    }
+    match typed.first() {
+        None => Ok(()),
+        Some(path) => Err(ConfigError::Invalid(format!(
+            "{path}: layout = \"table_per_source\" types each table from the row's shape, and \
+             runtime.row_shape = \"id\" delivers shapes without their columns. Remove \
+             runtime.row_shape, or set layout = \"event_log\""
+        ))),
+    }
+}
+
 /// The `debezium_json` codec types every value from the row's shape, and its type mappings
 /// are PostgreSQL's. A configuration that removes the shape, or reads another database,
 /// would fail every event at encode time; it fails here instead, naming the setting.
@@ -457,34 +535,75 @@ fn resolve_sink_registry_refs(
 }
 
 /// Is this JSON value an `{ env = "VAR" }` reference?
-fn as_env_reference(value: &serde_json::Value) -> Option<&str> {
+/// A deferred secret: `{ env = "VAR" }` or `{ file = "path" }`, and nothing else beside it.
+enum SecretReference<'a> {
+    Env(&'a str),
+    File(&'a str),
+}
+
+fn as_secret_reference(value: &serde_json::Value) -> Option<SecretReference<'_>> {
     let obj = value.as_object()?;
     if obj.len() != 1 {
         return None;
     }
-    obj.get("env").and_then(serde_json::Value::as_str)
+    if let Some(var) = obj.get("env").and_then(serde_json::Value::as_str) {
+        return Some(SecretReference::Env(var));
+    }
+    obj.get("file")
+        .and_then(serde_json::Value::as_str)
+        .map(SecretReference::File)
 }
 
-/// Recursively replace `{ env = "VAR" }` objects with the value of `$VAR`.
+/// Read a file a `{ file = … }` reference names: a secret, or a JSON Schema. One trailing
+/// line break is dropped: `echo secret > file` and most
+/// secret stores write one, and a password that ends in `\n` fails authentication with an
+/// error that never mentions the newline.
+fn read_secret_file(file: &Path, path: &str) -> Result<String, ConfigError> {
+    let mut text = std::fs::read_to_string(file).map_err(|e| {
+        ConfigError::Invalid(format!(
+            "file '{}' referenced by '{path}' cannot be read: {e}",
+            file.display()
+        ))
+    })?;
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    Ok(text)
+}
+
+/// Recursively replace every deferred secret with its value: `{ env = "VAR" }` with `$VAR`,
+/// `{ file = "path" }` with the file's contents, a relative path counting from the
+/// directory of the config file.
 ///
 /// Runs on the raw (already-migrated) document, so it applies uniformly to every
 /// secret-bearing field — source passwords, sink tokens, state-backend URLs —
-/// without each field needing its own deserializer. An unset variable is a hard
-/// error naming both the variable and the config path, because silently
-/// defaulting a credential to an empty string produces a far less debuggable
-/// failure at connect time.
-fn resolve_env_secret_references(
+/// without each field needing its own deserializer. An unset variable or an unreadable file
+/// is a hard error naming it and the config path, because silently defaulting a credential
+/// to an empty string produces a far less debuggable failure at connect time.
+fn resolve_secret_references(
     value: &mut serde_json::Value,
     path: &str,
+    base_dir: &Path,
 ) -> Result<(), ConfigError> {
-    if let Some(var_name) = as_env_reference(value) {
-        let resolved = std::env::var(var_name).map_err(|_| {
-            ConfigError::Invalid(format!(
-                "environment variable '{var_name}' referenced by '{path}' is not set"
-            ))
-        })?;
-        *value = serde_json::Value::String(resolved);
-        return Ok(());
+    match as_secret_reference(value) {
+        Some(SecretReference::Env(var_name)) => {
+            let resolved = std::env::var(var_name).map_err(|_| {
+                ConfigError::Invalid(format!(
+                    "environment variable '{var_name}' referenced by '{path}' is not set"
+                ))
+            })?;
+            *value = serde_json::Value::String(resolved);
+            return Ok(());
+        }
+        Some(SecretReference::File(file)) => {
+            let resolved = read_secret_file(&base_dir.join(file), path)?;
+            *value = serde_json::Value::String(resolved);
+            return Ok(());
+        }
+        None => {}
     }
 
     match value {
@@ -495,12 +614,12 @@ fn resolve_env_secret_references(
                 } else {
                     format!("{path}.{key}")
                 };
-                resolve_env_secret_references(child, &child_path)?;
+                resolve_secret_references(child, &child_path, base_dir)?;
             }
         }
         serde_json::Value::Array(items) => {
             for (index, child) in items.iter_mut().enumerate() {
-                resolve_env_secret_references(child, &format!("{path}[{index}]"))?;
+                resolve_secret_references(child, &format!("{path}[{index}]"), base_dir)?;
             }
         }
         _ => {}
@@ -553,13 +672,10 @@ fn sink_documents(raw: &serde_json::Value) -> Vec<(String, &serde_json::Value)> 
     found
 }
 
-/// Reject plaintext literals for token-like credentials in the config file.
+/// Reject plaintext literals for credentials in the config file.
 ///
-/// Checked on the raw document (before `resolve_env_secret_references`) because
-/// afterwards an env-sourced token and a hardcoded one are indistinguishable.
-/// Passwords deliberately allow inline values (with a loud warning from
-/// rustcdc); bearer tokens and catalog credentials are long-lived and routinely
-/// pasted into version control, so those stay hard-rejected.
+/// Checked on the raw document (before `resolve_secret_references`) because
+/// afterwards an env-sourced secret and a hardcoded one are indistinguishable.
 fn enforce_deferred_secret_literals(raw: &serde_json::Value) -> Result<(), ConfigError> {
     // The source password is the credential with the widest blast radius in the file —
     // it grants replication-level read on the whole database. Sink tokens, Iceberg
@@ -741,6 +857,7 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
 
     validate_source_config(config)?;
     validate_debezium_json(config)?;
+    validate_iceberg_typed_tables(config)?;
 
     // A dead-lettered transform failure advances the checkpoint past a row that reached no
     // sink. Without a target that is a log line and nothing else; the operator who asked

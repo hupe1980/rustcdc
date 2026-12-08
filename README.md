@@ -6,9 +6,11 @@
 [![Rust 1.97.0+](https://img.shields.io/badge/rust-1.97.0%2B-orange?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/crates/l/rustcdc.svg)](#license)
 
-**Change data capture in Rust.** PostgreSQL, MySQL, MariaDB, SQL Server and Snowflake
-behind one `Source` trait, one event envelope and one checkpoint model — with no JVM, no
-sidecar and no control plane.
+**rustcdc is change data capture (CDC) for Rust**: it streams row-level inserts, updates and
+deletes from PostgreSQL, MySQL, MariaDB, SQL Server and Snowflake, with durable checkpoints and
+explicit delivery guarantees. Use it as an embeddable Rust library, or run `rustcdc-server` to
+deliver changes to Kafka, Apache Iceberg, Snowflake, Databricks, HTTP or files — no JVM, no
+sidecar, no control plane.
 
 📖 **[Documentation](https://hupe1980.github.io/rustcdc/)** ·
 🚀 **[Server quickstart](https://hupe1980.github.io/rustcdc/docs/getting-started/)** ·
@@ -94,8 +96,9 @@ and each one is listed in [CHANGELOG.md](CHANGELOG.md) with the migration it req
 
 Validated by library and server unit tests, compiled documentation samples,
 deterministic-replay golden fixtures and container-backed integration suites against real
-PostgreSQL, MySQL, MariaDB, SQL Server, Apicurio, Redpanda and Apache Kafka — every release
-inside its vendor's support window ([Supported versions](https://hupe1980.github.io/rustcdc/docs/supported-versions/)).
+PostgreSQL, MySQL, MariaDB, SQL Server, Apicurio, Redpanda, Apache Kafka and an Iceberg REST
+catalog — every database release inside its vendor's support window
+([Supported versions](https://hupe1980.github.io/rustcdc/docs/supported-versions/)).
 
 ## Building it
 
@@ -108,6 +111,10 @@ cargo xtask gate    # what CI fails a pull request on, minus Docker
 cargo xtask         # every task, listed
 cargo xtask bench   # benchmarks (never plain `cargo bench`)
 ```
+
+## Security
+
+Report a vulnerability privately, as [SECURITY.md](SECURITY.md) describes.
 
 ## License
 

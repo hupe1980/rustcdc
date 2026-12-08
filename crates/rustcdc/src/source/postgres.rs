@@ -790,6 +790,10 @@ pub struct PostgresSourceConfig {
     /// Default: `false`.
     #[serde(default)]
     pub capture_logical_messages: bool,
+    /// Which changes to capture by their replication origin: `any` (default) or `none`,
+    /// only those written on this server. See [`PostgresOrigin`].
+    #[serde(default)]
+    pub origin: PostgresOrigin,
     /// How often, in milliseconds, to sample the replication slot's lag and state
     /// (`wal_status`, `safe_wal_size`).
     ///
@@ -833,6 +837,23 @@ pub struct PostgresSourceConfig {
     /// Default: 256 MiB.
     #[serde(default = "PostgresSourceConfig::default_transaction_buffer_bytes")]
     pub transaction_buffer_bytes: u64,
+}
+
+/// Which changes the slot sends, by where they came from.
+///
+/// A row a logical-replication subscriber applied carries the replication origin it came
+/// from; a row written by an application on this server carries none. In a bidirectional
+/// setup, capturing applied rows sends every change back to where it started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PostgresOrigin {
+    /// Every change, whatever its origin.
+    #[default]
+    Any,
+    /// Only changes with no replication origin: those written on this server. PostgreSQL 16
+    /// or later; refused at startup on an earlier server.
+    None,
 }
 
 /// How the connector reads the WAL stream from PostgreSQL.
@@ -1610,6 +1631,7 @@ mod tests {
         /// Records the `failover` argument the connector passed to slot creation.
         create_failover: Arc<AtomicBool>,
         slot_state: Option<super::parser::SlotState>,
+        server_major: Option<u32>,
     }
 
     #[async_trait]
@@ -1644,6 +1666,10 @@ mod tests {
 
         async fn has_replication_privilege(&self) -> crate::core::Result<bool> {
             Ok(self.has_replication_privilege)
+        }
+
+        async fn server_major(&self) -> crate::core::Result<Option<u32>> {
+            Ok(self.server_major)
         }
     }
 
@@ -4511,7 +4537,16 @@ mod tests {
         };
 
         let error = validate_with_backend(&config, &backend).await.unwrap_err();
-        assert!(matches!(error, crate::core::Error::SourceError(_)));
+        // Needs an operator: retrying a missing publication only delays the page.
+        assert_eq!(
+            error.source_kind(),
+            Some(crate::core::SourceErrorKind::SlotNotFound),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("CREATE PUBLICATION pub"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -4538,7 +4573,46 @@ mod tests {
         };
 
         let error = validate_with_backend(&config, &backend).await.unwrap_err();
-        assert!(matches!(error, crate::core::Error::SourceError(_)));
+        assert_eq!(
+            error.source_kind(),
+            Some(crate::core::SourceErrorKind::AuthFailed),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn origin_none_is_refused_before_postgres_16() {
+        let config = PostgresSourceConfig {
+            replication_slot_name: "slot".into(),
+            publication_name: "pub".into(),
+            origin: super::PostgresOrigin::None,
+            ..Default::default()
+        };
+        let on = |major| MockValidationBackend {
+            slot_exists: true,
+            publication_exists: true,
+            has_replication_privilege: true,
+            server_major: Some(major),
+            ..Default::default()
+        };
+
+        let error = validate_with_backend(&config, &on(15)).await.unwrap_err();
+        assert!(
+            matches!(error, crate::core::Error::ConfigError(_)),
+            "{error}"
+        );
+        assert!(error.to_string().contains("PostgreSQL 16"), "{error}");
+        assert!(error.to_string().contains("is 15"), "{error}");
+        validate_with_backend(&config, &on(16))
+            .await
+            .expect("16 filters by origin");
+        let any = PostgresSourceConfig {
+            origin: super::PostgresOrigin::Any,
+            ..config
+        };
+        validate_with_backend(&any, &on(15))
+            .await
+            .expect("origin = any works everywhere");
     }
 
     #[tokio::test]

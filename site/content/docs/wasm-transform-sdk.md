@@ -1,23 +1,25 @@
 +++
 title = "WASM transform SDK"
-description = "Write sandboxed WebAssembly transforms for rustcdc, with enforced memory and time limits."
+description = "The rustcdc WASM transform ABI: host imports, required guest exports, the packed return value, memory ownership, time and memory limits, and ABI versioning."
 weight = 70
 +++
 
-## Scope
-This document defines the contract for running user-provided WASM transforms in rustcdc.
-The runtime provides a concrete execution engine with static contract validation, lifecycle hooks, memory IO, and timeout/memory guardrails.
+A rustcdc WASM transform is a WebAssembly module that exports `memory`, `alloc`, `dealloc`,
+`transform` and `rustcdc_abi_version` (returning `2`), receives each event as JSON, and returns
+a rewritten event or `0` to drop it. The host runs it sandboxed, with a per-event time budget
+(default 50 ms) and a linear-memory ceiling (default 16 MiB). This page is the contract; the
+[WASM transforms guide](@/docs/transforms.md) walks through writing one.
 
-## ABI Contract
+## What may a module import?
+Only these host functions, all in module `env`:
 
-### Host imports available to guest (`env.*`)
 - `log(level: i32, ptr: i32, len: i32)`
 - `get_metric(ptr: i32) -> i64`
 - `record_metric(ptr: i32, value: i64)`
 
 Any import outside this set is rejected at load time by static analysis.
 
-### Guest exports
+## What must a module export?
 
 **Required:**
 - `memory`
@@ -32,7 +34,7 @@ Any import outside this set is rejected at load time by static analysis.
 
 Missing required exports or a wrong `rustcdc_abi_version` return value are hard errors at load time.
 
-### `transform` return semantics
+## What does `transform` return?
 
 The return value is a packed `i64`:
 
@@ -46,7 +48,7 @@ The return value is a packed `i64`:
 - The bytes at `[out_ptr .. out_ptr+out_len)` must deserialise into canonical `Event` JSON.
 - The host calls `dealloc(out_ptr, out_len)` after reading the output.
 
-### Memory ownership
+## Who allocates and frees memory?
 
 1. Host calls `alloc(event_len)` → gets `input_ptr`.
 2. Host writes serialised `Event` JSON into `[input_ptr .. input_ptr+event_len)`.
@@ -54,36 +56,29 @@ The return value is a packed `i64`:
 4. Host calls `dealloc(input_ptr, event_len)` unconditionally.
 5. If packed ≠ 0, host reads output, then calls `dealloc(out_ptr, out_len)`.
 
-## Event and Memory Model
-- Event serialisation format: JSON.
-- Input and output events must both be canonical `Event` JSON.
-- Address 0 is reserved; `alloc` must never return it.
+## Which limits does the sandbox enforce?
 
-## Security and Reliability
-- WASM runs sandboxed (no direct file I/O or network access).
-- Static import scanning rejects all imports outside the three `env.*` functions above.
-- Timeout enforced per transform invocation:
-  - default `50ms`
-  - configurable via `WasmConfig.timeout_ms`
-- Memory limit enforced per runtime instance:
-  - default `16MB`
-  - configurable via `WasmConfig.memory_limit_mb`
-- Traps are surfaced as `Error::TransformError` at the call site.
+- No WASI, no file or network access. Static import scanning rejects any import outside the
+  three `env.*` functions above.
+- Event format in both directions: canonical `Event` JSON.
+- Time: `WasmConfig.timeout_ms` per invocation, default 50 ms. Exceeding it returns
+  `Error::TimeoutError` and counts in `timeout_total`.
+- Memory: `WasmConfig.memory_limit_mb` per instance, default 16 MiB, enforced on the guest's
+  linear memory. An event whose JSON is larger than the limit is refused before the call.
+- A trap, a bad pointer or output that does not decode returns `Error::TransformError`.
+- `WasmConfig.fuel_async_yield_interval` (default off) makes a CPU-bound guest yield to the
+  Tokio executor every *n* instructions; the time limit applies either way.
 
-## Performance Targets
-- Native overhead target: `< 5x`
-- Per-event transform latency target: `< 1ms`
-- Throughput target: `> 1K events/sec per transform instance`
+Per-event latency is benchmarked by `bench_wasm_transform_pass_through` in
+`crates/rustcdc/benches/cdc_perf.rs` against a 1 ms target. Overhead relative to a native
+transform and throughput per instance are not measured.
 
-## Threading Model and Concurrency
+## How do I run transforms in parallel?
 
-**Each `WasmRuntime` instance is single-threaded.** Internally, the WASM execution state is protected by a `Mutex`, so concurrent calls to `transform()` on the same instance serialize — only one event is being transformed at a time.
-
-For a single-stream CDC pipeline this is not a bottleneck. However, **if you are running high-throughput multi-table pipelines with WASM transforms**, consider the following patterns:
-
-### Scaling with a WasmRuntime pool
-
-Instantiate multiple `WasmRuntime` instances (one per logical shard or per available core) and dispatch events across them. Wasmtime module compilation is the expensive step; compile once and share the bytes.
+`WasmRuntime::transform` takes `&mut self`, so one runtime transforms one event at a time,
+whatever its `instance_pool_size`. For parallelism, build one runtime per shard and dispatch
+across them; each has its own linear memory and its own limits. The server does this for you:
+`wasm.instance_pool_size` there builds that many single-instance runtimes.
 
 ```rust
 # #[cfg(feature = "wasm")]
@@ -101,22 +96,17 @@ let pool: Vec<WasmRuntime> = (0..shards)
 # }
 ```
 
-### Key constraints
-- Do **not** share a single `WasmRuntime` across threads without external synchronization — doing so will serialize all transforms and nullify parallelism.
-- Each runtime instance owns its own linear memory space; guest state is not shared between pool members.
-- Memory and timeout limits apply per-instance, per-invocation.
-
-## Rust API Reference
+## Rust API reference
 Implemented in [`src/wasm/runtime.rs`](https://github.com/hupe1980/rustcdc/blob/main/crates/rustcdc/src/wasm/runtime.rs):
 - `WasmRuntime`
   - `new(wasm_module_path: &str) -> Result<Self>`
   - `new_with_config(config: WasmConfig) -> Result<Self>`
-  - `init(&mut self) -> Result<()>`
-  - `transform(&mut self, event: &Event) -> Result<TransformResult>`
-  - `shutdown(&mut self) -> Result<()>`
+  - `async fn init(&mut self) -> Result<()>` — instantiates the module; `transform` calls it on first use
+  - `async fn transform(&mut self, event: &Event) -> Result<TransformResult>`
+  - `async fn shutdown(&mut self) -> Result<()>`
   - `config(&self) -> &WasmConfig`
   - `module_size_bytes(&self) -> usize`
-  - `metrics(&self) -> WasmRuntimeMetrics` — point-in-time counter snapshot; see [`WasmRuntimeMetrics`] below
+  - `metrics(&self) -> WasmRuntimeMetrics` — point-in-time counter snapshot
 - `WasmRuntimeMetrics`
   - `instance_pool_size: usize` — number of WASM instances in the pool (static after construction)
   - `transform_total: u64` — total invocations attempted since init
@@ -127,9 +117,13 @@ Implemented in [`src/wasm/runtime.rs`](https://github.com/hupe1980/rustcdc/blob/
   - `Ok(Box<Event>)` — transformed event
   - `Filtered` — event was dropped by the module (normal outcome)
 - `WasmConfig`
-  - `{ module_path: PathBuf, timeout_ms: u64, memory_limit_mb: u64 }`
+  - `module_path: PathBuf`
+  - `timeout_ms: u64` — default 50
+  - `memory_limit_mb: u64` — default 16
+  - `instance_pool_size: usize` — default 1
+  - `fuel_async_yield_interval: Option<u64>` — default `None`
 
-## Example Guest Transform Skeleton (Rust)
+## A minimal guest in Rust
 
 > [!NOTE]
 > `#[unsafe(no_mangle)]` is the **Rust 2024** spelling, which this page is compiled
@@ -171,58 +165,38 @@ pub extern "C" fn transform(event_ptr: i32, event_len: i32) -> i64 {
 pub extern "C" fn shutdown() -> i32 { 0 }
 ```
 
-## Compilation Instructions
-1. Add target:
+## How do I compile it?
+
 ```bash
 rustup target add wasm32-unknown-unknown
-```
-2. Build module:
-```bash
 cargo build --release --target wasm32-unknown-unknown
 ```
 
-## Non-Goals
-- No full WASI runtime integration.
-- No cross-module orchestration.
+## What is out of scope?
 
----
+- WASI.
+- Calling one module from another.
 
-## ABI Versioning and Deprecation Policy
+## How is the ABI versioned?
 
-The WASM guest ABI is versioned via the `rustcdc_abi_version()` export. The **current ABI is v2**.
+A module declares its ABI with `rustcdc_abi_version()`. The current, and only accepted, version
+is **2**; any other value fails the load with an `Error::ConfigError` naming both numbers.
 
-### Guarantees
-
-| Guarantee | Policy |
+| Rule | Policy |
 |---|---|
-| **Breaking ABI bumps** | Only introduced in **minor or major** crate version increments (never in patch releases). |
-| **Minimum notice period** | A new ABI version is introduced as an **opt-in** accepted version first, alongside the current version. The old ABI version is accepted for at least **one full minor-version cycle** (i.e., until the next minor release after the new ABI stabilises). |
-| **Breaking rejection** | The old ABI is rejected (hard load error) only in the **next major crate version** after the deprecation notice period ends. |
-| **Deprecation announcement** | Announced via `CHANGELOG.md`, the crate-level `#[doc]` on `validate_wasm_contract`, and a `tracing::warn!` at module load time when a deprecated-but-still-accepted version is detected. |
+| When the ABI may break | Only in a minor or major crate release, never a patch |
+| Overlap | A new ABI version is first accepted alongside the current one, for at least one minor release, and a module on the older version loads with a `WARN` |
+| Removal | The older version is rejected only in the next major release after that overlap |
+| Announcement | `CHANGELOG.md` and the `WARN` at load |
 
-### Current version history
-
-| ABI Version | Introduced | Status | Crate version range |
-|---|---|---|---|
-| v1 | < 0.5 | **Removed** (rejected at load) | < 0.5.0 |
-| v2 | 0.5.0 | **Current** | ≥ 0.5.0 |
-
-### Moving to a new ABI version
-
-While two versions are accepted, a module on the older one loads with a `WARN`. To move, return
-the new number from `rustcdc_abi_version()` and adapt to the calling convention its release notes
-document. Once the older version is rejected, loading it fails with an `Error::ConfigError` naming
-the required version.
-
-### Checking your module's ABI version
+To check which version a compiled module declares:
 
 ```bash
-# Inspect a compiled WASM module's exports:
 wasm-objdump -x your_transform.wasm | grep rustcdc_abi_version
 ```
 
-Or verify at runtime — the loader surfaces the detected version in the error message on rejection:
+A mismatch reads:
+
 ```text
-Error: ConfigError("WASM module ABI version mismatch: got 1, expected 2. \
-                    Recompile against rustcdc >= 0.5.0 or use the abi_version = 2 skeleton.")
+WASM module reports ABI version 1 but host requires 2. Rebuild the module against the rustcdc WASM ABI documentation.
 ```

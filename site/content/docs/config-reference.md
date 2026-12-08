@@ -1,10 +1,13 @@
 +++
-title = "Configuration reference"
-description = "Every rustcdc runtime and connector option, with the failure each one prevents."
+title = "Library configuration reference"
+description = "Every option for embedding rustcdc in Rust: RuntimeOptions, PostgreSQL, MySQL, MariaDB, SQL Server and Snowflake source configs, checkpoints and observability."
 weight = 40
 +++
 
-**Audience:** Platform engineers and application developers embedding rustcdc
+This page lists every option you set when embedding rustcdc as a Rust library:
+`RuntimeConfig` and `RuntimeOptions`, each source connector's config struct with its
+defaults, checkpoint stores and observability. The server's TOML file is covered by the
+[server configuration reference](@/docs/configuration.md).
 
 ---
 
@@ -54,13 +57,25 @@ failure visible rather than to keep the pipeline running through one.
 | `max_buffer_size` | `usize` | 10 000 | Maximum events per delivered batch. |
 | `max_poll_wait_ms` | `u64` | 5 000 | How long `poll_event_batch` waits before returning an empty batch. |
 | `health_stall_threshold_ms` | `Option<u64>` | `None` (derived) | How long the poll loop may go without returning before [`HealthVerdict::Stalled`](@/docs/embedded-operations.md#health-verdict-idle-vs-stalled). `None` derives `max_poll_wait_ms × 6`, floor 30 s. |
+| `max_event_bytes` | `Option<usize>` | `None` | Upper bound on serialized bytes per batch. `None` relies on `max_buffer_size` alone — which is a poor proxy when row sizes vary by orders of magnitude. |
+| `transform_error_policy` | `TransformErrorPolicy` | `Halt` | What a failing transform does. `Halt` preserves failure visibility; `Skip` requires a `dead_letter_handler`. |
+| `dead_letter_handler` | `Option<Arc<dyn Fn(Event, Error)>>` | `None` | Invoked for events discarded under `TransformErrorPolicy::Skip` or `ValidationErrorPolicy::Quarantine`. Mandatory with either — a discarded event is otherwise unrecoverable. |
+| `post_commit_source_confirm_policy` | `PostCommitSourceConfirmPolicy` | `FailFast` | Behaviour when source confirmation fails *after* the durable checkpoint commit. `FailFast` surfaces the divergence; `Continue` is the availability-biased opt-in. |
+| `idempotency` | `Option<IdempotencyOptions>` | on, 100 000 keys | Runtime duplicate suppression. Disable with `with_idempotency_disabled()`. |
+| `validate_events` | `bool` | `true` | Enforce the event envelope contract on every event. |
+| `validation_error_policy` | `ValidationErrorPolicy` | `Halt` | What an event failing envelope validation does. `Halt` stops the pipeline; `Quarantine` routes it to the `dead_letter_handler` and advances past it, and requires that handler. |
+| `schema_history_retention` | `Option<SchemaHistoryRetention>` | `keep_last(256)` | Bounds unbounded schema-history growth. |
+| `connection_retry` | `Option<ConnectionRetryPolicy>` | enabled | Jittered exponential back-off for recoverable source connection errors. `None` propagates immediately. |
+| `sink_close_timeout_ms` | `Option<u64>` | `None` | Timeout applied to a registered sink's `close` during orderly shutdown. |
+| `transaction_boundary` | `TransactionBoundaryPolicy` | `Split` | Whether a delivered batch may end mid-transaction. See [Transaction boundaries](#transaction-boundaries). |
+| `checkpoint_interval` | `Duration` | `ZERO` | How long an acknowledged position may wait before it is written and confirmed to the source. `ZERO`: `commit_ack` returns with it durable. Otherwise a crash replays up to one interval of acknowledged events; nothing is lost. `stop()` writes it. |
+| `checkpoint_max_events` | `u64` | 100 000 | Write after this many acknowledged events, whatever the interval. |
 
 ### `health_stall_threshold_ms` — when to set it
 
-The derived default scales *up* with the poll budget and has a floor but no ceiling. At
-`max_poll_wait_ms = 60_000` the threshold is six minutes, so a wedged pipeline can go
-unreported for six minutes and nothing could shorten the window. That is the case this
-setting exists for:
+The derived default scales *up* with the poll budget and has a floor but no ceiling: at
+`max_poll_wait_ms = 60_000` a wedged pipeline goes unreported for six minutes. Set it to
+shorten that:
 
 ```rust
 use rustcdc::RuntimeOptions;
@@ -75,28 +90,12 @@ let options = RuntimeOptions::default()
 higher** when a source's normal poll latency is long enough that the derived value is
 tight and you are seeing stalls on a working pipeline.
 
-Two values are rejected at construction, and both guard the same failure from opposite
-ends — reporting a *healthy* pipeline as stalled, which is the verdict that pages someone:
+Two values are rejected at construction, because each would report a healthy pipeline as
+stalled:
 
 - below `HEALTH_MIN_CONFIGURABLE_STALL_MS` (1 000 ms), where the verdict measures the
   health-check interval rather than the pipeline;
 - at or below `max_poll_wait_ms`, where a poll that is merely slow reads as a stall.
-
-An alert that fires on healthy pipelines is one operators learn to ignore, and that costs
-more than the slower detection it was meant to buy.
-| `max_event_bytes` | `Option<usize>` | `None` | Upper bound on serialized bytes per batch. `None` relies on `max_buffer_size` alone — which is a poor proxy when row sizes vary by orders of magnitude. |
-| `transform_error_policy` | `TransformErrorPolicy` | `Halt` | What a failing transform does. `Halt` preserves failure visibility; `Skip` requires a `dead_letter_handler`. |
-| `dead_letter_handler` | `Option<Arc<dyn Fn(Event, Error)>>` | `None` | Invoked for events discarded under `TransformErrorPolicy::Skip` or `ValidationErrorPolicy::Quarantine`. Mandatory with either — a discarded event is otherwise unrecoverable. |
-| `post_commit_source_confirm_policy` | `PostCommitSourceConfirmPolicy` | `FailFast` | Behaviour when source confirmation fails *after* the durable checkpoint commit. `FailFast` surfaces the divergence; `Continue` is the availability-biased opt-in. |
-| `idempotency` | `Option<IdempotencyOptions>` | on, 100 000 keys | Runtime duplicate suppression. Disable with `with_idempotency_disabled()`. |
-| `validate_events` | `bool` | `true` | Enforce the event envelope contract on every event. |
-| `validation_error_policy` | `ValidationErrorPolicy` | `Halt` | What an event failing envelope validation does. `Halt` stops the pipeline; `Quarantine` routes it to the `dead_letter_handler` and advances past it, and requires that handler. |
-| `schema_history_retention` | `Option<SchemaHistoryRetention>` | `keep_last(256)` | Bounds unbounded schema-history growth. |
-| `connection_retry` | `Option<ConnectionRetryPolicy>` | enabled | Jittered exponential back-off for recoverable source connection errors. `None` propagates immediately. |
-| `sink_close_timeout_ms` | `Option<u64>` | `None` | Timeout applied to a registered sink's `close` during orderly shutdown. |
-| `transaction_boundary` | `TransactionBoundaryPolicy` | `Split` | Whether a delivered batch may end mid-transaction. See [Transaction boundaries](#transaction-boundaries). |
-| `checkpoint_interval` | `Duration` | `ZERO` | How long an acknowledged position may wait before it is written and confirmed to the source. `ZERO`: `commit_ack` returns with it durable. Otherwise a crash replays up to one interval of acknowledged events; nothing is lost. `stop()` writes it. |
-| `checkpoint_max_events` | `u64` | 100 000 | Write after this many acknowledged events, whatever the interval. |
 
 ### RuntimeConfig Builder Example
 
@@ -235,9 +234,8 @@ returns `NotImplemented` rather than reporting a backfill that never happens.
 
 ### Pause, resume, stop
 
-A backfill of a large table adds read load to the source. When that load lands during business
-hours the operator wants it paused until the evening, not cancelled — and certainly not at the
-cost of stopping capture.
+A backfill adds read load to the source. Pause it, resume it, or abandon it without stopping
+capture:
 
 ```rust
 # use rustcdc::CdcRuntime;
@@ -253,10 +251,9 @@ let abandoned_tables = runtime.stop_incremental_snapshot().await?;
 # }
 ```
 
-**A request may carry its own row filter**, which is usually what you want: "backfill tenant 42's
-orders" is a one-off, and expressing it through `table_conditions` means editing configuration
-and restarting to run something that was meant to be a signal. This is the shape Debezium's
-`execute-snapshot` has, with `data-collections` and `additional-conditions` together.
+**A request may carry its own row filter**, like Debezium's `execute-snapshot` with
+`data-collections` and `additional-conditions`, so a one-off backfill needs no configuration
+change.
 
 ```rust,no_run
 # use rustcdc::CdcRuntime;
@@ -282,10 +279,8 @@ table with no override keeps its configured filter. Both carry the same trust le
 never built from untrusted input, and not a tenancy boundary.
 
 > **The filter applies on every path** — startup tables, tables adopted from a checkpoint,
-> and on-demand requests alike. It has to: a request that ran unfiltered and then resumed
-> *with* the filter after a restart would emit a set of rows matching no single predicate,
-> and the only symptom would be volume. `IncrementalSnapshotState` reports the filter
-> actually in effect per table, so the question is answerable from outside the process.
+> and on-demand requests alike — so a resumed backfill reads by the same predicate.
+> `IncrementalSnapshotState` reports the filter in effect per table.
 
 | Operation | Effect on chunk reads | Effect on the live stream |
 |---|---|---|
@@ -297,24 +292,17 @@ Both pause and resume are idempotent and return the **previous** state, so a ret
 action is safe and a caller can still tell whether it changed anything.
 
 **A stop survives a restart, including for configured tables.** It is recorded as an explicit
-flag rather than inferred from the absence of cursors — which is what made it silently
-ineffective, because a configured table with no cursor looks exactly like one that has not
-started, so the next deploy re-ran the whole backfill. Re-request the tables to start over; that
-clears the flag.
+flag, because a configured table with no cursor would otherwise look like one that has not
+started. Re-request the tables to start over; that clears the flag.
 
 **Pause takes effect at a chunk boundary.** A chunk already read is merged and delivered
-first. Stopping mid-chunk would either throw away a read the source has already paid for, or
-strand a merged chunk whose cursor can never be promoted — and the cursor is what makes the
-snapshot resumable.
+first, so its cursor stays resumable.
 
-**The paused flag is durable.** It rides in `IncrementalSnapshotState` alongside the chunk
-cursors, so it is written by the same atomic checkpoint record. Without that, a pause taken to
-protect a production primary would silently lift on the next deploy.
+**The paused flag is durable.** It rides in `IncrementalSnapshotState` with the chunk cursors,
+in the same atomic checkpoint record, so a pause survives a deploy.
 
-**Stop is not durable in the same way.** The persisted state is cleared by the next checkpoint
-write, so a crash in that window resumes the snapshot. Forcing a synchronous checkpoint from a
-control path would let an operator action rewrite the stream position, which is a worse trade
-than a rare resume of something that can simply be stopped again.
+**A stop reaches the checkpoint with the next checkpoint write.** A crash before that write
+resumes the snapshot; stop it again.
 
 ### Driving all of this from another task
 
@@ -533,6 +521,7 @@ it is a catch-all, not a no-op.
 | `wal_transport` | `WalTransport` | `StreamingReplication` | How the WAL stream is read; see below. |
 | `reselect_unavailable_columns` | `bool` | `false` | Re-read unchanged TOASTed values from the source instead of reporting them absent; see below. |
 | `capture_logical_messages` | `bool` | `false` | Capture `pg_logical_emit_message()` output — the table-free transactional outbox; see below. |
+| `origin` | `PostgresOrigin` | `any` | `none` captures only changes written on this server, leaving out rows a logical-replication subscriber applied. PostgreSQL 16+; see below. |
 | `stream_in_progress_transactions` | `bool` | `true` | Stream large transactions while they run (pgoutput v2, PostgreSQL 14+, `StreamingReplication` only). Rows are released at the commit. See [Large transactions](@/docs/connectors/postgres.md#large-transactions). |
 | `stream_buffer_memory_bytes` | `u64` | 67 108 864 | Memory for streamed, not yet committed transactions; past it one spills. Must be > 0. |
 | `transaction_buffer_bytes` | `u64` | 268 435 456 | One committed transaction's events held until its COMMIT message, by estimated serialized size. Past it they are released with `total_events: None`, under every delivery contract; a checkpoint inside the transaction records how much was delivered, so a restart does not repeat it. Under `sql_peek`, which fetches whole transactions, it applies to a transaction's raw messages and the stream fails past it. Must be > 0. See [Large transactions](@/docs/connectors/postgres.md#large-transactions). |
@@ -572,7 +561,7 @@ The row and the event commit together, with no outbox table to create, index, po
 vacuum.
 
 ```toml
-[source.postgres]
+[source]   # rustcdc server; in Rust, the PostgresSourceConfig field
 capture_logical_messages = true
 ```
 
@@ -600,6 +589,22 @@ The connector then adds `messages 'true'` to `START_REPLICATION` and emits:
 | `content_encoding` | `utf8` when the bytes are valid UTF-8, `base64` otherwise. Decode on this field, not on a guess |
 | `transactional` | `false` for `pg_logical_emit_message(false, …)`, which is written to the log immediately and **survives a rollback** of the surrounding transaction. Released as decoded rather than held for a commit |
 
+### `origin`
+
+A row a logical-replication subscriber applies carries the replication origin it came from.
+In a bidirectional setup — two servers subscribed to each other, or a server that is both a
+subscriber and a captured source — capturing those rows sends every change back towards where
+it started.
+
+```toml
+[source]   # rustcdc server; in Rust, the PostgresSourceConfig field
+origin = "none"   # only changes written on this server
+```
+
+`none` passes `origin 'none'` to the slot on either WAL transport. It needs PostgreSQL 16 or
+later and is refused at startup on an earlier server, naming its version. `any`, the default,
+captures every change.
+
 ### `reselect_unavailable_columns`
 
 PostgreSQL does not write an **unchanged** out-of-line (TOASTed) value to the WAL, so an
@@ -607,7 +612,7 @@ PostgreSQL does not write an **unchanged** out-of-line (TOASTed) value to the WA
 `unavailable_columns`. Set this to re-read those values from the source and fill them in:
 
 ```toml
-[source.postgres]
+[source]   # rustcdc server; in Rust, the PostgresSourceConfig field
 reselect_unavailable_columns = true
 ```
 
@@ -757,18 +762,14 @@ let decrypt_transform = MaskHashTransform::new(MaskHashConfig {
 });
 ```
 
-Encrypted fields are emitted as `enc:<nonce_b64>:<ciphertext_b64>` strings and decrypted back into their original JSON values with the matching key.
+Encrypted fields are emitted as `enc:v1:<nonce_b64>:<ciphertext_b64>` strings and decrypted back into their original JSON values with the matching key. `v1` names the format generation.
 
-Format/KDF contract for current unversioned payloads:
+Format and KDF:
 - AEAD: AES-256-GCM
 - Nonce: 12 random bytes (base64 encoded)
 - KDF: HKDF-SHA-256, 32-byte output, no salt
 - HKDF info label: `b"rustcdc-field-encryption"`
-
-Future backward-compatibility rollout plan (when versioning becomes necessary):
-- phase 1: decrypt supports both legacy unversioned and new versioned payloads
-- phase 2: encrypt emits only the new versioned payload format
-- phase 3: after migration window, remove legacy decrypt support with release-note callout
+- Associated data: `rustcdc/v1|<table>|<path>`, so a ciphertext moved to another table or field fails authentication
 
 ### Field Mapping Transform
 
@@ -848,6 +849,10 @@ Retry applies to recoverable errors only: an unclassified `SourceError`, a `Time
 or a classified source error whose `SourceErrorKind` is recoverable
 (`NetworkTransient`, `QuotaExceeded`, `Unknown`). `AuthFailed`, `SchemaMismatch` and
 `SlotNotFound` are **not** retried — they need an operator, and retrying only delays the page.
+The PostgreSQL connector classifies by the server's SQLSTATE: a refused login (`28…`) or a role
+without `REPLICATION` is `AuthFailed`; a dropped slot or publication (`42704`) is
+`SlotNotFound`; too many connections (`53…`) is `QuotaExceeded`; a server shutting down or a
+broken connection is `NetworkTransient`. Anything else stays unclassified and is retried.
 Fatal errors (`ConfigError`, `ValidationError`, `Unrecoverable`) propagate immediately.
 
 > **Operational warning — `max_retries: None` (indefinite retry):**
@@ -911,7 +916,7 @@ values against real databases.
 | Booleans | string | PostgreSQL sends `"t"`/`"f"`; MySQL `TINYINT(1)` sends `"1"`/`"0"`. The source's form is preserved rather than normalised, because normalising would discard the distinction between a real `BOOLEAN` and a `TINYINT` used as one. |
 | Text | string | |
 | Binary (`BYTEA`, `VARBINARY`, `BLOB`) | string | Encoded, never transcoded — lossy UTF-8 transcoding would deliver a replacement character as though it were the stored value. **The encoding differs per connector**; see below. |
-| JSON / JSONB | string | The source's own serialization, verbatim, as a string containing JSON — not a nested object. Parse it if you need the structure. |
+| JSON / JSONB | string | A string containing JSON — not a nested object. PostgreSQL's own text; MySQL and MariaDB's compact form, the same from snapshot and binlog. Parse it if you need the structure. |
 | `NULL` | `null` | Present as a key with a null value — **not** an absent key. |
 | Value the source could not supply | *key absent* | Listed in `unavailable_columns`; see [partial payloads](@/docs/api.md#partial-payloads-read-this-before-writing-a-sink). |
 
@@ -921,6 +926,11 @@ values against real databases.
 > depended on the value's magnitude would be undecodable without inspecting each value first.
 > Read with `value.as_str()` and parse — integers and floats arrive **quoted**, to keep the
 > full source precision that a JSON number would round.
+
+> **A value does not depend on the server's session settings.** Every PostgreSQL connection
+> pins `DateStyle = ISO`, `IntervalStyle = postgres`, `TimeZone = UTC`, `bytea_output = hex`
+> and `extra_float_digits = 3`, so a role's or server's own settings do not change the text. A
+> SQL Server snapshot row keeps its null columns, as a streamed row does.
 
 > **You do not have to know the types in advance.** Every row carries its table's shape in
 > `Event::shape` — each column's `data_type` in the source's own syntax, modifier included,
@@ -957,8 +967,10 @@ consults the table-map metadata rather than the value alone.
 | Column type | JSON | Why it needs the metadata |
 |---|---|---|
 | `DATE` | `"2026-07-20"` | The binlog value is a full timestamp tuple shared with `DATETIME`. Rendering by value alone reports a midnight time the source never carried; truncating whenever the time is zero would instead strip the time from a `DATETIME` that genuinely falls at midnight. Only the column type separates them. |
-| `DATETIME`, `TIMESTAMP` | `"2026-07-20T12:34:56"` or `...T12:34:56.789012` | Fractional seconds appear only when the column declares them; a fixed width would fabricate or truncate precision. |
-| `TIME` | `"d:hh:mm:ss.uuuuuu"` | MySQL `TIME` can exceed 24 hours, so it is not a clock time. |
+| `DATETIME` | `"2026-07-20T12:34:56"` or `...T12:34:56.789012` | No zone: a `DATETIME` is a wall-clock value. Fractional seconds appear only when the column declares them; a fixed width would fabricate or truncate precision. |
+| `TIMESTAMP` | `"2026-07-20T12:34:56Z"` or `...T12:34:56.789000Z` | An instant, in UTC with `Z`, the same from snapshot (session pinned to UTC) and binlog (epoch seconds). |
+| `TIME` | `"26:03:04.500000"`, `"-838:59:59"` | A duration of up to ±838 hours, not wrapped at 24 — it is not a clock time. |
+| `BIT(n)` | `"255"` | The unsigned value as a decimal string, whatever its bytes. |
 | `ENUM` | the **label**, e.g. `"happy"` | The binlog carries the 1-based ordinal. Forwarding it delivers `1` where the row holds `'happy'` — a plausible integer that silently means something different as soon as the enum's declaration order changes. The labels come from the table-map optional metadata. |
 | `SET` | comma-joined labels, e.g. `"read,write"` | The binlog carries a little-endian bitmask in raw bytes. Reading those bytes as text yields control characters that are valid UTF-8, so the wrong reading fails *silently*. |
 
@@ -1073,11 +1085,9 @@ connector downtime. MySQL 8.4 and later reject `expire_logs_days` at startup.
 | `transaction_buffer_bytes` | `u64` | 268 435 456 | One transaction's events held until its XID, by estimated serialized size. Past it they are released with `total_events: None`; a checkpoint inside the transaction records how much was delivered. Must be > 0. See [Large transactions](@/docs/connectors/mysql.md#large-transactions). |
 | `handoff_overlap_drain_budget_ms` | `u64` | `stream_poll_interval_ms * 8` | Wall-clock budget for draining overlap events during snapshot-to-stream handoff. `0` disables the budget (unlimited drain). |
 
-**Why `server_id` has no auto-generated default.** A generated id can collide across
-instances, and a collision loses events silently: two readers
-sharing a `server_id` cause the server to evict one, and the eviction surfaces only as a
-generic disconnect. A deliberately invalid default forces the decision to be made once,
-explicitly.
+**Why `server_id` has no usable default:** two readers sharing a `server_id` make the server
+evict one, which surfaces only as a generic disconnect, so a generated id that could collide is
+worse than an explicit choice.
 
 **Why the handoff drain has a time budget.** A poll-count cap can be exhausted by large batches
 before the overlap is drained. The budget is wall-clock, and exhausting it emits a `WARN` naming
@@ -1172,8 +1182,7 @@ for an operation that bypasses row-level logging.
 ### How the LSN window is read across capture instances
 
 The connector reads one LSN window at a time and queries **every** capture instance in that
-window with its own `TOP (max_events_per_poll)`. Two consequences are worth knowing when you
-tune it, because both are about not losing rows rather than about throughput:
+window with its own `TOP (max_events_per_poll)`. Two consequences:
 
 * **Instances truncate at different positions.** When any instance returns a full page, the
   window still holds rows the connector has not read. The only globally safe stopping point is
@@ -1197,13 +1206,10 @@ position; the connector reads each instance from `max(window_start, its own floo
 an instance entirely for windows that end before its floor. The next metadata refresh emits a
 `CREATE_TABLE` schema-change event for it.
 
-This is deliberately *not* the same as retention loss. Asking a capture instance for changes
-below its floor and asking for changes the cleanup job has already purged both raise SQL Server
-error 313 (*"An insufficient number of arguments were supplied for the procedure or
-function"* — a genuine SQL Server oddity, not a driver defect). The connector distinguishes
-them: the floor case is normal and handled silently, while a floor that has advanced past a
-window this connector had not yet read means changes were purged and is reported as an
-`Unrecoverable` error naming the affected capture instance. See
+This is not retention loss, though SQL Server raises the same error 313 (*"An insufficient
+number of arguments were supplied for the procedure or function"*) for both. A new instance's
+floor is handled silently; a floor that has advanced past a window the connector had not read
+means changes were purged, and is an `Unrecoverable` error naming the capture instance. See
 [Troubleshooting](@/docs/troubleshooting.md).
 
 ### AWS IAM database authentication for RDS and Aurora
@@ -1220,39 +1226,24 @@ let password = SecretString::from_callback("rds-iam", || {
 });
 ```
 
-Set `auth_mode = AwsIamToken` as well. It is not decoration: it makes TLS mandatory —
-`connect()` refuses a plaintext transport — which RDS requires for IAM auth anyway, and
-which matters because the token is a bearer credential that a passive observer could
-otherwise replay for its remaining lifetime.
+Set `auth_mode = AwsIamToken` as well: it makes TLS mandatory (`connect()` refuses a plaintext
+transport), because the token is a bearer credential an observer could replay.
 
-> **The connectors reach the same guarantee by different means, and one of them costs you
-> the connection pool.**
->
-> **PostgreSQL** builds its connection configuration — and so resolves the secret — for
-> *every* connection, including each replication reconnect. Nothing to configure.
->
-> **MySQL / MariaDB** cannot do that through a pool. `mysql_async::Opts` is immutable and the
-> driver exposes no per-connection credential hook, so a pool authenticates every connection
-> it ever opens with the password resolved when it was built. A 15-minute token would work
-> until the pool next opened a connection — after a server-side `wait_timeout`, a transient
-> error, or a demand spike — and then fail in a way that reads like an intermittent
-> credentials problem.
->
-> So `auth_mode = AwsIamToken` **disables pooling** on MySQL and opens a freshly
-> authenticated connection per request, re-resolving the token each time. `connect()` logs
-> an INFO line saying so. The cost is a handshake per connection, which is affordable at a
-> CDC connector's request rate: one long-lived binlog connection, a handful of metadata
-> queries at startup, one query per snapshot chunk (10 000 rows by default), and one
-> heartbeat per interval. It applies only when you opt in — a static password, including one
-> fetched from a secret manager, keeps the pool.
->
-> **SQL Server** has no IAM mode. RDS for SQL Server does not offer IAM database
-> authentication, and Azure SQL's Entra ID tokens go in the password field as an ordinary
-> deferred secret, resolved per connection by that connector.
+How each connector re-resolves the token:
 
-The token is checked only when a connection is **established** — an open connection is not
-dropped when its token expires, so a stable pipeline can run for days on a token minted once.
-That is why the failure surfaces at reconnect rather than on a timer.
+- **PostgreSQL** resolves the secret for *every* connection, including each replication
+  reconnect. Nothing to configure.
+- **MySQL / MariaDB**: `mysql_async` has no per-connection credential hook, so a pool would
+  reuse the password it was built with. `auth_mode = AwsIamToken` therefore **disables
+  pooling** and opens a freshly authenticated connection per request (logged at INFO). The
+  cost is a handshake per connection, small at a CDC connector's request rate. A static
+  password keeps the pool.
+- **SQL Server** has no IAM mode: RDS for SQL Server does not offer IAM database
+  authentication. Azure SQL's Entra ID tokens go in the password field as an ordinary deferred
+  secret, resolved per connection.
+
+The token is checked only when a connection is **established**, so an expired token surfaces
+at the next reconnect, not on a timer.
 
 ### SQL Server Connection String Format
 
@@ -1430,7 +1421,7 @@ Programmatically, the same operation is `FileCheckpoint::restore_from_record`.
 
 **Use Case:** High-availability or centralized checkpoint management
 
-rustcdc currently ships with `FileCheckpoint` and `InMemoryCheckpoint`.
+rustcdc ships `FileCheckpoint` and `InMemoryCheckpoint`.
 For HA or centralized state, implement the `Checkpoint` trait against your
 own storage backend (for example PostgreSQL, Redis, object storage, or a
 platform metadata service).
@@ -1519,27 +1510,14 @@ let config = RuntimeConfig::new(...)
 | `rustcdc.event_processing_duration` | Histogram | Event processing latency (ms) |
 | `rustcdc.checkpoint_commit_duration` | Histogram | Checkpoint commit latency (ms) |
 
-### Structured Log Fields
+### Logging
 
-All logs include:
-- `source_type`: Connector type (postgres, mysql, sqlserver)
-- `timestamp`: ISO 8601 timestamp
-- `level`: ERROR, WARN, INFO, DEBUG, TRACE
-- `message`: Human-readable description
-- Context fields (when applicable):
-  - `table`: Table name
-  - `event_count`: Number of events
-  - `offset`: Source-specific position
-  - `error`: Error details (sanitized)
-
-**Enable Logging:**
+The library logs through [`tracing`](https://docs.rs/tracing) and installs no subscriber: your
+application's subscriber decides the format (text or JSON) and the filter. With
+`tracing-subscriber`'s `EnvFilter`:
 
 ```bash
-# Set environment variable
 export RUST_LOG=rustcdc=info,rustcdc::source=debug
-
-# Run with structured JSON output
-export RUST_LOG_FORMAT=json
 ```
 
 ---
@@ -1567,11 +1545,13 @@ Latency-Focused (Lower Throughput):
   max_poll_wait_ms = 1_000
   → Frequent commits; sub-second latency
 
-Balanced (Recommended):
+Balanced:
   max_buffer_size = 50_000
   max_poll_wait_ms = 2_000
-  → ~50-100ms latency; 1K-2K commits/sec
 ```
+
+These profiles are starting points, not measurements; [Performance](@/docs/performance.md)
+measures the pipeline end to end.
 
 ### Connector Scaling Envelopes
 

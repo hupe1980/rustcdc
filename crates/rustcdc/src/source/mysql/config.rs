@@ -282,7 +282,11 @@ impl MysqlSourceConfig {
             .tcp_port(self.port)
             .user(Some(self.user.clone()))
             .pass(Some(self.password.resolve()?))
-            .db_name(Some(self.database.clone()));
+            .db_name(Some(self.database.clone()))
+            // A `TIMESTAMP` is read back in the session time zone, with no offset in the
+            // value. Pinned to UTC so a snapshot row names the same instant the binlog does,
+            // whatever the server's or the user's default; `setup` re-runs after a reset.
+            .setup(vec!["SET time_zone = '+00:00'"]);
 
         #[cfg(feature = "tls")]
         let builder = if self.transport.is_tls() {

@@ -27,9 +27,9 @@ resolver = "2"
 # and are tested only against each other, so a split version line would encode a
 # compatibility question that does not exist.
 [workspace.package]
-version = "0.25.0"
+version = "0.26.0"
 edition = "2024"
-# `wasmtime` 50 sets this floor; krafka 0.31 and iceberg 0.11 are the next constraint at
+# `wasmtime` 51 sets this floor; krafka 0.33 and iceberg 0.11 are the next constraint at
 # 1.95. Declaring a lower number would hand anyone a resolver error instead of a documented
 # requirement.
 # It covers the server with every feature, which is what the MSRV job checks: `wasm` is
@@ -50,7 +50,7 @@ homepage = "https://hupe1980.github.io/rustcdc"
 # two copies of the same crate. A member narrows what it takes with
 # `default-features = false` and adds the features it needs; it cannot pick its own version.
 [workspace.dependencies]
-rustcdc = { path = "crates/rustcdc", version = "0.25.0", default-features = false }
+rustcdc = { path = "crates/rustcdc", version = "0.26.0", default-features = false }
 
 base64 = "0.23"
 bytes = "1"
@@ -72,10 +72,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     # Set by `crates/rustcdc/build.rs` when the documentation site is present.
     "cfg(rustcdc_markdown_doctests)",
 ] }
-# `deny`, not `forbid`, because `forbid` cannot be locally overridden and two sites need
-# `unsafe`: the library's Windows PID-liveness probe (`checkpoint/owner_lease.rs`, Win32
-# FFI) and the server's `test_env.rs` (`std::env::set_var`, unsafe in Rust 2024). Each
-# carries `#[allow(unsafe_code)]` with a safety comment; the server binary still forbids it.
-# `unsafe_code_appears_only_where_the_allowlist_says_it_may` in
-# `crates/rustcdc-server/tests/architecture.rs` holds both crates to those two files.
-unsafe_code = "deny"
+# Every crate root also carries `#![forbid(unsafe_code)]`; `forbid` cannot be overridden by
+# an inner `#[allow]`. `no_workspace_crate_uses_unsafe_and_every_root_forbids_it` in
+# `crates/rustcdc-server/tests/architecture.rs` holds both in place.
+unsafe_code = "forbid"

@@ -1,12 +1,16 @@
 +++
-title = "Configuration reference"
-description = "Every rustcdc TOML field: sources, sinks, codecs, state backends, transforms, the dead-letter queue, runtime tuning, the admin API and observability."
+title = "Server configuration reference"
+description = "Every rustcdc server cdc.toml key with its default: sources, Kafka, Iceberg, Snowflake and HTTP sinks, state backends, dead-letter queue, runtime and admin API."
 weight = 30
 +++
 
-Every rustcdc setting is documented here. All configuration lives in a single
-TOML file (default path: `cdc.toml`). Secrets are **never** stored inline — use
-`{ env = "VAR" }` for any sensitive value.
+The rustcdc server reads one TOML file (default `cdc.toml`) with a required `[source]`, at
+least one sink, and optional state, pipeline, dead-letter, runtime, admin, observability and
+lineage sections; every key and its default is below. Secrets are **never** stored inline — use
+`{ env = "VAR" }` or `{ file = "path" }` for any sensitive value. `{ file = … }` reads the
+file's contents, without a trailing newline: a mounted Kubernetes or Docker secret, or any
+longer value such as a JSON Schema. A relative path counts from the config file's directory.
+An unset variable or an unreadable file fails the load, naming it.
 
 > **Tip:** run `rustcdc validate-config --config-file cdc.toml --print-json` to see
 > the fully parsed and redacted config as JSON after applying environment
@@ -27,11 +31,10 @@ delivery_contract = "at_least_once"   # at_least_once | effectively_once
 
 ### Unknown keys are rejected
 
-A key the schema does not recognise fails the load, naming its full path. This is
-not tidiness — a misspelled `table_include_lst` leaves the include list empty,
-which captures **every table in the database**, and a key indented one table too
-far parses cleanly and does nothing. Both failure modes are silent by nature: the
-setting appears to be there and the default stays in force.
+A key the schema does not recognise fails the load, naming its full path, and so does a value
+of the wrong type or variant (`source.origin: unknown variant …`). A misspelled
+`table_include_lst` would otherwise leave the include list empty and capture **every table in
+the database**.
 
 The check covers the config file. Environment-overlay variables are not included,
 for the reason given in [§9](#9-environment-variables).
@@ -42,21 +45,17 @@ for the reason given in [§9](#9-environment-variables).
 The `[source]` section is **required**. Exactly one source type is supported per
 pipeline.
 
-The source `password` **must** be a deferred secret reference (`{ env = "VAR" }`);
-a literal string is rejected at load. A replication credential is not an ordinary
-password — it grants read access to every table the pipeline captures, and writing
-it into the config file hands that access to anyone who can read the file, plus
-every backup, image layer and version-control history the file passes through.
-The rejection is deliberate rather than a warning: a warning at startup scrolls
-past, and the credential stays in the file.
+The source `password` **must** be a deferred secret reference (`{ env = "VAR" }` or
+`{ file = "path" }`); a literal string is rejected at load, because a replication
+credential reads every captured table and a config file travels into backups, images and
+version control.
 
 ### PostgreSQL
 
 ```toml
 [source]
-require_primary = true               # reject startup if connected to a replica
-
-[source.postgres]
+type        = "postgres"
+require_primary = true               # default; reject startup if connected to a replica
 host        = "localhost"
 port        = 5432
 user        = "cdc_user"
@@ -80,6 +79,8 @@ stream_buffer_memory_bytes      = 67108864   # past it, a transaction spills to 
 # stream_spill_directory        = "/var/lib/rustcdc/spill"   # defaults to the system temp dir
 transaction_buffer_bytes        = 268435456  # one transaction's events until its COMMIT; see the connector guide
 
+origin = "any"                       # any | none: leave out rows a replication peer applied (PostgreSQL 16+)
+
 stream_poll_interval_ms = 100
 max_events_per_poll     = 1000
 
@@ -87,7 +88,7 @@ max_events_per_poll     = 1000
 table_include_list = ["public.orders", "public.customers"]
 table_exclude_list = []
 
-[source.postgres.transport]
+[source.transport]
 mode = "plaintext"                   # plaintext | tls (ca_cert_path, client_cert_path, client_key_path)
 ```
 
@@ -275,13 +276,9 @@ Content-Type = "application/x-ndjson"
 
 #### Standard Webhooks signing
 
-`bearer_token` proves the sender holds a secret. It does not prove the body is unaltered,
-and it is replayable by anyone who captures a request or reads a proxy log. A per-request
-signature does both.
-
-rustcdc implements [Standard Webhooks](https://www.standardwebhooks.com/), so a receiver
-that already verifies webhooks from Zapier, Twilio, ngrok, Supabase or Svix verifies these
-with the same library.
+A per-request signature proves the body is unaltered and bounds replay, which `bearer_token`
+does not. rustcdc implements [Standard Webhooks](https://www.standardwebhooks.com/), so any
+receiver library for that spec verifies these requests.
 
 ```toml
 [sink.signing]
@@ -293,7 +290,7 @@ previous_keys = [{ env = "WEBHOOK_SIGNING_KEY_OLD" }]   # optional, for rotation
 | Field | Description |
 |---|---|
 | `scheme` | `ed25519` (signature `v1a`, key `whsk_…`) or `hmac_sha256` (`v1`, key `whsec_…`) |
-| `key` | Signing key. **Must** be `{ env = "VAR" }` — a literal is rejected at load |
+| `key` | Signing key. **Must** be `{ env = "VAR" }` or `{ file = "path" }` — a literal is rejected at load |
 | `previous_keys` | Keys still honoured during a rotation; every one signs every request |
 
 **Prefer `ed25519`.** The receiver holds only the public half, so a compromised receiver
@@ -563,7 +560,7 @@ subject_name_strategy = "record_name"
 | `username` / `password` | — | Required for `plain` and both SCRAM mechanisms. |
 | `token` | — | A pre-issued OAuth 2 bearer token for `oauth_bearer`. Static tokens expire and the broker then rejects every reconnect; prefer `[.oidc]`. |
 | `extensions` | `{}` | SASL extensions sent with an OAUTHBEARER token — Confluent Cloud uses `logicalCluster` and `identityPoolId`. |
-| `region` | — | AWS region for `aws_msk_iam`. Omitted, the region comes from `AWS_REGION` / `AWS_DEFAULT_REGION`. Credentials always come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`; the session token is read whether or not a region is set, so assumed roles, instance profiles and EKS web identities work. |
+| `region` | — | AWS region for `aws_msk_iam`. Omitted, the AWS SDK's region chain decides (`AWS_REGION`, the profile). Credentials come from the SDK's default chain — environment, profile, EKS web identity, ECS task role, EC2 instance profile — read at the first connection and renewed five minutes before they expire, so temporary credentials do not lapse under a long-running pipeline. |
 
 **Every mechanism composes with TLS.** `sasl_ssl` + SCRAM-SHA-256/512 — the
 default listener on Redpanda Cloud, Aiven and most Strimzi installs — is
@@ -757,18 +754,23 @@ Kafka sink's `aws_msk_iam` mechanism uses, so one IAM identity covers both.
 
 ### Apache Iceberg
 
-**The Iceberg table is an append-only change log, not a mirror of the source table.** Each
-event becomes a row carrying `operation`, `source_offset`, `fingerprint_hex` and the row
-image; nothing merges updates or deletes into a current-state view. Answering "what does
-`public.orders` look like now?" is a `MERGE`/window query the consumer writes.
+By default each captured table, and each outbox event type with a JSON Schema, gets its own
+typed Iceberg table; rows that cannot be typed go to a dead-letter table beside them. The
+layouts, the column type mapping, JSON Schema and the dead-letter table are on the [Iceberg
+sink](@/docs/iceberg.md) page; this section covers the connection and the commit.
 
-The sink only appends; there is no upsert mode.
+**Every table is an append-only change log, not a mirror of the source table.** Nothing merges
+updates or deletes into a current-state view. Answering "what does `public.orders` look like
+now?" is a `MERGE`/window query the consumer writes. There is no upsert mode.
 
 ```toml
 [sink]
-type       = "iceberg"
-namespace  = "cdc"
-table_name = "events"
+type      = "iceberg"
+namespace = "cdc"
+# layout            = "table_per_source"    # default; or "event_log"
+# table             = "${schema}_${table}"  # the name template; "events" for event_log
+# dead_letter_table = "dead_letters"
+# json_schemas      = { "order.placed" = { file = "schemas/order_placed.json" } }
 
 # Exactly one catalog table: [sink.catalog.rest] or [sink.catalog.s3tables]
 [sink.catalog.rest]
@@ -779,8 +781,6 @@ credential = { env = "ICEBERG_CATALOG_CREDENTIAL" }   # <client_id>:<client_secr
 # Buffer limits (flush when either is exceeded)
 max_pending_events = 100000     # default 100,000 events
 max_pending_bytes  = 268435456  # default 256 MiB
-
-schema_mode = "normalized_with_raw"   # normalized | normalized_with_raw
 
 # writer_id = "orders-lake"   # default: the source's slot or server_id plus the sink's path
 
@@ -796,14 +796,14 @@ properties (codec and level, row-group, page and dictionary sizes) and
 whatever it is. `table_properties` sets those properties on a table the sink creates; on an
 existing table they are ignored, because a maintenance tool or another engine may own them.
 The catalog chooses where a new table lives. A table the sink creates is format version 2 and
-unpartitioned; to start with another version or a partition spec (`day(event_ts)` is the usual
-one), create the table yourself with the schema below.
+unpartitioned; to start with another version or a partition spec (`day(_cdc_ts)` on a typed
+table, `day(event_ts)` on the event log), create the table yourself first.
 
-**The event log's schema:**
+**The event log's schema** (`layout = "event_log"`):
 
 | Id | Column | Type |
 |---|---|---|
-| 1 | `event_json` | optional string — the whole event with `normalized_with_raw`, else null |
+| 1 | `event_json` | string — the whole event, `unavailable_columns` included |
 | 2 | `schema_name` | optional string |
 | 3 | `table_name` | string |
 | 4 | `operation` | string |
@@ -815,16 +815,16 @@ one), create the table yourself with the schema below.
 | 10 | `has_complete_after_image` | boolean |
 
 **What the sink refuses**, at start and again before every commit, naming the table and the
-cause: a table whose schema is not this one (by field id, name, type and nullability), and a
-table that sets `encryption.key-id` — the sink cannot encrypt, and a format version 2 table
+cause: an event log or dead-letter table whose schema is not the documented one (by field id,
+name, type and nullability), and any table that sets `encryption.key-id` — the sink cannot encrypt, and a format version 2 table
 would otherwise receive plaintext.
 
-**Exactly once.** Each commit's snapshot summary carries three properties: `rustcdc.writer`,
+**Exactly once.** Each commit's snapshot summary, in every table the flush wrote, carries three properties: `rustcdc.writer`,
 the pipeline that wrote it; `rustcdc.position`, its last event as `<checkpoint>:<n>:<digest>`
 (the `n`th event after durable checkpoint `<checkpoint>`, the same position the
 [Snowflake sink](#snowflake-type-snowflake) uses); and `rustcdc.commit`, a unique id. On start
-the sink walks back from the current snapshot to its writer's newest one, and skips the
-replayed events that snapshot already covers. So a crash between the commit and the
+the sink walks back, in each table, from the current snapshot to its writer's newest one, and
+skips the replayed events that snapshot already covers. So a crash between the commit and the
 checkpoint write leaves each row in the table once, and `delivery_contract =
 "effectively_once"` is accepted with no Kafka anywhere. The marker compared with the
 checkpoint the pipeline resumes from:
@@ -893,7 +893,7 @@ uri = "http://127.0.0.1:8181"
 A property that holds a credential (`s3.secret-access-key`, `s3.session-token`, `s3.sse.key`,
 `adls.account-key`, `adls.sas-token`, `adls.connection-string`, `adls.client-secret`,
 `gcs.credentials-json`, `gcs.oauth2.token`, an `Authorization` header) is refused written as
-a literal and must be `{ env = "VAR" }`. `uri`, `warehouse`, `token`, `credential`,
+a literal and must be `{ env = "VAR" }` or `{ file = "path" }`. `uri`, `warehouse`, `token`, `credential`,
 `oauth2-server-uri` and `scope` are refused as properties: they have fields of their own.
 
 **Snapshot expiry is off by default, and should stay off when a maintenance tool owns the
@@ -918,9 +918,8 @@ self-hosted one. `[sink.catalog.s3tables]` selects AWS S3 Tables:
 
 ```toml
 [sink]
-type       = "iceberg"
-namespace  = "cdc"
-table_name = "events"
+type      = "iceberg"
+namespace = "cdc"
 
 [sink.catalog.s3tables]
 table_bucket_arn = "arn:aws:s3tables:eu-central-1:123456789012:bucket/lakehouse"
@@ -932,31 +931,33 @@ table_bucket_arn = "arn:aws:s3tables:eu-central-1:123456789012:bucket/lakehouse"
 | `table_bucket_arn` | yes | The S3 Tables table-bucket ARN. Validated at load: a value that is not an `arn:…:s3tables:…` is refused rather than left to fail as an opaque signing error on the first flush |
 | `endpoint_url` | no | Regional default unless set. Use for a VPC endpoint or a local emulator |
 
-There is deliberately no place to write an access key. Credentials come from the standard
-AWS chain — environment, profile, IMDS, EKS web identity — the same chain the `glue` codec
-and MSK IAM authentication use.
+There is no place to write an access key or storage settings: the service owns the table's
+bucket, and the standard AWS chain — environment, profile, IMDS, EKS web identity — signs both
+the catalog calls and the writes, as for the `glue` codec and MSK IAM.
 
-**Why this is worth choosing for a CDC change log.** Because nothing merges, this sink
-writes many small data files, and a failed commit whose files the sink cannot delete leaves
-files no snapshot references (`rustcdc_iceberg_orphaned_data_files_total`). S3 Tables runs compaction,
-snapshot expiry and unreferenced-file removal as a managed service, which is exactly that
-maintenance burden. Set `[sink.snapshot_expiry]` only for the REST path; letting both this
-sink and the service expire snapshots is duplicated work, not belt-and-braces.
+**Why S3 Tables suits a change log.** This sink writes many small data files, and a failed
+commit can leave files no snapshot references (`rustcdc_iceberg_orphaned_data_files_total`).
+S3 Tables runs compaction, snapshot expiry and unreferenced-file removal as a managed service.
+Set `[sink.snapshot_expiry]` only on the REST path. It does **not** merge the change log into
+current-row state; that is still a `MERGE INTO` or a view on the reader's side.
 
-It does **not** turn the change log into a table. Deduplicating to current-row state is
-still a `MERGE INTO` or a view on the reader's side — see the note at the top of this
-section.
-
-**S3 Tables takes no storage settings.** The service owns the table's bucket and the
-standard AWS chain signs the writes to it.
-
+#### Iceberg sink fields
 
 | Field | Default | Description |
 |---|---|---|
+| `namespace` | `"cdc"` | Catalog namespace every table of this sink lives in |
+| `layout` | `"table_per_source"` | `"table_per_source"`: a typed table per captured table or event type. `"event_log"`: one table of events as JSON |
+| `table` | `"${schema}_${table}"`, or `"events"` for the event log | The table name template; for the event log, a plain name. Characters outside `[A-Za-z0-9_]` become `_` |
+| `dead_letter_table` | `"dead_letters"` | Where rows that cannot be typed go. `table_per_source` only |
+| `json_schemas` | `{}` | JSON Schema per event type or table, usually `{ file = "…" }`. `table_per_source` only |
+| `writer_id` | the source's slot or `server_id` plus the sink's path | The marker that identifies this pipeline's commits; see Exactly once above |
+| `max_pending_events` / `max_pending_bytes` | `100000` / 256 MiB | Flush early when either buffer limit is exceeded |
+| `max_commit_retries` | `5` | Commit retries on a catalog conflict |
+| `retry_backoff_ms` / `retry_backoff_max_ms` | `50` / `1000` | Initial and maximum backoff between commit retries |
 | `table_properties` | `{}` | Properties for a table the sink creates. Reserved keys (`format-version`, `uuid`, …) are refused at load |
 | `catalog.rest.warehouse` | — | The warehouse to ask the catalog for. Omit it when the catalog has a default |
 | `catalog.rest.properties` | `{}` | Catalog and file IO properties. A credential among them must be a deferred reference |
-| `catalog.rest.token` / `credential` | — | One or neither. Both are secrets and must be `{ env = "VAR" }` |
+| `catalog.rest.token` / `credential` | — | One or neither. Both are secrets and must be `{ env = "VAR" }` or `{ file = "path" }` |
 | `catalog.rest.oauth2_server_uri` | `<uri>/v1/oauth/tokens` | Token endpoint for `credential` |
 | `catalog.rest.oauth2_scope` | `catalog` | OAuth2 scope for `credential` |
 | `snapshot_expiry.enabled` | `false` | Leave off when a maintenance tool owns the table |
@@ -967,12 +968,10 @@ standard AWS chain signs the writes to it.
 Expiry failures are logged, never propagated: it is housekeeping, and the events
 it runs after are already durably committed.
 
-Both schema modes materialize a `has_complete_after_image` boolean column: `false`
-marks events whose `after` payload was partial (PostgreSQL unchanged-TOAST), so
-data-quality checks can find them with a columnar predicate. The per-column
-`unavailable_columns` lists are preserved inside `event_json` when
-`schema_mode = "normalized_with_raw"`; with `normalized` they are dropped along
-with the rest of the payload.
+The event log's `has_complete_after_image` column is `false` for events whose `after` payload
+was partial (PostgreSQL unchanged-TOAST), so data-quality checks can find them with a columnar
+predicate. A typed table never holds such a row: it goes to the dead-letter table as
+`unavailable_columns`.
 
 ### Routing tables to named sinks
 
@@ -991,10 +990,9 @@ brokers = "broker:9092"
 topic   = "cdc.all"
 
 [[sinks]]
-name       = "iceberg_orders"
-type       = "iceberg"
-namespace  = "cdc"
-table_name = "orders"
+name      = "iceberg_orders"
+type      = "iceberg"
+namespace = "cdc"
 
   [sinks.catalog.rest]
   uri       = "https://rest-catalog.example.com"
@@ -1043,9 +1041,8 @@ brokers = "broker:9092"
 topic   = "cdc.${schema}.${table}"
 
 [[sink.sinks]]
-type       = "iceberg"
-namespace  = "cdc"
-table_name = "events"
+type      = "iceberg"
+namespace = "cdc"
 
   [sink.sinks.catalog.rest]
   uri       = "https://rest-catalog.example.com"
@@ -1069,9 +1066,9 @@ outbox rows carry.
 type = "fan_out"
 
 [[sink.sinks]]                     # the change log, as captured
-type       = "iceberg"
-namespace  = "cdc"
-table_name = "events"
+type      = "iceberg"
+namespace = "cdc"
+layout    = "event_log"
 
   [sink.sinks.catalog.rest]
   uri = "https://rest-catalog.example.com"
@@ -1119,7 +1116,6 @@ type        = "snowflake"
 account_url = "https://myorg-myaccount.snowflakecomputing.com"
 account     = "MYORG-MYACCOUNT"          # as it appears in the JWT claims
 user        = "CDC_SVC"
-private_key = { env = "SNOWFLAKE_PRIVATE_KEY" }   # PKCS#8 PEM
 database    = "CDC"
 schema      = "PUBLIC"
 pipe        = "EVENTS_PIPE"
@@ -1131,7 +1127,7 @@ batch_max_bytes    = 3145728   # < the API's 4 MiB per-request limit
 batch_max_delay_ms = 1000
 
 # Durability
-commit_timeout_ms  = 60000
+commit_timeout_ms  = 45000
 commit_poll_ms     = 250
 
 # Authentication — exactly one of the three below
@@ -1143,7 +1139,7 @@ passphrase  = { env = "SNOWFLAKE_KEY_PASSPHRASE" }  # only for an ENCRYPTED key
 
 #### Authentication
 
-All four of Snowflake's REST methods reduce to the same two things: an `Authorization:
+Every Snowflake REST authentication method reduces to the same two things: an `Authorization:
 Bearer …` value and an `X-Snowflake-Authorization-Token-Type` naming what kind of credential
 it is. That credential is exchanged once at `POST /oauth/token` for a **scoped** token valid
 only for Snowpipe Streaming, and it is the scoped token that every later request carries.
@@ -1167,19 +1163,15 @@ provider   = "oidc"     # oidc | aws | azure | gcp
 token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 ```
 
-**Encrypted keys are the common case.** `snowsql`'s own key-generation recipe produces
-`-----BEGIN ENCRYPTED PRIVATE KEY-----` by default. Both forms are accepted, and the
-mismatch is refused **at load** in both directions — an encrypted key with no `passphrase`,
-and a `passphrase` given for an unencrypted key. Guessing which of the two the operator got
-wrong would be worse than saying so, and the alternative is a decryption error at the first
-flush that reads like a corrupt key.
+**Encrypted and unencrypted keys are both accepted.** `snowsql`'s key-generation recipe
+produces `-----BEGIN ENCRYPTED PRIVATE KEY-----` by default. A mismatch is refused **at load**
+in both directions — an encrypted key with no `passphrase`, and a `passphrase` for an
+unencrypted key — rather than surfacing as a decryption error at the first flush.
 
-**Prefer workload identity where the platform offers it.** There is no key to rotate, leak,
-or forget to revoke; Snowflake verifies a short-lived attestation against the issuer's
-signing keys. The attestation is **re-read from `token_file` on every exchange**, because
-Kubernetes rewrites a projected service-account token in place at 80 % of its lifetime — a
-token cached at startup stops working within the hour, and that failure looks like an outage
-rather than a stale read.
+**Prefer workload identity where the platform offers it**: there is no long-lived key, and
+Snowflake verifies a short-lived attestation against the issuer's signing keys. The attestation
+is **re-read from `token_file` on every exchange**, because Kubernetes rewrites a projected
+service-account token in place before it expires.
 
 ```sql
 -- The Snowflake side of workload identity federation
@@ -1193,19 +1185,15 @@ CREATE USER cdc_svc TYPE = SERVICE
 
 **Exactly once without a Kafka transaction,** like the [Iceberg sink](#apache-iceberg).
 
-A Snowpipe Streaming *channel* carries an **offset token**: a string attached to a batch,
-which Snowflake persists once those rows are committed, and returns when the channel is
-reopened. That is the same contract this server's checkpoint store provides — enforced on
-the destination side — so after a crash the sink can ask Snowflake what it already has
-rather than guessing. `delivery_contract = "effectively_once"` is accepted with this sink
-and no Kafka anywhere.
+A Snowpipe Streaming *channel* carries an **offset token** that Snowflake persists with the
+committed rows and returns when the channel is reopened, so after a crash the sink asks
+Snowflake what it already has. `delivery_contract = "effectively_once"` is accepted with this
+sink and no Kafka anywhere.
 
-**Why `flush` is slower than you might expect, and must be.** `Append Rows` returning `200`
-means Snowflake *buffered* the rows, not that they are durable — and reopening a channel
-**discards uncommitted buffered rows**. A flush that returned on the append would let the
-pipeline checkpoint past rows that vanish on the next restart. So `flush` appends and then
-waits for the channel's committed offset token to reach the batch, bounded by
-`commit_timeout_ms`. Exceeding that bound fails the flush; it does not advance anything.
+**`flush` waits for the commit.** `Append Rows` returning `200` means Snowflake *buffered* the
+rows, and reopening a channel **discards uncommitted buffered rows**. So `flush` appends and
+then waits for the channel's committed offset token to reach the batch, bounded by
+`commit_timeout_ms`. Exceeding that bound fails the flush; it advances nothing.
 
 **What the offset token says.** It names a position relative to the checkpoint:
 `<checkpoint>:<n>:<digest>` is the `n`th event this sink received after the durable
@@ -1259,8 +1247,12 @@ openssl rsa -pubin -in rsa_key.pub -outform DER \
 | `account_url` | — | Must be `https://` unless loopback. The JWT and the scoped token are both bearer credentials |
 | `account` / `user` | — | Upper-cased into the JWT `iss`/`sub`. A lower-cased value fails with "JWT token is invalid" and names neither |
 | `auth` | — | `key_pair`, `programmatic_access_token` or `workload_identity`. See above |
+| `database` / `schema` / `pipe` | — | The pipe the channel is opened on |
 | `channel` | `"rustcdc"` | Give each pipeline its own. Two writers on one channel fence each other in a loop |
+| `batch_max_rows` / `batch_max_bytes` / `batch_max_delay_ms` | `10000` / 3 MiB / `1000` | Flush when any is reached. Bytes stay under the API's 4 MiB request limit |
 | `commit_timeout_ms` | `45000` | A durability bound, not a latency knob. Kept below `runtime.sink_flush_timeout_ms` |
+| `commit_poll_ms` | `250` | How often the committed offset token is polled during a flush |
+| `request_timeout_ms` / `max_retries` | `30000` / `5` | Per-request HTTP timeout, and retries of a retryable append failure before the flush fails |
 
 **Metrics.** `rustcdc_sink_snowflake_rows_appended_total`, `…_channel_reopens_total`
 (climbing means a second writer shares the channel name) and `…_commit_wait_ms_total`; with the
@@ -1271,7 +1263,7 @@ and checkpoint — the window this design exists for) and
 **Coverage.** The sink's contract — the commit wait, the stale-sequencer recovery, resume
 filtering, NDJSON framing — is asserted against a local fake of the API in
 `tests/snowflake_contract.rs`, which runs on every build. What the fake cannot prove is that
-the request shapes match the live service; there is no account-backed suite yet, and the
+the request shapes match the live service; no suite runs against a Snowflake account, and the
 [maturity table](https://github.com/hupe1980/rustcdc/blob/main/crates/rustcdc-server/README.md#connector-maturity) says so.
 
 [sf-api]: https://docs.snowflake.com/en/user-guide/snowpipe-streaming/snowpipe-streaming-high-performance-rest-api
@@ -1301,15 +1293,11 @@ max_inflight_records = 10000
 recovery_enabled     = true
 ```
 
-**`at_least_once` — and this is where it differs from Snowflake.** Both services acknowledge
-durability; only one lets a client resume. Zerobus streams are *ephemeral*: the service
-definition reserves `last_offset_id` and documents reopening a stream by `stream_id` as
-`NOT SUPPORTED`, so after a crash there is nothing to ask "what did you already commit?".
-A replayed batch is re-ingested.
-
-What the acknowledgement does buy is the absence of **loss**:
+**At least once, unlike Snowflake.** Zerobus streams are *ephemeral*: reopening a stream by
+`stream_id` is documented as `NOT SUPPORTED`, so after a crash the sink cannot ask what was
+already committed, and a replayed batch is re-ingested. Nothing is lost:
 `durability_ack_up_to_offset` means every record at or below it is durable, and `flush()`
-does not return until the batch is covered. Duplicates possible, loss not.
+does not return until the batch is covered.
 
 Deduplicate downstream on the primary key plus `source.offset`, or use `MERGE INTO`.
 
@@ -1322,6 +1310,8 @@ tables with `[[pipeline.routes]]`.
 | `table` | — | Three-part `catalog.schema.table`; a wrong shape is refused at load, not at first flush |
 | `auth` | — | `oauth` (service principal). `no_auth` exists for a loopback endpoint and is refused for anything else |
 | `ack_timeout_ms` | `45000` | A durability bound. Must sit at least 5 s below `runtime.sink_flush_timeout_ms`, or the runtime cancels the wait after the records are sent — refused at load |
+| `max_inflight_records` | `10000` | Records in flight before ingestion applies back-pressure |
+| `flush_interval_ms` | `1000` | Flush after this long even if nothing else forces one |
 | `recovery_enabled` | `true` | Let the SDK re-establish a dropped stream and re-send unacknowledged records. Those were never acknowledged, so re-sending cannot lose anything |
 
 **Metrics.** `rustcdc_sink_zerobus_records_ingested_total`, `…_ack_wait_ms_total` (the
@@ -1540,7 +1530,7 @@ which is the only way to cover a variable-length array — enumerating `emails.0
 `emails.1`, … leaks whatever you did not guess. A rule on an object- or
 array-valued field masks the whole subtree.
 
-Keys **must** be deferred secret references (`{ env = "VAR" }`); a literal in the
+Keys **must** be deferred secret references (`{ env = "VAR" }` or `{ file = "path" }`); a literal in the
 config file is rejected at load, because a key written there makes every value it
 masked re-identifiable for as long as that file exists.
 
@@ -1593,7 +1583,8 @@ row, so the payload carries `aggregate_id` too, added when the application did
 not write it. `payload` is a JSON object, or text holding one (a `text` column
 from before `jsonb`); anything else is a transform error. `UPDATE` and `DELETE`
 against the outbox table are a cleanup job's housekeeping and pass through
-untouched.
+untouched. The unwrapped event has no columns of its own; the Iceberg sink types it
+by a [JSON Schema per event type](@/docs/iceberg.md#outbox-events-and-json-schema).
 
 ### WASM transform runtime
 
@@ -1639,9 +1630,13 @@ type    = "kafka"
 brokers = "kafka:9092"
 topic   = "cdc.dlq"
 
-[dlq.security]                              # same shape as [sink.kafka.security]
+[dlq.security]                              # same shape as the Kafka sink's [sink.security]
 protocol = "sasl_ssl"
-mechanism = "scram-sha-512"
+
+[dlq.security.sasl]
+mechanism = "scram_sha_512"
+username  = "rustcdc-dlq"
+password  = { env = "DLQ_KAFKA_PASSWORD" }
 ```
 
 ```toml
@@ -1660,45 +1655,28 @@ A dead-letter file on a shared volume, or a topic anyone can read, is an unlogge
 database. A record of an event a transform failed on (`"stage": "transform"`) holds no row at
 all: before the transforms is before masking.
 
-#### Why SQS is a dead-letter target and **not** a sink
+#### Why is SQS a dead-letter target and not a sink?
 
-Worth stating, because the two look interchangeable and are not.
+A dead-letter queue is a **terminal work queue**: a human or a repair job reads a record, acts
+on it, and deletes it. SQS is exactly that, and adds **redrive-to-source** and age alarms
+(`ApproximateAgeOfOldestMessage`) the file and Kafka targets lack. It is also the durable target
+for an AWS deployment with no Kafka. It is not a sink because a CDC consumer re-reads history,
+and SQS consumers delete what they read, retention caps at 14 days, and FIFO deduplication
+covers 5 minutes — no delivery contract can rest on that.
 
-A dead-letter queue is a **terminal work queue**: a human or a repair job reads a record,
-acts on it, and deletes it. That is exactly what SQS is, and it brings two things the file
-and Kafka targets cannot — **redrive-to-source**, which replays a DLQ back to its origin
-with one API call, and broker-level age alarms (`ApproximateAgeOfOldestMessage`) that page
-someone when a quarantined record goes stale. It also closes a real hole: before this, the
-only durable target was a Kafka topic, so an AWS deployment writing to Snowflake or Iceberg
-with no Kafka anywhere had nothing but a file on a pod filesystem — gone at exactly the
-moment you reach for it.
-
-A **sink** is the opposite shape. A CDC consumer re-reads history: it joins late, replays
-from a position, runs a second consumer group for a backfill. SQS consumers *delete* what
-they read, retention caps at 14 days, there are no consumer groups and no compaction, and
-FIFO deduplication covers a **5-minute** window — which cannot underpin any delivery
-contract this server advertises. Offering it as a sink would mean a destination that looks
-like the others and silently supports neither replay nor `effectively_once`. Use Kafka,
-Kinesis, or Iceberg/Snowflake for that.
-
-**The 256 KB limit, and what happens at it.** SQS refuses a message body above 256 KiB, and
-"too large for the sink" is one of the commonest reasons an event is quarantined — so this
-limit is met by exactly the records that most need recording. Refusing the write would turn
-one oversized event into a permanent crash loop, because a DLQ write failure is fatal by
-design. Instead the **payload** is dropped and everything actionable is kept — source
-offset, table, sink, error, original size — with `payload_truncated: true` on the record, a
-`WARN` in the audit log, and a counter. Replay from the source offset; the row is still
-upstream. Use `file` or `kafka` if the payload copy itself matters.
+**At SQS's 256 KiB limit the payload is dropped, the record is kept.** "Too large for the
+sink" is a common quarantine reason, and a failed DLQ write is fatal, so refusing would turn
+one oversized event into a crash loop. The record keeps source offset, table, sink, error and
+original size, with `payload_truncated: true`, a `WARN` in the audit log and a counter. Replay
+from the source offset, or use `file` or `kafka` if the payload copy matters.
 
 Credentials come from the standard AWS chain (environment, profile, IMDS, EKS web identity)
 — the same chain the `glue` codec, the S3 Tables catalog and MSK IAM use. There is nowhere
 to write an access key.
 
-**It is off by default, and that is deliberate.** Quarantining an event advances the
-checkpoint past something that was never delivered. That is data loss — recorded rather
-than silent, but loss. Without `[dlq]` a permanently undeliverable event **halts the
-pipeline**, which is the right answer when the contents matter more than the uptime.
-Enabling this is choosing the opposite trade, and you should know you are choosing it.
+**It is off by default.** Quarantining an event advances the checkpoint past something that
+was never delivered: recorded data loss, but loss. Without `[dlq]` a permanently undeliverable
+event **halts the pipeline**. Enabling it trades completeness for uptime.
 
 ### What gets quarantined
 
@@ -1726,10 +1704,8 @@ policy; dead-lettering them would throw away good data because a dependency blin
 
 **Halts the pipeline, never quarantined** — permanent but *not* the record's fault: bad
 SASL credentials, a revoked topic ACL, a missing topic, an unparseable configuration.
-Quarantining these would drain the entire change stream into the dead-letter queue one
-event at a time while every health check still reported the pipeline as running — the
-silent data loss the DLQ exists to prevent, delivered by the DLQ itself. The pipeline
-stops instead, so the real cause is what you see.
+Quarantining these would drain the whole change stream into the dead-letter queue while
+health checks still reported the pipeline as running, so it stops instead.
 
 ### Operating it
 
@@ -1760,11 +1736,8 @@ want at 3 a.m. with a console consumer:
 | `__rustcdc.dlq.sink` | The sink the event was bound for |
 | `__rustcdc.dlq.exception.message` | The rendered error chain, truncated to 2 KiB |
 
-The namespace mirrors krafka's `__krafka.dlq.*` convention without reusing its names:
-those describe a Kafka record that failed to *produce*, these describe a change event no
-sink would accept, and the source table is not a Kafka topic. The exception header is
-truncated because a broker rejecting an oversized record would lose the dead letter
-entirely — the untruncated text is always in the body.
+The exception header is truncated so a broker cannot reject the dead letter as oversized;
+the untruncated text is always in the body.
 
 Alert on `rustcdc_dlq_events_total`. Any non-zero rate is a data incident. The shipped
 rules include `RUSTCDCEventsQuarantined` for this. See the
@@ -2137,10 +2110,6 @@ curl -s -H "Authorization: Bearer $RUSTCDC_READ_TOKEN" \
   http://localhost:8080/config | jq .
 ```
 
-A separate endpoint rather than a field on `/status`, because `/status` is polled on a
-short interval by dashboards and a whole configuration document in every response is
-bandwidth nobody asked for. This is the question you ask once, during an incident.
-
 Redaction removes credentials, not topology: hosts, topics, table lists and file paths are
 all present, which is what makes the answer useful. See
 [what redaction covers](@/docs/operations.md#what-status-redaction-actually-covers).
@@ -2218,14 +2187,8 @@ applied to that table's chunk `SELECT` for **this request only**. It overrides
 `incremental_snapshot.table_conditions` for the tables it names; a table without an
 override keeps its configured filter.
 
-The filter belongs on the request because that is what it is. "Backfill tenant 42's
-orders" is a one-off, and routing it through static configuration means editing a file
-and restarting a process to run something that was meant to be a signal.
-
-Every key must name a table in the same request's `tables` list. A key that does not is
-rejected with `400` rather than accepted and ignored — an ignored filter reads the
-**whole** table, and the only symptom is volume, which is indistinguishable from a large
-table.
+Every key must name a table in the same request's `tables` list; a key that does not is
+rejected with `400`, because an ignored filter would silently read the **whole** table.
 
 > **Raw SQL, and trusted input.** The expression is interpolated into the chunk `SELECT`
 > and carries the same trust level as the connection string. It is **not a tenancy
@@ -2322,15 +2285,10 @@ and on `/metrics` as `rustcdc_incremental_snapshot_active`,
 `rustcdc_incremental_snapshot_table_complete{table="…"}` /
 `rustcdc_incremental_snapshot_table_filtered{table="…"}`.
 
-`stopped` is worth alerting on separately from `active`: a stopped snapshot is a
-deliberate operator action, and it must stay stopped across a deploy. `generation` counts
-how many times snapshot work has been requested, which is what makes a deliberate
-re-snapshot distinguishable from a replay — without it the two are byte-identical and the
-idempotency guard drops the re-snapshot, so an operator re-requesting a table gets
-`enqueued: 1` and no rows. All of them are absent
-entirely when no snapshot is in flight, rather than reported as zero — a stale zero and
-"nothing running" are different states and an alert should not have to guess which it is
-looking at.
+`stopped` is a deliberate operator action that stays stopped across a deploy; alert on it
+separately from `active`. `generation` counts snapshot requests, which is what tells a
+deliberate re-snapshot apart from a replay for the idempotency guard. All of them are absent,
+not zero, when no snapshot is in flight.
 
 ### Signal ingress channels
 
@@ -2348,9 +2306,13 @@ brokers  = "kafka:9092"
 topic    = "cdc.signals"
 group_id = "rustcdc-signals"
 
-[admin.signal_ingress_kafka.security]   # same shape as [sink.kafka.security]
+[admin.signal_ingress_kafka.security]   # same shape as the Kafka sink's [sink.security]
 protocol = "sasl_ssl"
-mechanism = "scram-sha-512"
+
+[admin.signal_ingress_kafka.security.sasl]
+mechanism = "scram_sha_512"
+username  = "rustcdc-signals"
+password  = { env = "SIGNALS_KAFKA_PASSWORD" }
 ```
 
 Both accept exactly the payload `POST /signals` takes, both reject unknown fields, and
@@ -2370,9 +2332,8 @@ table ever requested on every restart.
 Use the Kafka channel when signals must survive a restart. The file channel is a live
 tail, not a queue.
 
-The audit trail deduplicates a repeated `signal_id`, but it holds 512 entries in memory
-and starts empty on every boot — so it is a convenience for retries within one process
-lifetime, not the mechanism that makes the above safe.
+The audit trail deduplicates a repeated `signal_id` within one process lifetime only: it
+holds 512 entries in memory and starts empty on every boot.
 
 
 ## 8. Observability (`[observability]`)
@@ -2414,10 +2375,8 @@ The plaintext guard is about the **transport**, not the protocol: `http://` to a
 non-loopback host is refused for either protocol unless `otlp_allow_insecure = true`.
 `otlp_protocol = "http"` against an `https://` endpoint is the normal production shape.
 
-It is a configuration field rather than an environment variable, deliberately. A
-security-relevant switch outside the configuration file cannot be seen by
-`validate-config`, does not appear in `GET /config`, and is invisible to the review that
-reads the rest of these settings.
+It is a configuration field rather than an environment variable so `validate-config` and
+`GET /config` show it.
 
 
 ## 8b. Lineage (`[lineage]`)
@@ -2448,8 +2407,8 @@ api_key = { env = "OPENLINEAGE_API_KEY" }
 
 ## 9. Environment variables
 
-Three mechanisms share the environment, and conflating them is the usual source of
-"I set the variable and nothing happened".
+Three mechanisms read the environment: fixed variables that back CLI flags, variables your
+config names for secrets, and the `RUSTCDC_` overlay.
 
 ### Fixed variables
 
@@ -2461,28 +2420,25 @@ These names are built in — each backs a CLI flag:
 | `RUSTCDC_LOG_FORMAT` | `--log-format` | Log format: `text` \| `json` |
 | `RUSTCDC_STATE_DIR` | `--state-dir` | State directory override (`run`, `init-state`) |
 | `RUSTCDC_ADMIN_URL` | `--admin-url` | Admin API base URL for `rustcdc status` |
-| `CDC_AUDIT_SIGNING_KEY_HEX` | — | 64-char hex Ed25519 private key for audit-trail signing. Unset means audit records are unsigned. |
 
 ### Operator-named variables
 
-Secrets are **not** read from fixed names. You choose the name and the config points
-at it, so one deployment's naming scheme does not have to bend to ours:
+Secrets are **not** read from fixed names; the config names the variable:
 
 | Config key | Holds |
 |---|---|
-| `source.password = { env = "…" }` | Replication credential — **required** to be a reference, never a literal |
+| `source.password = { env = "…" }` | Replication credential — **required** to be a reference (`env` or `file`), never a literal |
 | `admin.read_token_env` / `admin.write_token_env` | Admin API bearer tokens |
+| `admin.audit_signing_key_env` | 64-char hex Ed25519 private key for audit-trail signing. Unset means audit records are unsigned. |
 | `admin.audit_ip_salt_env` | 32-char hex salt for audit-IP pseudonymisation. Unset means a random salt per process, so pseudonyms do not correlate across restarts. |
 | `[sink.*]` codec / registry / SASL credentials | See the sink sections above |
 
 ### The `RUSTCDC_` config overlay
 
 Any other `RUSTCDC_`-prefixed variable is merged over the config file, with `__`
-as the table separator — `RUSTCDC_SOURCE__POSTGRES__HOST` sets `source.postgres.host`.
+as the table separator — `RUSTCDC_SOURCE__HOST` sets `source.host`.
 
-This namespace is **shared** with the fixed variables above, which are read by name
-and are not config keys. That is why unknown-key rejection (see [Top-level
-fields](#1-top-level-fields)) applies to the config *file* only: rejecting every
-prefixed variable that is not a config field would reject `RUSTCDC_LOG_LEVEL`. The
-practical consequence is that a typo in an overlay variable is **not** caught — it
-lands as an ignored key. Prefer the config file for anything you want validated.
+The namespace is shared with the fixed variables above, so unknown-key rejection (see
+[Top-level fields](#1-top-level-fields)) applies to the config *file* only: a typo in an
+overlay variable is **not** caught and lands as an ignored key. Prefer the config file for
+anything you want validated.
