@@ -2,10 +2,10 @@ use super::pg_error::PgError;
 use async_trait::async_trait;
 use tokio_postgres::Client;
 
-use crate::core::{Error, Result};
+use crate::core::{Error, Result, SourceErrorKind};
 
-use super::PostgresSourceConfig;
 use super::parser::{SlotState, classify_slot_failure};
+use super::{PostgresOrigin, PostgresSourceConfig};
 
 pub(super) async fn validate_connected_postgres_client(
     config: &PostgresSourceConfig,
@@ -70,16 +70,32 @@ pub(super) async fn validate_with_backend(
     }
 
     if !backend.publication_exists(&config.publication_name).await? {
-        return Err(Error::SourceError(format!(
-            "postgres publication '{}' not found",
-            config.publication_name
-        )));
+        return Err(Error::source_error(
+            SourceErrorKind::SlotNotFound,
+            format!(
+                "postgres publication '{}' not found: create it with `CREATE PUBLICATION {} \
+                 FOR TABLE …`",
+                config.publication_name, config.publication_name
+            ),
+        ));
     }
 
     if !backend.has_replication_privilege().await? {
-        return Err(Error::SourceError(
-            "postgres user lacks REPLICATION privilege".into(),
+        return Err(Error::source_error(
+            SourceErrorKind::AuthFailed,
+            "postgres user lacks the REPLICATION attribute: `ALTER ROLE … WITH REPLICATION`, \
+             or `GRANT rds_replication` on RDS",
         ));
+    }
+
+    if config.origin == PostgresOrigin::None {
+        let major = backend.server_major().await?;
+        if major.is_some_and(|major| major < 16) {
+            return Err(Error::ConfigError(format!(
+                "postgres origin = \"none\" needs PostgreSQL 16 or later; this server is {}",
+                major.unwrap_or_default()
+            )));
+        }
     }
 
     Ok(())
@@ -95,6 +111,10 @@ pub(super) trait ValidationBackend: Send + Sync {
     async fn create_replication_slot(&self, slot_name: &str, failover: bool) -> Result<()>;
     async fn publication_exists(&self, publication_name: &str) -> Result<bool>;
     async fn has_replication_privilege(&self) -> Result<bool>;
+    /// The server's major version, or `None` when it cannot be read.
+    async fn server_major(&self) -> Result<Option<u32>> {
+        Ok(None)
+    }
 }
 
 struct LiveValidationBackend<'a> {
@@ -173,6 +193,17 @@ impl ValidationBackend for LiveValidationBackend<'_> {
                 Error::SourceError(format!("failed to inspect publications: {error}"))
             })?;
         Ok(row.is_some())
+    }
+
+    async fn server_major(&self) -> Result<Option<u32>> {
+        let row = self
+            .client
+            .query_one("SELECT current_setting('server_version_num')::int", &[])
+            .await
+            .map_err(|error| {
+                PgError::from(error).into_error("failed to read the server version")
+            })?;
+        Ok(u32::try_from(row.get::<_, i32>(0) / 10_000).ok())
     }
 
     async fn has_replication_privilege(&self) -> Result<bool> {

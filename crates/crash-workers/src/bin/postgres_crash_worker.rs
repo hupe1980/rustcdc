@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 #[cfg(feature = "postgres")]
 use std::{path::PathBuf, time::Duration};
 

@@ -1,15 +1,17 @@
 +++
 title = "How defects are prevented"
-description = "The structural guards in rustcdc's test suite: assertions that encode a whole class of defect rather than one instance, what each one caught, and where each one is blind."
+description = "The architecture tests that stop whole defect classes in rustcdc: inert settings, panics, unsafe, plaintext secrets, TLS drift, dead alerts — and blind spots."
 weight = 80
 +++
 
-Most tests check that the code does what it does. The guards on this page check that the
-code *cannot* do a specific wrong thing, for every future change. Each entry states the
-defect class, how the guard works, and where it is **blind**: a guard whose limits are
-undocumented buys confidence it has not earned.
+rustcdc prevents whole classes of defect with structural tests: each guard asserts the code
+*cannot* do a specific wrong thing — a setting nothing reads, a panic in production code,
+`unsafe`, a secret typed as a plain string, a second TLS stack, an alert on a metric that does
+not exist — for every future change. Each entry states the defect class, how the guard works,
+what it caught, and where it is **blind**.
 
-All of these run on every `cargo test`. None needs a database, a broker or a network.
+All of them run on every `cargo test`, and none needs a database, a broker or a network. Paths
+are relative to `crates/rustcdc-server/`.
 
 
 ## 1. Inert settings
@@ -53,27 +55,25 @@ gone also fails.
 judge whether an allowlist argument is *true*.
 
 
-## 2b. `unsafe` outside the allowlist
+## 2b. No `unsafe`, and every crate root says so
 
-`tests/architecture.rs::unsafe_code_appears_only_where_the_allowlist_says_it_may`
+`tests/architecture.rs::no_workspace_crate_uses_unsafe_and_every_root_forbids_it`
 
-**Defect class.** `unsafe` appearing where nobody argued for it.
+**Defect class.** `unsafe` arriving where nobody argued for it, or a crate that silently stops
+forbidding it.
 
-**How it works.** The library and the server binary carry `#![forbid(unsafe_code)]`, which no
-inner `#[allow]` can override. Both crates deny `unsafe_code` through `[workspace.lints]`, and the
-test scans both crates' `src/` for the `unsafe` keyword in code. One file is allowed:
-
-| File | Why |
-|---|---|
-| `crates/rustcdc-server/src/test_env.rs` | `std::env::set_var` is `unsafe` in Rust 2024; the one place the server mutates the environment, serialised by `EnvGuard` |
-
-The list is checked in both directions.
+**How it works.** Every library and binary root carries `#![forbid(unsafe_code)]`, which no inner `#[allow]`
+can override, and `[workspace.lints]` sets the same lint. The test scans every workspace crate's
+source, tests included, for the `unsafe` keyword in code, and checks that every library and
+binary root carries the attribute. A package that forgets `[lints] workspace = true` gets no workspace lint
+at all, so the attribute is the part that cannot be lost quietly. Tests that need an environment
+variable get it from `.cargo/config.toml`'s `[env]` rather than `std::env::set_var`, which is
+`unsafe` in Rust 2024.
 
 **Caught:** seven sites, six `unsafe` blocks and an `unsafe fn`, in a package that had not
-opted into `[workspace.lints]`.
+opted into `[workspace.lints]`; and a test helper that set environment variables.
 
-**Does not catch:** `unsafe` in a dependency. That is what the TLS-stack guard and
-`cargo deny` are for.
+**Does not catch:** `unsafe` in a dependency.
 
 
 ## 2c. Secret-named settings must be typed as secrets
@@ -99,9 +99,8 @@ secret-named field to have the type.
 been redacted anyway. Either way it is a standing licence for the next field to take the name.
 
 **How it works.** Requires every exception to name a field that exists and that the
-sensitive-name rules would otherwise redact. A `*_env` name is a variable name, not a secret,
-and is not redacted: `GET /config` is where an operator answers "which variable holds my
-token?".
+sensitive-name rules would otherwise redact. A `*_env` name holds a variable name, not a
+secret, and is not redacted, so `GET /config` shows which variable holds a token.
 
 **Caught:** five of six entries: two named fields that exist nowhere, three were no-ops.
 
@@ -174,8 +173,8 @@ worker registry, which `shutdown_workers` joins.
 state, background workers and metric rendering.
 
 **How it works.** 3 600 lines for a production module and 3 850 for a test file under the
-server's `src/`, tracked separately. Each split lowers both numbers to just above the
-largest file left, because a budget above the worst case in the tree does no work.
+server's `src/`. Each split lowers the budget to just above the largest file left, because a
+budget above the worst case in the tree does no work.
 
 **Does not catch:** a file under budget that is still unreviewable. The library's `src/` is
 not scanned.
@@ -223,7 +222,7 @@ tripwire**, because the failure mode of a guard is silence.
 |---|---|---|
 | Inert settings | Configuration that reaches no code | 4, plus 3 a prose-matching corpus masked |
 | Panicking constructs | `unwrap`/`expect`/`panic!` outside tests | 4 |
-| `unsafe` allowlist | `unsafe` nobody argued for | 7 |
+| No `unsafe` | `unsafe` nobody argued for | 7 |
 | Secret-named settings | A credential typed as a plain `String` | prevents by construction |
 | Redaction exceptions | "Do not redact" entries that are stale or no-ops | 5 of 6 |
 | TLS stack graph | A second X.509 verifier via a transitive dep | 1 |

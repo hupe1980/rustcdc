@@ -642,7 +642,6 @@ pub(crate) mod tests {
     /// a supervisor retrying it does not accumulate them on the broker.
     #[tokio::test]
     async fn a_failed_startup_leaves_no_broker_connection() {
-        let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
         let broker = krafka::testing::FakeBroker::start()
             .await
             .expect("fake broker");
@@ -1049,6 +1048,7 @@ dir = "{}"
             wal_transport: Default::default(),
             reselect_unavailable_columns: false,
             capture_logical_messages: false,
+            origin: rustcdc::PostgresOrigin::Any,
             slot_state_sample_interval_ms: None,
             stream_in_progress_transactions: true,
             stream_buffer_memory_bytes:

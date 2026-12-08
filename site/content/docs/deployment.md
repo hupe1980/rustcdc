@@ -1,70 +1,39 @@
 +++
 title = "Deployment"
-description = "Running rustcdc in production: process model, supervision, resource sizing and shutdown."
+description = "Deploy a pipeline that embeds the rustcdc library: the example container stack, durable checkpoints, backpressure handling, buffer sizing and health probes."
 weight = 90
 +++
 
-This guide documents local container deployment, runtime configuration, and production deployment baselines for rustcdc.
+To deploy a pipeline that embeds the rustcdc library, persist its checkpoint on durable storage,
+handle `ErrorKind::Backpressure` as flow control, size `max_buffer_size` for your sink, and expose
+`admin_snapshot_json()` to your orchestrator's probes. This page covers each, plus the example
+container stack. For the `rustcdc` server binary and its image, see [Operations](@/docs/operations.md).
 
-## Deployment Models
+## Run the example container stack {#reference-container-deployment}
 
-rustcdc can be deployed as:
-
-- embedded runtime in an application binary
-- example container runtime for local validation
-- production service managed by your platform scheduler
-
-## Reference Container Deployment
-
-The repository includes a Docker-based reference path for the PostgreSQL example runtime.
-
-### Build Image
+`docker/compose.example.yml` starts PostgreSQL with logical replication enabled and the
+`pg_to_stdout` example binary, configured through `CDC_RS_*` variables:
 
 ```bash
-docker build -t rustcdc:postgres-example .
+docker compose -f docker/compose.example.yml up --build
 ```
 
-### Start Stack
+The example reads `CDC_RS_HOST`, `CDC_RS_PORT`, `CDC_RS_USER`, `CDC_RS_PASSWORD`, `CDC_RS_DB`,
+`CDC_RS_SLOT`, `CDC_RS_PUBLICATION`, `CDC_RS_CREATE_SLOT`, `CDC_RS_SNAPSHOT_TABLES`,
+`CDC_RS_CHECKPOINT_DIR`, `CDC_RS_MAX_BUFFER_SIZE`, `CDC_RS_POLL_WAIT_MS`,
+`CDC_RS_CONN_TIMEOUT_SECS` and `CDC_RS_PLAINTEXT`. They belong to the example, not the library.
 
-```bash
-docker compose up --build
-```
+## What must be stored durably? {#persistent-storage-requirements}
 
-The compose topology starts:
-
-- PostgreSQL with logical replication enabled
-- rustcdc example runtime configured with `CDC_RS_*` variables
-
-## Runtime Configuration Variables
-
-Common environment variables for the PostgreSQL example:
-
-- `CDC_RS_HOST`
-- `CDC_RS_PORT`
-- `CDC_RS_USER`
-- `CDC_RS_PASSWORD`
-- `CDC_RS_DB`
-- `CDC_RS_SLOT`
-- `CDC_RS_PUBLICATION`
-- `CDC_RS_SNAPSHOT_TABLES`
-- `CDC_RS_CHECKPOINT_DIR`
-- `CDC_RS_MAX_BUFFER_SIZE`
-- `CDC_RS_POLL_WAIT_MS`
-- `CDC_RS_CONN_TIMEOUT_SECS`
-
-## Persistent Storage Requirements
-
-At minimum, production deployments must persist:
+Persist:
 
 - checkpoint storage
 - runtime logs
 - optional schema history storage (backend-dependent)
 
-If checkpoint storage is ephemeral, restart correctness is not guaranteed.
+With ephemeral checkpoint storage a restart does not resume where it stopped.
 
-## Production Baseline
-
-Recommended baseline controls:
+## Production baseline
 
 1. run with explicit resource limits (CPU/memory)
 2. persist checkpoints on durable storage
@@ -73,7 +42,7 @@ Recommended baseline controls:
 5. configure restart policy with backoff
 6. validate replay behavior before production cutover
 
-## Backpressure and Slow-Consumer Behavior
+## How does backpressure work? {#backpressure-and-slow-consumer-behavior}
 
 rustcdc uses **cooperative flow control**: the internal event buffer grows until it reaches `max_buffer_size`, at which point the runtime **returns an error** rather than accepting more work.
 
@@ -105,11 +74,8 @@ match runtime.poll_event_batch().await {
 # }
 ```
 
-> **Match on `ErrorKind`, not on message text.** Backpressure has its own kind,
-> `ErrorKind::Backpressure`, precisely so it is not confused with `Terminal` — *"a permanent
-> problem that retrying will not resolve"*. Treating routine buffer pressure as terminal shuts
-> a healthy pipeline down. Its own kind means the
-> two are distinguishable.
+> **Match on `ErrorKind`, not on message text.** Treating routine buffer pressure as
+> `Terminal` shuts a healthy pipeline down.
 
 ### Limiting batch size in bytes
 
@@ -117,8 +83,8 @@ match runtime.poll_event_batch().await {
 addition to the `max_buffer_size` event count. Set it when the downstream has a hard
 message-size limit (Kafka `max.message.bytes`, SQS 256 KB, and so on).
 
-A single event larger than the whole budget is still delivered on its own — refusing it
-would stall the pipeline permanently on one oversized row with no way to make progress.
+A single event larger than the whole budget is still delivered on its own, so one oversized
+row cannot stall the pipeline.
 
 ### Tuning guidance
 
@@ -129,9 +95,9 @@ would stall the pipeline permanently on one oversized row with no way to make pr
 | Very slow consumer or bursty source | Combine a large `max_buffer_size` with an external queue (Kafka, SQS) between the runtime and the final sink. |
 | Memory-constrained deployment | Reduce `max_buffer_size` and call `commit_ack()` as frequently as possible to keep the buffer shallow. |
 
-> ⚠️ **Important**: Never call `poll_event_batch()` in a tight loop without also calling `commit_ack()`. The runtime cannot advance the checkpoint or reclaim buffer memory until acknowledgement is received. Monitor `buffer_depth` via `admin_snapshot()` to detect a stalled consumer early.
+> **Important**: Never call `poll_event_batch()` in a tight loop without also calling `commit_ack()`. The runtime cannot advance the checkpoint or reclaim buffer memory until acknowledgement is received. Monitor `buffer_depth` via `admin_snapshot()` to detect a stalled consumer early.
 
-## Rollout Checklist
+## Rollout checklist
 
 1. validate source connector permissions in target environment
 2. verify snapshot and streaming behavior in staging
@@ -139,16 +105,15 @@ would stall the pipeline permanently on one oversized row with no way to make pr
 4. execute restart and failover tests
 5. confirm downstream sink idempotency policy
 
-## Non-PostgreSQL Sources
+## MySQL, MariaDB and SQL Server {#non-postgresql-sources}
 
-For MySQL and SQL Server deployments, use the same runtime pattern with source-specific config and operational prerequisites from [Library options](@/docs/config-reference.md) and [Embedded pipelines](@/docs/embedded-operations.md).
+The runtime pattern is the same; the source config and prerequisites are in
+[Library options](@/docs/config-reference.md) and [Embedded pipelines](@/docs/embedded-operations.md).
 
-### SQL Server
-
-Tested releases: [Supported versions](@/docs/supported-versions.md). The prerequisite probe in `crates/rustcdc/src/source/sqlserver/query.rs` checks for:
-- `is_cdc_enabled` on the target database.
-- `db_owner`, `sysadmin`, or `db_ddladmin` role membership.
-- Server major version ≥ 13 (SQL Server 2016). Versions below this are rejected at startup with an `Error::SourceError`.
+At startup the SQL Server connector checks that CDC is enabled on the database
+(`is_cdc_enabled`), that the login holds `db_owner`, `sysadmin` or `db_ddladmin`, and that the
+server is major version 13 (SQL Server 2016) or later; otherwise it fails with
+`Error::SourceError`. The tested releases are on [Supported versions](@/docs/supported-versions.md).
 
 ## Related Documentation
 
@@ -159,9 +124,9 @@ Tested releases: [Supported versions](@/docs/supported-versions.md). The prerequ
 
 ---
 
-## HTTP Health and Admin Endpoint
+## How do I expose a health endpoint? {#http-health-and-admin-endpoint}
 
-rustcdc is an embeddable library and does not start an HTTP server. `CdcRuntime` exposes
+The library starts no HTTP server. `CdcRuntime` exposes
 `admin_snapshot_json()` which returns a `RuntimeAdminSnapshot` payload as JSON.
 Wire it to any HTTP server of your choice.
 

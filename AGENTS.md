@@ -106,7 +106,7 @@ Three ways these mislead:
 ## Do not
 
 - Add a Git dependency — it makes the crate unpublishable.
-- Add `unsafe` outside the allowlisted site (`crates/rustcdc-server/tests/architecture.rs`
-  holds the list).
+- Add `unsafe` code. Every crate forbids it, and `crates/rustcdc-server/tests/architecture.rs`
+  fails the build if a crate root stops forbidding it.
 - Relax a safety check silently. Change the policy and its CI guard together.
 - Introduce deprecated APIs or usage patterns.

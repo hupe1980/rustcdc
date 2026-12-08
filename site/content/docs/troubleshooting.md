@@ -1,15 +1,14 @@
 +++
 title = "Troubleshooting"
-description = "Diagnose and resolve rustcdc capture stalls, replication lag, checkpoint errors and connector failures."
+description = "Fix rustcdc errors by symptom: refused connections, TLS failures, slot and checkpoint errors, rewinds, retention loss, lag, missing events and Kafka topics."
 weight = 110
 +++
 
-**Audience:** Operators and developers debugging rustcdc issues
+This page maps the error or symptom you see from rustcdc to its cause and fix, grouped by
+connections, checkpoints, performance, data quality, transforms and Kafka topics. Start by
+reading the whole error chain, below.
 
----
-
-
-## Reading an error
+## How do I read a rustcdc error? {#reading-an-error}
 
 `Error`'s `Display` shows only the outermost layer. If a log line looks uninformative —
 *"acknowledging batch 7"* with no reason — the cause is still there, one level down.
@@ -20,8 +19,7 @@ weight = 110
   never changes it.
 - `err.root_cause()` gives the innermost error directly.
 
-rustcdc's own log lines already render the full chain, so anything emitted by the crate
-carries its cause.
+rustcdc's own log lines render the full chain.
 
 ## Table of Contents
 
@@ -35,16 +33,8 @@ carries its cause.
 
 ---
 
-## Integration Scaffolding Assumptions
-
-Command examples in this guide assume your embedder/deployment provides:
-
-- Service controls (for example `systemctl`, container orchestration commands, or custom supervisor)
-- Runtime/admin metrics endpoint (examples use `http://localhost:9090/metrics`)
-- Connector/client CLIs installed for ad-hoc diagnostics (`psql`, `mysql`, `sqlcmd`)
-
-Adapt commands to your runtime model. If your deployment does not expose these controls yet,
-establish them first using the deployment guidance in [Deployment](@/docs/deployment.md).
+The examples assume a metrics endpoint at `http://localhost:9090/metrics` and the database
+clients `psql`, `mysql` and `sqlcmd`; adapt them to your deployment.
 
 ---
 
@@ -63,6 +53,11 @@ A host that resolves to several addresses (`localhost` → `127.0.0.1` and `::1`
 by address, and the PostgreSQL connector reports the **first server's answer**: a rejected
 password surfaces as SQLSTATE `28P01`, not as a refused connection on a later address. A
 "connection refused" therefore means no server answered.
+
+PostgreSQL errors are classified by SQLSTATE. A refused login (`28…`), a role without
+`REPLICATION`, and a missing slot or publication (`42704`) are `AuthFailed` or `SlotNotFound`:
+the pipeline stops instead of retrying, and the message names the fix. A broken connection, a
+server shutting down, or too many connections (`53…`) is retried.
 
 **Diagnosis Checklist:**
 
@@ -109,15 +104,10 @@ password surfaces as SQLSTATE `28P01`, not as a refused connection on a later ad
    SHOW GRANTS FOR 'cdc_user'@'%';
    -- Should include: REPLICATION CLIENT, REPLICATION SLAVE, SELECT
    
-   -- SQL Server: verify CDC role
-   SELECT is_member('cdc_admin');
-   -- Should return: 1
+   -- SQL Server: the connector needs sysadmin, db_owner or db_ddladmin
+   SELECT IS_SRVROLEMEMBER('sysadmin'), IS_ROLEMEMBER('db_owner'), IS_ROLEMEMBER('db_ddladmin');
+   -- At least one should return 1
    ```
-
-5. **Check connection string format:**
-   - PostgreSQL: `postgresql://user:pass@host:port/database?sslmode=require`
-   - MySQL: `mysql://user:pass@host:port/database`
-   - SQL Server: `sqlserver://user:pass@host:port;database=name;Encrypt=yes`
 
 **Resolution:**
 
@@ -127,7 +117,7 @@ password surfaces as SQLSTATE `28P01`, not as a refused connection on a later ad
 | Database not running | Restart database service |
 | Invalid credentials | Verify in config file; check for special characters |
 | Missing REPLICATION role (PG) | Run: `ALTER ROLE cdc_user WITH REPLICATION;` |
-| Missing CDC admin (SQL Server) | Run: `ALTER ROLE cdc_user ADD MEMBER cdc_admin;` |
+| Missing role (SQL Server) | Run: `ALTER ROLE db_owner ADD MEMBER cdc_user;` (or `db_ddladmin`) |
 | TLS/Certificate error | Verify `transport` is set to `TransportConfig::tls()` or `TransportConfig::tls_with_ca_cert_path(...)` |
 
 ---
@@ -177,9 +167,8 @@ mysql -h <host> --ssl-mode=REQUIRED --ssl-ca=/path/to/ca.pem -u <user> -p<pass>
 
 **Error Examples:**
 ```text
-ERROR: source error: postgres checkpoint/slot divergence for slot '...'
-ERROR checkpoint error: checkpoint file does not exist
-ERROR checkpoint error: failed to read checkpoint: invalid JSON
+ERROR source error: postgres checkpoint/slot divergence for slot '...': checkpoint_lsn=... is
+      ahead of slot_confirmed_lsn=.... operator intervention required
 ```
 
 **Diagnosis Checklist:**
@@ -265,16 +254,13 @@ ERROR checkpoint error: refusing checkpoint write for source 'mysql': the stream
 moved backwards (mysql binlog position 42:88371 → 42:0).
 ```
 
-This is a **safety net firing, not a checkpoint corruption.** `FileCheckpoint` compares the
-connector-native coordinate against the record it is about to replace and refuses a write that
-would rewind it. Refusing costs you a stalled pipeline; accepting would have made the next
-restart resume before data your sink has already committed, with the committed-event counters
-still reporting a healthy pipeline. Read the two positions in the message — the second is the
-one being refused.
+This is a **safety net firing, not checkpoint corruption.** `FileCheckpoint` refuses a write
+that would rewind the connector-native position, because the next restart would resume before
+data the sink has already committed. The second position in the message is the one refused.
 
-What is compared differs per source, because a rewind is not universally a defect — a PostgreSQL
-checkpoint moves backwards routinely, since pgoutput emits interleaved transactions in commit
-order while each change keeps its own WAL position. See
+What is compared differs per source: a PostgreSQL checkpoint moves backwards routinely, since
+pgoutput emits interleaved transactions in commit order while each change keeps its own WAL
+position. See
 [safety invariants](@/docs/architecture.md#safety-invariants) for the table.
 
 | Root Cause | How to tell | Action |
@@ -282,7 +268,7 @@ order while each change keeps its own WAL position. See
 | Source was reset or repointed at a different server | The position dropped to near the start of a fresh log (`binlog.000001:4`, a much lower LSN) and the server identity changed | Intended migration: stop rustcdc, clear the checkpoint directory, re-snapshot. There is no safe resume across unrelated servers. |
 | Restored the source from a backup | Same shape, and the source's own position is behind where it was | Treat as above — the log the checkpoint refers to no longer exists. |
 | MySQL failover without GTID | `gtid_mode_enabled` is `false` and you promoted a replica | Enable [GTID positioning](@/docs/config-reference.md#gtid-positioning). Binlog coordinates are server-local; nothing can make them survive a failover. |
-| A connector defect | None of the above applies — the source is the same server and moved forward | Please report it with the error text. This guard exists because exactly this class of defect is otherwise invisible. |
+| A connector defect | None of the above applies — the source is the same server and moved forward | Report it with the error text. |
 
 ---
 
@@ -294,14 +280,11 @@ ERROR sqlserver CDC change data for capture instance 'dbo_shipments' is no longe
 the requested window [...] is outside the range currently available in the change tables
 ```
 
-SQL Server signals both *"you asked below this capture instance's floor"* and *"the cleanup job
-purged what you asked for"* with the same error 313 — `An insufficient number of arguments were
-supplied for the procedure or function cdc.fn_cdc_get_all_changes_…`. That message is a genuine
-SQL Server oddity and not a driver defect, so seeing it in a server log is not itself diagnostic.
-
-The connector separates the two cases, so if you are seeing this error the benign one has
-already been ruled out: a capture instance enabled after the stream started is read from its own
-floor and never produces the error. Confirm and act:
+SQL Server reports both *"you asked below this capture instance's floor"* and *"the cleanup job
+purged what you asked for"* as error 313 (`An insufficient number of arguments were supplied for
+the procedure or function cdc.fn_cdc_get_all_changes_…`). The connector reads a capture instance
+enabled after the stream started from its own floor, so when it raises this error the changes
+were purged. Confirm and act:
 
 ```sql
 -- Where each capture instance's data actually begins, and where CDC currently ends.
@@ -327,7 +310,6 @@ EXEC sys.sp_cdc_help_jobs;   -- inspect the 'cleanup' job's retention (minutes)
 **Error Examples:**
 ```text
 ERROR checkpoint error: commit barrier buffer is full
-WARNING checkpoint latency exceeding 1s
 ```
 
 **Diagnosis:**
@@ -345,7 +327,7 @@ WARNING checkpoint latency exceeding 1s
    ```bash
    # From runtime admin metrics
    curl http://localhost:9090/metrics | grep "rustcdc_runtime_checkpoint_age_ms"
-   # p95 should be < 1s
+   # A gauge: the age of the last durable checkpoint. It should stay well under 1 s while events flow
    ```
 
 3. **Check checkpoint store I/O:**
@@ -372,15 +354,9 @@ WARNING checkpoint latency exceeding 1s
 
 ### Symptom: SQL Server high p99 latency (bursty / non-uniform)
 
-**Expected behavior — not a bug:**
-
-SQL Server CDC is **polling-based**.  rustcdc calls `cdc.fn_cdc_get_all_changes_*`
-at a configurable interval (`stream_poll_interval_ms`, default 5 000 ms).  The
-PostgreSQL connector also uses short-interval SQL polling
-(`pg_logical_slot_peek_binary_changes`, default 50 ms with a per-poll bounded
-timeout), but its much shorter default interval means p99 latency is typically
-well under 100 ms.  SQL Server CDC adds the capture agent delay on top of the
-poll interval, which is why the latency profile looks so different.
+This is expected. SQL Server CDC is **polling-based**: rustcdc calls
+`cdc.fn_cdc_get_all_changes_*` every `stream_poll_interval_ms` (default 5 000 ms), and the
+capture agent's own delay adds to that. PostgreSQL and MySQL stream their logs instead.
 
 Expected latency profile:
 
@@ -389,9 +365,6 @@ Expected latency profile:
 | p50        | ≈ stream_poll_interval_ms / 2 |
 | p99        | ≈ stream_poll_interval_ms + capture agent delay |
 | p99.9      | ≈ 2 × stream_poll_interval_ms (poll jitter under load) |
-
-A p99/p50 ratio of 1 000× is **normal** (e.g. p50 = 0.3 ms measured within a poll
-window, p99 = 318 ms = one poll cycle).
 
 **Tuning for lower latency:**
 
@@ -415,22 +388,12 @@ for most production SQL Server deployments.
 
 ### Symptom: Low event throughput or high latency
 
-**Error Examples:**
-```text
-WARNING events processed per second dropping below baseline (was 10K/sec, now 5K/sec)
-WARNING snapshot progress stalled (no new chunks for 30s)
-```
-
 **Diagnosis Checklist:**
 
 1. **Check replication lag (startup note):**
 
-   > **Startup behavior:** When rustcdc first connects to a source that has been idle or
-   > when the replication slot/offset has not been read recently, the connector must replay
-   > all WAL/binlog entries since the last confirmed LSN. This causes an **expected initial
-   > replication lag spike** at startup that is *not* an error. The lag metric will trend
-   > downward as the connector catches up. Allow at least `max_poll_wait_ms × 2` seconds
-   > before treating non-zero replication lag as a problem.
+   A restart reads everything since the last confirmed position, so lag spikes at startup
+   and trends down as the connector catches up. That is not an error.
 
    ```bash
    # From runtime admin metrics
@@ -495,11 +458,6 @@ WARNING snapshot progress stalled (no new chunks for 30s)
 
 ### Symptom: Snapshot taking too long
 
-**Error Examples:**
-```text
-WARNING snapshot progress: 5% complete (10 hours in, estimated 200 hours remaining)
-```
-
 **Diagnosis:**
 
 1. **Check snapshot progress:**
@@ -547,12 +505,6 @@ WARNING snapshot progress: 5% complete (10 hours in, estimated 200 hours remaini
 
 ### Symptom: Missing events or duplicate events in output
 
-**Error Examples:**
-```text
-WARNING event_id=12345 received duplicate after checkpoint restart
-ERROR detected missing event (event_id=12346 skipped)
-```
-
 **Diagnosis Checklist:**
 
 1. **Verify checkpoint is committing:**
@@ -562,29 +514,16 @@ ERROR detected missing event (event_id=12346 skipped)
    # Should be monotonically increasing; if stalled, commits have stopped
    ```
 
-2. **Check for buffered events during shutdown:**
-   ```bash
-   # From logs
-   grep "drain_pending\|final_checkpoint" /var/log/rustcdc/structured.log
-   # Should show events flushed before shutdown
-   ```
+2. **Verify the consumer acknowledges:** an embedder must call `commit_ack(batch.ack_mode())`
+   (or `CommitBarrier::notify_consumer_accepted()` then `commit()`) after a durable write;
+   unacknowledged events are redelivered after a restart.
 
-3. **Verify consumer is calling commit callbacks:**
+3. **Check for dropped and deduplicated events:**
    ```bash
-   # Consumer code should call notify_consumer_accepted() + commit()
-   # If not, events may not be marked as committed
-   # Check consumer logs for these callbacks
-   ```
-
-4. **Check for transform filtering:**
-   ```bash
-   # There is no `rustcdc_events_filtered` metric. The closest available signal is
-   # the deduplication counter; transform-filtered events are not counted at all
-   # Transform-filtered events are counted separately: see
-   # `rustcdc_runtime_events_skipped_total`, which counts events dropped by
-   # TransformErrorPolicy::Skip. Any non-zero value means data was lost.
+   # Events dropped by TransformErrorPolicy::Skip — any non-zero value is lost data.
+   # A filter rule that drops an event on purpose is not counted.
    curl http://localhost:9090/metrics | \
-     grep "rustcdc_runtime_events_deduplicated_total"
+     grep -E "rustcdc_runtime_events_(skipped|deduplicated)_total"
    ```
 
 **Resolution:**
@@ -599,12 +538,6 @@ ERROR detected missing event (event_id=12346 skipped)
 ---
 
 ### Symptom: Events with incorrect data or wrong schema
-
-**Error Examples:**
-```text
-ERROR validation error: field 'before' is None but operation is Update
-ERROR schema error: table schema not found for public.users
-```
 
 **Diagnosis:**
 
@@ -650,13 +583,6 @@ ERROR schema error: table schema not found for public.users
 
 ### Symptom: Transform errors or events filtered unexpectedly
 
-**Error Examples:**
-```text
-ERROR transform error: route: no matching output for table public.unknown_table
-ERROR transform error: mask: regex compilation failed for pattern '(?P<invalid>)'
-WARNING events filtered by transform (count=50)
-```
-
 **Diagnosis:**
 
 1. **Enable debug logging for transforms:**
@@ -676,18 +602,15 @@ WARNING events filtered by transform (count=50)
    # - Mask column doesn't exist
    ```
 
-3. **Test transforms in isolation:**
-   ```bash
-   # Enable test mode (if available in SDK)
-   # Or manually run transform on sample event
-   ```
+3. **Test transforms in isolation:** `rustcdc dry-run` pushes synthetic events through the
+   configured transforms and sink.
 
 **Resolution:**
 
 | Root Cause | Action |
 |------------|--------|
 | Route table not found | Update route transform to include all source tables |
-| Regex invalid | Use online regex tester (regex101.com); test pattern before deploying |
+| Regex invalid | Test the pattern before deploying |
 | Transform policy = Halt | If recorded data loss is acceptable, change to `transform_error_policy = "dead_letter"` with a `[dlq]` |
 | Column doesn't exist | Verify column name matches source schema exactly (case-sensitive) |
 
@@ -737,8 +660,8 @@ topic naming collision: public.my_table and public.my table both render to topic
 "cdc.public.my_table" ... because invalid_characters = "replace" rewrote an identifier.
 ```
 
-Two tables would share one topic, interleaving their change streams under keys unique only
-per table. This halts rather than dead-letters because neither table is at fault.
+Two tables would share one topic, interleaving streams whose keys are unique only per table.
+The pipeline halts rather than dead-letters because neither table is at fault.
 
 | Root Cause | Action |
 |------------|--------|
@@ -792,74 +715,26 @@ they are keyed by table name by design.
 
 ---
 
-## Diagnostics Toolkit
-
-### Essential Commands
+## Diagnostics toolkit {#diagnostics-toolkit}
 
 ```bash
-# 1. Health check
-curl http://localhost:9090/metrics | grep -E "rustcdc_runtime_events_polled_total|rustcdc_runtime_events_committed_total" | head -5
+# Is it moving?
+curl -s http://localhost:9090/metrics | grep -E "rustcdc_runtime_events_(polled|committed)_total"
 
-# 2. Recent errors
-journalctl -u rustcdc -f | grep -i "error\|warn"
+# Recent errors and warnings
+journalctl -u rustcdc -f | grep -iE "error|warn"
 
-# 3. Checkpoint status
-cat /var/rustcdc/checkpoint_postgres.json | jq .
+# Stored position (server)
+rustcdc inspect-checkpoint --config-file /etc/rustcdc/config.toml
 
-# 4. Source connectivity test
-psql "postgresql://user:pass@host/db" -c "SELECT 1;"
-mysql -h host -u user -ppass db -e "SELECT 1;"
-sqlcmd -S host -U user -P pass -d db -Q "SELECT 1;"
+# Source connectivity
+pg_isready -h <host> -p 5432
+nc -zv <host> <port>
 
-# 5. Network diagnostics
-ping -c 10 <source_host>
-telnet <source_host> <port>
-iperf -c <source_host>  # Bandwidth test
-
-# 6. System resource check
-top -p $(pgrep -f rustcdc)
-ps aux | grep rustcdc | awk '{print $2, $3, $4, $6}'
-
-# 7. Detailed metrics
-curl http://otel-collector:9090/metrics | grep rustcdc_ | sort
-
-# 8. OTel trace export check
-curl -s http://otel-collector:4317/...  # Check exporter is responding
+# Everything rustcdc exports
+curl -s http://localhost:9090/metrics | grep '^rustcdc_' | sort
 ```
 
-### Log Analysis
-
-```bash
-# Count errors by type
-grep "ERROR\|error" /var/log/rustcdc/structured.log | cut -d: -f2- | sort | uniq -c | sort -rn
-
-# Find slow operations
-grep "duration\|latency" /var/log/rustcdc/structured.log | sort -k3 -rn | head -20
-
-# Timeline of events
-grep "timestamp" /var/log/rustcdc/structured.log | head -1
-grep "timestamp" /var/log/rustcdc/structured.log | tail -1
-# Calculates duration of log file
-
-# Export metrics trend
-journalctl -u rustcdc -S "2 hours ago" | grep "rustcdc_" > metrics_export.log
-```
-
-### Interactive Debugging
-
-```bash
-# Start rustcdc with maximum logging
-export RUST_LOG=rustcdc=trace
-export RUST_LOG_FORMAT=json
-cargo run --release
-
-# Attach debugger (if debug build)
-rust-gdb --args ./target/debug/rustcdc --config config.toml
-
-# Health endpoint (if embedded in app)
-curl -v http://localhost:8080/health
-```
-
----
-
-**Contributing:** Found a new troubleshooting scenario? File an issue on GitHub!
+For more detail, raise the log level: `RUST_LOG=rustcdc=debug` for an embedder, or
+`--log-level debug` (`RUSTCDC_LOG_LEVEL`) and `--log-format json` (`RUSTCDC_LOG_FORMAT`) for the
+server.

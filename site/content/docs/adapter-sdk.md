@@ -1,14 +1,17 @@
 +++
 title = "Sink adapter SDK"
-description = "Build a custom sink adapter for rustcdc, and verify it against the conformance suite."
+description = "Write a custom rustcdc sink: the SinkAdapter trait's required and optional methods, the conformance suite, fan-out, routing and the barrier hooks."
 weight = 60
 +++
 
-## Contract
+A custom rustcdc sink is a type that implements `SinkAdapter`: four required methods — `send`,
+`flush`, `close`, `name` — plus optional capability hooks, checked with the conformance suite in
+`rustcdc::testkit`. The runtime owns ordering and acknowledgement; the sink owns delivery.
 
-`SinkAdapter` is an async trait for adapter development. It uses native `async fn in traits`
-(RPITIT, stabilised in Rust 1.75). **No `#[async_trait]` macro is required** in implementations —
-just write plain `async fn` methods.
+## What does the `SinkAdapter` trait require?
+
+`SinkAdapter` uses native `async fn` in traits; implementations write plain `async fn` methods,
+no `#[async_trait]`.
 
 Required methods:
 - `send(&mut self, event: &Event) -> Result<()>`: accept one canonical event.
@@ -35,7 +38,7 @@ Behavioral expectations:
 - Treat `flush` as a durability boundary.
 - Reject sends after `close` with a state error.
 
-## Implementation Guide
+## How do I implement a sink?
 
 1. Implement a concrete sink type that stores connection/client state.
 2. Implement `SinkAdapter` on that type (only `send`, `flush`, `close`, `name` are required).
@@ -51,7 +54,7 @@ Recommended pattern:
 - `flush`: commit batch to external sink.
 - `close`: call `flush`, then release resources.
 
-## Conformance Instructions
+## How do I verify a sink against the conformance suite?
 
 Use `AdapterGoldenFixture`, `BasicAdapterConformance`, and `AdapterConformanceSuite` from `testkit`:
 
@@ -74,9 +77,7 @@ use rustcdc::{Event, MemorySinkAdapter, Operation, SourceMetadata};
 use serde_json::json;
 
 async fn validate_adapter() -> rustcdc::Result<()> {
-    // Build from `Event::default()` and override what matters. A full struct literal
-    // breaks every time the envelope gains a field, which is exactly how this sample
-    // rotted before the Markdown was wired into the doctest run.
+    // The builder, not a struct literal: a literal breaks whenever the envelope gains a field.
     let fixture = AdapterGoldenFixture::single_event(
         Event::builder("items", Operation::Insert)
             .after(json!({"id": 1}))
@@ -95,9 +96,9 @@ async fn validate_adapter() -> rustcdc::Result<()> {
 }
 ```
 
-## Dynamic Dispatch, Fan-Out, and Routing
+## How do I fan out to or route between several sinks?
 
-To store sinks heterogeneously or compose multiple sinks:
+Type-erase a sink with `boxed()`, then compose:
 
 ```rust,no_run
 use rustcdc::sink::{BoxedSink, FanOutSinkAdapter, MemorySinkAdapter, SinkAdapter};
@@ -133,31 +134,35 @@ let router = HeterogeneousTableRouter::builder("demo")
 - Retry policies and delivery semantics are the responsibility of the embedding application.
 - `MemorySinkAdapter` is exported from the crate root for convenience in tests.
 
-## EffectivelyOnce Delivery: Barrier Protocol
+## How does the `EffectivelyOnce` barrier protocol work?
 
-`SinkDeliveryGuarantee::EffectivelyOnce` is the strongest guarantee available. It requires
-the sink to participate in a **two-phase checkpoint barrier** so that the runtime and the sink
-advance their durable state atomically — no event is lost on crash, and no event is emitted
-twice to the downstream system (assuming the downstream is a transactional target such as a
-database or a Kafka topic with transactions enabled).
+`SinkDeliveryGuarantee::EffectivelyOnce` is the strongest guarantee a sink can advertise. It
+requires the sink to take part in a **two-phase checkpoint barrier**, so the checkpoint and the
+sink's transactional target (a database, a Kafka topic with transactions) advance together.
+
+The sink commits first, then the checkpoint: the checkpoint never passes an event the sink has
+not committed.
+
+> **Limit.** The two commits are not atomic. A crash after `commit_checkpoint_barrier` and before
+> `commit_ack` replays the batch on restart. Effectively-once holds only if the sink records the
+> source position in its own transaction and skips what it already committed, as the Kafka and
+> Iceberg sinks do. Without that, the guarantee is at-least-once.
 
 ### Responsibility split
 
-> **Important:** The runtime does **not** call `begin_checkpoint_barrier`, `commit_checkpoint_barrier`,
-> or `abort_checkpoint_barrier` automatically. No runtime code drives the barrier.
-> The **embedder** must call these methods explicitly around the commit path.
-> The barrier methods are pure hooks on the `SinkAdapter` trait — they exist so the embedder
-> can drive them in a coordinated sequence with `commit_ack`.
+> **Important:** The runtime never calls `begin_checkpoint_barrier`, `commit_checkpoint_barrier`
+> or `abort_checkpoint_barrier`. They are hooks the **embedder** drives around `commit_ack`.
 
 The **embedder** is responsible for:
-- Calling `sink.begin_checkpoint_barrier()` before the commit window opens.
-- Calling `sink.commit_checkpoint_barrier()` after `runtime.commit_ack(...)` succeeds.
-- Calling `sink.abort_checkpoint_barrier()` on any error in the commit window.
+- Calling `sink.begin_checkpoint_barrier()` before the batch's first `send()`.
+- Calling `sink.commit_checkpoint_barrier()` after the last `send()`, and `runtime.commit_ack(...)`
+  only after it succeeds.
+- Calling `sink.abort_checkpoint_barrier()` on any error before the sink commits.
 
 The **sink** is responsible for:
 - Opening a transaction (or writing to a transactional staging area) on `begin_checkpoint_barrier`.
 - Making all `send()` calls part of that transaction during the window.
-- Committing the transaction atomically with the checkpoint on `commit_checkpoint_barrier`.
+- Committing the transaction, with the batch's source position in it, on `commit_checkpoint_barrier`.
 - Rolling back on `abort_checkpoint_barrier`.
 
 ### Minimal implementation skeleton
@@ -265,24 +270,20 @@ async fn run(mut runtime: CdcRuntime, mut sink: impl SinkAdapter) -> rustcdc::Re
         if batch.is_empty() {
             break;
         }
-        // Send all events in the batch to the sink.
-        for event in batch.events() {
-            sink.send(event).await?;
-        }
-        // Open the barrier — sink begins its transaction.
         sink.begin_checkpoint_barrier().await?;
-        // Commit the checkpoint durably.
-        match runtime.commit_ack(batch.ack_mode()).await {
-            Ok(_) => {
-                // Checkpoint is durable — commit the sink transaction.
-                sink.commit_checkpoint_barrier().await?;
+        let sent = async {
+            for event in batch.events() {
+                sink.send(event).await?;
             }
-            Err(e) => {
-                // Checkpoint failed — roll back the sink transaction.
-                sink.abort_checkpoint_barrier().await?;
-                return Err(e);
-            }
+            sink.commit_checkpoint_barrier().await
         }
+        .await;
+        if let Err(error) = sent {
+            sink.abort_checkpoint_barrier().await?;
+            return Err(error);
+        }
+        // Only now may the checkpoint pass these events.
+        runtime.commit_ack(batch.ack_mode()).await?;
     }
     sink.close().await?;
     Ok(())

@@ -15,7 +15,7 @@
 base_url = "https://hupe1980.github.io/rustcdc"
 
 title = "rustcdc"
-description = "Open-source change data capture in Rust. Stream row-level changes from PostgreSQL, MySQL, MariaDB and SQL Server to Kafka, Iceberg, Snowflake, Databricks, HTTP or files — as a server, or as a crate you embed."
+description = "Change data capture in Rust: stream PostgreSQL, MySQL, MariaDB and SQL Server changes to Kafka, Iceberg, Snowflake and more, as a server or an embedded crate."
 
 default_language = "en"
 
@@ -69,11 +69,33 @@ docs_rs_url = "https://docs.rs/rustcdc"
 license = "MIT OR Apache-2.0"
 # Shown in the header and in the structured data. Checked against the workspace
 # manifest by `crates/rustcdc-server/tests/architecture.rs`, so it cannot drift.
-version = "0.25.0"
+version = "0.26.0"
 rust_version = "1.97.0"
 # Used for the Open Graph and Twitter card images.
 og_image = "/og.png"
 author = "hupe1980"
+
+# The landing page's FAQ. Rendered both as visible text and as `FAQPage` structured data from
+# this one list, so the two cannot disagree. Plain text only: it is JSON-encoded verbatim.
+[[extra.faq]]
+q = "Which databases does rustcdc capture from?"
+a = "PostgreSQL through logical replication, MySQL and MariaDB through the binary log with GTID positioning, and SQL Server through CDC change tables. The library also reads Snowflake through the CHANGES clause."
+
+[[extra.faq]]
+q = "Where can rustcdc deliver change events?"
+a = "Apache Kafka, Apache Iceberg (one typed table per captured table), Snowflake (Snowpipe Streaming), Databricks (Zerobus Ingest), any HTTP endpoint, rotating JSON Lines files, or stdout. Events are encoded as JSON, CloudEvents, Avro or Protobuf, with Confluent, Apicurio or AWS Glue schema registries."
+
+[[extra.faq]]
+q = "Is delivery exactly once?"
+a = "Only under effectively_once, and only with a sink that commits the checkpoint with the data: a transactional Kafka sink with its checkpoint topic on the same cluster, Snowflake (the channel's offset token) or Iceberg (a marker in each snapshot). Any other combination is rejected at load. On SQL Server, a transaction delivered in several batches replays from its start after a crash. The default, at_least_once, loses nothing and replays at most about one second of delivered events after a crash."
+
+[[extra.faq]]
+q = "Is rustcdc a server or a library?"
+a = "Both, from one repository at one version. rustcdc-server is a configured binary and container image. rustcdc is a Rust crate you embed, where you own the poll loop and the sink. The server is the library plus configuration, sinks, state backends and an operational surface."
+
+[[extra.faq]]
+q = "Does rustcdc need Kafka Connect or a JVM?"
+a = "No. It is a single binary with neither, and ships as a distroless multi-architecture container image."
 
 # Left-hand documentation navigation. Declared here rather than derived from the
 # filesystem so the order is editorial — what a reader needs first, not alphabetical.
@@ -116,6 +138,9 @@ title = "Configure"
 [[extra.nav.pages]]
 title = "Server configuration"
 path = "/docs/configuration/"
+[[extra.nav.pages]]
+title = "Iceberg sink"
+path = "/docs/iceberg/"
 [[extra.nav.pages]]
 title = "Library options"
 path = "/docs/config-reference/"

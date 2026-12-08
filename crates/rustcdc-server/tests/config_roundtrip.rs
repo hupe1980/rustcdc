@@ -905,7 +905,6 @@ ssn = {{ type = "hmac_sha256", key = "hardcoded-key" }}
 
 #[test]
 fn mask_transform_with_env_key_loads() {
-    let _env = rustcdc_server::test_env::EnvGuard::set(&[("CDC_TEST_MASK_KEY", "s3cret")]);
     let cfg = load_from_str(&format!(
         r#"{SOURCE_AND_STATE}
 
@@ -962,10 +961,8 @@ dir = "/tmp/cdc-test""#;
 // Removed / rejected configuration
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `at_most_once` was accepted, labelled and validated but never acted on — the code
-/// that would have advanced the checkpoint before delivery was defined and never
-/// called, so every deployment that selected it silently received at_least_once.
-/// It must now fail loudly, naming the replacement.
+/// `at_most_once` is refused, naming the replacement: nothing implements it, and accepting it
+/// would silently deliver at_least_once.
 #[test]
 fn removed_at_most_once_contract_is_rejected_with_the_replacement() {
     let err = load_from_str(&format!(
@@ -1260,11 +1257,6 @@ otlp_protocol = "htpp"
 /// that MySQL and SQL Server need to decode their logs.
 #[test]
 fn the_postgres_state_backend_uses_both_configured_tables() {
-    let _env = rustcdc_server::test_env::EnvGuard::set(&[(
-        "CDC_TEST_STATE_URL",
-        "postgres://state:pw@localhost:5432/state",
-    )]);
-
     let cfg = load_from_str(&format!(
         r#"{SOURCE_AND_STATE}
 
@@ -1444,20 +1436,14 @@ fn the_landing_page_configuration_sample_loads() {
         .and_then(|rest| rest.split("```").next())
         .expect("the landing page must carry a TOML sample");
 
-    // The sample references secrets by environment variable, which is the behaviour it is
-    // demonstrating; supply them so the check is about the schema.
+    // The sample defers its secrets to variables no test exports; point them at fixtures
+    // `.cargo/config.toml` sets for every test, so the check is about the schema.
+    let sample = sample
+        .replace("POSTGRES_PASSWORD", "CDC_TEST_SOURCE_PASSWORD")
+        .replace("PII_HMAC_KEY", "CDC_TEST_MASK_KEY");
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("landing.toml");
     std::fs::write(&path, sample).expect("write the sample");
-
-    // SAFETY: `set_var` is unsafe in Rust 2024. This is a single-threaded test process
-    // setting variables the loader reads immediately below; the architecture allowlist
-    // covers `test_env` for the same reason.
-    #[allow(unsafe_code)]
-    unsafe {
-        std::env::set_var("POSTGRES_PASSWORD", "test-only-not-a-real-credential");
-        std::env::set_var("PII_HMAC_KEY", "test-only-not-a-real-key");
-    }
 
     rustcdc_server::config::load(&path).unwrap_or_else(|error| {
         panic!(

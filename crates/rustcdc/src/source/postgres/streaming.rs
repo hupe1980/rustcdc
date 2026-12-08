@@ -22,7 +22,9 @@ use super::decoder::{PgOutputMessageProvider, PgOutputXLogData, PollOutcome};
 use super::stream_assembly::{
     Assembled, OpenStreamSummary, StreamAssembler, StreamBufferTotals, probe_spill_directory,
 };
-use super::wire::{OpenError, PgOutputProtocol, ReplicationParams, ReplicationStream, WalMessage};
+use super::wire::{
+    OpenError, PgOutputProtocol, ReplicationParams, ReplicationStream, SharedStream, WalMessage,
+};
 
 /// A committed streamed transaction being handed on, a poll's worth at a time.
 type Replay = Box<dyn Iterator<Item = Result<PgOutputXLogData>> + Send + Sync>;
@@ -34,7 +36,7 @@ enum Ready {
 
 /// Reads the WAL stream over `START_REPLICATION ... LOGICAL`.
 pub(super) struct StreamingPgOutputProvider {
-    stream: ReplicationStream,
+    stream: SharedStream,
     slot_name: String,
     /// Most recent server-side end-of-WAL, learned from keepalives and data messages.
     ///
@@ -79,6 +81,7 @@ impl StreamingPgOutputProvider {
             start_lsn,
             connect_timeout: Duration::from_secs(config.conn_timeout_secs),
             capture_logical_messages: config.capture_logical_messages,
+            local_origin_only: config.origin == super::PostgresOrigin::None,
             stream_in_progress: config.stream_in_progress_transactions,
         })
         .await?;
@@ -114,7 +117,7 @@ impl StreamingPgOutputProvider {
         }
 
         Ok(Self {
-            stream,
+            stream: stream.share(),
             slot_name: config.replication_slot_name.clone(),
             server_wal_end: start_lsn,
             state_client,
@@ -173,7 +176,8 @@ impl StreamingPgOutputProvider {
                 break;
             }
 
-            match self.stream.recv(remaining).await? {
+            let message = self.stream.lock().await.recv(remaining).await?;
+            match message {
                 // Nothing more without blocking. On an empty batch the budget is simply
                 // spent — unlike a peek timeout this is never backlog pressure, so it cannot
                 // be mistaken for an idle slot.
@@ -252,10 +256,11 @@ impl PgOutputMessageProvider for StreamingPgOutputProvider {
         // `confirmed_flush_lsn` is what releases WAL, and a process exiting right after a
         // commit would otherwise never report it. The cost is a 34-byte write per committed
         // batch — the peek transport spent a whole `pg_replication_slot_advance` query here.
-        let advanced = lsn > self.stream.applied_lsn();
-        self.stream.set_applied_lsn(lsn);
+        let mut stream = self.stream.lock().await;
+        let advanced = lsn > stream.applied_lsn();
+        stream.set_applied_lsn(lsn);
         if advanced {
-            self.stream.send_status_update(false).await?;
+            stream.send_status_update(false).await?;
         }
         Ok(())
     }
@@ -264,10 +269,8 @@ impl PgOutputMessageProvider for StreamingPgOutputProvider {
         // Free: the server's write position arrives on every keepalive and XLogData
         // header, so lag is the gap to what we have confirmed. No query, no slot mutation,
         // and therefore safe to sample while the pipeline is behind.
-        Ok(Some(
-            self.server_wal_end
-                .saturating_sub(self.stream.applied_lsn()),
-        ))
+        let applied = self.stream.lock().await.applied_lsn();
+        Ok(Some(self.server_wal_end.saturating_sub(applied)))
     }
 
     async fn sample_slot_state(&mut self) -> Result<Option<super::parser::SlotState>> {
@@ -313,15 +316,16 @@ impl PgOutputMessageProvider for StreamingPgOutputProvider {
         // Called only when nothing has been delivered for the idle interval, so there is no
         // unacknowledged work and the server's own write position is safe to confirm.
         // Without this a slot on a quiet database pins WAL forever.
-        let applied = self.stream.applied_lsn();
+        let mut stream = self.stream.lock().await;
+        let applied = stream.applied_lsn();
         let lag = self.server_wal_end.saturating_sub(applied);
 
         if self.server_wal_end > applied {
-            self.stream.set_applied_lsn(self.server_wal_end);
+            stream.set_applied_lsn(self.server_wal_end);
             // Sent immediately rather than left for the next interval: the point of an idle
             // advance is to release WAL now, and on a quiet stream there may be no further
             // traffic to piggyback on for another status period.
-            self.stream.send_status_update(false).await?;
+            stream.send_status_update(false).await?;
             tracing::debug!(
                 target: "rustcdc::source::postgres",
                 slot = %self.slot_name,

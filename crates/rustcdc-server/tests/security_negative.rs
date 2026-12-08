@@ -785,10 +785,6 @@ read_token_env = "CDC_TEST_STATUS_READ_TOKEN"
     // configured, so an unauthenticated probe gets the string `unauthorized`, and "no
     // secret appears in the body" would hold trivially. The legibility assertion below
     // catches that.
-    let _env = rustcdc_server::test_env::EnvGuard::set(&[(
-        "CDC_TEST_STATUS_READ_TOKEN",
-        "status-read-token",
-    )]);
     let config = rustcdc_server::config::load(&config_path).expect("config loads");
     let state = AdminState::new(&config).await.expect("admin state");
 
@@ -820,11 +816,10 @@ read_token_env = "CDC_TEST_STATUS_READ_TOKEN"
 /// The configured burst must actually be available to a client that has not been seen
 /// before.
 ///
-/// This suite found the opposite: every new client was admitted with exactly **one**
-/// token regardless of `admin.status_rate_limit_burst`, so a handful of legitimate
-/// back-to-back requests returned `429`. The anti-amplification rationale was sound but
-/// applied unconditionally; it is now applied only when the client-key table is under
-/// the pressure that makes IP-rotation amplification possible.
+/// A new client starts with the full `admin.status_rate_limit_burst`, not one token, so a
+/// handful of legitimate back-to-back requests are not refused with `429`. The one-token
+/// anti-amplification start applies only when the client-key table is under the pressure that
+/// makes IP-rotation amplification possible.
 ///
 /// Note this returns 429 *before* authentication, which is deliberate — an
 /// unauthenticated flood should be cheap to refuse — and is why this probe uses a valid

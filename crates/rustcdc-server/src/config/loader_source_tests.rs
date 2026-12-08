@@ -17,8 +17,6 @@ use rustcdc::SecretString;
 
 use super::load;
 
-const SECRET_VAR: &str = "CDC_TEST_SOURCE_PASSWORD";
-
 fn write_config(dir: &std::path::Path, source: &str) -> std::path::PathBuf {
     let config_path = dir.join("cdc.toml");
     std::fs::write(
@@ -44,7 +42,6 @@ dir = "{}"
 #[test]
 #[cfg(feature = "postgres")]
 fn postgres_fields_with_documented_defaults_may_be_omitted() {
-    let _env = crate::test_env::EnvGuard::set(&[(SECRET_VAR, "pg-secret")]);
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = write_config(
         dir.path(),
@@ -67,7 +64,7 @@ publication_name = "cdc_pub"
     let expected = rustcdc::PostgresSourceConfig {
         host: "db.internal".into(),
         user: "cdc_user".into(),
-        password: SecretString::new("pg-secret"),
+        password: SecretString::new(env!("CDC_TEST_SOURCE_PASSWORD")),
         database: "mydb".into(),
         replication_slot_name: "cdc_slot".into(),
         publication_name: "cdc_pub".into(),
@@ -79,7 +76,6 @@ publication_name = "cdc_pub"
 #[test]
 #[cfg(feature = "mysql")]
 fn mysql_fields_with_documented_defaults_may_be_omitted() {
-    let _env = crate::test_env::EnvGuard::set(&[(SECRET_VAR, "mysql-secret")]);
     let dir = tempfile::tempdir().expect("tempdir");
     // `server_id` stays required: its default of 0 is a deliberate tripwire.
     let config_path = write_config(
@@ -102,7 +98,7 @@ server_id = 101
     let expected = rustcdc::MysqlSourceConfig {
         host: "db.internal".into(),
         user: "cdc_user".into(),
-        password: SecretString::new("mysql-secret"),
+        password: SecretString::new(env!("CDC_TEST_SOURCE_PASSWORD")),
         database: "mydb".into(),
         server_id: 101,
         ..Default::default()
@@ -114,7 +110,6 @@ server_id = 101
 #[test]
 #[cfg(feature = "mysql")]
 fn mysql_transaction_buffer_bytes_loads() {
-    let _env = crate::test_env::EnvGuard::set(&[(SECRET_VAR, "mysql-secret")]);
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = write_config(
         dir.path(),
@@ -152,7 +147,6 @@ fn load_sqlserver(source: &str) -> rustcdc::SqlServerSourceConfig {
 #[test]
 #[cfg(feature = "sqlserver")]
 fn sqlserver_fields_with_documented_defaults_may_be_omitted() {
-    let _env = crate::test_env::EnvGuard::set(&[(SECRET_VAR, "mssql-secret")]);
     let loaded = load_sqlserver(
         r#"[source.sqlserver]
 host = "db.internal"
@@ -165,7 +159,7 @@ database = "mydb"
     let expected = rustcdc::SqlServerSourceConfig {
         host: "db.internal".into(),
         user: "sa".into(),
-        password: SecretString::new("mssql-secret"),
+        password: SecretString::new(env!("CDC_TEST_SOURCE_PASSWORD")),
         database: "mydb".into(),
         ..Default::default()
     };
@@ -179,7 +173,6 @@ database = "mydb"
 #[test]
 #[cfg(feature = "sqlserver")]
 fn sqlserver_profile_maps_every_setting_to_the_runtime_config() {
-    let _env = crate::test_env::EnvGuard::set(&[(SECRET_VAR, "mssql-secret")]);
     let loaded = load_sqlserver(
         r#"[source.sqlserver]
 host = "db.internal"
@@ -204,7 +197,7 @@ table_exclude_list = ["dbo.audit"]
         host: "db.internal".into(),
         port: 14330,
         user: "sa".into(),
-        password: SecretString::new("mssql-secret"),
+        password: SecretString::new(env!("CDC_TEST_SOURCE_PASSWORD")),
         database: "mydb".into(),
         instance_name: Some("REPORTING".into()),
         transport: rustcdc::TransportConfig::default(),
@@ -225,7 +218,6 @@ table_exclude_list = ["dbo.audit"]
 #[test]
 #[cfg(feature = "postgres")]
 fn postgres_transaction_buffer_bytes_loads() {
-    let _env = crate::test_env::EnvGuard::set(&[(SECRET_VAR, "pg-secret")]);
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = write_config(
         dir.path(),
@@ -249,7 +241,7 @@ transaction_buffer_bytes = 1048576
     let expected = rustcdc::PostgresSourceConfig {
         host: "db.internal".into(),
         user: "cdc_user".into(),
-        password: SecretString::new("pg-secret"),
+        password: SecretString::new(env!("CDC_TEST_SOURCE_PASSWORD")),
         database: "mydb".into(),
         replication_slot_name: "cdc_slot".into(),
         publication_name: "cdc_pub".into(),

@@ -622,6 +622,8 @@ pub(super) struct LivePgOutputMessageProvider {
     pub(super) confirmed_lsn: u64,
     /// Ask the slot for `pg_logical_emit_message()` output as well as row changes.
     pub(super) capture_logical_messages: bool,
+    /// Only changes written on this server (`origin = none`).
+    pub(super) local_origin_only: bool,
     /// [`PostgresSourceConfig::transaction_buffer_bytes`](super::PostgresSourceConfig::transaction_buffer_bytes),
     /// applied to one transaction's raw messages as they are fetched.
     pub(super) transaction_buffer_bytes: u64,
@@ -688,6 +690,25 @@ impl LivePgOutputMessageProvider {
     }
 }
 
+/// The peek, with the same plugin options `START_REPLICATION` sends on the streaming
+/// transport. The options are constants; the slot, the limit and the publication are bound.
+fn peek_query(capture_logical_messages: bool, local_origin_only: bool) -> String {
+    format!(
+        "SELECT lsn::text, data FROM pg_logical_slot_peek_binary_changes($1, NULL, $2, \
+         'proto_version', '1', 'publication_names', $3{}{})",
+        if capture_logical_messages {
+            ", 'messages', 'true'"
+        } else {
+            ""
+        },
+        if local_origin_only {
+            ", 'origin', 'none'"
+        } else {
+            ""
+        },
+    )
+}
+
 #[async_trait]
 impl PgOutputMessageProvider for LivePgOutputMessageProvider {
     async fn poll_xlog_data(
@@ -711,19 +732,10 @@ impl PgOutputMessageProvider for LivePgOutputMessageProvider {
 
         let result = self
             .read_peek(
-                // The options array is built rather than interpolated: it is a `text[]`
-                // parameter, so `messages` is added as data instead of as SQL.
-                //
                 // Always v1: `upto_nchanges` is checked per WAL record and every peek restarts
                 // at the confirmed position, so a v2 stream longer than one peek would be cut
                 // at the same place on every poll and never reach its commit.
-                if self.capture_logical_messages {
-                    "SELECT lsn::text, data FROM pg_logical_slot_peek_binary_changes($1, NULL, \
-                     $2, 'proto_version', '1', 'publication_names', $3, 'messages', 'true')"
-                } else {
-                    "SELECT lsn::text, data FROM pg_logical_slot_peek_binary_changes($1, NULL, \
-                     $2, 'proto_version', '1', 'publication_names', $3)"
-                },
+                &peek_query(self.capture_logical_messages, self.local_origin_only),
                 [&self.slot_name, &capped, &self.publication_name],
             )
             .await;
@@ -922,6 +934,19 @@ impl PgOutputMessageProvider for LivePgOutputMessageProvider {
 
 #[cfg(test)]
 mod tests {
+    /// The SQL transport must ask for what the streaming transport asks for, or one
+    /// pipeline captures different rows depending on how it reads the slot.
+    #[test]
+    fn the_peek_sends_the_same_plugin_options_as_start_replication() {
+        let plain = super::peek_query(false, false);
+        assert!(plain.ends_with("'publication_names', $3)"), "{plain}");
+        let both = super::peek_query(true, true);
+        assert!(
+            both.ends_with("$3, 'messages', 'true', 'origin', 'none')"),
+            "{both}"
+        );
+    }
+
     use super::*;
 
     fn make_begin_msg() -> Vec<u8> {

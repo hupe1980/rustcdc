@@ -1,16 +1,14 @@
 +++
-title = "Getting started"
-description = "Build your first rustcdc pipeline: provision a replication slot, stream changes from PostgreSQL, and acknowledge them durably."
+title = "Embed rustcdc in a Rust application"
+description = "Stream PostgreSQL changes inside your own Rust binary with the rustcdc crate: slot and publication, RuntimeConfig, the poll-apply-ack loop, backfill."
 weight = 10
 +++
 
-By the end of this page you will have a Rust binary that streams row changes out of a
-PostgreSQL database, applies them to a sink, and records durable progress so a restart
-resumes where it left off rather than replaying from the beginning.
-
-The example uses PostgreSQL because it needs the least server-side setup. MySQL, MariaDB and
-SQL Server differ only in the source config and the server prerequisites — see the
-[configuration reference](@/docs/config-reference.md).
+To embed rustcdc, add the `rustcdc` crate, build a `RuntimeConfig` from a source, a checkpoint
+store and a schema-history store, then poll event batches, apply them to your sink and
+acknowledge each batch with `commit_ack`. This page builds that binary against PostgreSQL;
+MySQL, MariaDB and SQL Server differ only in the source config and server prerequisites — see
+the [configuration reference](@/docs/config-reference.md).
 
 ## Prerequisites
 
@@ -55,10 +53,10 @@ CREATE PUBLICATION rustcdc_publication FOR TABLE users;
 SELECT pg_create_logical_replication_slot('rustcdc_slot', 'pgoutput');
 ```
 
-rustcdc will **not** create the slot for you unless you ask it to. A slot that vanished
-mid-life is a data-loss event, and silently recreating it restarts capture at the *current*
-WAL position — everything written in between is gone with no error raised anywhere. Provision
-it out of band, or set `create_replication_slot_if_missing = true` for first-time setup only.
+rustcdc does **not** create the slot unless asked: silently recreating a slot that vanished
+restarts capture at the *current* WAL position and loses everything in between, with no error.
+Provision it out of band, or set `create_replication_slot_if_missing = true` for first-time
+setup only.
 
 > **A slot holds WAL until it is consumed.** If your pipeline stops for long enough, the
 > server accumulates WAL and eventually runs out of disk. Monitor slot lag from day one — see
@@ -102,27 +100,22 @@ let config = RuntimeConfig::new(
 # }
 ```
 
-`InMemoryCheckpoint` and `InMemorySchemaHistory` exist and are convenient in tests, but they
-lose everything on restart — which means a restart re-reads from the beginning, or from
-nothing at all. Use the file-backed pair, or your own durable backend, for anything you care
-about.
+`InMemoryCheckpoint` and `InMemorySchemaHistory` lose everything on restart; use them in tests
+only.
 
-> **Create the checkpoint directory yourself.** `FileCheckpoint` refuses to run against a
-> directory that does not exist rather than creating one. A directory it created would be an
-> empty directory, and an empty checkpoint means "start from the log head" — which silently
-> skips everything written before now. A typo in the path would look exactly like a first
-> run. `std::fs::create_dir_all(...)` at startup makes that a deliberate choice.
+> **Create the checkpoint directory yourself.** `FileCheckpoint` refuses a directory that does
+> not exist: an empty checkpoint means "start from the log head", so a typo in the path would
+> silently look like a first run. Call `std::fs::create_dir_all(...)` at startup if you mean it.
 
 Both file-backed stores take an exclusive **owner lease** on their path, so a second writable
 instance against the same directory is refused instead of silently interleaving writes. Both
 also run every filesystem call — including `fsync` — on a blocking worker, so a commit never
 holds one of your executor threads.
 
-## 4. Run the loop
+## 4. Poll, apply, acknowledge
 
-The delivery contract is: poll a batch, apply it, then acknowledge it. The acknowledgement is
-a separate step on purpose — the durable position must not advance past what your sink has
-actually committed, or a crash in between silently skips those rows.
+Poll a batch, apply it, then acknowledge it. The acknowledgement is a separate step so the
+durable position never advances past what your sink has committed.
 
 ```rust
 use rustcdc::{CdcRuntime, Event, RuntimeConfig};
@@ -174,15 +167,14 @@ async fn run(config: RuntimeConfig, shutdown: CancellationToken) -> rustcdc::Res
 }
 ```
 
-Write the loop yourself when the sink write has to be coordinated with something the runtime
-cannot see — your own transaction, a two-phase commit, a fan-out with per-branch error
-handling. Otherwise `run_to_completion` is the same thing with the ordering already right.
+Write the loop yourself only when the sink write must be coordinated with something the
+runtime cannot see — your own transaction, a two-phase commit, per-branch error handling.
 
 ## 5. Apply events correctly
 
-`apply` above is where the one genuinely subtle part of CDC lives. Not every event carries a
-complete row, and writing a partial one as if it were complete overwrites untouched columns
-with `NULL`. Match on `row_write()` rather than reaching for `event.after`:
+Not every event carries a complete row, and writing a partial one as if it were complete
+overwrites untouched columns with `NULL`. Match on `row_write()` rather than reading
+`event.after`:
 
 ```rust
 use rustcdc::RowWrite;
@@ -243,7 +235,7 @@ mid-snapshot resumes at the chunk boundary instead of starting the table over.
 read and the stream can wait for it. Set one or the other,
 never both.
 
-## 7. Know whether it is running
+## 7. Check that it is healthy
 
 `RuntimeState` cannot distinguish a connector streaming from a quiet database from one hung on
 a dead socket — both report `Running`. Ask for the health verdict instead:
@@ -263,23 +255,22 @@ The same verdict is exported as `rustcdc_runtime_health{verdict="stalled"}` for 
 Alert on exactly that; see [health verdict](@/docs/embedded-operations.md#health-verdict-idle-vs-stalled)
 for why `Idle` is not an alert condition.
 
-## Delivery guarantees
+## What delivery guarantee does the library give?
 
-rustcdc is **at-least-once**. After a crash, a restart, or a partial ack window, you will see
-duplicates. Ordering is preserved within committed ack prefixes. Deduplicate sink-side on a
-stable key — source, table, primary key, source offset — and test that dedup before you rely
-on it.
+**At-least-once.** After a crash, a restart, or a partial ack window, you will see duplicates.
+Ordering is preserved within committed ack prefixes. Deduplicate sink-side on a stable key —
+source, table, primary key, source offset — and test that dedup before you rely on it. The
+runtime has no exactly-once mode; a sink can only reach effectively-once by making its own
+writes and the position atomic (see the [adapter SDK](@/docs/adapter-sdk.md#how-does-the-effectivelyonce-barrier-protocol-work)).
 
-There is no exactly-once mode, and no configuration that produces one.
-
-## Feature profiles
+## Which Cargo features do I need?
 
 The default build is `postgres` + `tls`. Everything else is additive:
 
 ```bash
 cargo build                                # postgres + tls
 cargo build --features mysql               # or mariadb, sqlserver
-cargo build --features wasm                # WASM transform sandbox (~15 MB overhead)
+cargo build --features wasm                # WASM transform sandbox (adds wasmtime)
 cargo build --no-default-features          # foundation only, no connector
 cargo build --all-features
 ```

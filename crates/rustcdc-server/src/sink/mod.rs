@@ -13,6 +13,20 @@ use rustcdc::sink::BoxedSink;
 use crate::pipeline::transform::{ChildChain, RuleChain};
 pub use http::HttpSink;
 pub use iceberg::IcebergSink;
+pub(crate) use iceberg::table_name as iceberg_table_name;
+
+/// Parse the JSON Schema configured under `key`, for the configuration's validation.
+pub(crate) fn iceberg_json_schema(key: &str, text: &str) -> Result<(), String> {
+    iceberg::json_schema::EventSchema::parse(key, text).map(drop)
+}
+
+/// How many reasons a row can be dead-lettered for.
+pub(crate) const DEAD_LETTER_REASONS: usize = iceberg::Reason::ALL.len();
+
+/// The dead-letter reasons as their stable label values, in counter order.
+pub(crate) fn dead_letter_reasons() -> impl Iterator<Item = &'static str> {
+    iceberg::Reason::ALL.iter().map(|reason| reason.as_str())
+}
 pub(crate) use kafka::enforce_durable_confirmation;
 pub(crate) use kafka::kafka_builder;
 pub use kafka::{KafkaSink, KafkaTransactionHandle};
@@ -75,6 +89,8 @@ pub struct SinkDeliveryMetrics {
     /// `RUSTCDCIcebergOrphanedDataFiles` alert referenced a metric that did not exist
     /// and could never fire. Orphaned files cost storage silently and forever.
     pub iceberg_orphaned_data_files_total: u64,
+    /// Committed Iceberg dead-letter rows, by reason (`dead_letter_reasons` order).
+    pub iceberg_dead_letter_rows_total: [u64; DEAD_LETTER_REASONS],
     /// SASL/OAUTHBEARER token fetches performed by the Kafka producer.
     ///
     /// Counted only when an `[.oidc]` provider is configured — a static token is
@@ -251,6 +267,13 @@ impl SinkDeliveryMetrics {
             &mut self.iceberg_orphaned_data_files_total,
             other.iceberg_orphaned_data_files_total,
         );
+        for (total, value) in self
+            .iceberg_dead_letter_rows_total
+            .iter_mut()
+            .zip(other.iceberg_dead_letter_rows_total)
+        {
+            add(total, value);
+        }
         add(
             &mut self.kafka_oauth_token_fetches_total,
             other.kafka_oauth_token_fetches_total,
@@ -670,9 +693,8 @@ impl SinkBinding {
 
     /// Encode and deliver a single event.
     ///
-    /// Three cases, and they are now asked about by *capability* rather than derived from a
-    /// list of variant names — which is what the previous version's own comment said the
-    /// real fix was:
+    /// Three cases, decided by the transport's *capability* rather than a list of variant
+    /// names:
     ///
     /// * the transport takes pre-encoded bytes (Kafka, HTTP) — the codec runs here, and the
     ///   limit measures exactly what goes on the wire;
@@ -1115,6 +1137,7 @@ impl BuiltSink {
                     terminal_error_timeout_total: accounting.terminal_error_timeout,
                     terminal_error_other_total: accounting.terminal_error_other,
                     iceberg_orphaned_data_files_total: 0,
+                    iceberg_dead_letter_rows_total: [0; DEAD_LETTER_REASONS],
                     kafka_oauth_token_fetches_total: 0,
                     kafka_oauth_token_fetch_failures_total: 0,
                     kafka_oauth_token_expiry_epoch_ms: 0,
@@ -1134,6 +1157,7 @@ impl BuiltSink {
                 let (skipped, mismatches) = sink.resume_counts();
                 SinkDeliveryMetrics {
                     iceberg_orphaned_data_files_total: sink.orphaned_data_files_total(),
+                    iceberg_dead_letter_rows_total: sink.dead_letter_rows(),
                     rows_skipped_on_resume_total: skipped,
                     resume_boundary_mismatches_total: mismatches,
                     ..SinkDeliveryMetrics::default()

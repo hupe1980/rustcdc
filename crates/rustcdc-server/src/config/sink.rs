@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use aws_credential_types::provider::{ProvideCredentials as _, SharedCredentialsProvider};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Sink (transport)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -892,12 +894,15 @@ fn default_http_backoff_multiplier() -> f64 {
 // Iceberg sink
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// What the Iceberg sink writes.
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum IcebergSchemaMode {
+pub enum IcebergLayout {
+    /// One typed table per source table or event type, plus a dead-letter table.
     #[default]
-    Normalized,
-    NormalizedWithRaw,
+    TablePerSource,
+    /// One table holding every event as JSON beside its metadata.
+    EventLog,
 }
 
 /// Which Iceberg catalog backs the table.
@@ -1044,17 +1049,29 @@ pub struct IcebergSinkConfig {
     /// Iceberg catalog backend configuration.
     pub catalog: IcebergCatalogConfig,
 
-    /// Catalog namespace for the events table (default: `"cdc"`).
+    /// Catalog namespace every table of this sink lives in (default: `"cdc"`).
     #[serde(default = "default_iceberg_namespace")]
     pub namespace: String,
 
-    /// Table name within the catalog namespace (default: `"events"`).
-    #[serde(default = "default_iceberg_table_name")]
-    pub table_name: String,
-
-    /// Storage schema mode for persisted events.
+    /// `table_per_source` (default) or `event_log`.
     #[serde(default)]
-    pub schema_mode: IcebergSchemaMode,
+    pub layout: IcebergLayout,
+
+    /// The table an event is written to. For `table_per_source` a template over
+    /// `${schema}` and `${table}` (default `"${schema}_${table}"`); for `event_log` a
+    /// literal name (default `"events"`).
+    #[serde(default)]
+    pub table: Option<String>,
+
+    /// Where `table_per_source` writes a row it cannot type (default: `"dead_letters"`).
+    #[serde(default = "default_iceberg_dead_letter_table")]
+    pub dead_letter_table: String,
+
+    /// JSON Schemas typing events by their table name, which for an outbox event is its
+    /// event type: `"order.placed" = { file = "schemas/order-placed.json" }`. Holds each
+    /// schema's text once the configuration is loaded.
+    #[serde(default)]
+    pub json_schemas: BTreeMap<String, String>,
 
     /// Maximum number of events that may accumulate in the in-memory pending
     /// buffer before an early flush is triggered (default: 100 000).
@@ -1246,9 +1263,11 @@ impl IcebergSinkConfig {
             return Err(format!(
                 "sink.iceberg.table_properties.\"{key}\" is reserved: the catalog sets it. A \
                  table the sink creates is format version 2; to choose another, create the \
-                 table yourself with the event log's schema"
+                 table yourself before the sink first writes to it"
             ));
         }
+
+        self.validate_tables()?;
 
         if self.max_commit_retries == 0 {
             return Err("sink.iceberg.max_commit_retries must be > 0".to_string());
@@ -1308,8 +1327,104 @@ fn default_iceberg_namespace() -> String {
     "cdc".to_string()
 }
 
-fn default_iceberg_table_name() -> String {
-    "events".to_string()
+/// Whether `name` is a table name the sink writes as is.
+fn is_plain_table_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+impl IcebergSinkConfig {
+    fn validate_tables(&self) -> Result<(), String> {
+        let template = self.table_template();
+        match self.layout {
+            IcebergLayout::EventLog => {
+                if !is_plain_table_name(template) {
+                    return Err(format!(
+                        "sink.iceberg.table {template:?}: the event log is one table, named with \
+                         [A-Za-z0-9_] only and no placeholders"
+                    ));
+                }
+                if !self.json_schemas.is_empty() {
+                    return Err("sink.iceberg.json_schemas types the tables of layout = \
+                         \"table_per_source\"; the event log stores each event as JSON"
+                        .to_string());
+                }
+            }
+            IcebergLayout::TablePerSource => {
+                let parsed = crate::topic::TopicTemplate::parse(template)
+                    .map_err(|e| format!("sink.iceberg.table: {e}"))?;
+                if let Some(literal) = parsed.literals().find(|l| !is_plain_table_name(l)) {
+                    return Err(format!(
+                        "sink.iceberg.table {template:?} contains {literal:?}; outside \
+                         placeholders a table name is [A-Za-z0-9_] only"
+                    ));
+                }
+                if !is_plain_table_name(&self.dead_letter_table) {
+                    return Err(format!(
+                        "sink.iceberg.dead_letter_table {:?} must be [A-Za-z0-9_] only",
+                        self.dead_letter_table
+                    ));
+                }
+                let mut sanitised: BTreeMap<String, &str> = BTreeMap::new();
+                for (key, text) in &self.json_schemas {
+                    crate::sink::iceberg_json_schema(key, text)
+                        .map_err(|e| format!("sink.iceberg.{e}"))?;
+                    let plain: String = key
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    if let Some(other) = sanitised.insert(plain.clone(), key) {
+                        return Err(format!(
+                            "sink.iceberg.json_schemas: \"{other}\" and \"{key}\" both become \
+                             table name part \"{plain}\"; give the event types distinct names"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_iceberg_dead_letter_table() -> String {
+    "dead_letters".to_string()
+}
+
+impl IcebergSinkConfig {
+    /// The `table` value in force: the configured one, or the layout's default.
+    pub fn table_template(&self) -> &str {
+        match (&self.table, self.layout) {
+            (Some(table), _) => table,
+            (None, IcebergLayout::TablePerSource) => "${schema}_${table}",
+            (None, IcebergLayout::EventLog) => "events",
+        }
+    }
+
+    /// A configuration with every default, for tests that only set what they exercise.
+    #[cfg(test)]
+    pub(crate) fn with_catalog(catalog: IcebergCatalogConfig) -> Self {
+        Self {
+            catalog,
+            namespace: default_iceberg_namespace(),
+            layout: IcebergLayout::default(),
+            table: None,
+            dead_letter_table: default_iceberg_dead_letter_table(),
+            json_schemas: BTreeMap::new(),
+            max_pending_events: default_iceberg_max_pending_events(),
+            max_pending_bytes: default_iceberg_max_pending_bytes(),
+            max_commit_retries: default_iceberg_max_commit_retries(),
+            retry_backoff_ms: default_iceberg_retry_backoff_ms(),
+            retry_backoff_max_ms: default_iceberg_retry_backoff_max_ms(),
+            table_properties: BTreeMap::new(),
+            snapshot_expiry: IcebergSnapshotExpiryConfig::default(),
+            writer_id: None,
+        }
+    }
 }
 
 fn default_iceberg_max_pending_events() -> usize {
@@ -1528,11 +1643,8 @@ pub struct KafkaSaslConfig {
     #[serde(default)]
     pub oidc: Option<Box<KafkaOidcConfig>>,
 
-    /// AWS region for `aws_msk_iam`.
-    ///
-    /// Omitted, the region and credentials are read from the standard environment
-    /// variables (`AWS_REGION` / `AWS_DEFAULT_REGION`, `AWS_ACCESS_KEY_ID`,
-    /// `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`).
+    /// AWS region for `aws_msk_iam`. Omitted, the AWS SDK's region chain decides
+    /// (`AWS_REGION`, the profile). Credentials always come from the SDK's default chain.
     #[serde(default)]
     pub region: Option<String>,
 }
@@ -1566,18 +1678,99 @@ fn default_kafka_oidc_timeout_ms() -> u64 {
     10_000
 }
 
-/// Build AWS MSK IAM credentials from the standard environment variables.
+/// AWS credentials for MSK IAM, from the AWS SDK's default chain: the environment, the shared
+/// profile, a web identity (EKS), the container (ECS) or the instance (EC2).
 ///
-/// Both paths read `AWS_SESSION_TOKEN` unconditionally, which is what makes an assumed
-/// role, an EC2/ECS instance profile or an EKS web identity work — a temporary
-/// credential without its session token is not a usable credential, and MSK rejects the
-/// SigV4 signature made without it.
-fn msk_credentials(region: Option<&str>) -> Result<krafka::auth::AwsMskIamCredentials, String> {
-    match region {
-        Some(region) => krafka::auth::AwsMskIamCredentials::from_env_with_region(region),
-        None => krafka::auth::AwsMskIamCredentials::from_env(),
+/// krafka asks on every new broker connection. The chain is loaded at the first ask, not at
+/// startup, and a credential is reused until shortly before it expires: temporary credentials
+/// are renewed rather than failing every connection once they lapse, and a reconnect storm
+/// does not become an STS request per connection.
+pub(crate) struct MskCredentialChain {
+    region: Option<String>,
+    source: tokio::sync::OnceCell<(SharedCredentialsProvider, String)>,
+    cached: std::sync::Mutex<Option<aws_credential_types::Credentials>>,
+}
+
+/// Renewed this long before expiry: a signature made just before it would fail mid-handshake.
+const MSK_CREDENTIAL_RENEWAL: Duration = Duration::from_secs(300);
+
+impl MskCredentialChain {
+    fn new(region: Option<String>) -> Self {
+        Self {
+            region,
+            source: tokio::sync::OnceCell::new(),
+            cached: std::sync::Mutex::new(None),
+        }
     }
-    .map_err(|e| format!("sink.kafka.security.sasl (aws_msk_iam): {e}"))
+
+    #[cfg(test)]
+    pub(crate) fn with_provider(region: &str, provider: SharedCredentialsProvider) -> Self {
+        Self {
+            region: Some(region.to_string()),
+            source: tokio::sync::OnceCell::new_with(Some((provider, region.to_string()))),
+            cached: std::sync::Mutex::new(None),
+        }
+    }
+
+    async fn load(&self) -> krafka::Result<(SharedCredentialsProvider, String)> {
+        let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+        if let Some(region) = &self.region {
+            loader = loader.region(aws_config::Region::new(region.clone()));
+        }
+        let config = loader.load().await;
+        let region = config.region().map(ToString::to_string).ok_or_else(|| {
+            msk_error("no AWS region: set sink.kafka.security.sasl.region or AWS_REGION")
+        })?;
+        let provider = config
+            .credentials_provider()
+            .ok_or_else(|| msk_error("the AWS SDK offers no credential provider"))?;
+        Ok((provider, region))
+    }
+}
+
+fn msk_error(what: impl std::fmt::Display) -> krafka::KrafkaError {
+    krafka::KrafkaError::config(format!("sink.kafka.security.sasl (aws_msk_iam): {what}"))
+}
+
+impl krafka::auth::CredentialProvider<krafka::auth::AwsMskIamCredentials> for MskCredentialChain {
+    async fn credentials(&self) -> krafka::Result<krafka::auth::AwsMskIamCredentials> {
+        let (provider, region) = self.source.get_or_try_init(|| self.load()).await?;
+        let usable = |c: &aws_credential_types::Credentials| {
+            c.expiry()
+                .is_none_or(|at| at > std::time::SystemTime::now() + MSK_CREDENTIAL_RENEWAL)
+        };
+        let cached = self
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .filter(usable);
+        let credentials = match cached {
+            Some(credentials) => credentials,
+            None => {
+                let fresh = provider.provide_credentials().await.map_err(|e| {
+                    msk_error(format!(
+                        "no AWS credentials from the environment, profile, web identity, \
+                         container or instance: {e}"
+                    ))
+                })?;
+                *self
+                    .cached
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh.clone());
+                fresh
+            }
+        };
+        let msk = krafka::auth::AwsMskIamCredentials::new(
+            credentials.access_key_id(),
+            credentials.secret_access_key(),
+            region.clone(),
+        );
+        Ok(match credentials.session_token() {
+            Some(token) => msk.with_session_token(token),
+            None => msk,
+        })
+    }
 }
 
 /// Transport-level tuning for every Kafka connection this sink opens.
@@ -2165,7 +2358,7 @@ impl KafkaSecurityConfig {
             // MSK IAM's constructor already implies SASL_SSL; `with_tls` below keeps
             // the protocol and takes our CA / client-certificate / SNI settings.
             KafkaSaslMechanism::AwsMskIam => {
-                AuthConfig::aws_msk_iam_with_credentials(msk_credentials(sasl.region.as_deref())?)
+                AuthConfig::aws_msk_iam_provider(MskCredentialChain::new(sasl.region.clone()))
             }
         };
 

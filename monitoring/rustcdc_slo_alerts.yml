@@ -158,6 +158,17 @@ groups:
             turned out not to have landed; no snapshot references them. Remove them
             with your engine's orphan-file cleanup before they inflate storage costs.
 
+      - alert: CDCIcebergDeadLetterRows
+        expr: increase(rustcdc_iceberg_dead_letter_rows_total[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: >
+            Rows of {{ $labels.sink }} went to the Iceberg dead-letter table
+            ({{ $labels.reason }}) instead of their typed table. Query the dead-letter
+            table for the reason, detail and event; fix the source, the schema or the
+            JSON Schema, and replay the rows from there.
+
       - alert: CDCEventDeliveryLatencyHigh
         expr: histogram_quantile(0.99, rate(rustcdc_runtime_batch_delivery_latency_seconds_bucket[5m])) > 30
         for: 5m

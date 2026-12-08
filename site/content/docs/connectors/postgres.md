@@ -1,23 +1,20 @@
 +++
 title = "PostgreSQL connector"
-description = "Capture PostgreSQL changes with logical replication: publications, replication slots, REPLICA IDENTITY, unchanged TOAST and managed cloud databases."
+description = "Capture PostgreSQL changes with rustcdc over logical replication: slot, publication, REPLICA IDENTITY, TOAST, origin filtering, cloud setup and errors."
 weight = 51
 +++
 
-The rustcdc PostgreSQL connector reads every committed row-level change from a
-PostgreSQL database and streams it as a structured event to your configured sink.
-It uses **logical replication** — PostgreSQL's native change-data-capture
-mechanism — so it captures changes in real time without polling, table triggers,
-or additional plugins.
+rustcdc captures PostgreSQL changes through **logical replication**: it reads every committed
+row-level change from a replication slot with the built-in `pgoutput` plugin and streams it as an
+event to your sink — no triggers, polling or extensions. It needs a role with `REPLICATION`, a
+publication, a slot, and (before PostgreSQL 19) `wal_level = logical`.
 
 
 ## 1. Overview
 
-PostgreSQL's **logical decoding** streams
-committed transactions from the write-ahead log (WAL) in a structured format.
-rustcdc attaches to a **replication slot** and reads events via the built-in
-`pgoutput` logical decoding plugin (available in every PostgreSQL ≥ 10 with no
-additional installation required).
+PostgreSQL's **logical decoding** streams committed transactions from the write-ahead log (WAL).
+rustcdc attaches to a **replication slot** and decodes them with `pgoutput`, which ships with
+PostgreSQL.
 
 ### What is captured
 
@@ -28,6 +25,7 @@ additional installation required).
 | `DELETE` | yes | `before` requires `REPLICA IDENTITY FULL` or `USING INDEX`; otherwise primary key only |
 | `TRUNCATE` | yes | PostgreSQL ≥ 11; `pgoutput` only |
 | Column types | yes | Every row carries its table's declared columns in `shape` — see [Declared column types](#declared-column-types) |
+| Rows a replication peer applied | yes | Left out with [`origin = "none"`](@/docs/config-reference.md#origin) (PostgreSQL 16+) |
 | Logical decoding messages | opt-in | `pg_logical_emit_message()` output — the table-free transactional outbox. Set [`capture_logical_messages`](@/docs/config-reference.md#capture-logical-messages) |
 | DDL statements | no | Logical decoding does not expose the statement text. A column added or retyped is reported as a schema event derived from the `RELATION` metadata, not as the `ALTER TABLE` that caused it |
 
@@ -35,7 +33,7 @@ additional installation required).
 
 | Requirement | Minimum |
 |---|---|
-| PostgreSQL | 12 |
+| PostgreSQL | 15–19 are tested ([Supported versions](@/docs/supported-versions.md)); older releases are not refused and not tested |
 | `wal_level` | `logical` before PostgreSQL 19; the default `replica` on 19 and later |
 | User privilege | `REPLICATION` + `SELECT` on target tables |
 
@@ -126,6 +124,12 @@ equivalent. `source.postgres.wal_transport` selects between them.
 Under `streaming_replication` the server **pushes** WAL as it is written over a
 long-lived connection, and progress is reported with Standby Status Updates. Latency
 is not bounded by `stream_poll_interval_ms`.
+
+The updates keep flowing while the sink holds the pipeline — a commit retrying, a throttled
+warehouse — so a stall longer than the server's `wal_sender_timeout` does not cost the
+connection or replay what was already delivered. They report only the position the pipeline
+has durably checkpointed. Updates go out every 6 s, so a `wal_sender_timeout` below 10 s
+(the default is 60 s) can still end the connection during a long stall.
 
 `sql_peek` is slower by construction, and the cost grows with the workload rather
 than staying constant. The peek is non-consuming: PostgreSQL begins decoding at the
@@ -260,8 +264,8 @@ longer than one poll would never reach its commit.
 ### Offset / LSN
 
 The checkpoint stored by rustcdc is the WAL **Log Sequence Number (LSN)**, for
-example `0/1B2C3D4E`. On restart, the connector sends this LSN to the replication
-slot. PostgreSQL will replay all uncommitted WAL segments from that LSN forward.
+example `0/1B2C3D4E`. On restart, the connector starts replication from this LSN, and
+PostgreSQL sends every transaction that committed after it.
 
 > **Important:** never drop a replication slot while the connector is stopped.
 > Doing so discards WAL and the connector cannot resume without a new snapshot.
@@ -283,6 +287,16 @@ No extra privilege — `pg_catalog` is readable by every role.
 
 **Limit.** pgoutput carries neither nullability nor the key, so a stream row's are the
 catalogue's at the last read, not necessarily at the row's position.
+
+### How values are written
+
+A value's text follows the session that produced it, so every connection the connector opens,
+replication and SQL alike, pins the settings that decide it: `DateStyle = ISO`,
+`IntervalStyle = postgres`, `TimeZone = UTC`, `bytea_output = hex` and
+`extra_float_digits = 3`. A snapshot row and a stream row of one value read the same whatever the
+server or the role defaults to: dates as `2024-01-02`, a `timestamptz` in UTC with its offset
+(`2024-01-02 03:04:05.123456+00`), `bytea` as `\x…` hex, and a `double precision` with every digit
+it needs to round-trip. A role default or `ALTER DATABASE … SET` does not change them.
 
 ### Logical decoding messages — the table-free outbox
 
@@ -336,8 +350,7 @@ column's value, and an unmodified column's new value is its old one, so `after` 
 the same WAL record and the column is not reported. A column the old tuple *also* lacks stays
 reported. Under `DEFAULT` and `USING INDEX` there is no old value to use:
 
-The connector surfaces this precisely instead of papering over it: affected column
-names are listed in the event's `unavailable_columns` (holes in `after`) and
+Affected column names are listed in the event's `unavailable_columns` (holes in `after`) and
 `before_unavailable_columns` (holes in `before`). An absent column is **not**
 `NULL` — consumers must exclude listed columns from any write they build from the
 payload. See [Core concepts — partial row images](@/docs/concepts.md#partial-row-images-unchanged-toast).
@@ -571,19 +584,19 @@ Without a failover slot, if the primary fails:
 
 ### Multiple pipelines against the same database
 
-Each pipeline instance must use a **unique** `slot_name` and a dedicated
-`publication`. Sharing a replication slot between two connector instances causes
+Each pipeline instance must use a **unique** `replication_slot_name` and a dedicated
+publication. Sharing a replication slot between two connector instances causes
 silent data loss (each event is delivered to only one consumer).
 
 ```toml
 # Pipeline A
-[source]
-slot_name   = "cdc_slot_pipeline_a"
+[source.postgres]
+replication_slot_name = "cdc_slot_pipeline_a"
 publication_name      = "cdc_pub_pipeline_a"
 
 # Pipeline B (separate config file)
-[source]
-slot_name   = "cdc_slot_pipeline_b"
+[source.postgres]
+replication_slot_name = "cdc_slot_pipeline_b"
 publication_name      = "cdc_pub_pipeline_b"
 ```
 
@@ -621,6 +634,10 @@ Alert when `retained_wal` exceeds a threshold (e.g., 10 GiB).
    and the pipeline must re-snapshot. Alert well before the cap using the
    `rustcdc_replication_slot_lag_bytes` gauge (see
    `RUSTCDCReplicationSlotLagHigh` in the shipped alert rules).
+3. **Drop idle slots** if a pipeline is permanently retired:
+   ```sql
+   SELECT pg_drop_replication_slot('cdc_slot');
+   ```
 
 ### An invalidated slot
 
@@ -651,10 +668,6 @@ Limits:
   is shorter than the poll interval plus any backoff. The same classifier names it.
 - The sample is one catalogue query on the connection's SQL client, per sample, on
   both transports.
-3. **Drop idle slots** if a pipeline is permanently retired:
-   ```sql
-   SELECT pg_drop_replication_slot('cdc_slot');
-   ```
 
 ### High-traffic vs. low-traffic databases
 
@@ -733,7 +746,7 @@ mode = "plaintext"    # plaintext | tls
 
 | Field | Default | Description |
 |---|---|---|
-| `host` / `user` / `password` / `database` | — | Connection parameters; `password` accepts `{ env = "VAR" }` or a literal string (not recommended) |
+| `host` / `user` / `password` / `database` | — | Connection parameters; `password` accepts `{ env = "VAR" }` or `{ file = "path" }` |
 | `port` | `5432` | Server port |
 | `publication_name` | — | Publication name; must exist before startup |
 | `replication_slot_name` | — | Replication slot name; provision out of band, or set `create_replication_slot_if_missing = true` |
@@ -785,6 +798,20 @@ SLO alert rules are in
 
 
 ## 9. Behavior when things go wrong
+
+A server error is classified by its SQLSTATE. The ones an operator must fix stop the pipeline
+instead of being retried: a refused login (`28…`) or a role without `REPLICATION` is
+`AuthFailed`; a missing slot or publication (`42704`) is `SlotNotFound`. Too many connections
+(`53…`) is `QuotaExceeded`, and a broken connection or a server shutting down is
+`NetworkTransient`; those and anything else are retried.
+
+### Login refused, or the role lacks `REPLICATION`
+
+**Symptom:** the pipeline stops at startup with an `AuthFailed` error: the server's
+authentication message, or `postgres user lacks the REPLICATION attribute`.
+
+**Resolution:** fix the password or `pg_hba.conf` entry, or run
+`ALTER ROLE cdc_user WITH REPLICATION` (`GRANT rds_replication TO cdc_user` on RDS).
 
 ### Replication slot missing on restart
 
@@ -838,7 +865,8 @@ is large.
 
 ### `publication` not found
 
-**Symptom:** connector fails with `publication "cdc_pub" does not exist`.
+**Symptom:** the pipeline stops with a `SlotNotFound` error,
+`postgres publication 'cdc_pub' not found`.
 
 **Resolution:** create it — the connector never creates publications:
 ```sql

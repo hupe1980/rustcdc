@@ -86,6 +86,10 @@ enum Behaviour {
     RefuseReplication,
     /// Decline the TLS upgrade.
     DeclineTls,
+    /// Send nothing; record every Standby Status Update until the client goes away.
+    RecordFeedback,
+    /// Fail the running stream the way a dropped publication does (`42704`).
+    FailMidStream,
 }
 
 /// Ask the client to authenticate with a cleartext password, or skip authentication.
@@ -235,6 +239,36 @@ where
             stream.write_all(&framed[5..]).await.expect("rest of frame");
             stream.flush().await.expect("flush");
         }
+        Behaviour::FailMidStream => {
+            let mut error = Vec::new();
+            for (field, value) in [
+                (b'S', "ERROR"),
+                (b'C', "42704"),
+                (b'M', "publication \"rustcdc_pub\" does not exist"),
+            ] {
+                error.push(field);
+                error.extend_from_slice(value.as_bytes());
+                error.push(0);
+            }
+            error.push(0);
+            write_tagged(stream, b'E', &error).await;
+        }
+        Behaviour::RecordFeedback => {
+            while let Ok(tag) = stream.read_u8().await {
+                let len = stream.read_i32().await.expect("client message length");
+                let mut payload = vec![0u8; (len - 4) as usize];
+                stream
+                    .read_exact(&mut payload)
+                    .await
+                    .expect("client payload");
+                if tag == b'd' && payload[0] == b'r' {
+                    observed
+                        .status_updates
+                        .push(i64::from_be_bytes(payload[1..9].try_into().unwrap()) as u64);
+                }
+            }
+            return;
+        }
         Behaviour::RefuseReplication | Behaviour::DeclineTls => unreachable!("handled above"),
     }
 
@@ -314,6 +348,7 @@ fn params<'a>(port: u16, transport: &'a TransportConfig, start_lsn: u64) -> Repl
         start_lsn,
         connect_timeout: Duration::from_secs(10),
         capture_logical_messages: false,
+        local_origin_only: false,
         stream_in_progress: false,
     }
 }
@@ -352,6 +387,52 @@ async fn capturing_logical_messages_adds_the_messages_option() {
         query.contains("proto_version '1'"),
         "the negotiated version must not change with the option: {query}"
     );
+}
+
+/// `origin = none` reaches the server as the plugin option, beside the others.
+#[tokio::test]
+async fn local_origin_only_adds_the_origin_option() {
+    let (port, _client_tls, server) =
+        spawn_server(None, Auth::None, Behaviour::SendOneRecord).await;
+    let transport = TransportConfig::plaintext();
+
+    let mut replication_params = params(port, &transport, 0x900);
+    replication_params.local_origin_only = true;
+    let mut stream = ReplicationStream::connect(replication_params)
+        .await
+        .expect("replication stream starts");
+    let _ = stream.recv(Duration::from_secs(5)).await.expect("receives");
+    drop(stream);
+
+    let query = server.await.expect("server task").replication_query;
+    assert!(query.contains(", origin 'none')"), "{query}");
+    assert!(query.contains("proto_version '1'"), "{query}");
+}
+
+/// An error on a running stream is classified by its SQLSTATE, so a dropped publication
+/// stops the pipeline instead of reconnecting into the same error forever.
+#[tokio::test]
+async fn an_error_on_a_running_stream_is_classified_by_its_sqlstate() {
+    let (port, _client_tls, server) =
+        spawn_server(None, Auth::None, Behaviour::FailMidStream).await;
+    let transport = TransportConfig::plaintext();
+    let mut stream = ReplicationStream::connect(params(port, &transport, 0))
+        .await
+        .expect("replication stream starts");
+
+    let error = stream
+        .recv(Duration::from_secs(5))
+        .await
+        .expect_err("the server failed the stream");
+    assert_eq!(
+        error.source_kind(),
+        Some(crate::core::SourceErrorKind::SlotNotFound),
+        "{error}"
+    );
+    assert!(!error.is_recoverable(), "{error}");
+    assert!(error.to_string().contains("rustcdc_pub"), "{error}");
+    drop(stream);
+    let _ = server.await;
 }
 
 /// Streaming asks for v2 with `streaming 'on'` from a server that reports 14 or later. The
@@ -549,6 +630,39 @@ async fn a_keepalive_demanding_a_reply_is_answered_without_the_caller_noticing()
         observed.status_updates,
         vec![0x4242],
         "the reply must report the applied LSN the consumer has durably persisted"
+    );
+}
+
+/// The runtime stops reading while the sink works; a server hearing nothing for
+/// `wal_sender_timeout` ends the connection. A shared stream keeps reporting the applied
+/// LSN — and nothing past it — with no reader at all.
+#[tokio::test]
+async fn a_shared_stream_sends_feedback_while_nobody_reads_it() {
+    let (port, _, server) = spawn_server(None, Auth::None, Behaviour::RecordFeedback).await;
+    let transport = TransportConfig::plaintext();
+    let mut stream = ReplicationStream::connect(params(port, &transport, 0))
+        .await
+        .expect("replication stream starts")
+        .with_status_interval(Duration::from_millis(120));
+    stream.set_applied_lsn(0x4242);
+
+    let shared = stream.share();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    drop(shared);
+
+    let observed = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("the heartbeat ends with the stream, closing the socket")
+        .expect("server task");
+    assert!(
+        observed.status_updates.len() >= 3,
+        "feedback every interval with no reader: {:?}",
+        observed.status_updates
+    );
+    assert!(
+        observed.status_updates.iter().all(|lsn| *lsn == 0x4242),
+        "only the applied LSN is reported: {:?}",
+        observed.status_updates
     );
 }
 

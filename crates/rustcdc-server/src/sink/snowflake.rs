@@ -218,7 +218,10 @@ impl SnowflakeSink {
 
     /// Rows skipped on resume, and resume boundaries that did not match.
     pub(crate) fn resume_counts(&self) -> (u64, u64) {
-        (self.resume.rows_skipped, self.resume.boundary_mismatches)
+        (
+            self.resume.skips.rows_skipped,
+            self.resume.skips.boundary_mismatches,
+        )
     }
 
     fn base(&self) -> String {

@@ -16,6 +16,7 @@ use super::framing::{
     startup_packet, take_i64, take_u8, write_message, write_untagged,
 };
 use super::now_pg_timestamp;
+use crate::source::postgres::parser::server_error;
 
 /// Backend message tags this client acts on.
 mod tag {
@@ -149,6 +150,8 @@ pub(in crate::source::postgres) struct ReplicationParams<'a> {
     pub(in crate::source::postgres) connect_timeout: Duration,
     /// Request `messages 'true'`, so the server sends `pg_logical_emit_message()` output.
     pub(in crate::source::postgres) capture_logical_messages: bool,
+    /// Only changes written on this server (`origin 'none'`).
+    pub(in crate::source::postgres) local_origin_only: bool,
     /// Ask for pgoutput v2 with `streaming 'on'` when the server supports it (14+).
     pub(in crate::source::postgres) stream_in_progress: bool,
 }
@@ -194,9 +197,10 @@ impl OpenError {
     /// The crate error, for a caller that does not classify the refusal.
     pub(in crate::source::postgres) fn into_error(self) -> Error {
         match self {
-            Self::Refused(server) => Error::SourceError(format!(
-                "postgres replication connection rejected: {server}"
-            )),
+            Self::Refused(server) => server_error(
+                server.code.as_deref(),
+                format!("postgres replication connection rejected: {server}"),
+            ),
             Self::Other(error) => error,
         }
     }
@@ -212,6 +216,9 @@ impl std::fmt::Display for OpenError {
         }
     }
 }
+
+/// A replication stream shared between its reader and its heartbeat ([`ReplicationStream::share`]).
+pub(in crate::source::postgres) type SharedStream = Arc<tokio::sync::Mutex<ReplicationStream>>;
 
 /// A live logical replication stream.
 pub(in crate::source::postgres) struct ReplicationStream {
@@ -294,6 +301,7 @@ impl ReplicationStream {
                 params.publication_name,
                 params.start_lsn,
                 params.capture_logical_messages,
+                params.local_origin_only,
             )
             .await?;
 
@@ -533,6 +541,7 @@ impl ReplicationStream {
         publication_name: &str,
         start_lsn: u64,
         capture_logical_messages: bool,
+        local_origin_only: bool,
     ) -> std::result::Result<(), OpenError> {
         // The slot and publication names are server identifiers that reach the server as
         // part of a command string, so they are validated rather than escaped.
@@ -555,13 +564,18 @@ impl ReplicationStream {
         } else {
             ""
         };
+        let origin_option = if local_origin_only {
+            ", origin 'none'"
+        } else {
+            ""
+        };
         let protocol_options = match self.protocol {
             PgOutputProtocol::StreamingV2 => "proto_version '2', streaming 'on'",
             PgOutputProtocol::V1Disabled | PgOutputProtocol::V1Server(_) => "proto_version '1'",
         };
         let query = format!(
             "START_REPLICATION SLOT {slot_name} LOGICAL {start} \
-             ({protocol_options}, publication_names '{publication_name}'{messages_option})"
+             ({protocol_options}, publication_names '{publication_name}'{messages_option}{origin_option})"
         );
 
         let mut payload = query.into_bytes();
@@ -662,11 +676,14 @@ impl ReplicationStream {
                     );
                 }
                 tag::ERROR_RESPONSE => {
-                    return Err(Error::SourceError(format!(
-                        "postgres replication stream on slot '{}' failed: {}",
-                        self.slot_name,
-                        render_error_response(&message.payload)
-                    )));
+                    let server = ServerError::parse(&message.payload);
+                    return Err(server_error(
+                        server.code.as_deref(),
+                        format!(
+                            "postgres replication stream on slot '{}' failed: {server}",
+                            self.slot_name
+                        ),
+                    ));
                 }
                 tag::COPY_DONE | tag::COMMAND_COMPLETE | tag::READY_FOR_QUERY => {
                     return Err(Error::SourceError(format!(
@@ -745,6 +762,50 @@ impl ReplicationStream {
         self.protocol
     }
 
+    /// Share the stream, and keep its feedback flowing while nobody reads it.
+    ///
+    /// The runtime polls, then waits on the sink; a sink that stalls past the server's
+    /// `wal_sender_timeout` would otherwise cost the connection and replay everything since
+    /// the last confirmed position. The heartbeat sends what [`Self::recv`] would have sent —
+    /// the durably applied LSN, never more — so the commit barrier is untouched. It holds
+    /// the stream only weakly and ends with it.
+    pub(in crate::source::postgres) fn share(self) -> SharedStream {
+        let tick = self.status_interval / 6;
+        let shared = Arc::new(tokio::sync::Mutex::new(self));
+        let weak = Arc::downgrade(&shared);
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(tick);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let Some(stream) = weak.upgrade() else {
+                    return;
+                };
+                // Locked means a reader is inside `recv`, which sends feedback itself.
+                let Ok(mut stream) = stream.try_lock() else {
+                    continue;
+                };
+                if let Err(error) = stream.send_status_update_if_due(false).await {
+                    // The next `recv` meets the same broken socket and reports it.
+                    tracing::debug!(
+                        target: "rustcdc::source::postgres",
+                        slot = %stream.slot_name,
+                        error = %error,
+                        "replication heartbeat stopped",
+                    );
+                    return;
+                }
+            }
+        });
+        shared
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_status_interval(mut self, interval: Duration) -> Self {
+        self.status_interval = interval;
+        self
+    }
+
     async fn send_status_update_if_due(&mut self, request_reply: bool) -> Result<()> {
         if self.last_status_sent.elapsed() >= self.status_interval {
             self.send_status_update(request_reply).await?;
@@ -782,10 +843,11 @@ impl ReplicationStream {
             let message = self.reader.read_message(&mut self.socket).await?;
             match message.tag {
                 tag::ERROR_RESPONSE => {
-                    return Err(Error::SourceError(format!(
-                        "postgres replication connection rejected: {}",
-                        render_error_response(&message.payload)
-                    )));
+                    let server = ServerError::parse(&message.payload);
+                    return Err(server_error(
+                        server.code.as_deref(),
+                        format!("postgres replication connection rejected: {server}"),
+                    ));
                 }
                 tag::NOTICE_RESPONSE => {
                     tracing::debug!(

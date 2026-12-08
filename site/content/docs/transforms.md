@@ -1,12 +1,13 @@
 +++
 title = "WASM transforms"
-description = "Write, test and deploy a sandboxed WebAssembly transform for rustcdc in Rust or AssemblyScript: the host ABI, worked examples and troubleshooting."
+description = "Write, test and deploy a sandboxed WebAssembly transform for the rustcdc server in Rust or AssemblyScript: the ABI, examples, pool sizing and errors."
 weight = 40
 +++
 
-Transforms run your own code against every event, in-process, inside a WebAssembly
-sandbox. Any language that targets WASM works — this guide uses Rust, the most ergonomic
-choice, and AssemblyScript, the lightest option for teams that know JavaScript.
+A WASM transform is your own code, compiled to WebAssembly, that rustcdc runs against every
+event in-process: it receives the event as JSON and returns a rewritten event or `0` to drop
+it, inside a sandbox with no file, network or clock access and a per-event time and memory
+limit. Any language that targets WASM works; this guide uses Rust and AssemblyScript.
 
 > [!NOTE]
 > You may not need a module at all. Masking, field mapping, filtering, routing and
@@ -17,14 +18,12 @@ choice, and AssemblyScript, the lightest option for teams that know JavaScript.
 
 ## 1. How transforms work
 
-The WASM module is compiled at startup into a pool of `instance_pool_size` sandboxed
-runtimes, and events are dispatched across them round-robin. The pool is what bounds
-transform concurrency: with `instance_pool_size = 4`, up to four events are transformed
-at once, and `runtime.prepare_parallelism` governs how many the pipeline offers it.
-
-Measured on the maintainer's machine, four concurrent transforms of a CPU-bound module
-complete in 1.55 ms against 1.28 ms for a single one — 3.3× the serialised time. Raising
-the pool beyond the core count buys nothing; guest execution is CPU-bound.
+The module is compiled at startup into a pool of `instance_pool_size` sandboxed runtimes, and
+events are dispatched across them round-robin. The pool bounds transform concurrency: with
+`instance_pool_size = 4`, up to four events are transformed at once, and
+`runtime.prepare_parallelism` governs how many the pipeline offers it. Guest execution is
+CPU-bound, so a pool larger than the core count buys nothing.
+`rustcdc_runtime_transform_wasm_instance_pool_peak_in_use` shows how much of the pool is used.
 
 For every event:
 
@@ -35,7 +34,9 @@ For every event:
 5. Return `(out_ptr << 32) | out_len` to emit a modified (or identical) event.
 
 The module runs in a **deterministic, synchronous** sandbox with no access to
-the network, filesystem, or system clock.
+the network, filesystem, or system clock. The host imports `env.log`, `env.get_metric` and
+`env.record_metric` exist so a module that calls them links, but they are no-ops: `log`
+discards its message, `get_metric` returns 0.
 
 ### ABI v2 required exports
 
@@ -165,7 +166,7 @@ pub extern "C" fn transform(ptr: i32, len: i32) -> i64 {
 ```bash
 cargo build --release --target wasm32-unknown-unknown
 
-# Optional: optimise with wasm-opt (reduces size ~30-50%)
+# Optional: shrink with wasm-opt
 wasm-opt -Oz \
   target/wasm32-unknown-unknown/release/rustcdc_transform.wasm \
   -o transform.wasm
@@ -177,8 +178,7 @@ cp target/wasm32-unknown-unknown/release/rustcdc_transform.wasm transform.wasm
 
 ## 3. Writing a transform in AssemblyScript
 
-AssemblyScript compiles a TypeScript-like language to WASM and is a good choice
-when the team is more comfortable with JavaScript/TypeScript than Rust.
+AssemblyScript compiles a TypeScript-like language to WASM.
 
 ### Prerequisites
 
@@ -265,8 +265,7 @@ Rules for transforms:
 
 - **Don't invent values for listed columns.** If your module materializes a
   column that appears in a list (adds it to `after`, or renames another column
-  onto that name), the server automatically drops the entry — the payload now
-  carries a value, so the "unavailable" claim no longer holds.
+  onto that name), the server drops the entry, because the payload carries a value.
 - **Keep the lists when reshaping.** If you forward the event, forward the lists;
   downstream consumers rely on them to avoid writing `NULL` over unchanged data.
 - **Validation is enforced.** After every native rule or WASM transform, the
@@ -350,8 +349,6 @@ mod tests {
     use super::*;
 
     fn call_transform(input: serde_json::Value) -> Option<serde_json::Value> {
-        let bytes = serde_json::to_vec(&input).unwrap();
-        // Manually invoke the core logic (extract it into a separate fn):
         apply_transform(input)
     }
 
@@ -387,7 +384,7 @@ cargo build --release --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/rustcdc_transform.wasm /etc/rustcdc/transform.wasm
 
 # Fire 20 synthetic events through the full pipeline (including the WASM module)
-rustcdc dry-run --config cdc.toml --event-count 20
+rustcdc dry-run --config-file cdc.toml --event-count 20
 ```
 
 `cdc.toml` for testing:
@@ -412,13 +409,12 @@ mode = "wasm"
   instance_pool_size = 1
 ```
 
-### Benchmarking
+### Measuring a transform
 
-```bash
-# Replay a captured event file through the WASM transform
-rustcdc replay events.jsonl --config cdc.toml --sink stdout --limit 10000
-# Watch: rustcdc_runtime_events_committed_total rate in /metrics
-```
+`rustcdc replay` does not apply transforms, so it cannot measure one. Run the pipeline and
+watch `rustcdc_runtime_transform_wasm_invocations_total`,
+`rustcdc_runtime_transform_wasm_timeout_total` and
+`rustcdc_runtime_transform_wasm_instance_pool_peak_in_use` on `/metrics`.
 
 
 ## 6. Deploying transforms
@@ -436,7 +432,7 @@ mode = "wasm"
   timeout_ms           = 50
   max_memory_bytes     = 8388608    # 8 MiB — raise if your logic allocates large buffers
   max_event_bytes      = 1048576    # 1 MiB per event
-  instance_pool_size   = 4          # concurrent transform threads
+  instance_pool_size   = 4          # concurrent transforms (default 1)
   fuel_yield_interval  = 10000      # yield to Tokio every N fuel units; null = disable
 ```
 
@@ -480,49 +476,45 @@ volumeMounts:
 
 ## 7. Troubleshooting
 
-### Module rejected at startup
+### Why is the module rejected at startup?
 
-**Error:** `wasm transform module rejected: missing export rustcdc_abi_version`
+**Error:** `WASM module missing required export 'rustcdc_abi_version'`
 
 **Fix:** add `rustcdc_abi_version() → i32` returning `2`.
 
-
-**Error:** `wasm transform module rejected: abi version mismatch (got 1, expected 2)`
+**Error:** `WASM module reports ABI version 1 but host requires 2`
 
 **Fix:** update your exports to match the ABI v2 contract described in [How transforms work](#1-how-transforms-work).
 
 
-### Events silently dropped
+### Why are events missing at the sink?
 
-If events stop appearing at the sink after adding a transform, check whether the
-transform returns `0`:
+The transform is probably returning `0`. The module has no output channel — `env.log` is a
+no-op and there is no stderr — so diagnose from the host:
 
-1. Temporarily add a log line to the transform (write to stderr — rustcdc forwards
-   WASM stderr to the structured log at `warn` level):
-   ```rust
-   eprintln!("[transform] dropping event: op={:?}", event.get("op"));
-   ```
-2. Check `/metrics` for `rustcdc_runtime_events_committed_total` — if it's growing but
-   nothing arrives at the sink, the transform is dropping events.
+1. `rustcdc_runtime_transform_wasm_filtered_total` counts every event the module dropped.
+2. Run the logic outside WASM: keep it in a plain function (see
+   [Unit testing](#unit-testing-rust)) and feed it the event that went missing.
 3. Set `transform_error_policy = "dead_letter"` (with `[dlq]`) temporarily: a
    trap or an out-of-memory then becomes a DLQ record naming the error and the
    row's offset, instead of a halt.
 
 
-### Transform timeout
+### Why does the transform time out?
 
-**Error:** `wasm transform timed out after 50ms`
+**Error:** `WASM transform exceeded timeout (50 ms)`
 
 **Fix:** increase `timeout_ms`, or profile the module to find the bottleneck.
 Common causes: expensive JSON parsing of large arrays, unbounded loops,
 excessive allocations.
 
 
-### OOM inside module
+### Why does the module run out of memory?
 
-**Error:** `wasm alloc returned null pointer — module OOM`
+**Error:** a trap from inside the module, or `WASM alloc returned invalid pointer 0` — a
+`memory.grow` past `max_memory_bytes` fails, and the guest's allocator gives up.
 
-**Fix:** increase `max_memory_bytes`. Also check for memory leaks — ensure every
+**Fix:** increase `max_memory_bytes` (default 8 MiB). Also check for memory leaks — ensure every
 `alloc` call in your module has a matching `dealloc`.
 
 

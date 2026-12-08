@@ -59,6 +59,9 @@ async fn start_mysql() -> rustcdc::Result<(ContainerAsync<GenericImage>, String,
             "--binlog-row-metadata=FULL",
             "--binlog-row-image=FULL",
             "--server-id=1",
+            // Not UTC, so a `TIMESTAMP` read in the server's zone differs from the instant
+            // the binlog carries: the snapshot-versus-stream check below depends on it.
+            "--default-time-zone=+02:00",
         ])
         .start()
         .await
@@ -171,6 +174,11 @@ async fn mysql_decodes_non_trivial_types_without_loss() -> rustcdc::Result<()> {
             -- decoding a consumer could apply to both.
             ascii_bytes VARBINARY(16) NOT NULL,
             payload JSON NOT NULL,
+            flag_bit BIT(1) NOT NULL,
+            -- 0x0031 is valid UTF-8 and 0x00FF is not: a value-derived rendering
+            -- wrote one as text and the other as hex.
+            wide_bit BIT(16) NOT NULL,
+            utf8_bit BIT(16) NOT NULL,
             feeling ENUM('happy', 'sad') NOT NULL,
             perms SET('read', 'write') NOT NULL,
             fixed_char CHAR(8) NOT NULL,
@@ -205,6 +213,9 @@ async fn mysql_decodes_non_trivial_types_without_loss() -> rustcdc::Result<()> {
             X'0001FF',
             X'68656C6C6F',
             '{\"nested\": {\"array\": [1, 2, 3]}}',
+            b'1',
+            b'0000000011111111',
+            b'0000000000110001',
             'happy',
             'read,write',
             'fixed',
@@ -254,27 +265,21 @@ async fn mysql_decodes_non_trivial_types_without_loss() -> rustcdc::Result<()> {
     assert_eq!(field("year_only"), "2026");
 
     // Fractional seconds live in a trailing block whose width comes from the metadata.
-    let created = field("created_at");
-    assert!(
-        created.starts_with("2026-07-20") && created.contains("12:34:56"),
-        "datetime lost its value: {created}"
-    );
-    assert!(
-        created.contains("789012"),
-        "DATETIME(6) microseconds truncated: {created}"
-    );
-    let stamped = field("stamped");
-    assert!(
-        stamped.contains("789"),
-        "TIMESTAMP(3) milliseconds truncated: {stamped}"
-    );
+    // A `DATETIME` is a wall-clock time and keeps no zone.
+    assert_eq!(field("created_at"), "2026-07-20T12:34:56.789012");
+    // A `TIMESTAMP` is an instant. sqlx writes in a UTC session, so it is 12:34:56.789Z;
+    // read in the server's +02:00 it would be 14:34:56.789 with no offset. The binlog
+    // carries it as epoch seconds, which must render as the same instant.
+    assert_eq!(field("stamped"), "2026-07-20T12:34:56.789000Z");
 
-    // TIME can exceed 24 hours in MySQL; a decoder that maps it onto a clock time clamps.
-    let elapsed = field("elapsed");
-    assert!(
-        elapsed.contains("26") || elapsed.contains('2'),
-        "TIME beyond 24h lost: {elapsed}"
-    );
+    // TIME is a duration that can exceed 24 hours; the days the decoder splits off are
+    // folded back into the hours.
+    assert_eq!(field("elapsed"), "26:03:04.500000");
+
+    // BIT is its unsigned value, whatever its bytes happen to spell.
+    assert_eq!(field("flag_bit"), "1");
+    assert_eq!(field("wide_bit"), "255");
+    assert_eq!(field("utf8_bit"), "49");
 
     // Binary columns must not be lossily transcoded — a replacement character would be
     // delivered as though it were the stored value.
@@ -300,11 +305,7 @@ async fn mysql_decodes_non_trivial_types_without_loss() -> rustcdc::Result<()> {
     // The text columns asserted further down are the other half of this: a genuine text
     // column must not be hex-encoded by the same rule.
 
-    let payload = field("payload");
-    assert!(
-        payload.contains("nested") && payload.contains('3'),
-        "JSON structure lost: {payload}"
-    );
+    assert_eq!(field("payload"), r#"{"nested":{"array":[1,2,3]}}"#);
 
     assert_eq!(field("feeling"), "happy");
     let perms = field("perms");
@@ -330,7 +331,32 @@ async fn mysql_decodes_non_trivial_types_without_loss() -> rustcdc::Result<()> {
     let real = field("real_value");
     assert!(real.starts_with("0.1"), "DOUBLE precision lost: {real}");
 
+    // The same row read by the snapshot must be the same row. The two paths decode
+    // through different protocols (binary result set, binlog), and every difference
+    // between them is a value a consumer reads two ways.
+    let stream_row = after.clone();
     connection.close().await;
+    let mut snapshot_connection = MysqlConnection::new(source_config(&host, port, 303));
+    snapshot_connection.connect().await?;
+    let mut snapshot = snapshot_connection.start_snapshot(&["types_test"]).await?;
+    let mut snapshot_rows = Vec::new();
+    for _ in 0..20 {
+        let chunk = snapshot.next_chunk(100).await?;
+        if chunk.is_empty() {
+            break;
+        }
+        snapshot_rows.extend(chunk);
+    }
+    let snapshot_row = snapshot_rows
+        .iter()
+        .find(|event| event.table == "types_test")
+        .and_then(|event| event.after.clone())
+        .expect("the snapshot reads the row");
+    assert_eq!(
+        snapshot_row, stream_row,
+        "the snapshot and the stream must render the row identically"
+    );
+    snapshot_connection.close().await;
     Ok(())
 }
 

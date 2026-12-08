@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod worker_common {
     use std::{env, fs, path::Path};
 

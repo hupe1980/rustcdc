@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use crate::core::render_error_chain;
+use crate::core::{Error, render_error_chain};
 
 /// A `tokio_postgres::Error` whose `Display` carries what the server said.
 ///
@@ -38,5 +38,13 @@ impl fmt::Display for PgError {
             write!(f, " (hint: {hint})")?;
         }
         Ok(())
+    }
+}
+
+impl PgError {
+    /// The crate's error, classified by the server's SQLSTATE when there is one.
+    pub(crate) fn into_error(self, context: &str) -> Error {
+        let code = self.0.as_db_error().map(|db| db.code().code().to_string());
+        super::parser::server_error(code.as_deref(), format!("{context}: {self}"))
     }
 }

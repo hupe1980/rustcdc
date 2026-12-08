@@ -40,6 +40,8 @@ jobs:
   # Every cache is written by `main` only (`save-if`) and read by everything. A pull
   # request's cache is scoped to that PR and readable by nothing else, and ~1.5 GB of them
   # per job evicted main's from the repository's 10 GB, so each run built cold.
+  # A tag's cache is the same: release.yml reads main's and writes none.
+  # `every_workflow_writes_caches_on_main_only` (architecture.rs) holds every workflow to it.
   msrv:
     name: "workspace: MSRV"
     runs-on: ubuntu-latest
@@ -468,6 +470,11 @@ jobs:
           # the suite stayed green. Source-level tests cannot cover it: validation runs at
           # runtime ingress, not in the source.
           - postgres_replica_identity_default_runtime_integration
+          # A batch held past wal_sender_timeout must not cost the replication connection:
+          # the heartbeat keeps feedback flowing while the sink works.
+          - postgres_sink_stall_integration
+          # origin = none on both WAL transports, and a refused password classified, not retried.
+          - postgres_origin_and_errors_integration
           - postgres_handoff_integration
           - checkpoint_file_integration
           - runtime_postgres_process_crash_integration

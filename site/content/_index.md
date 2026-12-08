@@ -1,6 +1,6 @@
 +++
 title = "Change data capture in Rust"
-description = "Open-source change data capture in Rust. Stream row-level changes from PostgreSQL, MySQL, MariaDB and SQL Server to Kafka, Iceberg, Snowflake, Databricks, HTTP or files."
+description = "Change data capture in Rust: stream PostgreSQL, MySQL, MariaDB and SQL Server changes to Kafka, Iceberg, Snowflake and more, as a server or a library."
 template = "index.html"
 +++
 

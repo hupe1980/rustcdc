@@ -13,13 +13,14 @@
 //! ```
 //!
 //! The sink is built through `sink::build_binding` and driven through the router, the path the
-//! pipeline takes; rows are read back with an independent catalog client and a table scan.
+//! pipeline takes; rows are read back with an independent catalog client and a table scan. One
+//! test runs the whole binary from a PostgreSQL outbox to typed tables, killed mid-run.
 
 #[path = "../../rustcdc/tests/support/matrix.rs"]
 mod matrix;
 
 use std::collections::HashMap;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -251,7 +252,8 @@ fn sink_config(key: &str, table: &str) -> rustcdc_server::config::schema::SinkCo
     serde_json::from_value(serde_json::json!({
         "type": "iceberg",
         "namespace": NAMESPACE,
-        "table_name": table,
+        "layout": "event_log",
+        "table": table,
         "catalog": { "rest": {
             "uri": uri(),
             "token": key,
@@ -395,7 +397,7 @@ fn event_log_schema() -> Schema {
     };
     Schema::builder()
         .with_fields(vec![
-            field(1, "event_json", Str, false),
+            field(1, "event_json", Str, true),
             field(2, "schema_name", Str, false),
             field(3, "table_name", Str, true),
             field(4, "operation", Str, true),
@@ -555,4 +557,336 @@ fn a_wrong_catalog_key_is_refused_before_anything_is_written() {
             "the error must not echo the token: {message}"
         );
     });
+}
+
+// ── PostgreSQL outbox → the binary → typed Iceberg tables ─────────────────────────────────
+
+const POSTGRES: &str = "rustcdc-integration-iceberg-pg";
+const POSTGRES_PORT: u16 = 15498;
+
+fn psql(sql: &str) -> String {
+    use std::io::Write as _;
+    let mut child = Command::new("docker")
+        .args([
+            "exec",
+            "-i",
+            POSTGRES,
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "cdc",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-tAq",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("psql");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(sql.as_bytes())
+        .expect("write sql");
+    let out = child.wait_with_output().expect("psql output");
+    assert!(
+        out.status.success(),
+        "psql failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// An outbox table and the role that captures it.
+fn start_postgres() {
+    let _ = docker(&["rm", "-f", POSTGRES]);
+    docker_ok(&[
+        "run",
+        "-d",
+        "--name",
+        POSTGRES,
+        "-e",
+        "POSTGRES_PASSWORD=postgres",
+        "-e",
+        "POSTGRES_DB=cdc",
+        "-p",
+        &format!("{POSTGRES_PORT}:5432"),
+        &format!("postgres:{}", matrix::full(matrix::Engine::Postgres)),
+        "-c",
+        "wal_level=logical",
+    ]);
+    // Over TCP: the entrypoint's temporary server listens only on the socket, and a probe
+    // that reaches it succeeds just before that server stops.
+    let mut consecutive = 0;
+    wait_until("postgres", POSTGRES, || {
+        let ready = docker(&[
+            "exec",
+            POSTGRES,
+            "pg_isready",
+            "-h",
+            "127.0.0.1",
+            "-U",
+            "postgres",
+            "-d",
+            "cdc",
+        ]);
+        consecutive = if ready.status.success() {
+            consecutive + 1
+        } else {
+            0
+        };
+        consecutive >= 2
+    });
+    psql(
+        "CREATE TABLE public.outbox (
+             id BIGSERIAL PRIMARY KEY,
+             aggregate_id TEXT NOT NULL,
+             event_type TEXT NOT NULL,
+             payload JSONB NOT NULL);
+         CREATE PUBLICATION cdc_pub FOR TABLE public.outbox;
+         CREATE ROLE cdc_user WITH REPLICATION LOGIN PASSWORD 'cdc_pw';
+         GRANT USAGE ON SCHEMA public TO cdc_user;
+         GRANT SELECT ON ALL TABLES IN SCHEMA public TO cdc_user;",
+    );
+}
+
+const ORDER_PLACED_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "amount":    { "type": "string", "format": "decimal", "multipleOf": 0.01 },
+    "placed_at": { "type": "string", "format": "date-time" }
+  },
+  "required": ["amount", "placed_at"],
+  "additionalProperties": false
+}"#;
+
+/// The checkpoint is held back for the whole run, so a kill always lands between the
+/// tables' commits and the checkpoint that would have covered them.
+fn outbox_config(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::write(dir.join("order_placed.json"), ORDER_PLACED_SCHEMA).expect("schema file");
+    let config = dir.join("cdc.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"api_version = "v1"
+delivery_contract = "at_least_once"
+
+[source]
+require_primary = false
+
+[source.postgres]
+host = "127.0.0.1"
+port = {POSTGRES_PORT}
+user = "cdc_user"
+password = {{ env = "RUSTCDC_IT_PG_PASSWORD" }}
+database = "cdc"
+replication_slot_name = "iceberg_outbox"
+publication_name = "cdc_pub"
+create_replication_slot_if_missing = true
+stream_poll_interval_ms = 100
+wal_transport = "streaming_replication"
+table_include_list = ["public.outbox"]
+
+[source.postgres.transport]
+mode = "plaintext"
+
+[[pipeline.transforms]]
+name = "unwrap_outbox"
+  [[pipeline.transforms.actions]]
+  type  = "outbox"
+  table = "outbox"
+
+[sink]
+type      = "iceberg"
+namespace = "{NAMESPACE}"
+table     = "${{table}}"
+json_schemas = {{ "order.placed" = {{ file = "order_placed.json" }} }}
+
+  [sink.catalog.rest]
+  uri   = "{uri}"
+  token = {{ env = "RUSTCDC_IT_CATALOG_TOKEN" }}
+
+  [sink.catalog.rest.properties]
+  "s3.endpoint"          = "http://127.0.0.1:{STORE_PORT}"
+  "s3.path-style-access" = "true"
+  "s3.region"            = "us-east-1"
+  "s3.access-key-id"     = "{ACCESS_KEY}"
+  "s3.secret-access-key" = {{ env = "RUSTCDC_IT_S3_SECRET" }}
+
+[state]
+dir = "{state}"
+
+[runtime]
+max_poll_wait_ms           = 100
+sink_flush_interval_events = 1
+checkpoint_interval_ms     = 3600000
+checkpoint_max_events      = 1000000
+
+[admin]
+enabled = false
+"#,
+            uri = uri(),
+            state = dir.join("state").display(),
+        ),
+    )
+    .expect("config");
+    config
+}
+
+fn spawn_pipeline(config: &std::path::Path, key: &str, log: &std::path::Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+        .args(["run", "--config-file"])
+        .arg(config)
+        .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+        .env("RUSTCDC_IT_CATALOG_TOKEN", key)
+        .env("RUSTCDC_IT_S3_SECRET", SECRET_KEY)
+        .stdout(Stdio::null())
+        // A file, not a pipe nobody reads: a full pipe would stall the pipeline.
+        .stderr(Stdio::from(std::fs::File::create(log).expect("log file")))
+        .spawn()
+        .expect("spawn rustcdc")
+}
+
+fn place(order: u32) {
+    psql(&format!(
+        "INSERT INTO public.outbox (aggregate_id, event_type, payload) VALUES \
+         ('order-{order}', 'order.placed', \
+          '{{\"amount\": \"{order}.50\", \"placed_at\": \"2026-07-20T12:00:0{order}+02:00\"}}');"
+    ));
+}
+
+/// `(aggregate_id, amount in cents, placed_at in µs)` for every row of `order_placed`.
+async fn placed_orders(catalog: &dyn Catalog) -> Vec<(String, i128, i64)> {
+    use arrow_array::{Array as _, Decimal128Array, StringArray, TimestampMicrosecondArray};
+    let Ok(table) = catalog.load_table(&ident("order_placed")).await else {
+        return Vec::new();
+    };
+    let batches: Vec<_> = table
+        .scan()
+        .select(["aggregate_id", "amount", "placed_at"])
+        .build()
+        .expect("scan")
+        .to_arrow()
+        .await
+        .expect("arrow stream")
+        .try_collect()
+        .await
+        .expect("read data files");
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("aggregate_id is a string");
+        let amounts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("amount is a decimal");
+        let placed = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("placed_at is a timestamp");
+        for i in 0..batch.num_rows() {
+            assert!(
+                !amounts.is_null(i) && !placed.is_null(i),
+                "required columns hold a value"
+            );
+            rows.push((ids.value(i).to_string(), amounts.value(i), placed.value(i)));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// The path a domain event takes into the lakehouse: an outbox row, the unwrapped event, one
+/// typed table per event type. The process is killed after the tables committed and before the
+/// checkpoint moved, so the restart replays every event it already delivered; each still lands
+/// once, typed by its JSON Schema.
+#[test]
+fn outbox_events_land_once_across_a_crash() {
+    let Some(key) = key() else { return };
+    start_postgres();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = outbox_config(dir.path());
+    let log = dir.path().join("pipeline.log");
+    let runtime = runtime();
+    let catalog = runtime.block_on(catalog(key));
+    let wait_for = |rows: usize, child: &mut Child| {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let seen = runtime.block_on(placed_orders(catalog.as_ref())).len();
+            if seen >= rows {
+                return;
+            }
+            if Instant::now() >= deadline || child.try_wait().expect("child state").is_some() {
+                let _ = child.kill();
+                panic!(
+                    "{seen} of {rows} rows reached order_placed\n\n{}",
+                    std::fs::read_to_string(&log).unwrap_or_default()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    };
+
+    let mut first = spawn_pipeline(&config, key, &log);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while psql("SELECT active FROM pg_replication_slots WHERE slot_name = 'iceberg_outbox';") != "t"
+    {
+        assert!(
+            Instant::now() < deadline,
+            "no walsender attached\n\n{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let before = psql("SELECT pg_current_wal_lsn();");
+    for order in 1..=3 {
+        place(order);
+    }
+    wait_for(3, &mut first);
+    // SIGKILL: no clean stop, no last checkpoint write.
+    first.kill().expect("kill");
+    first.wait().expect("reap");
+    // The slot confirms only what a checkpoint covered. Still behind the inserts, it makes the
+    // restart replay all three events into tables that already hold them.
+    assert_eq!(
+        psql(&format!(
+            "SELECT confirmed_flush_lsn <= '{before}'::pg_lsn FROM pg_replication_slots \
+             WHERE slot_name = 'iceberg_outbox';"
+        )),
+        "t",
+        "the checkpoint moved, so the restart replays nothing and the test proves nothing"
+    );
+
+    // Linux tells a crashed owner's lock from a live one at once. Elsewhere the state
+    // directory's lease stands until it expires, 60s after the last renewal.
+    if !cfg!(target_os = "linux") {
+        std::thread::sleep(Duration::from_secs(62));
+    }
+    let mut second = spawn_pipeline(&config, key, &log);
+    place(4);
+    wait_for(4, &mut second);
+    // A replayed duplicate would commit with the event that follows it, so after the fourth
+    // row has landed there is nothing left to wait for.
+    let _ = second.kill();
+    let _ = second.wait();
+
+    let rows = runtime.block_on(placed_orders(catalog.as_ref()));
+    let ids: Vec<&str> = rows.iter().map(|(id, _, _)| id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["order-1", "order-2", "order-3", "order-4"],
+        "each event once: {rows:?}"
+    );
+    // 2026-07-20T10:00:01Z, the +02:00 offset applied.
+    assert_eq!(rows[0].1, 150, "amount 1.50 as a decimal of scale 2");
+    assert_eq!(rows[0].2, 1_784_541_601_000_000);
+    let _ = docker(&["rm", "-f", POSTGRES]);
 }

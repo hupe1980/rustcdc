@@ -5,6 +5,241 @@ All notable changes to this project are documented here.
 The project is pre-1.0. Minor version bumps may contain breaking changes; each one lists
 what breaks and what to do about it.
 
+## 0.26.0
+
+The Iceberg sink writes one typed table per captured table, types outbox events by a JSON
+Schema, and sends every row it cannot type to a dead-letter table. Snapshot and stream write
+each value the same way on every source, independent of session settings. PostgreSQL keeps its
+replication connection through a stalled sink, stops on errors an operator must fix instead of
+retrying them, and gains `origin = "none"`. A configuration error names its key, a secret can
+be a mounted file, and MSK IAM renews its credentials. No crate contains `unsafe`; wasmtime is
+51 with core modules only; the repository has a security policy.
+
+### Changed: the Iceberg sink writes typed tables
+
+The event-log table's default mode stored no row data. `layout = "table_per_source"`, now the
+default, writes each captured table to its own table, named by `table` (default
+`${schema}_${table}`, sanitised to `[A-Za-z0-9_]`) and created on first use.
+
+- Columns are mapped from the source's declared type per dialect; a type with no Iceberg
+  equivalent is a `string` holding the source's text. The Iceberg guide's mapping table is
+  held to the code by a test.
+- Each row carries `_cdc_op`, `_cdc_ts`, `_cdc_source_ts`, `_cdc_source_offset`,
+  `_cdc_source_table` and `_cdc_key_only`. Primary-key columns are required and are the
+  identifier fields.
+- A new source column is added as optional before the row that carries it. Nothing is retyped,
+  renamed or dropped. A schema-change event moves the resume position and writes no row.
+- `layout = "event_log"` keeps the single log table, named by the literal `table`, and always
+  stores `event_json`.
+- Every table a flush writes is committed with the writer's marker and replay is filtered per
+  table, so a crash between two tables' commits neither repeats nor loses either.
+
+- *Evidence*: `postgres_types_land_typed`, `mysql_and_sqlserver_types_land_typed`,
+  `the_type_table_in_the_docs_is_the_mapping` (planted: a docs row changed),
+  `a_new_source_column_is_added_as_optional`, `a_crash_between_two_tables_commits_delivers_the_rest`,
+  `the_event_log_always_holds_the_event`, `a_schema_change_is_not_a_row_and_is_not_dead_lettered`
+  (both failed before the change).
+
+### Added: outbox events typed by JSON Schema
+
+`[sink.json_schemas]` maps an event type (the table name after the outbox transform) to a JSON
+Schema, usually `{ file = "order_placed.json" }`. Properties become columns: `integer`,
+`number`, `boolean`, `string`, `date-time` / `date` / `time`, `format: "decimal"` with
+`multipleOf` as the scale, `contentEncoding: "base64"`; `required` makes a column required.
+Validation keywords are accepted, not enforced. `$ref` and other unsupported keywords are
+refused at load, naming key and property; nothing is fetched. An event with neither a row shape
+nor a schema creates no table.
+
+- *Evidence*: `outbox_payload_is_typed_by_its_json_schema`,
+  `a_json_schema_with_an_unsupported_keyword_is_refused`,
+  `an_event_type_without_a_schema_creates_no_table`; the container test
+  `outbox_events_land_once_across_a_crash` (PostgreSQL outbox → server → REST catalog, killed
+  between commit and checkpoint, each order once and typed; planted: a resume filter that admits
+  everything).
+
+### Added: the Iceberg dead-letter table
+
+A row that cannot be written typed goes to `dead_letter_table` (default `dead_letters`) with a
+reason from a closed set — `no_shape`, `no_row`, `unavailable_columns`, `value_mismatch`,
+`missing_required`, `unknown_field`, `column_conflict` — a detail naming the column, the source
+table, operation, position, and the event after transforms. A value is written only if it
+converts exactly; a withheld column (unchanged TOAST) is dead-lettered, not written as null.
+`rustcdc_iceberg_dead_letter_rows_total{reason}` counts them; `CDCIcebergDeadLetterRows` fires
+on any.
+
+- *Evidence*: `a_bad_value_is_dead_lettered_and_counted`,
+  `a_withheld_column_is_dead_lettered_not_written_null`,
+  `a_retyped_column_is_dead_lettered_column_conflict`,
+  `a_key_only_row_without_a_required_column_is_dead_lettered`,
+  `the_reasons_in_the_docs_are_the_closed_set`,
+  `iceberg_dead_letter_rows_reach_the_prometheus_output_by_reason`.
+
+### Fixed: PostgreSQL value text followed the session's settings
+
+`DateStyle`, `TimeZone` and `bytea_output` changed how dates, timestamps and `bytea` were
+written. Every connection, replication and SQL, pins `DateStyle`, `IntervalStyle`, `TimeZone`,
+`bytea_output` and `extra_float_digits`.
+
+- *Evidence*: `the_startup_packet_pins_the_session_value_formats`; the
+  `postgres_value_representation_integration` container suite.
+
+### Fixed: MySQL and MariaDB values read differently from snapshot and binlog
+
+- `TIMESTAMP` is an instant written with `Z` (the snapshot session is pinned to UTC);
+  `DATETIME` has no zone.
+- `TIME` is a duration of up to 838 hours, not wrapped at 24.
+- `BIT(n)` is its unsigned value.
+- JSON is the compact form from both paths.
+- The incremental snapshot renders rows by the stream's typed rule.
+
+- *Evidence*: `a_binlog_timestamp_reads_as_the_snapshot_does`, `a_time_beyond_a_day_keeps_its_hours`,
+  `a_bit_column_is_its_unsigned_value_whatever_its_bytes`, `json_text_reads_as_the_binlogs_compact_form`,
+  `without_column_metadata_a_datetime_is_written_as_one`; the `mysql_type_fidelity_integration`
+  container suite.
+
+### Fixed: a SQL Server snapshot dropped its null columns
+
+`FOR JSON` omits null columns unless told otherwise, and an absent column means "not captured".
+Both queries include nulls.
+
+- *Evidence*: `a_snapshot_row_keeps_its_null_columns`; the `sqlserver_snapshot_integration`
+  container suite.
+
+### Fixed: a stalled sink cost the PostgreSQL replication connection
+
+Only a poll sent the Standby Status Update, so a sink that held the pipeline longer than
+`wal_sender_timeout` got the connection closed and everything since the last confirmed position
+replayed. A heartbeat sends the update while nobody reads, reporting only the durably
+checkpointed position. It runs every 6 s, so a `wal_sender_timeout` below 10 s can still end
+the connection during a long stall.
+
+- *Evidence*: `a_stalled_sink_keeps_the_replication_connection` (container: a batch held 30 s at
+  `wal_sender_timeout = 10s`; failed before the fix; planted: the heartbeat never started),
+  `a_shared_stream_sends_feedback_while_nobody_reads_it`.
+
+### Fixed: a PostgreSQL error an operator must fix was retried forever
+
+No PostgreSQL path produced the documented `AuthFailed` or `SlotNotFound`. Server errors are
+classified by SQLSTATE on every connection and on a running stream: `28…` `AuthFailed`, `42704`
+(dropped slot or publication) `SlotNotFound`, `53…` `QuotaExceeded`, a broken connection or
+shutdown `NetworkTransient`. At startup a missing publication is `SlotNotFound` and a role
+without `REPLICATION` is `AuthFailed`, each naming the fix. Anything else is retried.
+
+- *Evidence*: `a_refused_password_is_an_auth_failure_not_a_retry` (container; planted: the
+  connect error left unclassified), `an_error_on_a_running_stream_is_classified_by_its_sqlstate`,
+  `a_server_error_is_classified_by_its_sqlstate`.
+
+### Added: `origin = "none"` for PostgreSQL
+
+`[source] origin = "none"` leaves out rows a logical-replication subscriber applied, so a
+bidirectional setup does not echo changes back. Both WAL transports pass it to the slot.
+Requires PostgreSQL 16; refused at startup on an earlier server, naming its version.
+
+- *Evidence*: `origin_none_leaves_out_rows_a_replication_peer_applied` (container, both
+  transports; planted: the option dropped from the SQL transport),
+  `the_peek_sends_the_same_plugin_options_as_start_replication`,
+  `origin_none_is_refused_before_postgres_16`.
+
+### Changed: a configuration error names its key
+
+serde reported every error inside the `type`-tagged `[source]` table at `source`. Every
+deserialization error leads with the key's path: `source.origin: unknown variant …`.
+
+- *Evidence*: `postgres_origin_round_trips_and_defaults_to_any` (planted: the path inside
+  `[source]` dropped).
+
+### Fixed: MSK IAM credentials never renewed
+
+The Kafka sink read the `AWS_*` key variables once at start, so instance profiles, task roles
+and web identity did not work and temporary credentials lapsed. Credentials come from the AWS
+SDK's default chain, renewed five minutes before they expire; the region from `sasl.region` or
+the SDK's region chain.
+
+- *Evidence*: `msk_credentials_are_renewed_before_they_expire` (planted: a cache that ignores
+  expiry), `msk_credentials_carry_the_session_token_and_region`,
+  `a_missing_msk_credential_names_the_setting_and_is_asked_again`.
+
+### Added: secrets from files
+
+`{ file = "path" }` is accepted wherever `{ env = "VAR" }` is, relative to the config file and
+without its trailing newline, so a Kubernetes or Docker secret mount works directly. An
+unreadable file fails the load naming file and field.
+
+- *Evidence*: `file_referenced_secrets_load_relative_to_the_config_file` (planted: the newline
+  kept), `rejects_an_unreadable_secret_file`.
+
+### Fixed: every deferred secret was logged as inline plaintext
+
+`SecretString`'s deserializer warned for every secret, including resolved `{ env }` references.
+The warning is gone; the loader's check of the raw document is the policy.
+
+- *Evidence*: `deserializing_a_secret_logs_nothing` (planted: the old warning).
+
+### Changed: no `unsafe` anywhere
+
+Every library and binary root carries `#![forbid(unsafe_code)]` and the workspace lint is
+`forbid`. Tests take their environment from `.cargo/config.toml` instead of
+`std::env::set_var`.
+
+- *Evidence*: `no_workspace_crate_uses_unsafe_and_every_root_forbids_it` (planted: an `unsafe`
+  block in a crash worker; `forbid` removed from a crate root).
+
+### Changed: wasmtime 51, core modules only
+
+wasmtime 51.0.1 is built without the component model, GC, threads and stack switching, which a
+transform never uses and which carried most of its 2026 advisories. `serde_json` is 1.0.157.
+
+### Added: a security policy
+
+`SECURITY.md` names the private reporting channel, what to include, what is supported and what
+is in scope.
+
+### Fixed: a release evicted main's CI caches
+
+`release.yml` wrote its image cache under the tag, where no later run reads it, evicting the
+caches pull requests restore. The release reads main's image cache and writes none; release and
+nightly Rust caches save on main only. A SQL Server container that crashes during its own
+startup is replaced once.
+
+- *Evidence*: `every_workflow_writes_caches_on_main_only` (failed on the three writers);
+  `the_cache_check_fires_on_a_write_off_main` plants both shapes.
+
+### Added: `cargo xtask notes`
+
+A gate step that checks the maintainers' local design notes against the tree: crate versions,
+tested versions, container tags, and no printed test counts. Without the notes, as in CI, it
+reports a skip.
+
+- *Evidence*: unit tests per check, each planted against a false claim;
+  `a_tag_that_looks_like_an_option_is_searched_for_not_obeyed` (failed before the fix).
+
+### Breaking
+
+- Iceberg: the default layout is `table_per_source`; `schema_mode` and `table_name` are removed
+  (rejected as unknown keys). The event-log table is named by `table`, and its `event_json` is
+  required.
+- Iceberg: `table_per_source` refuses `runtime.row_shape = "id"`; `event_log` refuses a
+  templated `table`.
+- PostgreSQL, MySQL, MariaDB and SQL Server values change form where the session or capture
+  path decided it: dates and timestamps, MySQL `TIME`, `BIT` and JSON, SQL Server snapshot
+  nulls.
+- MSK IAM reads credentials through the AWS SDK chain, not the three key variables directly.
+- PostgreSQL: a refused login, a role without `REPLICATION`, and a missing publication or slot
+  are classified errors the runtime does not retry. An embedder matching on
+  `Error::SourceError` for them matches `source_kind()` instead.
+- `PostgresSourceConfig` gains `origin`; struct literals use `..Default::default()`.
+- A configuration deserialization error reads `<key path>: <problem>` instead of
+  `failed to deserialize migrated configuration: <problem>`.
+
+### Migrating
+
+- An Iceberg sink that relied on the event log sets `layout = "event_log"` and
+  `table = "<the old table_name>"`, drops `schema_mode`, and points at a new table, because
+  `event_json` is now required.
+- A consumer that parsed a server-local timestamp, an escaped `bytea`, a wrapped MySQL `TIME` or
+  a textual `BIT` reads the new forms (each connector's "How values are written").
+- MSK deployments using the three `AWS_*` variables or `AWS_REGION` keep working.
+
 ## 0.25.0
 
 A MySQL or MariaDB transaction larger than memory is captured with bounded memory, as on

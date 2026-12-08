@@ -1,10 +1,10 @@
 +++
 title = "Lineage"
-description = "Report which tables rustcdc reads and where it writes them as OpenLineage events, with the columns that arrive untouched, to Marquez, DataHub, OpenMetadata or any OpenLineage backend."
+description = "Send OpenLineage events from rustcdc to Marquez, DataHub or OpenMetadata: source tables, destinations, column lineage, dataset naming and configuration."
 weight = 66
 +++
 
-With `[lineage]` declared, `rustcdc run` reports its part of your data's path as
+With `[lineage]` declared, the rustcdc server reports its part of your data's path as
 [OpenLineage](https://openlineage.io) run events: every source table it delivered rows from,
 every destination those rows reached, and, where it can prove it, which columns arrived exactly
 as captured. A lineage backend then draws the hop from your database to Kafka, Iceberg,
@@ -16,7 +16,7 @@ job = "orders-cdc"
 url = "https://marquez.example.com"
 ```
 
-## What is reported
+## What does rustcdc report? {#what-is-reported}
 
 One OpenLineage **job** per pipeline (`namespace` / `job`), one **run** per process. The run is
 started when the pipeline reaches running and ended when it stops:
@@ -36,7 +36,7 @@ A flow is reported once a batch carrying it has been **committed**. A row that a
 filtered out, that was dead-lettered, or that the router dropped as unrouted went nowhere, and
 makes no flow.
 
-## Where events go
+## Where are lineage events sent? {#where-events-go}
 
 | Configured | Transport |
 |---|---|
@@ -52,7 +52,7 @@ without TLS to a host that is not loopback (unless `allow_insecure`), or writes 
 (a `file` transport at `/dev/stdout`) beside a `stdout` sink, where lineage would interleave with
 the change events. `GET /lineage` and the console say where events go and what configured that.
 
-## Configuration
+## How do I configure lineage? {#configuration}
 
 ```toml
 [lineage]
@@ -92,8 +92,8 @@ Spark or dbt job reading it reports, and the topic it writes is the node its con
 | Kafka | `kafka://{first broker}` | the topic, resolved per table exactly as the sink resolves it |
 | HTTP | `{scheme}://{host}:{port}` | the URL's path; the query is not part of the name |
 | JSONL file | `file` | the path |
-| Iceberg, REST catalog | the catalog URI | `{namespace}.{table_name}`, with a `catalog` facet |
-| Iceberg, S3 Tables | the table-bucket ARN | `{namespace}.{table_name}`, with a `catalog` facet |
+| Iceberg, REST catalog | the catalog URI | `{namespace}.{table}`, the table each row lands in, with a `catalog` facet |
+| Iceberg, S3 Tables | the table-bucket ARN | `{namespace}.{table}`, the table each row lands in, with a `catalog` facet |
 | Snowflake | `snowflake://{account}`, lower-cased | `{database}.{schema}.{pipe}`: rustcdc is configured with the pipe, not its table |
 | Databricks | `unitycatalog://{host of unity_catalog_url}` | the table |
 | Fan-out | each child sink | |
@@ -104,7 +104,7 @@ that renames the table changes the destination's name, never the source's.
 
 Inputs carry a `schema` facet from the captured table shape: column names and declared types.
 
-## Column lineage
+## When is column lineage reported? {#column-lineage}
 
 An output gets a `columnLineage` facet, each column a `DIRECT` / `IDENTITY` copy of the
 same-named source column, exactly when both hold:
@@ -114,16 +114,17 @@ same-named source column, exactly when both hold:
   and narrows it when a transform only removed columns. A surviving shape is the claim that each
   remaining column is the captured one, untouched. One rewritten row ends the claim for that
   flow for the rest of the run.
-- **The destination keeps the row's columns by name**: Kafka, HTTP and JSONL files. An Iceberg or
-  Databricks table holds the change envelope's columns, and a Snowpipe maps the record onto its
-  table, so those outputs get dataset lineage only.
+- **The destination keeps the row's columns by name**: Kafka, HTTP, JSONL files and Iceberg's
+  typed tables. Iceberg's event log and a Databricks table hold the change envelope's columns,
+  and a Snowpipe maps the record onto its table, so those outputs get dataset lineage only. A row
+  the Iceberg sink dead-letters is counted under the table it was meant for.
 
 When the claim cannot be made, no column lineage is sent; nothing is guessed. A projection is
 reported as what it kept.
 
-## It never holds the pipeline
+## Can lineage slow the pipeline? {#it-never-holds-the-pipeline}
 
-Lineage is read after a batch is committed and never written back. Events are queued and sent
+No. Lineage is read after a batch is committed and never written back. Events are queued and sent
 in the background; a backend that is slow, down or refusing costs lineage events, not
 throughput, and does not change the health verdict. Events the queue could not hold are
 dropped, events the backend refused after retries are failed, and both are counted:
@@ -140,7 +141,7 @@ backend is then behind what was delivered, until the next event reaches it.
 
 At shutdown, queued events are given 5 seconds to reach the backend.
 
-## See it without a backend
+## How do I see lineage without a backend? {#see-it-without-a-backend}
 
 `GET /lineage` returns the event last sent and every flow, with the read token:
 
@@ -183,12 +184,12 @@ for `identity`:
 | `identity` | Every row arrived with these columns untouched; the output carries column lineage |
 | `rewritten` | A transform rewrote at least one row of the flow |
 | `unknown` | At least one row arrived without a table shape to compare against |
-| `not_by_name` | The destination does not keep the row's columns by name: Iceberg, Databricks, Snowflake |
+| `not_by_name` | The destination does not keep the row's columns by name: Iceberg's event log, Databricks, Snowflake |
 
 Without `[lineage]` the body is `{"enabled": false}`. The [console](@/docs/console.md#lineage) shows the same, with the column
 mapping per flow and the event to copy.
 
-## Limits
+## Limits of lineage reporting {#limits}
 
 - **Per process.** A run is a process: a restart is a new run with a new id, and the flows it
   reports are the ones it has delivered since it started.

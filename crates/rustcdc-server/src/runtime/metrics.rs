@@ -547,6 +547,8 @@ pub(crate) struct SinkMetricsSnapshot {
     sink_kafka_unkeyed_deletes_total: u64,
     sink_snowflake_rows_appended_total: u64,
     sink_rows_skipped_on_resume_total: u64,
+    /// Committed Iceberg dead-letter rows, by `Reason::ALL` index.
+    sink_iceberg_dead_letter_rows_total: [u64; crate::sink::DEAD_LETTER_REASONS],
     sink_snowflake_channel_reopens_total: u64,
     sink_snowflake_commit_wait_ms_total: u64,
     sink_resume_boundary_mismatches_total: u64,
@@ -1050,6 +1052,27 @@ impl SinkMetricsSnapshot {
             &sink_labels,
             self.sink_terminal_error_other_total,
         );
+        // Every reason is exported from the start for an Iceberg sink, so the first
+        // dead-lettered row is an increase an alert can see, not a series appearing.
+        let dead_letters = self.sink_iceberg_dead_letter_rows_total;
+        if self.sink_name == "iceberg" || dead_letters.iter().any(|n| *n > 0) {
+            for (reason, value) in crate::sink::dead_letter_reasons().zip(dead_letters) {
+                encoder.counter(
+                    "rustcdc_iceberg_dead_letter_rows_total",
+                    "Rows the Iceberg sink wrote to its dead-letter table instead of their typed \
+                     table, by reason. Any increase is data an analyst will not find where they \
+                     look for it",
+                    &[
+                        sink_labels[0].clone(),
+                        MetricLabel {
+                            key: "reason",
+                            value: Cow::Borrowed(reason),
+                        },
+                    ],
+                    value,
+                );
+            }
+        }
         encoder.counter(
             "rustcdc_iceberg_orphaned_data_files_total",
             "Data files no Iceberg snapshot references that the sink could not delete \
@@ -1546,6 +1569,7 @@ pub(crate) fn sink_metrics_snapshot(
         sink_kafka_oauth_token_fetch_failures_total: 0,
         sink_snowflake_rows_appended_total: 0,
         sink_rows_skipped_on_resume_total: 0,
+        sink_iceberg_dead_letter_rows_total: [0; crate::sink::DEAD_LETTER_REASONS],
         sink_snowflake_channel_reopens_total: 0,
         sink_snowflake_commit_wait_ms_total: 0,
         sink_resume_boundary_mismatches_total: 0,
@@ -1678,6 +1702,8 @@ pub(crate) struct RuntimeLoopMetricsAccumulator {
     sink_kafka_unkeyed_deletes_total: u64,
     sink_snowflake_rows_appended_total: u64,
     sink_rows_skipped_on_resume_total: u64,
+    /// Committed Iceberg dead-letter rows, by `Reason::ALL` index.
+    sink_iceberg_dead_letter_rows_total: [u64; crate::sink::DEAD_LETTER_REASONS],
     sink_snowflake_channel_reopens_total: u64,
     sink_snowflake_commit_wait_ms_total: u64,
     sink_resume_boundary_mismatches_total: u64,
@@ -1796,6 +1822,7 @@ impl RuntimeLoopMetricsAccumulator {
             sink_kafka_unkeyed_deletes_total: 0,
             sink_snowflake_rows_appended_total: 0,
             sink_rows_skipped_on_resume_total: 0,
+            sink_iceberg_dead_letter_rows_total: [0; crate::sink::DEAD_LETTER_REASONS],
             sink_snowflake_channel_reopens_total: 0,
             sink_snowflake_commit_wait_ms_total: 0,
             sink_resume_boundary_mismatches_total: 0,
@@ -2110,6 +2137,14 @@ impl RuntimeLoopMetricsAccumulator {
                     .iceberg_orphaned_data_files_total
                     .saturating_sub(before.iceberg_orphaned_data_files_total),
             );
+        for ((total, before), after) in self
+            .sink_iceberg_dead_letter_rows_total
+            .iter_mut()
+            .zip(before.iceberg_dead_letter_rows_total)
+            .zip(after.iceberg_dead_letter_rows_total)
+        {
+            *total = total.saturating_add(after.saturating_sub(before));
+        }
 
         // krafka's counters are already process-cumulative, so these are taken as-is
         // rather than accumulated from the before/after delta. The expiry is a gauge:
@@ -2335,6 +2370,7 @@ impl RuntimeLoopMetricsAccumulator {
         sink_metrics.sink_kafka_unkeyed_deletes_total = self.sink_kafka_unkeyed_deletes_total;
         sink_metrics.sink_snowflake_rows_appended_total = self.sink_snowflake_rows_appended_total;
         sink_metrics.sink_rows_skipped_on_resume_total = self.sink_rows_skipped_on_resume_total;
+        sink_metrics.sink_iceberg_dead_letter_rows_total = self.sink_iceberg_dead_letter_rows_total;
         sink_metrics.sink_snowflake_channel_reopens_total =
             self.sink_snowflake_channel_reopens_total;
         sink_metrics.sink_snowflake_commit_wait_ms_total = self.sink_snowflake_commit_wait_ms_total;
@@ -3114,5 +3150,52 @@ mod end_to_end_lag_tests {
             "a sample beyond the last bound is counted by +Inf only, which the encoder \
              takes from the sample total rather than from this array"
         );
+    }
+
+    /// Dead-letter rows are exported per reason, and an Iceberg sink exports every reason
+    /// at zero from the start, so the first dead-lettered row is an increase an alert sees.
+    #[test]
+    fn iceberg_dead_letter_rows_reach_the_prometheus_output_by_reason() {
+        let mut acc = super::RuntimeLoopMetricsAccumulator::new(
+            "iceberg",
+            "effectively_once",
+            true,
+            "effectively_once",
+            true,
+            true,
+            8,
+            50_000,
+        );
+        let mut rows = [0; crate::sink::DEAD_LETTER_REASONS];
+        rows[3] = 4;
+        acc.record_sink_delivery_delta(
+            crate::sink::SinkDeliveryMetrics::default(),
+            crate::sink::SinkDeliveryMetrics {
+                iceberg_dead_letter_rows_total: rows,
+                ..crate::sink::SinkDeliveryMetrics::default()
+            },
+        );
+        let out = super::SinkMetricsSnapshot {
+            sink_name: "iceberg".to_string(),
+            sink_iceberg_dead_letter_rows_total: acc.sink_iceberg_dead_letter_rows_total,
+            ..super::SinkMetricsSnapshot::default()
+        }
+        .render_prometheus();
+        assert!(
+            out.contains(r#"rustcdc_iceberg_dead_letter_rows_total{sink="iceberg",reason="value_mismatch"} 4"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                r#"rustcdc_iceberg_dead_letter_rows_total{sink="iceberg",reason="no_shape"} 0"#
+            ),
+            "{out}"
+        );
+        let other = super::SinkMetricsSnapshot {
+            sink_name: "kafka".to_string(),
+            ..super::SinkMetricsSnapshot::default()
+        }
+        .render_prometheus();
+        assert!(!other.contains("rustcdc_iceberg_dead_letter_rows_total"));
     }
 }

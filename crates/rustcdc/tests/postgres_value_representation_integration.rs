@@ -1,16 +1,11 @@
 //! The same column must have the same JSON type whichever path it arrived by.
 //!
-//! This is the test that would have caught the defect it exists for. A row backfilled by a
-//! snapshot gave `{"id": 1}` while the same row updated a moment later gave `{"id": "1"}`,
-//! because the chunk read went through `row_to_json` (which preserves SQL types) and the
-//! live stream came from pgoutput (which is text). A sink reaching for `as_i64()` read one
-//! and silently saw `None` for the other.
+//! The snapshot's chunk read goes through `row_to_json`, which preserves SQL types, while the
+//! stream is pgoutput text; a sink reaching for `as_i64()` on one would see `None` on the
+//! other. The per-path suites each agree with themselves, so only a cross-path test catches it.
 //!
-//! Nothing asserted cross-path consistency, so nothing objected — the per-path type-fidelity
-//! suites each checked their own path and agreed with themselves.
-//!
-//! The contract is now: **every scalar column value is a JSON string, on every capture path
-//! and every connector; SQL `NULL` is JSON `null`.** Text is the lossless form —
+//! The contract: **every scalar column value is a JSON string, on every capture path and every
+//! connector; SQL `NULL` is JSON `null`.** Text is the lossless form —
 //! `numeric(38,4)` and `int8` above 2^53 do not survive a JSON number, which becomes an
 //! IEEE-754 double in most consumers.
 
@@ -39,7 +34,10 @@ const CREATE_TABLE: &str = "CREATE TABLE public.repr (
      ratio DOUBLE PRECISION NOT NULL,
      flag BOOLEAN NOT NULL,
      label TEXT,
-     absent TEXT
+     absent TEXT,
+     at TIMESTAMPTZ NOT NULL,
+     day DATE NOT NULL,
+     bytes BYTEA NOT NULL
  );
  ALTER TABLE public.repr REPLICA IDENTITY FULL;
  CREATE PUBLICATION repr_pub FOR TABLE public.repr;";
@@ -67,6 +65,17 @@ async fn snapshot_and_stream_agree_on_the_json_type_of_every_column() -> rustcdc
             "max_replication_slots=8",
             "-c",
             "max_wal_senders=8",
+            // A server whose defaults write every value differently from what the envelope
+            // documents. The connector pins its own session settings; without them each of
+            // these reaches a consumer in the server's form.
+            "-c",
+            "TimeZone=Europe/Berlin",
+            "-c",
+            "DateStyle=SQL, DMY",
+            "-c",
+            "bytea_output=escape",
+            "-c",
+            "IntervalStyle=sql_standard",
         ])
         .start()
         .await
@@ -101,7 +110,8 @@ async fn snapshot_and_stream_agree_on_the_json_type_of_every_column() -> rustcdc
     admin
         .batch_execute(
             "INSERT INTO public.repr VALUES
-             (1, 9223372036854775807, 12345678901234.5678, 0.1, true, 'snapshot', NULL);",
+             (1, 9223372036854775807, 12345678901234.5678, 0.1, true, 'snapshot', NULL,
+              '2026-07-20 12:34:56.789+02', '2026-07-20', '\\xdeadbeef');",
         )
         .await
         .map_err(|error| rustcdc::Error::SourceError(error.to_string()))?;
@@ -147,7 +157,8 @@ async fn snapshot_and_stream_agree_on_the_json_type_of_every_column() -> rustcdc
     admin
         .batch_execute(
             "INSERT INTO public.repr VALUES
-             (2, 9223372036854775807, 12345678901234.5678, 0.1, true, 'stream', NULL);",
+             (2, 9223372036854775807, 12345678901234.5678, 0.1, true, 'stream', NULL,
+              '2026-07-20 12:34:56.789+02', '2026-07-20', '\\xdeadbeef');",
         )
         .await
         .map_err(|error| rustcdc::Error::SourceError(error.to_string()))?;
@@ -227,6 +238,11 @@ async fn snapshot_and_stream_agree_on_the_json_type_of_every_column() -> rustcdc
         // which invokes exactly the same function — so the two agree character for
         // character rather than merely agreeing on the JSON type.
         assert_eq!(row["flag"], serde_json::json!("t"));
+        // ISO, in UTC, and hex, whatever the server's own defaults: the session settings
+        // the connector pins reach both the snapshot's query and pgoutput.
+        assert_eq!(row["at"], serde_json::json!("2026-07-20 10:34:56.789+00"));
+        assert_eq!(row["day"], serde_json::json!("2026-07-20"));
+        assert_eq!(row["bytes"], serde_json::json!("\\xdeadbeef"));
         // SQL NULL stays distinguishable from the string "null".
         assert_eq!(
             row["absent"],

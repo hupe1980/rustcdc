@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "Capture row-level changes from PostgreSQL, MySQL, MariaDB, SQL Server or Snowflake — as a server you run or a Rust crate you embed."
+description = "rustcdc documentation: capture row-level changes from PostgreSQL, MySQL, MariaDB, SQL Server or Snowflake, as a server you run or a Rust crate you embed."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"
@@ -79,6 +79,7 @@ These pages cover both. Where something applies to only one, the page says so at
 | | |
 |---|---|
 | [Server configuration](@/docs/configuration.md) | Every TOML field, with defaults and worked examples |
+| [Iceberg sink](@/docs/iceberg.md) | Typed tables per source, outbox events by JSON Schema, the dead-letter table |
 | [Library options](@/docs/config-reference.md) | Every `RuntimeOptions` field, in terms of the failure it prevents |
 | [Schema evolution](@/docs/schema-evolution.md) | DDL handling, schema history, registry compatibility |
 | [Feature flags](@/docs/feature-policy.md) | What each cargo feature costs and why connectors are opt-in |
@@ -88,9 +89,9 @@ These pages cover both. Where something applies to only one, the page says so at
 | | |
 |---|---|
 | [API guide](@/docs/api.md) | The embedding model: lifecycle, acknowledgement, transforms, codecs |
-| [Transforms](@/docs/transforms.md) | Masking, routing, outbox, and sandboxed WASM modules |
+| [WASM transforms](@/docs/transforms.md) | Your own logic per event, in a WebAssembly sandbox |
 | [WASM transform SDK](@/docs/wasm-transform-sdk.md) | The guest ABI and its limits |
-| [Writing a connector](@/docs/adapter-sdk.md) | A source the runtime treats as first-class |
+| [Sink adapter SDK](@/docs/adapter-sdk.md) | A custom sink, verified against the conformance suite |
 
 ## Run it
 
@@ -104,17 +105,14 @@ These pages cover both. Where something applies to only one, the page says so at
 | [Troubleshooting](@/docs/troubleshooting.md) | Organised by symptom |
 | [Security](@/docs/security.md) | Transport defaults, secret handling, known exposure |
 
-## Reading the delivery guarantees
+## What do the delivery guarantees promise?
 
-Two claims are load-bearing, and both are narrower than the words usually imply:
+Both are narrower than the words usually imply:
 
 - **`at_least_once`** — a crash can replay the events of one uncheckpointed batch.
   Duplicates are possible; loss is not. Sinks must be idempotent on a key you control.
-- **`effectively_once`** — a batch's records and its checkpoint commit together: in one
-  Kafka transaction, or by a Snowflake channel's offset token. It is *not* end-to-end
-  exactly-once in every configuration, and
-  [the limits are written down](@/docs/concepts.md#3-delivery-contracts) rather than
-  glossed over.
-
-Where a guarantee has a limit, the limit is next to the guarantee. If rustcdc cannot do
-something, these pages say so.
+- **`effectively_once`** — a batch's records and its position commit together: in one
+  Kafka transaction, or as a position the destination records (a Snowflake channel's offset
+  token, a marker in each Iceberg snapshot). It is *not* end-to-end exactly-once in every
+  configuration; [the limits](@/docs/concepts.md#3-delivery-contracts) are next to the
+  guarantee.

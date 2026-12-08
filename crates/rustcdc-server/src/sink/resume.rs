@@ -115,10 +115,12 @@ impl ResumeFilter {
     }
 }
 
-/// Numbers the events a sink receives from the durable checkpoint, and filters them.
+/// Numbers the events a sink receives from the durable checkpoint.
+///
+/// One per sink: a sink writing several tables numbers every event once, and each table's
+/// filter compares against the same numbers.
 #[derive(Debug, Default)]
-pub(crate) struct Resume {
-    filter: ResumeFilter,
+pub(crate) struct Counter {
     /// The durable checkpoint `received` counts from.
     base: Option<u64>,
     /// Events received since `base`: the index of the last one.
@@ -127,8 +129,87 @@ pub(crate) struct Resume {
     /// re-sent from at or before here, so resuming the count from it can only overcount —
     /// which skips fewer rows, never one the destination lacks.
     received_at_flush: u64,
+}
+
+impl Counter {
+    /// The position of the next event, counted from durable checkpoint `checkpoint`.
+    ///
+    /// The state backend saves only between batches, after the runtime acknowledged every
+    /// event the sink has received; so a new checkpoint covers all of them, and the count
+    /// restarts from it.
+    pub(crate) fn next(&mut self, checkpoint: u64, source_offset: &str) -> Position {
+        if self.base != Some(checkpoint) {
+            self.base = Some(checkpoint);
+            self.received = 0;
+            self.received_at_flush = 0;
+        }
+        self.received += 1;
+        Position::new(checkpoint, self.received, source_offset)
+    }
+
+    /// The runtime's flush succeeded: a retried batch starts after here.
+    pub(crate) fn flushed(&mut self) {
+        self.received_at_flush = self.received;
+    }
+
+    /// The runtime re-sends the batch from its last acknowledgement, which is at or before
+    /// the last successful flush.
+    pub(crate) fn rewind(&mut self) {
+        self.received = self.received_at_flush;
+    }
+}
+
+/// Rows skipped on resume, and resume boundaries that did not match, for one sink.
+#[derive(Debug, Default)]
+pub(crate) struct Skips {
     pub(crate) rows_skipped: u64,
     pub(crate) boundary_mismatches: u64,
+}
+
+impl Skips {
+    /// Run `filter` on the event at `position`, counting what it skips. `Ok(true)` delivers.
+    ///
+    /// # Errors
+    ///
+    /// The destination's position, when it names a newer checkpoint than `position`.
+    pub(crate) fn admit(
+        &mut self,
+        filter: &mut ResumeFilter,
+        position: &Position,
+        source_offset: &str,
+        destination: &str,
+    ) -> Result<bool, Position> {
+        match filter.admit(position)? {
+            Admission::Deliver => Ok(true),
+            Admission::Skip => {
+                self.rows_skipped += 1;
+                Ok(false)
+            }
+            Admission::SkipLast { matches } => {
+                self.rows_skipped += 1;
+                if !matches {
+                    self.boundary_mismatches += 1;
+                    tracing::warn!(
+                        destination,
+                        position = %position.encode(),
+                        source_offset,
+                        "the replay did not reproduce the event the destination committed last: \
+                         the source replayed from before the checkpoint, or a transform dropped a \
+                         different set of events. Rows near the resume point may be duplicated."
+                    );
+                }
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// A [`Counter`] and one destination's [`ResumeFilter`]: a sink that writes one place.
+#[derive(Debug, Default)]
+pub(crate) struct Resume {
+    counter: Counter,
+    filter: ResumeFilter,
+    pub(crate) skips: Skips,
 }
 
 /// What [`Resume::admit`] decided.
@@ -154,11 +235,7 @@ impl Resume {
         self.filter = ResumeFilter::default();
     }
 
-    /// Number the next event, counted from durable checkpoint `checkpoint`, and decide.
-    ///
-    /// The state backend saves only between batches, after the runtime acknowledged every
-    /// event the sink has received; so a new checkpoint covers all of them, and the count
-    /// restarts from it.
+    /// Number the next event and decide.
     ///
     /// # Errors
     ///
@@ -169,46 +246,23 @@ impl Resume {
         source_offset: &str,
         destination: &str,
     ) -> Result<Decision, Position> {
-        if self.base != Some(checkpoint) {
-            self.base = Some(checkpoint);
-            self.received = 0;
-            self.received_at_flush = 0;
-        }
-        self.received += 1;
-        let position = Position::new(checkpoint, self.received, source_offset);
-        match self.filter.admit(&position)? {
-            Admission::Deliver => Ok(Decision::Deliver(position)),
-            Admission::Skip => {
-                self.rows_skipped += 1;
-                Ok(Decision::Skip)
-            }
-            Admission::SkipLast { matches } => {
-                self.rows_skipped += 1;
-                if !matches {
-                    self.boundary_mismatches += 1;
-                    tracing::warn!(
-                        destination,
-                        position = %position.encode(),
-                        source_offset,
-                        "the replay did not reproduce the event the destination committed last: \
-                         the source replayed from before the checkpoint, or a transform dropped a \
-                         different set of events. Rows near the resume point may be duplicated."
-                    );
-                }
-                Ok(Decision::Skip)
-            }
+        let position = self.counter.next(checkpoint, source_offset);
+        if self
+            .skips
+            .admit(&mut self.filter, &position, source_offset, destination)?
+        {
+            Ok(Decision::Deliver(position))
+        } else {
+            Ok(Decision::Skip)
         }
     }
 
-    /// The runtime's flush succeeded: a retried batch starts after here.
     pub(crate) fn flushed(&mut self) {
-        self.received_at_flush = self.received;
+        self.counter.flushed();
     }
 
-    /// The runtime re-sends the batch from its last acknowledgement, which is at or before
-    /// the last successful flush.
     pub(crate) fn rewind(&mut self) {
-        self.received = self.received_at_flush;
+        self.counter.rewind();
     }
 }
 
@@ -308,6 +362,9 @@ mod tests {
             resume.admit(5, "0/3", "test"),
             Ok(Decision::Deliver(_))
         ));
-        assert_eq!((resume.rows_skipped, resume.boundary_mismatches), (2, 1));
+        assert_eq!(
+            (resume.skips.rows_skipped, resume.skips.boundary_mismatches),
+            (2, 1)
+        );
     }
 }

@@ -1,12 +1,13 @@
 +++
 title = "Debezium-compatible JSON"
-description = "The experimental debezium_json codec: Debezium's PostgreSQL change-event JSON from rustcdc, typed from each row's shape, so consumers written against Debezium need no change."
+description = "Emit Debezium-compatible PostgreSQL change events from rustcdc with the experimental debezium_json codec: config, value types, keys, differences, refusals."
 weight = 165
 +++
 
-The `debezium_json` codec writes what Debezium's PostgreSQL connector writes with
-`key.converter.schemas.enable=false` and `value.converter.schemas.enable=false`. A consumer
-written against Debezium reads rustcdc's records unchanged: `op` codes `c` `u` `d` `r` `t` `m`, a
+rustcdc emits Debezium-compatible JSON through the `debezium_json` codec, which writes what Debezium's
+PostgreSQL connector writes with `key.converter.schemas.enable=false` and
+`value.converter.schemas.enable=false`, so a consumer written against Debezium reads rustcdc's
+records unchanged: `op` codes `c` `u` `d` `r` `t` `m`, a
 `source` block, typed values, the unavailable-value placeholder, null keys and tombstones where
 Debezium has them.
 
@@ -44,7 +45,7 @@ assert!(delivery.unkeyed_when_keyless && delivery.split_key_changes);
 # }
 ```
 
-## How it is proven
+## How is compatibility verified?
 
 A golden corpus in the crate, `fixtures/debezium_json/`, holds the same PostgreSQL statements
 captured by **Debezium Server 3.6.0.Final** and by rustcdc, side by side on one publication and
@@ -53,7 +54,7 @@ two slots, in both decimal modes. A test encodes every rustcdc event and require
 mapping was checked to fail that test when planted wrong. `fixtures/debezium_json/rig/record.sh`
 re-records it against a new release.
 
-## Values
+## How are PostgreSQL values typed?
 
 Every value is typed from the row's [shape](@/docs/schema-evolution.md#every-row-carries-its-shape),
 the declared type the row carries, with Debezium's defaults (`time.precision.mode = adaptive`,
@@ -107,7 +108,7 @@ integers for an integer array, and base64 for `bytea`.
 - The topic is whatever the sink's `topic` renders. A message's table is `<prefix>__messages`;
   route it to `<name>.message` if consumers expect Debezium's topic.
 
-## What it refuses
+## What does the codec refuse?
 
 At load, naming the setting:
 

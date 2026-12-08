@@ -1,25 +1,15 @@
 +++
 title = "API guide"
-description = "The rustcdc embedding model: runtime lifecycle, acknowledgement semantics, transforms, codecs and schema registries."
+description = "The rustcdc Rust API: CdcRuntime lifecycle, Event and partial payloads, ack and checkpoint semantics, custom sources, transforms and schema registries."
 weight = 30
 +++
 
-This document is the primary API reference for embedding rustcdc in Rust applications.
+The rustcdc library API centres on four types: `RuntimeConfig` builds a runtime, `CdcRuntime`
+runs it and hands out events, `RuntimeSourceConfig` selects the source connector, and
+`EventBatch` with its `AckMode` makes delivery loss-safe. This page is the reference for
+embedding them; for a first walkthrough see [Embed rustcdc](@/docs/embedding.md).
 
-## Audience
-
-This guide is for engineers integrating rustcdc as a library and building custom runtime loops.
-
-## API Surface
-
-The core embedder API is centered on:
-
-- `RuntimeConfig` for runtime construction
-- `CdcRuntime` for lifecycle and event delivery
-- `RuntimeSourceConfig` for source selection
-- `EventBatch` and `AckMode` for loss-safe delivery semantics
-
-## Runtime Construction
+## How do I construct a runtime?
 
 `RuntimeConfig` binds four concerns:
 
@@ -87,9 +77,7 @@ async fn durable_schema_history_config() -> rustcdc::Result<()> {
 }
 ```
 
-## Runtime Lifecycle
-
-The canonical lifecycle is:
+## What is the runtime lifecycle?
 
 1. create runtime with `CdcRuntime::new`
 2. start runtime with `start()`
@@ -120,7 +108,7 @@ async fn run_once() -> Result<()> {
 }
 ```
 
-## Source Selection
+## How do I select a source?
 
 `RuntimeSourceConfig` selects the source connector at runtime:
 
@@ -128,8 +116,9 @@ async fn run_once() -> Result<()> {
 - `Mysql(MysqlSourceConfig)`
 - `MariaDb(MariaDbSourceConfig)`
 - `SqlServer(SqlServerSourceConfig)`
+- `Disabled` — no connector, for tests and custom sources
 
-Prefer the associated constructors when building embedder code for readability:
+Each has an associated constructor:
 
 `RuntimeSourceConfig::postgres(...)`
 `RuntimeSourceConfig::mysql(...)`
@@ -137,13 +126,11 @@ Prefer the associated constructors when building embedder code for readability:
 `RuntimeSourceConfig::sqlserver(...)`
 `RuntimeSourceConfig::disabled()`
 
-Source configuration in library code is explicit and typed; environment parsing
-belongs in host applications or examples that map `CDC_RS_*` variables into
-connector config values.
+Library configuration is typed; reading environment variables is the host application's job.
 
-The runtime also exposes connector capability metadata via `source_capabilities()` and validates incompatible settings (for example, snapshot tables for a source that does not support snapshots). Capability metadata includes `snapshot_checkpoint_resume`, which is `true` for PostgreSQL, MySQL, and SQL Server. Snapshot checkpoints resume through connector-native cursor state and keep stream bootstrap aligned with the saved snapshot watermark.
+`source_capabilities()` reports what the connector supports, and the runtime refuses incompatible settings (for example, snapshot tables for a source that cannot snapshot). `snapshot_checkpoint_resume` is `true` for PostgreSQL, MySQL, MariaDB and SQL Server: a snapshot resumes from connector-native cursor state, and the stream starts from the saved snapshot watermark.
 
-## Event Model
+## What does an `Event` contain?
 
 `Event` is the canonical envelope consumed by downstream code.
 
@@ -158,8 +145,6 @@ Key fields include:
 `ConnectorCapabilities::truncate` emit this variant (PostgreSQL, MySQL, MariaDB, and
 SQL Server when `capture_truncate_events` is enabled).
 `Operation::to_str()` returns a `&'static str` for zero-allocation display and comparison.
-
-The event envelope is designed to support stable replay and source-agnostic processing.
 
 ### Constructing events
 
@@ -182,14 +167,9 @@ let event = Event::builder("users", Operation::Insert)
 assert!(event.validate().is_ok());
 ```
 
-This is not ceremony for its own sake. Without `#[non_exhaustive]` plus a builder, every field
-added to the envelope is a breaking change at every construction site — including the ones in
-your code and in this crate's own adapter SDK examples. With them, adding a field is a
-minor-version change.
-
-The builder also sets `envelope_version` for you. Writing that constant by hand is not a
-compile error but makes the event fail validation at the far end of the pipeline, which is a
-poor place to learn about it.
+That makes a new envelope field a minor-version change rather than a break at every
+construction site. The builder also sets `envelope_version`, which, written wrong by hand,
+fails validation only at the far end of the pipeline.
 
 Use `build_validated()` at a source boundary to enforce the envelope contract where the event
 is produced:
@@ -241,9 +221,8 @@ carry none.
 #### Why text rather than typed JSON
 
 **It is the lossless form.** A JSON number is an IEEE-754 double by the time most consumers
-see it. `numeric(38,4)` loses its low digits and `bigint` above 2^53 is corrupted outright —
-silently, in the value rather than in the type, which is the hardest kind of corruption to
-notice. The text form carries `9223372036854775807` and `12345678901234.5678` exactly.
+see it: `numeric(38,4)` loses its low digits and `bigint` above 2^53 is silently corrupted.
+The text form carries `9223372036854775807` and `12345678901234.5678` exactly.
 
 **It is the form the source itself produces.** Every value here is rendered by the column
 type's own output function — the same function PostgreSQL's `pgoutput` calls, which is why a
@@ -425,21 +404,20 @@ the two sets are not the same. A TOASTed column that *was* modified arrives pres
 absent from `before`. Merging the lists would mark a column that genuinely changed as unwritable
 and silently drop the update — so they are never merged.
 
-It hangs off `Full` alone, which is where it was ever meaningful: a key-only image omits its
-non-key columns *by design*, not because of TOAST, and the two kinds of absence must not be
-conflated. The type makes that unrepresentable.
+It exists only on `Full`: a key-only image omits its non-key columns *by design*, not because
+of TOAST, and the type keeps the two kinds of absence apart.
 
 Only relevant if you consume the before-image (computing diffs, building compensating writes). A
 column listed here had *some* prior value; the source could not report it. Do not read its absence
 as "was NULL".
 
-**The wire format is unchanged and every codec carries all three fields.** JSON, Avro, Protobuf
+**Every codec carries all three fields.** JSON, Avro, Protobuf
 and CloudEvents each emit `before`, `before_is_key_only` and `before_unavailable_columns`, and the
 decoders read them back through one shared constructor, so a consumer's contract does not depend
 on which output format it reads — and a self-contradictory envelope is refused identically
 whichever codec carried it.
 
-## Delivery And Acknowledgement Semantics
+## How do delivery and acknowledgement work?
 
 `poll_event_batch()` returns an `EventBatch` that contains events and an `AckMode`.
 
@@ -481,20 +459,16 @@ runtime.stop().await?;   // closes the registered sink
 # }
 ```
 
-`run_to_completion` is exactly `poll → send → flush → acknowledge`, and the value of having
-it in the library is the *order*. Acknowledging before the flush advances the durable
-checkpoint past events the sink never accepted; a crash in that gap loses them, with no error
-raised anywhere and no way to recover them. It is one line to get wrong and it fails months
-later as rows that are simply missing.
+`run_to_completion` is exactly `poll → send → flush → acknowledge`. The order is the point:
+acknowledging before the flush advances the durable checkpoint past events the sink never
+accepted, and a crash in that gap loses them silently.
 
 It returns when the token is cancelled, and on the first source, transform, sink or
 checkpoint error. A batch that failed mid-delivery is not acknowledged, so it is redelivered
 by the next poll — retrying is calling `run_to_completion` again.
 
-Every batch is flushed, and that is not tunable: the acknowledgement cannot outrun the flush
-without giving up the guarantee, so a rarer flush would mean a rarer acknowledgement and a
-growing redelivery window. Batch *inside* the sink instead, and raise `max_buffer_size` to
-hand it more events per call.
+Every batch is flushed, and that is not tunable: the acknowledgement cannot outrun the flush.
+Batch *inside* the sink instead, and raise `max_buffer_size` to hand it more events per call.
 
 Keep the manual loop when the write must be coordinated with something the runtime cannot see
 — your own transaction, a two-phase commit, per-branch error handling across a fan-out.
@@ -508,8 +482,8 @@ that have already left the source. Nothing acknowledges them, so a *restart* rep
 a runtime that keeps polling never sees them again; events added by `enqueue_event` have no
 source to replay from at all.
 
-`tokio::select!` is the obvious way to add a shutdown signal or a control channel, which is
-what makes this worth stating: the hazard is invisible at the call site.
+Racing it in `tokio::select!` against a shutdown signal or control channel is the usual way to
+hit this; the hazard is invisible at the call site.
 
 ```rust,ignore
 // WRONG — drops a batch whenever the token fires mid-poll.
@@ -591,9 +565,7 @@ another stream, such as the incremental-snapshot driver, must forward both metho
 A custom source whose per-event offset is itself a resumable boundary can leave the default
 alone. One that overrides it gets the same treatment as the built-in connectors: the runtime
 checkpoints whatever it returns, **verbatim**, on every source path — not only the
-PostgreSQL one. That generality is the point: a connector that filters at transaction
-granularity relies on it, and reading `event.source.offset` instead would hand it the
-duplicate-per-restart it overrode the method to avoid, with nothing to see it by.
+PostgreSQL one.
 
 Important semantics:
 - not acknowledging after sink durability may replay already-delivered events
@@ -621,7 +593,7 @@ let config = config.with_post_commit_source_confirm_policy(
 # let _ = config;
 ```
 
-### Sink-Side Idempotency Guard
+### Sink-side idempotency guard
 
 For at-least-once replay tolerance, rustcdc provides a built-in
 `EventIdempotencyGuard` helper for consumer loops.
@@ -651,8 +623,7 @@ payload shape so events that share coarse offsets remain distinguishable.
 ### Idempotency guard safety
 
 The fingerprint is content-derived, so two genuinely distinct rows that happen to be
-byte-identical hash identically. That is not hypothetical: an audit or event-log table with no
-primary key can legitimately contain `INSERT INTO pings VALUES ('ok'), ('ok')`, and on a
+byte-identical hash identically: an audit or event-log table with no primary key can contain `INSERT INTO pings VALUES ('ok'), ('ok')`, and on a
 connector that supplies no intra-transaction sequencing both rows share one source offset.
 Suppressing the second is permanent, silent data loss — the checkpoint advances past it and
 nothing downstream can recover it.
@@ -671,7 +642,7 @@ too small for this deployment's replay distance, so duplicates older than the wi
 suppressed. Delivery stays correct; a sink relying on the guard will start seeing repeats.
 Raise `IdempotencyOptions::capacity`.
 
-### Restart Replay Window
+### What replays after a restart?
 
 **The in-memory idempotency guard resets on every process restart.** It provides
 within-session deduplication only, not cross-restart deduplication.
@@ -716,7 +687,7 @@ Unlike `fingerprint_event_transient` (which uses a per-process random seed),
 `fingerprint_event_stable` produces the same fingerprint for the same event
 across restarts, making it safe to persist and check against a durable store.
 
-## Streaming Consumption
+## Consuming batches as a stream
 
 `event_batches()` provides a stream-based consumption model for non-empty batches.
 
@@ -771,7 +742,7 @@ while let Some(batch) = batches.next().await {
 # }
 ```
 
-## Incremental Snapshot API (DBLog Pattern)
+## Incremental snapshot API (DBLog)
 
 `CdcRuntime::start()` supports both classic snapshot + stream handoff and
 runtime-driven incremental snapshot startup (when configured via
@@ -794,13 +765,10 @@ snapshot id, and per table the keyset cursor, completion flag, chunk and row cou
 whether it is paused. It is also on `RuntimeAdminSnapshot::incremental_snapshot`.
 
 > **This — not `SnapshotMetadata::is_last_chunk` — is how you detect completion here.** The
-> three bulk snapshot paths flag the final chunk; the incremental driver never does, and that
-> is deliberate. An incremental snapshot interleaves with the live stream, can be paused,
-> resumed and stopped, and `request_incremental_snapshot` can add a table to one already
-> running — so flagging the chunk that drains the currently-known set is a claim the next
-> request falsifies. A consumer that swapped in a staging table on it would swap early and
-> then keep receiving rows. `IncrementalSnapshotState::is_complete()` survives a restart and
-> tells "finished" apart from "paused" and "stopped", which one boolean on one event cannot.
+> bulk snapshot paths flag the final chunk; the incremental driver never does, because
+> `request_incremental_snapshot` can add a table to a running snapshot, so no chunk is
+> reliably the last. `IncrementalSnapshotState::is_complete()` survives a restart and tells
+> "finished" apart from "paused" and "stopped".
 
 ```rust
 # use rustcdc::CdcRuntime;
@@ -869,10 +837,6 @@ the chunk lands exactly where DBLog puts it. While the tail is held back the dri
 the snapshot rows in between become non-persistent barrier entries and the held-back events
 carry the position forward with their own offsets a moment later.
 
-Delivering the batch whole and the chunk afterwards would hand the consumer the 1200 value
-first and the chunk's older value second — the exact stale-row resurrection the override
-window exists to prevent, moved one step later.
-
 ### Resume across restarts
 
 Each table is read in keyset-paginated chunks. The cursor for the last **fully emitted** chunk
@@ -880,23 +844,19 @@ is persisted inside the connector checkpoint offset — `PostgresOffset::increme
 `MysqlOffset::incremental_snapshot`, `SqlServerOffset::incremental_snapshot` — so it becomes
 durable in the same atomic, fsynced, checksummed write as the stream position.
 
-That coupling is deliberate. A chunk cursor is only meaningful relative to the stream position
-it was captured against; two separately-written records could disagree after a crash between
-them.
+A chunk cursor is meaningful only relative to the stream position it was captured against, so
+the two are written together.
 
 Pass the loaded checkpoint offset to `start_incremental_snapshot(config, resume_from)` and the
 snapshot continues from where it stopped. Resuming re-reads at most one chunk (the one in
-flight when the process stopped), which is at-least-once and bounded by `chunk_size` — not by
-table size. Without the persisted cursor, every restart re-reads every configured table from
-row zero: a duplicate flood proportional to the whole dataset, repeating until a snapshot
-happens to finish inside a single process lifetime.
+flight when the process stopped), so duplicates are bounded by `chunk_size`, not by table size.
 
 `IncrementalSnapshotState` and `IncrementalSnapshotTableState` are public, so a custom
 `Checkpoint` backend can store and return them. If the table's primary key has changed since
 the checkpoint was written, the cursor's arity no longer matches and startup fails with a
 message naming the remedy, rather than silently skipping rows.
 
-## Transaction Boundaries
+## How do I keep a source transaction in one batch?
 
 A delivered batch is cut on `max_buffer_size`, `max_event_bytes` and the commit barrier's free
 capacity. None of those know anything about transactions, so by default a batch can end in the
@@ -939,7 +899,7 @@ above the largest transaction your source produces if the guarantee must hold ab
 Events with no transaction metadata (snapshot rows, and connectors that do not report
 transaction boundaries) are treated as their own boundary and are never trimmed.
 
-## Custom Sources
+## Custom sources
 
 `CdcRuntime::register_source` drives the runtime from any `impl Source`, including one this
 crate does not ship:
@@ -1043,8 +1003,8 @@ fn event_in_bracket(
 ```
 
 The default is the ordinal test — `Inside` when the position is past `low` and at or below
-`high` — and that is correct when your watermark is a single ordered coordinate. Accepting it is a
-real decision, not a formality, and here is why.
+`high` — and that is correct only when your watermark is a single ordered coordinate whose
+position never leads visibility.
 
 **Reaching the log is not the same as becoming visible.** Every engine commits in stages, and the
 log position usually advances before the row is visible to a new snapshot:
@@ -1059,7 +1019,7 @@ Where the position leads visibility, the ordinal test answers `Before` for a tra
 read could not see. The chunk row is not suppressed, and its pre-image is emitted over the newer
 value — silently.
 
-**Each shipped connector answers it differently, which is the point of the hook:**
+**Each shipped connector answers it differently:**
 
 - **PostgreSQL** overrides it with the engine's own visibility rule. A snapshot is
   `(xmin, xmax, xip)`, and a transaction is invisible exactly when `xid >= xmax || xip.contains(xid)`.
@@ -1186,14 +1146,20 @@ The two raw signals are on the snapshot, and on the Prometheus surface as
 See [Operations Runbook](@/docs/embedded-operations.md#health-verdict-idle-vs-stalled) for the
 alerting rules.
 
-## Connection Retry Policy
+## Which errors does the runtime retry?
 
 For transient source connectivity failures, configure `ConnectionRetryPolicy` via
 `RuntimeOptions::with_connection_retry` and pass the options to `RuntimeConfig::with_options`.
 The runtime retries only recoverable errors — an unclassified `SourceError`, a `TimeoutError`,
-or a classified source error whose `SourceErrorKind` is recoverable. `AuthFailed`,
-`SchemaMismatch` and `SlotNotFound` are **not** retried: they need an operator, and retrying
-only delays the page. Fatal configuration errors propagate immediately.
+or a classified source error whose `SourceErrorKind` is recoverable (`NetworkTransient`,
+`QuotaExceeded`, `Unknown`). `AuthFailed`, `SchemaMismatch`, `SlotNotFound` and
+`SlotInvalidated` are **not** retried: they need an operator. Fatal configuration errors
+propagate immediately.
+
+PostgreSQL classifies a server error by its SQLSTATE, on every connection and on a running
+stream: `28…` is `AuthFailed`, `42704` (a dropped slot or publication) `SlotNotFound`, `53…`
+`QuotaExceeded`. At startup a missing publication is `SlotNotFound` and a role without
+`REPLICATION` is `AuthFailed`. Match on `source_kind()`, not on the error's text.
 
 ```rust
 use rustcdc::{ConnectionRetryPolicy, RuntimeOptions};
@@ -1218,7 +1184,7 @@ let config = config.with_options(RuntimeOptions::new().with_connection_retry(pol
 Defaults: 5 retries, 300 ms initial delay, 10 s cap, truncated exponential backoff.
 Set `max_retries: None` for indefinitely-retrying long-running pipelines.
 
-## Transform Configuration
+## Configuring the built-in transforms
 
 `FilterProjectionTransform::new(config)` returns `Result<Self>` — configuration
 errors (for example empty filter values) are caught at construction time rather
@@ -1352,9 +1318,8 @@ running and produces plausible output while doing the opposite of what was confi
 | `FilterProjectionTransform` | rows meant to be excluded are being delivered |
 | `RouteTransform` | events are going to the **default destination**, not the configured one |
 
-Failing closed is not the answer — it would refuse to start over a rule for an optional
-column, and operators would respond by deleting rules. So every rule carries a hit counter,
-and `Transform::unmatched_rules()` returns the ones that never fired:
+Failing closed would refuse to start over a rule for an optional column, so instead every rule
+carries a hit counter, and `Transform::unmatched_rules()` returns the ones that never fired:
 
 ```rust
 use rustcdc::{Transform, UnmatchedRule};
@@ -1387,11 +1352,10 @@ Zero hits is only meaningful **after real traffic**: every rule is unmatched bef
 event, so evaluate against a representative sample rather than at startup.
 
 Filter rules are reported only once they have actually been *evaluated*. `FilterMode::All`
-short-circuits on the first `false`, so a rule an earlier one prevented from running has not
-failed to match — reporting it would be a false positive that trains operators to ignore the
-signal.
+short-circuits on the first `false`, and a rule an earlier one prevented from running has not
+failed to match.
 
-## Transforms
+## Writing a transform: `Transform` and `AsyncTransform`
 
 Two traits, because most stages do not need to await:
 
@@ -1434,8 +1398,7 @@ for the duration of guest execution.
 `Event::primary_key` names the key *columns*; the values live in the row payload.
 Projecting away, renaming, or re-encrypting a key column detaches the two and the event is
 emitted unkeyed — log compaction stops collapsing it and upsert consumers start inserting
-duplicates. The pipeline rejects this rather than letting it through, but the realistic
-ways to hit it are all ordinary-looking config: an `include_columns` list that omits the
+duplicates. The pipeline rejects it; the usual causes are ordinary-looking config: an `include_columns` list that omits the
 PK, a `FieldMappingTransform` rename, or `MaskRule::Encrypt` on a key column (a fresh nonce
 per call gives every event for the same row a different key).
 
@@ -1524,7 +1487,7 @@ drops the one detail that distinguishes them.
 postgres tls connection failed: error connecting to server: Connection refused (os error 61)
 ```
 
-## Schema Registries
+## Which schema registries are supported?
 
 Three backends, behind one encoder surface. All are optional features.
 
@@ -1616,23 +1579,20 @@ resolution, so a message written under an older compatible schema decodes correc
 than being read positionally against the current one.
 
 `GlueAvroConfig` has no `auto_register = false`: `schemreg`'s Glue client offers no
-lookup-by-name API, so the setting could only have been accepted and ignored — which is
-exactly the failure a setting that is accepted and ignored produces.
+lookup-by-name API, so the setting could only be accepted and ignored.
 Glue's `register_schema` is idempotent for identical content.
 
 > **Glue is the one backend with no live-service evidence.** It has no self-hostable
 > implementation, so there is no container to point an integration suite at. Everything
 > rustcdc owns — the Avro conversion, the 18-byte framing, the compression byte, schema
 > identity, error classification, the round trip — is covered against an in-memory fake; the
-> AWS transport itself is `schemreg`'s. This is stated as an evidence gap rather than
-> implied away.
+> AWS transport itself is `schemreg`'s and is not tested against the live service.
 
 ### Retry policy
 
 Registry calls carry a retry policy by default: jittered exponential back-off, honouring
-`Retry-After`. This matters more than it sounds. Schema resolution sits on the **encode
-path**, so before retries existed a single HTTP 503 or a dropped connection failed the
-event — taking the pipeline down for a condition that clears itself in seconds.
+`Retry-After`. Schema resolution sits on the **encode path**, so without it a single HTTP 503
+would fail the event.
 
 Only *transient* conditions are retried: transport failures, HTTP 429, HTTP 5xx. Not-found,
 auth failures, and invalid-schema are permanent and fail immediately, so an outer retry loop
@@ -1697,11 +1657,9 @@ for codec in &codecs {
 }
 ```
 
-The encode method is `encode_async`, **not** `encode`. A trait blanket-implemented over
-another must not reuse its method names: with both `Codec` and `AsyncCodec` in scope,
-`codec.encode(..)` would be an `E0034` ambiguity on every synchronous codec — an error the
-library would be handing its users on the hottest call in the API. `content_type` does share
-a name, because the blanket impl forwards it and both traits return the same value.
+The encode method is `encode_async`, **not** `encode`, so that with both `Codec` and
+`AsyncCodec` in scope `codec.encode(..)` is not an `E0034` ambiguity. `content_type` shares a
+name because the blanket impl forwards it.
 
 Both registry-backed codecs return `key: None` for a keyless event rather than a framed
 empty key, so a Kafka producer round-robins them instead of collapsing every keyless event
@@ -1716,10 +1674,8 @@ conversion.
 The conversion is hand-written rather than derived, and that is load-bearing: `before` and
 `after` are encoded as Avro **`bytes` holding UTF-8 JSON**, which is what keeps the Avro
 schema stable regardless of table structure. A blanket serde mapping sees a byte array where
-`Event` declares a JSON value and fails. Until a live round trip against a real registry was
-added, `ConfluentAvroDecoder` had never successfully decoded an event — the encoder's unit
-tests decoded to a raw Avro value and inspected individual fields rather than reconstructing
-an `Event`, so nothing exercised the path end to end.
+`Event` declares a JSON value and fails. A round trip against a live registry pins the
+decoder end to end.
 
 ### Registry URLs are not interchangeable
 
@@ -1755,7 +1711,7 @@ so an incompatible auto-registration fails with a clear message rather than an o
 
 ### `auto_register = false` means no writes at all
 
-The setting is enforced by the encoders themselves, not only by an explicit preflight call: with
+The encoders enforce it themselves, not only an explicit preflight call: with
 `auto_register = false` all three encoders resolve through
 `SchemaResolution::LookupOnly`, which reads the id without writing. **A read-only
 producer principal — `Subject:Read` and nothing more — is a supported
@@ -1772,9 +1728,7 @@ plausible-looking wrong values rather than an error.
 **Pass the `SchemaType` your codec actually writes.** Each format has different schemas under
 different subject names — Avro and JSON Schema derive subjects from the record name
 (`io.rustcdc.Event`), Protobuf from the message's fully-qualified name (`rustcdc.Event`).
-Through 0.8 preflight checked the Avro schemas unconditionally, so a JSON Schema or Protobuf
-deployment with `auto_register = false` failed against a perfectly correct registry, and one
-with `auto_register = true` ran an Avro compatibility check against a JSON subject.
+Preflight checks the subjects of the `SchemaType` you pass and no other.
 
 Preflight is generic over the client, so an Apicurio deployment gets the same startup check.
 `ApicurioRegistryConfig::preflight` is the shortcut:
@@ -1800,9 +1754,7 @@ Registry errors carry the right retryability instead of all collapsing into one 
 | malformed Confluent framing | `Terminal` | **these exact bytes will never decode** |
 | Avro / JSON deserialisation failure | `Terminal` | same |
 
-The last two matter most. Classified as `Transient` — "safe to retry with backoff" — they would
-send an embedder following the crate's own guidance into retrying a message that can never
-succeed. Malformed bytes do not become well-formed on the next attempt.
+The last two matter most: malformed bytes do not become well-formed on the next attempt.
 
 ### Protobuf
 
@@ -1853,16 +1805,9 @@ kept apart deliberately:
 | `Ok(None)` | The event genuinely has **no** key — TRUNCATE, SCHEMA_CHANGE, no declared primary key, or a payload missing a key column | Publish unkeyed. Round-robin is correct; collapsing every keyless event onto one partition is not |
 | `Err(..)` | Encoding **failed**, for an event that does have a key | Do not publish. Retry or dead-letter it |
 
-Collapsing the third into the second is a silent correctness failure rather than a lost error
-message: a keyed sink reads `None` as "unkeyed", so the record is produced without a key,
-**ordering for that row is lost**, log compaction stops collapsing it — and the record still
-arrives, so nothing looks wrong. That is why the method returns a `Result` rather than a bare
-`Option`: a failure to *build* the key and a genuine absence of one must not collapse into the
-same value.
-
-This mirrors what the transform pipeline already does from the other side: a stage that destroys
-an event's key is rejected with an error naming the stage, rather than emitting the record
-unkeyed. It would have been inconsistent to let an encoder cause the same thing quietly.
+Treating the third as the second would publish the record without a key: **ordering for that
+row is lost** and log compaction stops collapsing it, with nothing looking wrong. The transform
+pipeline applies the same rule: a stage that destroys an event's key is rejected.
 
 ### Cache warming
 
@@ -1881,10 +1826,8 @@ the process lifetime. That is why the cache warms ids but never `get_latest_sche
 can change at any moment.
 
 It accepts **any** `SchemaRegistryClient`, including an erased
-`Arc<dyn DynSchemaRegistryClient>`. Through 0.8 it required the concrete
-`CachedSchemaRegistry<C>`, which made erasure and warming mutually exclusive — and erasure is
-exactly what a deployment with several registry backends needs, since the encoders are
-generic over the client and every variant would otherwise exist twice:
+`Arc<dyn DynSchemaRegistryClient>`, so a deployment with several registry backends can erase
+the client and still warm it:
 
 ```rust,ignore
 use rustcdc::codec::{warm_schema_cache, DynSchemaRegistryClient};
@@ -1904,9 +1847,9 @@ Debezium's Avro converter registers a separate key schema per topic (`{topic}-ke
 record with a single nullable `key` field. `ConfluentAvroEncoder` mirrors this exactly, so a
 consumer written against Debezium's key subject works unchanged.
 
-## Related Documentation
+## Related documentation
 
-- [Getting Started](@/docs/embedding.md)
+- [Embed rustcdc](@/docs/embedding.md)
 - [Configuration Reference](@/docs/config-reference.md)
 - [Architecture](@/docs/architecture.md)
 - [Schema Evolution and DDL Capture](@/docs/schema-evolution.md)
@@ -1915,15 +1858,14 @@ consumer written against Debezium's key subject works unchanged.
 
 ---
 
-## MariaDB Support
+## How is MariaDB supported?
 
-rustcdc supports MariaDB's long-term releases ([Supported versions](@/docs/supported-versions.md))
-via the MySQL protocol stack. The
-`mysql_async` library handles the MariaDB binlog wire protocol transparently.
-rustcdc also provides a first-class `MariaDbSourceConfig` wrapper for explicit
-runtime source typing (`mariadb`) and separate checkpoint namespace handling.
+rustcdc captures MariaDB's long-term releases ([Supported versions](@/docs/supported-versions.md))
+through the MySQL connector. `MariaDbSourceConfig` wraps a `MysqlSourceConfig` with
+`server_flavor` set to MariaDB, which labels the source `mariadb` and gives it its own
+checkpoint namespace; pass it to `RuntimeSourceConfig::mariadb`.
 
-### Capability Matrix
+### Capability matrix
 
 | Capability                 | PostgreSQL | MySQL | MariaDB | SQL Server |
 |----------------------------|:----------:|:-----:|:-------:|:----------:|
@@ -1938,11 +1880,12 @@ runtime source typing (`mariadb`) and separate checkpoint namespace handling.
 
 **Note on schema change events**: Runtime connectors emit canonical `Operation::SchemaChange` events for supported DDL capture paths. Use `rustcdc::ddl_capture` and `rustcdc::schema_history` together when building schema-aware downstream consumers.
 
-**MariaDB nuance**: MariaDB schema-change behavior follows the MySQL connector path and is exercised in integration coverage, but depth may vary by engine/version-specific DDL semantics.
+**MariaDB DDL**: schema changes follow the MySQL connector path and are covered by the integration suites; MariaDB-specific DDL syntax may be parsed less completely than MySQL's.
 
 ### Connecting to MariaDB
 
-Use `MysqlSourceConfig` exactly as you would for MySQL:
+Build the fields as for MySQL, then wrap the config with `MariaDbSourceConfig::new(config)`
+(or start from `MariaDbSourceConfig::default()` and its `with_*` setters):
 
 ```rust
 use rustcdc::source::mysql::MysqlSourceConfig;
@@ -1957,7 +1900,7 @@ let config = MysqlSourceConfig {
 };
 ```
 
-### Known Limitations
+### Known limitations
 
 - Releases outside MariaDB's support window are not tested and not supported.
 - MariaDB Galera Cluster is not tested; CDC from a Galera node may exhibit

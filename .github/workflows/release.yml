@@ -272,9 +272,9 @@ jobs:
           # SLSA provenance (mode=max) and SBOM are stored inline with the manifest.
           provenance: mode=max
           sbom: true
-          # Per-platform GHA cache avoids cross-arch cache pollution.
-          cache-from: type=gha,scope=${{ steps.slug.outputs.slug }}
-          cache-to:   type=gha,scope=${{ steps.slug.outputs.slug }},mode=max
+          # Reads main's amd64 image cache and writes none: a cache written under a tag is
+          # readable by no later run, and it evicts main's from the repository's 10 GB.
+          cache-from: type=gha,scope=container-smoke
 
       # Save the pushed digest so the merge job can reference this image.
       - name: Export digest
@@ -385,6 +385,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
       - uses: ./.github/actions/build-deps
       - name: Mint a short-lived crates.io token
         id: auth

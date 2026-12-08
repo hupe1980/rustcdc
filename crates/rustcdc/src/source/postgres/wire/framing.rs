@@ -235,12 +235,14 @@ where
 pub(super) fn startup_packet(user: &str, database: &str, application_name: &str) -> Vec<u8> {
     let mut body = Vec::with_capacity(128);
     body.extend_from_slice(&PROTOCOL_VERSION_3_0.to_be_bytes());
+    let options = crate::source::postgres::config::session_options();
     for (key, value) in [
         ("user", user),
         ("database", database),
         ("replication", "database"),
         ("client_encoding", "UTF8"),
         ("application_name", application_name),
+        ("options", options.as_str()),
     ] {
         body.extend_from_slice(key.as_bytes());
         body.push(0);
@@ -510,6 +512,27 @@ mod tests {
             packet.ends_with(&[0]),
             "the parameter list must be terminated"
         );
+    }
+
+    /// Value text follows the session, so the replication connection pins the same settings
+    /// the SQL connections do; without them a server whose `DateStyle` or `TimeZone` differs
+    /// streams a format no consumer of this crate parses.
+    #[test]
+    fn the_startup_packet_pins_the_session_value_formats() {
+        let packet = startup_packet("cdc", "app", "rustcdc");
+        let rendered = String::from_utf8_lossy(&packet);
+        for setting in [
+            "-c DateStyle=ISO",
+            "-c TimeZone=UTC",
+            "-c bytea_output=hex",
+            "-c extra_float_digits=3",
+            "-c IntervalStyle=postgres",
+        ] {
+            assert!(
+                rendered.contains("options\0") && rendered.contains(setting),
+                "the startup packet must carry `{setting}`: {rendered:?}"
+            );
+        }
     }
 
     /// A duplex stream: reads come from `reply`, writes accumulate for inspection.

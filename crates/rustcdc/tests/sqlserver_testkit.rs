@@ -73,6 +73,22 @@ pub fn tested_tags() -> Vec<&'static str> {
 pub async fn start_sqlserver_container(
     image_tag: &str,
 ) -> rustcdc::Result<ContainerAsync<GenericImage>> {
+    // SQL Server now and then crashes inside its own startup on a shared runner (its crash
+    // handler dumps core and the container exits). Nothing under test has run yet, so a second
+    // container is a fair retry; a second failure is reported.
+    match start_once(image_tag).await {
+        Err(error) if !is_skip_error(&error) => {
+            // The error carries the whole startup log; its cause is at the end.
+            let error = error.to_string();
+            let tail = &error[error.floor_char_boundary(error.len().saturating_sub(1_500))..];
+            eprintln!("sqlserver {image_tag} failed to start, starting a fresh container: …{tail}");
+            start_once(image_tag).await
+        }
+        started => started,
+    }
+}
+
+async fn start_once(image_tag: &str) -> rustcdc::Result<ContainerAsync<GenericImage>> {
     // SQL Server listens before its startup is over; a suite that connects in that window can
     // be refused for longer than its retries allow on a loaded runner. "Recovery is complete" is
     // the last line of its startup on every tested release.

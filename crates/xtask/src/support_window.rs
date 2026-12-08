@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::process::Command;
 
 const MATRIX_PATH: &str = "crates/rustcdc/tests/support/matrix.txt";
-const MATRIX: &str = include_str!("../../rustcdc/tests/support/matrix.txt");
+pub(crate) const MATRIX: &str = include_str!("../../rustcdc/tests/support/matrix.txt");
 
 /// Which supported releases an engine's matrix must hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,10 +110,10 @@ pub fn run(_args: &[String]) -> Result<(), String> {
 // ── The matrix ───────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
-struct MatrixLine {
-    engine: String,
-    full: String,
-    tested: Vec<String>,
+pub(crate) struct MatrixLine {
+    pub(crate) engine: String,
+    pub(crate) full: String,
+    pub(crate) tested: Vec<String>,
 }
 
 impl MatrixLine {
@@ -131,7 +131,7 @@ impl MatrixLine {
     }
 }
 
-fn parse_matrix(text: &str) -> Result<Vec<MatrixLine>, String> {
+pub(crate) fn parse_matrix(text: &str) -> Result<Vec<MatrixLine>, String> {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
@@ -152,7 +152,7 @@ fn parse_matrix(text: &str) -> Result<Vec<MatrixLine>, String> {
 }
 
 /// The release line a tag belongs to, as endoflife.date names it.
-fn release_of(engine: &str, tag: &str) -> String {
+pub(crate) fn release_of(engine: &str, tag: &str) -> String {
     match engine {
         // `18-alpine` → `18`
         "postgres" => tag.split('-').next().unwrap_or(tag).to_string(),

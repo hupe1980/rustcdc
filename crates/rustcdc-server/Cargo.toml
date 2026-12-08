@@ -10,7 +10,10 @@ homepage.workspace = true
 # The binary ships as a container image, not on crates.io. The library in `crates/rustcdc`
 # is the published artefact.
 publish = false
-description = "Change-data-capture server powered by rustcdc"
+description = "Change data capture (CDC) server: streams PostgreSQL, MySQL, MariaDB and SQL Server changes to Kafka, Iceberg, Snowflake, Databricks, HTTP or files"
+readme      = "README.md"
+keywords    = ["cdc", "change-data-capture", "kafka", "iceberg", "postgres"]
+categories  = ["database", "command-line-utilities"]
 
 [lints]
 workspace = true
@@ -77,6 +80,7 @@ clap = { version = "4", features = ["derive", "env"] }
 # Serialisation
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_path_to_error = "0.1"
 toml = "0.8"
 
 # Layered configuration
@@ -145,6 +149,8 @@ rustlineage = { version = "0.2.0", default-features = false, features = ["client
 # No `rustls` feature on this or the other AWS SDK crates: that name selects
 # `legacy-rustls-ring` (rustls 0.21), a second TLS stack the architecture guard rejects.
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest"] }
+# The credential type and provider trait of the SDK chain `aws-config` loads, for MSK IAM.
+aws-credential-types = "1"
 aws-sdk-glue = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 
 # Snowflake key-pair JWT via `rsa` (RS256, see `mint_jwt`); no extra crypto stack. `rsa` is

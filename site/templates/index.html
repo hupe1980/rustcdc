@@ -2,6 +2,7 @@
 
 {% block head %}
   {% set description = section.description %}
+  {% set current_url = section.permalink %}
   {% set og_type = "website" %}
   {% include "partials/head.html" %}
   {# Structured data is emitted per template rather than from the shared head partial:
@@ -15,11 +16,13 @@
         "@type": "SoftwareSourceCode",
         "name": "rustcdc",
         "description": {{ config.description | json_encode | safe }},
-        "url": {{ config.base_url | json_encode | safe }},
+        "url": {{ section.permalink | json_encode | safe }},
         "codeRepository": {{ config.extra.repo | json_encode | safe }},
-        "programmingLanguage": "Rust",
+        "programmingLanguage": { "@type": "ComputerLanguage", "name": "Rust" },
         "runtimePlatform": "Rust {{ config.extra.rust_version }}+",
-        "license": "https://spdx.org/licenses/Apache-2.0.html",
+        {# The workspace is dual-licensed (`MIT OR Apache-2.0`); naming one would misstate it. #}
+        "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
+        "keywords": "change data capture, CDC, Rust, PostgreSQL logical replication, MySQL binlog, MariaDB, SQL Server CDC, Kafka, Apache Iceberg, Snowflake, Debezium alternative",
         "author": { "@type": "Person", "name": {{ config.extra.author | json_encode | safe }} },
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS",
@@ -42,6 +45,7 @@
             "programmingLanguage": "Rust",
             "codeRepository": {{ config.extra.repo | json_encode | safe }},
             "url": {{ config.extra.crate_url | json_encode | safe }},
+            "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
             "description": "An embeddable Rust crate that runs change data capture inside your own process, on your own Tokio runtime."
           }
         ]
@@ -55,46 +59,13 @@
       {
         "@type": "FAQPage",
         "mainEntity": [
+          {%- for item in config.extra.faq %}
           {
             "@type": "Question",
-            "name": "Which databases does rustcdc capture from?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "PostgreSQL via logical replication, MySQL and MariaDB via the binary log with GTID positioning, and SQL Server via CDC change tables."
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "Where can rustcdc deliver change events?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "Apache Kafka, Apache Iceberg, Snowflake (Snowpipe Streaming), Databricks (Zerobus Ingest), any HTTP endpoint, newline-delimited JSON files, or stdout. Events can be encoded as JSON, CloudEvents, Avro or Protobuf, using Confluent, Apicurio or AWS Glue schema registries."
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "Does rustcdc support exactly-once delivery?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "Not end to end. With effectively_once a batch\u2019s records and its checkpoint commit together \u2014 in one Kafka transaction, or by a Snowflake channel\u2019s offset token. It requires a transactional Kafka sink with its checkpoint topic on the same cluster, or the Snowflake sink; any other combination is rejected at startup rather than silently degraded."
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "Is rustcdc a server or a library?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "Both, from one repository at one version. rustcdc-server is a configured binary and container image you run. rustcdc is a Rust crate you embed in your own process, where you own the poll loop and the sink. The server is the library plus configuration, sinks, state backends and an operational surface \u2014 not a separate implementation."
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "Does rustcdc require Kafka Connect or a JVM?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "No. It is a single binary with no JVM and no Kafka Connect runtime, and it also ships as a distroless multi-architecture container image."
-            }
-          }
+            "name": {{ item.q | json_encode | safe }},
+            "acceptedAnswer": { "@type": "Answer", "text": {{ item.a | json_encode | safe }} }
+          }{% if not loop.last %},{% endif %}
+          {%- endfor %}
         ]
       }
     ]
@@ -111,13 +82,12 @@
     <h1>Change data capture<br><span class="grad">built in Rust</span></h1>
     <p class="lede">
       Stream every <code>INSERT</code>, <code>UPDATE</code> and <code>DELETE</code> from PostgreSQL,
-      MySQL, MariaDB and SQL Server into Kafka, Iceberg, Snowflake, Databricks, HTTP or files — with delivery
-      contracts that say exactly what they guarantee, a sandboxed WASM transform pipeline,
-      and a signed audit trail.
+      MySQL, MariaDB and SQL Server into Kafka, Iceberg, Snowflake, Databricks, HTTP or files, with
+      delivery contracts that state their limits, sandboxed WASM transforms and a signed audit trail.
     </p>
     <p class="lede lede-sub">
-      Run it as a <strong>server</strong>, or embed it as a <strong>Rust library</strong>.
-      Same runtime, same version, one repository.
+      Run it as a <strong>server</strong> or embed it as a <strong>Rust library</strong>:
+      one runtime, one version ({{ config.extra.version }}), one repository.
     </p>
 
     <div class="cta-row">
@@ -134,6 +104,7 @@
       <li>No Kafka Connect</li>
       <li>Single binary</li>
       <li>Distroless image</li>
+      <li>No <code>unsafe</code></li>
     </ul>
   </div>
 </section>
@@ -142,9 +113,8 @@
   <div class="wrap">
     <h2 id="paths-h" class="section-title">Two ways to run it</h2>
     <p class="section-sub">
-      Both are built and tested from the same commit, against each other, at one version.
-      The server <em>is</em> the library plus configuration, sinks, state backends and an
-      operational surface — not a second implementation.
+      Built and tested from the same commit. The server <em>is</em> the library plus
+      configuration, sinks, state backends and an operational surface.
     </p>
 
     <div class="path-grid">
@@ -153,8 +123,8 @@
         <p class="path-for">You want change data capture <strong>running</strong>.</p>
         <p>
           A configured binary and distroless container image. TOML in; Kafka, Iceberg,
-          Snowflake, Databricks, HTTP or files out. Admin API, Prometheus, OTLP traces, OpenLineage,
-          dead-letter queue, signed audit trail.
+          Snowflake, Databricks, HTTP or files out. Admin API, operator console, Prometheus,
+          OTLP traces, OpenLineage, dead-letter queue, signed audit trail.
         </p>
         <div class="hero-run">
           <code>docker run ghcr.io/hupe1980/rustcdc-server:latest run --config-file cdc.toml</code>
@@ -167,9 +137,9 @@
         <h3>rustcdc</h3>
         <p class="path-for">You want it <strong>inside something you are building</strong>.</p>
         <p>
-          An ordinary crate that links into your binary and runs on your Tokio runtime.
-          You own the poll loop, the sink and the process. No sidecar to supervise, no
-          control plane to operate.
+          An ordinary crate on your Tokio runtime. You own the poll loop, the sink and the
+          process. No sidecar, no control plane. It also reads Snowflake through the
+          <code>CHANGES</code> clause.
         </p>
         <div class="hero-run">
           <code>cargo add rustcdc --features postgres</code>
@@ -209,7 +179,7 @@
         <h3>Sinks</h3>
         <ul>
           <li>Apache Kafka <span>idempotent · transactional</span></li>
-          <li>Apache Iceberg <span>REST catalog</span></li>
+          <li>Apache Iceberg <span>typed tables · dead-letter table</span></li>
           <li>Snowflake <span>Snowpipe Streaming</span></li>
           <li>Databricks <span>Zerobus Ingest</span></li>
           <li>HTTP <span>batched + retry</span></li>
@@ -224,17 +194,17 @@
   <div class="wrap">
     <h2 id="features-h" class="section-title">Built for people who get paged</h2>
     <p class="section-sub">
-      Every guarantee below is either enforced by a test or documented as a limitation.
-      Nothing is claimed twice.
+      Every guarantee below is enforced by a test or documented as a limitation.
     </p>
 
     <div class="feature-grid">
       <article class="feature">
         <h3>Records and checkpoint commit together</h3>
         <p>
-          With <code>effectively_once</code>, a batch's records and its checkpoint commit together
-          — in one Kafka transaction, or by a Snowflake channel's offset token. Any other sink is
-          rejected at startup for that contract rather than silently degraded.
+          With <code>effectively_once</code>, a batch's records and its checkpoint commit together:
+          in one Kafka transaction, by a Snowflake channel's offset token, or by a marker in each
+          Iceberg snapshot. Any other sink is rejected at load, not silently degraded. The default,
+          <code>at_least_once</code>, loses nothing and replays at most about a second.
         </p>
         <a href="{{ get_url(path='/docs/concepts/') }}#3-delivery-contracts">Delivery contracts →</a>
       </article>
@@ -242,11 +212,21 @@
       <article class="feature">
         <h3>Failures classified on two axes</h3>
         <p>
-          A record the broker will reject forever is quarantined. A revoked ACL halts the
-          pipeline instead of draining your change stream into the dead-letter queue one event
-          at a time. Conflating those is how a DLQ becomes the data loss it exists to prevent.
+          A record the broker will reject forever is quarantined. A revoked ACL or a refused
+          login, classified by PostgreSQL's SQLSTATE, halts the pipeline instead of draining the
+          stream into the dead-letter queue or retrying forever.
         </p>
         <a href="{{ get_url(path='/docs/configuration/') }}#5b-dead-letter-queue-dlq">Dead-letter queue →</a>
+      </article>
+
+      <article class="feature">
+        <h3>Typed Iceberg tables</h3>
+        <p>
+          One Iceberg table per captured table, columns mapped from the source's types. Outbox
+          events are typed by a JSON Schema. A row that cannot be typed lands in a dead-letter
+          table with a reason, and is counted; it is never dropped.
+        </p>
+        <a href="{{ get_url(path='/docs/iceberg/') }}">Iceberg sink →</a>
       </article>
 
       <article class="feature">
@@ -261,9 +241,9 @@
       <article class="feature">
         <h3>Sandboxed WASM transforms</h3>
         <p>
-          Run your own logic in-process with epoch interruption, fuel metering and no host
-          imports. Write it in Rust, AssemblyScript, or anything that targets WASM. A masking
-          rule that never matches is a metric, not a silent no-op.
+          Your own logic in-process, with epoch interruption, fuel metering and no host imports.
+          Write it in Rust, AssemblyScript or anything that targets WASM. A masking rule that
+          never matches is a metric, not a silent no-op.
         </p>
         <a href="{{ get_url(path='/docs/transforms/') }}">Writing transforms →</a>
       </article>
@@ -280,10 +260,9 @@
       <article class="feature">
         <h3>Large transactions, streamed</h3>
         <p>
-          On PostgreSQL 14+ a large transaction streams while it runs instead of spilling to the
-          primary's disk, and nothing reaches a sink before its commit. On PostgreSQL, MySQL and
-          MariaDB memory stays bounded however large it is, and a restart part-way through
-          resumes inside it: no row lost, none repeated.
+          On PostgreSQL a large transaction streams while it runs instead of spilling to the
+          primary's disk; nothing reaches a sink before its commit. On PostgreSQL, MySQL and
+          MariaDB memory stays bounded, and a restart part-way through resumes inside it.
         </p>
         <a href="{{ get_url(path='/docs/connectors/postgres/') }}#large-transactions">Large transactions →</a>
       </article>
@@ -291,10 +270,9 @@
       <article class="feature">
         <h3>A console that names the owner</h3>
         <p>
-          The server serves an operator console at <code>/ui</code>. When the pipeline stalls,
-          it says who can fix it — the source, the destination or rustcdc — and whether a
-          restart would help. It also starts, pauses and stops incremental snapshots. It is a
-          client of the admin API and holds no privilege of its own.
+          An operator console at <code>/ui</code>. When the pipeline stalls, it says who can fix
+          it (the source, the destination or rustcdc) and whether a restart would help. It starts,
+          pauses and stops incremental snapshots, and holds no privilege beyond the admin API's.
         </p>
         <a href="{{ get_url(path='/docs/console/') }}">Console →</a>
       </article>
@@ -312,9 +290,9 @@
       <article class="feature">
         <h3>Throughput you can reproduce</h3>
         <p>
-          24 000–33 000 rows/s from PostgreSQL through the release binary to Kafka, under either
-          delivery contract, with default settings on one laptop. One table and one partition;
-          <code>cargo xtask pipeline-bench</code> measures it on your machine.
+          About 33 000 rows/s under <code>at_least_once</code> and 26 000 under
+          <code>effectively_once</code>, PostgreSQL through the release binary to Kafka, default
+          settings, one laptop, one table. <code>cargo xtask pipeline-bench</code> measures yours.
         </p>
         <a href="{{ get_url(path='/docs/performance/') }}">Performance →</a>
       </article>
@@ -322,9 +300,8 @@
       <article class="feature">
         <h3>Tested on every supported release</h3>
         <p>
-          Container suites run against each PostgreSQL, MySQL LTS, MariaDB LTS and SQL Server
-          release inside its vendor's support window; the full suites run on the newest.
-          <code>cargo xtask support-window</code> names what to add or drop when the vendors move.
+          Container suites run against every PostgreSQL, MySQL, MariaDB and SQL Server release
+          inside its vendor's support window; the full suites run on the newest.
         </p>
         <a href="{{ get_url(path='/docs/supported-versions/') }}">Supported versions →</a>
       </article>
@@ -332,19 +309,20 @@
       <article class="feature">
         <h3>Security by default</h3>
         <p>
-          TLS is mandatory on any non-loopback bind. Kafka SASL including OAUTHBEARER and AWS
-          MSK IAM, mTLS with hot certificate reload, Ed25519-signed audit trail, and source
-          passwords that the config loader refuses to accept as literals.
+          TLS on any non-loopback bind. Kafka SASL with OAUTHBEARER and AWS MSK IAM, mTLS with
+          hot certificate reload, an Ed25519-signed audit trail. Credentials come from an
+          environment variable or a mounted file; a literal is refused at load. No crate
+          contains <code>unsafe</code>.
         </p>
-        <a href="{{ get_url(path='/docs/configuration/') }}#7-admin-api-admin">Security →</a>
+        <a href="{{ get_url(path='/docs/security/') }}">Security →</a>
       </article>
 
       <article class="feature">
         <h3>Pluggable state</h3>
         <p>
-          Checkpoint to the local filesystem, a Kafka topic, Redis or PostgreSQL. Network-shared
-          backends are fenced — a Kafka topic by producer epoch, Redis and Postgres by a
-          heartbeat lease — so two writers cannot move the durable position backwards.
+          Checkpoint to the local filesystem, a Kafka topic, Redis or PostgreSQL. Shared backends
+          are fenced (a Kafka topic by producer epoch, Redis and PostgreSQL by a lease), so two
+          writers cannot move the durable position backwards.
         </p>
         <a href="{{ get_url(path='/docs/configuration/') }}#4-state-backends-state">State backends →</a>
       </article>
@@ -357,14 +335,13 @@
     <div>
       <h2 id="config-h" class="section-title">A whole pipeline is one file</h2>
       <p class="section-sub">
-        TOML with a declared <code>api_version</code>. Unknown keys are rejected at load rather
-        than ignored, so a typo is a startup error instead of a setting that silently never
-        applied.
+        TOML with a declared <code>api_version</code>. An unknown key or a bad value is rejected
+        at load, naming the key, so a typo is a startup error, not a setting that never applied.
       </p>
       <ul class="tick-list">
         <li>Validate before you deploy: <code>rustcdc validate-config</code></li>
         <li>See real events without writing any: <code>rustcdc dry-run</code></li>
-        <li>Secrets by reference, never literals in the file</li>
+        <li>Secrets from an environment variable or a mounted file, never a literal</li>
       </ul>
       <a class="btn btn-ghost" href="{{ get_url(path='/docs/configuration/') }}">Configuration reference</a>
     </div>
@@ -378,12 +355,26 @@
   </div>
 </section>
 
+<section class="features faq" aria-labelledby="faq-h">
+  <div class="wrap">
+    <h2 id="faq-h" class="section-title">Questions</h2>
+    <div class="feature-grid">
+      {%- for item in config.extra.faq %}
+      <article class="feature">
+        <h3>{{ item.q }}</h3>
+        <p>{{ item.a }}</p>
+      </article>
+      {%- endfor %}
+    </div>
+  </div>
+</section>
+
 <section class="cta-final">
   <div class="wrap">
     <h2>Stream your first change in ten minutes</h2>
     <p>
-      A self-contained Docker Compose demo runs a Postgres pipeline with no configuration at
-      all — or start from an empty Rust project and own the loop yourself.
+      A self-contained Docker Compose demo runs a PostgreSQL pipeline with no configuration,
+      or start from an empty Rust project and own the loop yourself.
     </p>
     <div class="cta-row">
       <a class="btn btn-primary" href="{{ get_url(path='/docs/getting-started/') }}">Run the server</a>

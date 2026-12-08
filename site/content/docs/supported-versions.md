@@ -1,12 +1,14 @@
 +++
 title = "Supported versions"
-description = "The database, broker and lakehouse versions every release is tested against, and the support windows they follow."
+description = "Database and broker versions rustcdc is tested on: PostgreSQL 15–19, MySQL 8.4/9.7, MariaDB 10.11–12.3, SQL Server 2017–2025, Kafka and Redpanda."
 weight = 15
 +++
 
-Every release runs its container suites against these versions. The full suites (snapshot,
-stream, snapshot-to-stream handoff, type fidelity, process-crash replay) run on the newest; every
-other version runs connect, capture and close.
+rustcdc is tested on PostgreSQL 15–19, MySQL 8.4 and 9.7, MariaDB 10.11, 11.4, 11.8 and 12.3,
+SQL Server 2017, 2019, 2022 and 2025, Apache Kafka 4.4.0 and Redpanda 26.2.6. Every release runs
+its container suites against these versions: the full suites (snapshot, stream,
+snapshot-to-stream handoff, type fidelity, process-crash replay) on the newest, and connect,
+capture and close on every other.
 
 | Engine | Full suites | Also tested | Vendor support window, read 2026-11-12 |
 |---|---|---|---|
@@ -22,7 +24,7 @@ other version runs connect, capture and close.
 MySQL Innovation releases (26.x) and MariaDB rolling releases (13.x) are supported by their vendors
 for months, not years, and are not tested.
 
-## Older and newer releases
+## Does rustcdc work with older or newer releases?
 
 - **PostgreSQL** before 15, **MySQL** 8.0 and **MariaDB** before 10.11 are out of vendor support.
   rustcdc does not refuse them, and does not test them.

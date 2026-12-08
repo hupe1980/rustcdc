@@ -6,6 +6,31 @@ use std::path::Path;
 
 use tokio_postgres::Config as PgConnectConfig;
 
+/// Session settings every connection this connector opens carries, replication or SQL.
+///
+/// Every column value reaches a consumer as PostgreSQL's text output, and that text follows
+/// the session: `DateStyle = 'SQL, DMY'` writes `02/01/2024`, a server `TimeZone` writes each
+/// `timestamptz` in local time, `bytea_output = 'escape'` writes octal escapes, and
+/// `extra_float_digits` below 1 rounds a `double precision`. Pinned so the text is one
+/// format whatever the server or the role defaults to; the snapshot's `format('%s', …)` and
+/// pgoutput's output functions both read them.
+pub(in crate::source::postgres) const SESSION_SETTINGS: &[(&str, &str)] = &[
+    ("DateStyle", "ISO"),
+    ("IntervalStyle", "postgres"),
+    ("TimeZone", "UTC"),
+    ("bytea_output", "hex"),
+    ("extra_float_digits", "3"),
+];
+
+/// [`SESSION_SETTINGS`] as the `options` startup parameter: `-c name=value` each.
+pub(in crate::source::postgres) fn session_options() -> String {
+    SESSION_SETTINGS
+        .iter()
+        .map(|(name, value)| format!("-c {name}={value}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 use crate::core::{Error, Result, SecretString, TransportConfig};
 
 use super::WalTransport;
@@ -67,6 +92,7 @@ impl Default for PostgresSourceConfig {
             wal_transport: WalTransport::StreamingReplication,
             reselect_unavailable_columns: false,
             capture_logical_messages: false,
+            origin: super::PostgresOrigin::Any,
             slot_state_sample_interval_ms: None,
             stream_in_progress_transactions: Self::default_stream_in_progress_transactions(),
             stream_buffer_memory_bytes: Self::default_stream_buffer_memory_bytes(),
@@ -120,6 +146,7 @@ impl PostgresSourceConfig {
         let flags = vec![
             self.publication_name.clone(),
             self.capture_logical_messages.to_string(),
+            format!("{:?}", self.origin),
         ];
         crate::source::transaction::capture_filter_fingerprint(&[
             &self.table_include_list,
@@ -322,6 +349,7 @@ impl PostgresSourceConfig {
             .user(&self.user)
             .password(self.password.resolve()?)
             .dbname(&self.database)
+            .options(session_options())
             .connect_timeout(Duration::from_secs(self.conn_timeout_secs));
 
         // `tokio-postgres` defaults to `SslMode::Prefer`, which **silently falls back to an
@@ -392,10 +420,7 @@ pub(super) async fn open_client(
             let (client, connection) = connect_answering(&connect_config, tokio_postgres::NoTls)
                 .await
                 .map_err(|error| {
-                    Error::SourceError(format!(
-                        "postgres plaintext connection failed: {}",
-                        PgError::from(error)
-                    ))
+                    PgError::from(error).into_error("postgres plaintext connection failed")
                 })?;
             Ok((client, tokio::spawn(super::run_connection_task(connection))))
         }
@@ -443,10 +468,7 @@ pub(super) async fn open_client(
                 let (client, connection) = connect_answering(&connect_config, tls_connector)
                     .await
                     .map_err(|error| {
-                        Error::SourceError(format!(
-                            "postgres tls connection failed: {}",
-                            PgError::from(error)
-                        ))
+                        PgError::from(error).into_error("postgres tls connection failed")
                     })?;
 
                 Ok((client, tokio::spawn(super::run_connection_task(connection))))
@@ -459,9 +481,8 @@ pub(super) async fn open_client(
             let connect_config = config.build_connect_config()?;
             let (client, connection) = connect_answering(&connect_config, tls_connector)
                 .await
-                .map_err(PgError::from)
                 .map_err(|error| {
-                    Error::SourceError(format!("postgres rustls connection failed: {error}"))
+                    PgError::from(error).into_error("postgres rustls connection failed")
                 })?;
             Ok((client, tokio::spawn(super::run_connection_task(connection))))
         }

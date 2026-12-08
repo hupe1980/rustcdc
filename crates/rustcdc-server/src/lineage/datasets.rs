@@ -12,6 +12,7 @@ use serde::Serialize;
 use std::sync::Arc;
 
 use crate::config::schema::{AppConfig, IcebergCatalogConfig, SinkConfig};
+use crate::config::sink::IcebergLayout;
 use crate::pipeline::transform::RuleChain;
 use crate::topic::{TopicResolver, TopicTemplate};
 
@@ -177,6 +178,22 @@ fn resolve(
                     });
                 }
             }
+            Destination::Iceberg {
+                catalog,
+                namespace,
+                template,
+            } => {
+                if let Ok((name, _)) = crate::sink::iceberg_table_name(template, schema, table) {
+                    out.push(Output {
+                        id: DatasetId::of(Dataset::iceberg(
+                            catalog.clone(),
+                            format!("{namespace}.{name}"),
+                        )),
+                        carries_columns,
+                        catalog: Some(catalog.clone()),
+                    });
+                }
+            }
             // Column lineage is not claimed through a child's chain: its rules can rename,
             // mask or replace columns, and the shape the row was delivered with describes
             // the pipeline's event, not this child's copy.
@@ -291,6 +308,13 @@ enum Destination {
         slot: usize,
         inner: Vec<Destination>,
     },
+    /// One typed table per row's table, named exactly as the sink names it. A row the sink
+    /// dead-letters is counted here too: lineage follows configuration, not each row's fate.
+    Iceberg {
+        catalog: Catalog,
+        namespace: String,
+        template: TopicTemplate,
+    },
     /// The topic depends on the row's table, resolved exactly as the sink resolves it.
     Kafka {
         namespace: String,
@@ -357,7 +381,6 @@ fn destinations(
             }]
         }
         SinkConfig::Iceberg(iceberg) => {
-            let table = format!("{}.{}", iceberg.namespace, iceberg.table_name);
             let catalog = match &iceberg.catalog {
                 IcebergCatalogConfig::Rest(rest) => Catalog::iceberg_rest(
                     rest.uri.trim(),
@@ -374,13 +397,22 @@ fn destinations(
                     ..Catalog::default()
                 },
             };
-            let dataset = Dataset::iceberg(catalog.clone(), table);
-            // The table's columns are the change envelope's, not the row's.
-            vec![Destination::Fixed(Output {
-                id: DatasetId::of(dataset),
-                carries_columns: false,
-                catalog: Some(catalog),
-            })]
+            match iceberg.layout {
+                // The log's columns are the change envelope's, not the row's.
+                IcebergLayout::EventLog => {
+                    let table = format!("{}.{}", iceberg.namespace, iceberg.table_template());
+                    vec![Destination::Fixed(Output {
+                        id: DatasetId::of(Dataset::iceberg(catalog.clone(), table)),
+                        carries_columns: false,
+                        catalog: Some(catalog),
+                    })]
+                }
+                IcebergLayout::TablePerSource => vec![Destination::Iceberg {
+                    catalog,
+                    namespace: iceberg.namespace.clone(),
+                    template: TopicTemplate::parse(iceberg.table_template())?,
+                }],
+            }
         }
         // The pipe maps the record onto its table; rustcdc is configured with the pipe.
         SinkConfig::Snowflake(snowflake) => vec![fixed(
@@ -445,7 +477,6 @@ mod tests {
     /// tells two sinks of one pipeline apart.
     #[test]
     fn the_writer_id_names_the_slot_and_the_path() {
-        let _env = crate::test_env::EnvGuard::set(&[("CDC_TEST_SOURCE_PASSWORD", "pg-secret")]);
         let config = crate::lineage::test_config("[sink]\ntype = \"stdout\"\n");
         let identity = source_identity(&config);
         assert_eq!(identity, "postgres://localhost:5432/app/cdc_slot");
@@ -587,36 +618,48 @@ private_key = { env = "CDC_TEST_SOURCE_PASSWORD" }
     }
 
     #[test]
-    fn dataset_naming_iceberg_rest_uses_the_catalog_uri_and_carries_no_columns() {
-        let mut naming = naming(
-            r#"[sink]
+    fn dataset_naming_iceberg_names_each_typed_table_and_the_event_log() {
+        let config = |layout: &str| {
+            format!(
+                r#"[sink]
 type = "iceberg"
 namespace = "cdc"
-table_name = "events"
+{layout}
 [sink.catalog.rest]
 uri = "https://catalog.example.com"
 warehouse = "s3://lake/warehouse"
-"#,
-            "",
-        );
-        let mut out = Vec::new();
-        naming.outputs(
-            RouteTarget::Default,
-            Some("public"),
-            "orders",
-            &[],
-            &mut out,
-        );
-        let [output] = out.as_slice() else {
-            panic!("one output: {out:?}")
+"#
+            )
         };
-        assert_eq!(output.id.namespace, "https://catalog.example.com");
-        assert_eq!(output.id.name, "cdc.events");
-        assert!(!output.carries_columns);
+        let one = |naming: &mut Naming| {
+            let mut out = Vec::new();
+            naming.outputs(
+                RouteTarget::Default,
+                Some("public"),
+                "orders",
+                &[],
+                &mut out,
+            );
+            let [output] = out.as_slice() else {
+                panic!("one output: {out:?}")
+            };
+            output.clone()
+        };
+        let typed = one(&mut naming(&config(""), ""));
+        assert_eq!(typed.id.namespace, "https://catalog.example.com");
+        assert_eq!(typed.id.name, "cdc.public_orders");
+        assert!(
+            typed.carries_columns,
+            "a typed table keeps the row's columns by name"
+        );
         assert_eq!(
-            output.catalog.as_ref().map(|c| c.kind.as_str()),
+            typed.catalog.as_ref().map(|c| c.kind.as_str()),
             Some("rest")
         );
+
+        let log = one(&mut naming(&config("layout = \"event_log\""), ""));
+        assert_eq!(log.id.name, "cdc.events");
+        assert!(!log.carries_columns);
     }
 
     #[test]

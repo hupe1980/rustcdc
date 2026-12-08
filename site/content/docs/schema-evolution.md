@@ -1,39 +1,30 @@
 +++
 title = "Schema evolution"
-description = "How rustcdc captures DDL, records schema history, and what a consumer must tolerate when a table changes."
+description = "How rustcdc handles a table change: DDL capture, schema-change events, the schema history store, and the column shape every row event carries."
 weight = 50
 +++
 
-This guide documents how rustcdc captures DDL, tracks schema history, and emits schema-change events.
+When a source table changes, rustcdc emits a schema-change event for the captured DDL
+statement, records the new table definition in a versioned schema history, and keeps
+delivering rows: every row event carries its table's columns, declared types, nullability and
+primary key as its `shape`, so a consumer can read each row without any other event.
+DDL parsing lives in `rustcdc::ddl_capture`; versioned storage in `rustcdc::schema_history`.
 
-## Audience
+## How is DDL captured?
 
-- Connector and runtime maintainers
-- Integrators who rely on schema-aware downstream pipelines
-- Operators planning schema migration rollouts
-
-## Components
-
-Schema evolution behavior spans two modules:
-
-1. `rustcdc::ddl_capture` for source-specific DDL extraction and normalized parsing.
-2. `rustcdc::schema_history` for versioned schema persistence and lookup.
-
-## DDL Capture
-
-### Supported Dialects
+### Dialects
 
 - PostgreSQL (`DdlDialect::Postgres`)
-- MySQL (`DdlDialect::Mysql`)
+- MySQL and MariaDB (`DdlDialect::Mysql`)
 - SQL Server (`DdlDialect::SqlServer`)
 
-### Supported Operations
+### Operations
 
 - `CREATE TABLE`
 - `ALTER TABLE`
 - `DROP TABLE`
 
-### Core Types
+### Core types
 
 - `CapturedDdl`
 - `ParsedDdlStatement`
@@ -41,16 +32,16 @@ Schema evolution behavior spans two modules:
 - `SchemaDiff` and `SchemaDiffOperation`
 - `MysqlDdlExtractor`, `PostgresDdlExtractor`, `SqlServerDdlExtractor`
 
-### Normalization Flow
+### From statement to event
 
 1. Extract source DDL from connector message format.
 2. Parse dialect-specific statement into a normalized representation.
 3. Build `CapturedDdl` with operation, schema, table, statement, and optional `result_schema`/`schema_diff`.
 4. Convert to canonical CDC event (`Operation::SchemaChange`) when needed.
 
-## Schema History
+## How is schema history stored?
 
-### SchemaHistory Trait
+### The `SchemaHistory` trait
 
 `SchemaHistory` defines the storage contract:
 
@@ -71,12 +62,10 @@ The runtime chooses it by kind:
 | A captured statement (`CREATE_TABLE`, `ALTER_TABLE`, `DROP_TABLE`) | the source log position | A table altered A → B → A has three entries, and the third is not the first |
 | A row's shape | `shape:<schema>.<table>:<offset of that row>` | Per occurrence, so A → B → A records A again; stable under replay |
 
-This is load-bearing, not a nicety. The runtime records a schema change *before* it enqueues
-the event announcing it, so a crash between the record and the checkpoint commit replays the
-DDL on restart. Without the identity check, replaying an `AlterTableDiff` re-applied its
-operations to a schema that already had them — `ADD COLUMN` on a column that now exists —
-which returns `SchemaError`, failed the poll, and failed identically on every subsequent
-restart from the same checkpoint. The pipeline never started again.
+The runtime records a schema change *before* it enqueues the event announcing it, so a crash
+between the record and the checkpoint commit replays the DDL on restart. Without the identity
+check, a replayed `ADD COLUMN` would fail against a schema that already has the column, on
+every restart from that checkpoint.
 
 A custom `SchemaHistory` implementation must honour the same contract.
 
@@ -97,17 +86,16 @@ persisting fails, so a retried record is written rather than answered from memor
 
 If the history genuinely cannot accept a statement — an `ALTER TABLE` diff for a table the
 store has never seen, which is what an `InMemorySchemaHistory` looks like after any restart —
-the runtime logs at ERROR with the remedy and continues. Propagating it would fail the poll,
-and fail identically on every restart, for a gap in an auxiliary index; the event itself is
-self-describing and still reaches the consumer. A store that is *broken* rather than merely
+the runtime logs at ERROR with the remedy and continues: the event is self-describing and
+still reaches the consumer, and failing the poll would fail every restart for a gap in an
+auxiliary index. A store that is *broken* rather than merely
 inconsistent — an I/O failure, a lost owner lease — still fails the poll. Recording a row's
 shape is stricter; see above.
 
-Runtime-managed retention is available through `RuntimeConfig::with_schema_history_retention(...)`.
-When configured, rustcdc applies the retention policy automatically after each persisted DDL mutation.
-Runtime defaults enable bounded retention (`keep_last(256)` per table) to prevent unbounded growth.
+Retention is applied after each persisted DDL mutation. The default keeps the last 256
+versions per table; `RuntimeConfig::with_schema_history_retention(...)` sets another policy.
 
-### Built-In Backends
+### Built-in backends
 
 - `InMemorySchemaHistory`
   - Intended for tests, local development, and embedders that keep state in process memory
@@ -123,11 +111,11 @@ Runtime defaults enable bounded retention (`keep_last(256)` per table) to preven
   - Reloads schema versions on process restart from configured history file
   - Persists retention-pruned state after applying retention policy
 
-Embedders can still provide custom `SchemaHistory` implementations for external stores (for example, object storage or relational metadata catalogs).
+Embedders can provide custom `SchemaHistory` implementations for external stores (for example, object storage or relational metadata catalogs).
 
-## Runtime Emission Contract
+## What does a schema-change event look like?
 
-When converted to canonical events, DDL records use:
+A captured DDL statement is emitted as:
 
 - `op = Operation::SchemaChange`
 - `schema` set to the affected namespace
@@ -135,7 +123,7 @@ When converted to canonical events, DDL records use:
 - `after` payload with `ddl_type`, `schema`, `table`, `statement`
 - Optional `result_schema` and `schema_diff` for richer evolution metadata
 
-### Every row carries its shape
+## Every row carries its shape
 
 Each row event carries `shape`: the table's columns (name, declared type, nullability) in
 ordinal order, its primary key, and a content `id`. A consumer parses a row's text values
@@ -220,18 +208,17 @@ still names the source table.
 disagrees with the catalogue, an incremental snapshot chunk whose columns differ from the shape
 described before it, and rows a transform reshaped.
 
-## Operational Guidance
+## Operating it
 
-1. Treat DDL streams as first-class data for downstream compatibility checks.
-2. Validate `ALTER TABLE` changes in staging before production rollouts.
-3. Keep schema history durable when replay or recovery windows are large.
-4. Use replay and fault-injection tests around major schema migration campaigns.
+- Keep schema history durable (`FileSchemaHistory` or your own store) when replay or recovery
+  windows are large.
+- Run an `ALTER TABLE` against staging first and check the consumer reads the new shape.
 
-## Known Boundaries
+## What are the limits?
 
 1. Parsing covers common CREATE/ALTER/DROP table shapes; exotic vendor-specific syntax can require parser extension.
 2. `DROP_TABLE` emits a schema-history tombstone and does not include `result_schema`.
-3. `FileSchemaHistory` is a single-process local durability backend; multi-process or externally replicated durability still requires a custom implementation.
+3. `FileSchemaHistory` is single-process and local; multi-process or replicated durability needs a custom implementation.
 4. A PostgreSQL row's nullability and primary key are the catalogue's when its `RELATION`
    was last read, not necessarily at the row's position.
 5. An offline snapshot — one with no live connection — has no catalogue to read, so its rows
@@ -239,9 +226,9 @@ described before it, and rows a transform reshaped.
 6. A MySQL/MariaDB type change within one binlog type family is not detected by the
    table-map comparison; see [Every row carries its shape](#every-row-carries-its-shape).
 
-## Related Documentation
+## Related documentation
 
-- [Configuration Reference](@/docs/config-reference.md)
+- [Configuration reference](@/docs/config-reference.md)
 - [Architecture](@/docs/architecture.md)
-- [API Guide](@/docs/api.md)
-- [Reliability Testing Guide](@/docs/reliability-testing.md)
+- [API guide](@/docs/api.md)
+- [Reliability testing](@/docs/reliability-testing.md)

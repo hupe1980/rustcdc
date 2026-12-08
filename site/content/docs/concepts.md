@@ -1,19 +1,17 @@
 +++
 title = "Core concepts"
-description = "The rustcdc event model, delivery contracts, checkpoints and circuit breaker — what each guarantees, and exactly where the limits are."
+description = "rustcdc core concepts: the change event envelope, pipeline lifecycle, at-least-once and effectively-once delivery, checkpoints, state backends, circuit breaker."
 weight = 20
 +++
 
-Four ideas carry most of the weight, and the rest of the documentation assumes them: the
-**event envelope** every source produces, the **delivery contract** that says what a crash
-can and cannot do to your data, the **checkpoint** that makes restarts resumable, and the
-**circuit breaker** that decides when to stop trying.
-
-Each section below states the guarantee first and its limits immediately after. Where a
-limit exists it is named here rather than left for production to reveal.
+rustcdc rests on four ideas the rest of the documentation assumes: the **event envelope**
+every source produces, the **delivery contract** that says what a crash can and cannot do to
+your data, the **checkpoint** that makes restarts resumable, and the **circuit breaker** that
+decides when to stop retrying. Each section states the guarantee first and its limits right
+after.
 
 
-## 1. Event model
+## 1. What does a change event look like? {#1-event-model}
 
 Every database change — an `INSERT`, `UPDATE`, `DELETE`, snapshot read, or
 schema change — is represented as a single JSON event. Events are ordered within
@@ -100,17 +98,18 @@ and lists their names in `unavailable_columns` (for `after`) and
 
 The two lists are tracked per image and are never merged: a TOASTed column that *was*
 modified arrives present in `after` and absent from `before`. Embedders consuming
-events in Rust should prefer `Event::row_write()` (rustcdc ≥ 0.7.0), which folds the
+events in Rust should prefer `Event::row_write()`, which folds the
 availability lists and primary key into a single `Replace | Merge | Delete | Truncate |
 None` decision so the corrupting write is not expressible.
 
 Within `rustcdc-server`, sinks forward the full envelope (the lists travel with the
-event), the Iceberg sink additionally materializes a `has_complete_after_image` column
-for cheap data-quality queries, and transforms that add or rename payload columns
+event), the Iceberg event log additionally materializes a `has_complete_after_image` column
+for cheap data-quality queries and Iceberg's typed tables dead-letter a partial row rather than
+write NULL for what the source withheld, and transforms that add or rename payload columns
 automatically reconcile the lists (see [Transforms](@/docs/transforms.md)).
 
 
-## 2. Pipeline lifecycle
+## 2. How does an event move through the pipeline? {#2-pipeline-lifecycle}
 
 ```
 ┌─────────────┐    ┌─────────────┐    ┌───────────────┐    ┌──────────┐
@@ -140,7 +139,7 @@ The capture layer translates native change records into the rustcdc event envelo
 
 Optional processing applied to each event before delivery. Two modes:
 
-- **Native rules** — declared in TOML; compiled into the binary; zero allocation overhead
+- **Native rules** — declared in TOML, compiled into the binary
 - **WASM module** — arbitrary logic compiled to `.wasm`; runs in a bounded sandbox
 
 See the [transform pipeline section](#4-transform-pipeline) for details.
@@ -155,18 +154,18 @@ If no route matches, the event is delivered to the default sink (`[sink]`).
 
 Delivers batches to the target system. The sink:
 
-- Buffers events until either `sink_flush_interval_events` or `sink_flush_interval_events` / the sink's own batching knobs (e.g. HTTP `batch_max_delay_ms`) is reached
+- Buffers events until `runtime.sink_flush_interval_events` or the sink's own batching knobs (e.g. HTTP `batch_max_delay_ms`) say to flush
 - Applies the configured delivery contract (see below)
 - Records the source offset in the state backend after successful delivery
 
 ### 5. Checkpoint
 
-After a batch is successfully delivered, rustcdc advances the checkpoint in the
-state backend. On restart, capture resumes exactly from that checkpoint — no events
-are missed, and the number of duplicates is bounded by the batch size.
+After a batch is delivered, rustcdc advances the checkpoint in the state backend. On
+restart, capture resumes from that checkpoint: no events are missed, and the duplicates are
+bounded as the [delivery contract](#3-delivery-contracts) states.
 
 
-## 3. Delivery contracts
+## 3. What does each delivery contract guarantee? {#3-delivery-contracts}
 
 The delivery contract controls exactly **when** the checkpoint advances relative
 to sink delivery. Set at the top level of `cdc.toml`:
@@ -231,7 +230,7 @@ The loader rejects any other combination rather than accepting it and degrading,
 the sink at fault — see
 [why the state backend is not optional](#why-the-checkpoint-has-to-live-in-kafka).
 
-#### How it works
+#### How does a Kafka transaction carry the checkpoint? {#how-it-works}
 
 Each batch is one Kafka transaction, and the checkpoint is a record *inside* it:
 
@@ -240,11 +239,9 @@ Each batch is one Kafka transaction, and the checkpoint is a record *inside* it:
 3. write the checkpoint record — into the **same** transaction
 4. commit
 
-One `commit_transaction` makes the data and the position that describes it durable
-together. A crash before step 4 discards both, so the batch replays cleanly from the
-previous position. A crash after it keeps both, so the batch is not replayed at all. There
-is no ordering in which one survives without the other, which is what makes this
-exactly-once end to end and not merely atomic at the sink.
+One `commit_transaction` makes the data and its position durable together. A crash before
+step 4 discards both, so the batch replays from the previous position; a crash after it keeps
+both, so the batch is not replayed. Neither survives without the other.
 
 A delivery failure aborts the transaction, so a `read_committed` consumer never sees a
 partial batch.
@@ -257,17 +254,15 @@ apply. The only way to make the position atomic with the data is to write it as 
 ordinary record in the same transaction, and that requires it to live on the same cluster,
 produced by the same producer.
 
-Any other state backend is a second durability domain. The batch and the position would
-commit separately, and a crash between the two would replay the batch — the window this
-contract exists to avoid. That combination is a configuration error rather than a caveat, because a guarantee an
-operator has to read a paragraph to qualify is not a guarantee.
+Any other state backend is a second durability domain: a crash between the two commits
+would replay the batch. The loader rejects that combination.
 
 > [!NOTE]
-> One consequence worth planning for: the checkpoint topic must be a compacted topic on
-> the sink's own cluster. If your sink cluster and your operational-state cluster are
-> different, `effectively_once` is not available and `at_least_once` is the honest choice.
+> The checkpoint topic must be a compacted topic on the sink's own cluster. If your sink
+> cluster and your state cluster differ, use `at_least_once` with Kafka, or an Iceberg or
+> Snowflake sink.
 
-#### What you still need to know
+#### Limits of a Kafka transaction {#what-you-still-need-to-know}
 
 - **Ordering across a restart.** Exactly-once does not mean the pipeline cannot pause. A
   crash mid-batch replays that batch from the source; the records are produced again under
@@ -280,10 +275,9 @@ operator has to read a paragraph to qualify is not a guarantee.
   purely diagnostic — the transaction, not the marker, is what protects the data.
 
 
-## 4. Transform pipeline
+## 4. How do transforms change events? {#4-transform-pipeline}
 
-Transforms modify events in-flight before they reach the sink. They are applied
-sequentially; all matching rules are applied in order.
+Transforms modify events before they reach the sink. Every matching rule is applied, in order.
 
 ### Native rules
 
@@ -330,8 +324,10 @@ name = "redact-email"
   ops    = ["insert", "update", "read"]
 
   [[pipeline.transforms.actions]]
-  type           = "filter"
-  include_tables = ["public.customers"]
+  type = "mask"
+
+    [pipeline.transforms.actions.rules]
+    email = { type = "redact" }
 
 [[pipeline.transforms]]
 name = "add-meta"
@@ -344,9 +340,8 @@ name = "add-meta"
 
 ### WASM transforms
 
-Compile any language to WebAssembly to express transforms that native rules
-cannot cover. Supported languages include **Rust, AssemblyScript, TinyGo**, and
-any other `wasm32-unknown-unknown` target.
+A WebAssembly module expresses what native rules cannot. Any language with a
+`wasm32-unknown-unknown` target works: Rust, AssemblyScript, TinyGo and others.
 
 **When to use WASM over native rules:**
 
@@ -396,7 +391,7 @@ transform_error_policy = "halt"   # halt (default) | dead_letter
   without the row, and continues
 
 
-## 5. State backends
+## 5. Where is state stored? {#5-state-backends}
 
 rustcdc persists two things in the state backend:
 
@@ -429,7 +424,7 @@ rustcdc migrate-state \
 See the [operations guide](@/docs/operations.md#6-migrate-state) for the full procedure.
 
 
-## 6. Circuit breaker
+## 6. When does rustcdc stop retrying? {#6-circuit-breaker}
 
 When the source database becomes intermittently unavailable, rustcdc enters
 exponential backoff and opens a circuit breaker:
@@ -478,6 +473,9 @@ Two classes of failure are deliberately **not** retried:
   attempt, so retrying is a loop that never makes progress and never reaches the events
   behind it.
 * **Configuration errors.** Deterministic by nature.
+* **Source errors an operator must fix**: a refused login (`AuthFailed`), a dropped slot or
+  publication (`SlotNotFound`), an invalidated slot or a schema mismatch. PostgreSQL errors are
+  classified by their SQLSTATE; see [error classification](@/docs/api.md#which-errors-does-the-runtime-retry).
 
 A failure from a sink **flush** is classified the same way as one from a send. When
 several routed sinks fail one flush, the router reports them together under the most

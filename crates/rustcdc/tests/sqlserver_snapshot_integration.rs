@@ -514,5 +514,17 @@ async fn sqlserver_incremental_snapshot_rows_carry_the_shape() -> rustcdc::Resul
         );
         assert_eq!(shape.primary_key().unwrap(), ["id".to_string()]);
     }
+    // `FOR JSON PATH` drops a NULL column's key; an absent column means "not captured",
+    // which a consumer applying the row treats as "leave it alone". The NULL must be there.
+    let with_null = rows
+        .iter()
+        .find(|row| row.after.as_ref().is_some_and(|after| after["id"] == "2"))
+        .and_then(|row| row.after.as_ref())
+        .expect("row 2 was read");
+    assert_eq!(
+        with_null.get("note"),
+        Some(&serde_json::Value::Null),
+        "a NULL column must be present as null: {with_null}"
+    );
     Ok(())
 }

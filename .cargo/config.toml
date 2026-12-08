@@ -18,6 +18,19 @@ RUST_MIN_STACK = "16777216"
 # directory upwards, so a file there would not apply when the suite runs from the root.
 CDC_TEST_SOURCE_PASSWORD = "test-only-not-a-real-credential"
 
+# Every value a test resolves through `{ env = "…" }`. Set here, for the whole run, so no test
+# mutates the process environment: `std::env::set_var` is `unsafe` because it races every
+# concurrent `getenv`, and the server crate forbids `unsafe`. A test that needs a value it
+# asserts on reads it back with `env!`, so the fixture has one source.
+CDC_LOADER_TEST_PG_PASSWORD = "pg-secret-from-env"
+CDC_LOADER_TEST_BEARER = "bearer-from-env"
+CDC_TEST_MASK_KEY = "test-only-mask-key"
+CDC_TEST_STATE_URL = "postgres://state:pw@localhost:5432/state"
+CDC_TEST_STATUS_READ_TOKEN = "status-read-token"
+CDC_TEST_WEBHOOK_SIGNING_KEY = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+CDC_TEST_WEBHOOK_ACTIVE = "whsk_YWN0aXZlLWtleS1leGFjdGx5LTMyLWJ5dGVzLWxvbmc="
+CDC_TEST_WEBHOOK_PREVIOUS = "whsk_cHJldmlvdXMta2V5LWV4YWN0bHktMzItYnl0ZXNsbmc="
+
 # `RUSTCDC_` is a shared namespace, not a config-key namespace: these two are read by
 # name (the admin bind requires a token; the log level is applied before the config is
 # parsed) and neither is a field of `AppConfig`. Exporting them for the whole test run
