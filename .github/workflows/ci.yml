@@ -1141,9 +1141,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
-      - run: cargo +nightly fuzz build
-      - run: cargo +nightly fuzz run redact_secrets -- -max_total_time=60
-      - run: cargo +nightly fuzz run config_loader -- -max_total_time=60
+      # No AddressSanitizer: every crate here forbids `unsafe`, so what the smoke run catches is a
+      # panic, and an instrumented build of wasmtime's compiler exhausts a 16 GB runner (SIGKILL,
+      # reproduced at 4 CPUs / 16 GB). `run` takes the same flag, or it rebuilds.
+      - run: cargo +nightly fuzz build --sanitizer none
+      - run: cargo +nightly fuzz run --sanitizer none redact_secrets -- -max_total_time=60
+      - run: cargo +nightly fuzz run --sanitizer none config_loader -- -max_total_time=60
 
   # ── The one required status check ───────────────────────────────────────────
   #

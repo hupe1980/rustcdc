@@ -199,7 +199,8 @@ is in scope.
 `release.yml` wrote its image cache under the tag, where no later run reads it, evicting the
 caches pull requests restore. The release reads main's image cache and writes none; release and
 nightly Rust caches save on main only. A SQL Server container that crashes during its own
-startup is replaced once.
+startup is replaced once. The fuzz smoke builds without AddressSanitizer: instrumenting
+wasmtime's compiler ran a 16 GB runner out of memory, and every crate here forbids `unsafe`.
 
 - *Evidence*: `every_workflow_writes_caches_on_main_only` (failed on the three writers);
   `the_cache_check_fires_on_a_write_off_main` plants both shapes.
