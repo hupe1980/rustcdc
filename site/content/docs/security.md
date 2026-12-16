@@ -1,5 +1,5 @@
 +++
-title = "Security"
+title = "Security model"
 description = "rustcdc security: TLS by default on every connection, SCRAM authentication, secrets from env or files, the WASM sandbox, and suppressed advisories."
 weight = 120
 +++
@@ -67,7 +67,7 @@ libraries rather than self-consistency.
   the HTTP client, so no re-serialisation can slip between them.
 - **Each attempt is signed afresh**, because the timestamp is inside the signature and
   receivers reject one outside their tolerance.
-- **Signing keys must be deferred references.** A literal `key` is refused at load; a leaked
+- **Signing keys must be secret references.** A literal `key` is refused at load; a leaked
   one lets anyone forge events as this pipeline.
 - **A key with the wrong scheme's prefix is refused** — an ed25519 private key is a valid
   HMAC secret and would otherwise sign requests nothing could verify.
@@ -77,9 +77,14 @@ compromised receiver cannot forge events back.
 
 ## How are secrets handled? {#secrets}
 
-- The server's config file holds a credential as a reference, `{ env = "VAR" }` or
-  `{ file = "path" }` (a mounted Kubernetes or Docker secret); a credential written as a literal
-  is refused at load.
+- The server's config file holds every secret as a reference, `{ env = "VAR" }` or
+  `{ file = "path" }` (a mounted Kubernetes or Docker secret). The rule follows the field's
+  type, not a list, so a secret field added later is covered: a literal in any of them is
+  refused at load, naming the key and not the value.
+- A schema registry with an `[oidc]` block obtains and renews its own bearer tokens over
+  `https://` only; a token endpoint's error is reported by its OAuth `error` fields, never its
+  response body. Redirects are not followed, so the client secret goes to the configured
+  endpoint and nowhere else.
 - Passwords and connection secrets are held in `SecretString`, which zeroizes on drop and
   redacts in `Debug` output.
 - The webhook signer's `Debug` prints its scheme and key *count*, never key material.

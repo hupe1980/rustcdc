@@ -291,10 +291,8 @@ Updates.
 
 - rustcdc implements the wire protocol itself (`source::postgres::wire`): startup, the TLS
   upgrade, SCRAM-SHA-256 / MD5 / cleartext authentication, the `CopyBoth` loop, and feedback.
-  `tokio-postgres` exposes no `CopyBoth` or replication-mode API, so the protocol is
-  unreachable through it; the published crate that does implement it declares `rustls` without
-  `default-features = false`, which would force `aws-lc-rs` on every PostgreSQL-only build that
-  a dependent could not opt out of.
+  `tokio-postgres` has no replication-mode API, and the crate that has one forces `aws-lc-rs`
+  on every dependent.
 - On PostgreSQL 14+ `proto_version '2'` with `streaming 'on'` is negotiated (unless
   `stream_in_progress_transactions = false`), otherwise `proto_version '1'`. The client holds a
   streamed transaction until `Stream Commit` and drops it on `Stream Abort`, so the decoder only
@@ -409,9 +407,9 @@ is durable; a later ack widens the replay window, never loses data.
 - **Outbox pattern**: pair rustcdc with a transactional outbox in the destination; the outbox write and the commit become one transaction.
 - **Sequence-gated apply**: checkpoint the last-applied LSN in the destination table; skip events with `lsn ≤ last_applied`.
 
-### Exactly once {#exactly-once-patterns}
+### Effectively once {#exactly-once-patterns}
 
-The `commit_ack` boundary itself is at-least-once. Exactly-once comes from the destination: a
+The `commit_ack` boundary itself is at-least-once. Effectively-once comes from the destination: a
 sink that commits its records and its position together (the server's transactional Kafka,
 Snowflake and Iceberg sinks, see [delivery contracts](@/docs/concepts.md#3-delivery-contracts)),
 or a consumer that deduplicates by position or upserts by key. Writing to two destinations at

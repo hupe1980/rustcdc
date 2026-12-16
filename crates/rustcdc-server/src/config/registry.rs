@@ -1,4 +1,8 @@
+use rustcdc::SecretString;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+use super::oidc::OidcClientConfig;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Subject naming strategy
@@ -49,8 +53,9 @@ pub enum RegistryFlavor {
 
 /// Schema registry configuration shared by every registry-backed codec.
 ///
-/// Credentials are **never** stored inline; they are resolved at runtime from the
-/// environment variables named by `username_env` / `password_env` / `token_env`.
+/// At most one credential: `username` + `password`, a static `token`, or an `[oidc]`
+/// client whose token is renewed before it expires. Secrets are references
+/// (`{ env = "…" }`, `{ file = "…" }`); the loader refuses a literal.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct ConfluentRegistryConfig {
     /// Schema registry URL.
@@ -63,22 +68,35 @@ pub struct ConfluentRegistryConfig {
     #[serde(default)]
     pub flavor: RegistryFlavor,
 
-    /// Name of the environment variable that holds the basic-auth username
-    /// (or Confluent Cloud API key).  `null` disables authentication.
+    /// Basic-auth username, or a Confluent Cloud API key. Requires `password`.
     #[serde(default)]
-    pub username_env: Option<String>,
+    pub username: Option<String>,
 
-    /// Name of the environment variable that holds the basic-auth password
-    /// (or Confluent Cloud API secret).  Required when `username_env` is set.
+    /// Basic-auth password, or a Confluent Cloud API secret.
     #[serde(default)]
-    pub password_env: Option<String>,
+    pub password: Option<SecretString>,
 
-    /// Name of the environment variable holding an OAuth/IAM **bearer token**.
-    ///
-    /// Mutually exclusive with `username_env`; managed registries that issue short-lived
-    /// tokens use this instead of basic auth.
+    /// A static bearer token. It is never renewed; for a token that expires, use `[oidc]`.
     #[serde(default)]
-    pub token_env: Option<String>,
+    pub token: Option<SecretString>,
+
+    /// An OAuth 2 `client_credentials` client: the token is fetched from the identity
+    /// provider and renewed before it expires. The same block as Kafka's SASL `[oidc]`.
+    #[serde(default)]
+    pub oidc: Option<Box<OidcClientConfig>>,
+
+    /// Confluent Cloud: the logical Schema Registry cluster id (`lsrc-…`). `[oidc]` only.
+    #[serde(default)]
+    pub logical_cluster: Option<String>,
+
+    /// Confluent Cloud: the identity pool id (`pool-…`). `[oidc]` only.
+    #[serde(default)]
+    pub identity_pool: Option<String>,
+
+    /// A PEM file of CA certificates trusted in addition to the system roots, for a
+    /// registry behind a private CA. A relative path counts from the working directory.
+    #[serde(default)]
+    pub ca_cert_file: Option<PathBuf>,
 
     /// How schema subjects are named for registered schemas
     /// (default: `topic_name`).
@@ -234,21 +252,6 @@ fn default_retry_max_backoff_ms() -> u64 {
     5_000
 }
 
-/// Credentials resolved from the environment.
-pub enum ResolvedRegistryAuth {
-    /// No credentials configured.
-    None,
-    /// HTTP basic auth.
-    Basic {
-        /// Registry username or API key.
-        username: String,
-        /// Registry password or API secret.
-        password: String,
-    },
-    /// OAuth / IAM bearer token.
-    Bearer(String),
-}
-
 impl ConfluentRegistryConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.url.trim().is_empty() {
@@ -261,16 +264,7 @@ impl ConfluentRegistryConfig {
                 self.url
             ));
         }
-        if self.username_env.is_some() && self.password_env.is_none() {
-            return Err("registry.password_env is required when username_env is set".to_string());
-        }
-        if self.token_env.is_some() && self.username_env.is_some() {
-            return Err(
-                "registry.token_env and registry.username_env are mutually exclusive; \
-                 pick bearer-token or basic auth"
-                    .to_string(),
-            );
-        }
+        self.validate_credentials()?;
         if self.apicurio_id_kind.is_some() && self.flavor != RegistryFlavor::Apicurio {
             return Err(
                 "registry.apicurio_id_kind is set but flavor is not \"apicurio\"; through the \
@@ -309,33 +303,70 @@ impl ConfluentRegistryConfig {
         Ok(())
     }
 
-    /// Resolve registry credentials from environment variables at runtime.
-    pub fn resolve_auth(&self) -> Result<ResolvedRegistryAuth, String> {
-        if let Some(var) = self.token_env.as_deref() {
-            let token = std::env::var(var).map_err(|_| {
-                format!("registry.token_env: environment variable '{var}' is not set")
-            })?;
-            return Ok(ResolvedRegistryAuth::Bearer(token));
+    fn validate_credentials(&self) -> Result<(), String> {
+        if self.username.is_some() != self.password.is_some() {
+            return Err(
+                "registry.username and registry.password are set together or not at all"
+                    .to_string(),
+            );
         }
-
-        let Some(user_var) = self.username_env.as_deref() else {
-            return Ok(ResolvedRegistryAuth::None);
-        };
-        let username = std::env::var(user_var).map_err(|_| {
-            format!("registry.username_env: environment variable '{user_var}' is not set")
-        })?;
-
-        // `validate()` already rejects a username without a password, so this is a
-        // config that skipped validation rather than an operator mistake reachable
-        // through the normal path.
-        let pass_var = self.password_env.as_deref().ok_or_else(|| {
-            "registry.password_env is required when username_env is set".to_string()
-        })?;
-        let password = std::env::var(pass_var).map_err(|_| {
-            format!("registry.password_env: environment variable '{pass_var}' is not set")
-        })?;
-
-        Ok(ResolvedRegistryAuth::Basic { username, password })
+        let declared: Vec<&str> = [
+            (self.username.is_some(), "username/password"),
+            (self.token.is_some(), "token"),
+            (self.oidc.is_some(), "[oidc]"),
+        ]
+        .into_iter()
+        .filter_map(|(set, name)| set.then_some(name))
+        .collect();
+        if declared.len() > 1 {
+            return Err(format!(
+                "registry declares more than one credential ({}); pick one",
+                declared.join(", ")
+            ));
+        }
+        if let Some(oidc) = &self.oidc {
+            oidc.validate("registry.oidc")?;
+            // The registry client sends a renewable token only over TLS, loopback included.
+            if !self.url.trim().starts_with("https://") {
+                return Err(format!(
+                    "registry.url '{}' must use https:// with [oidc]: the bearer token would \
+                     otherwise cross the wire unencrypted",
+                    self.url
+                ));
+            }
+        }
+        for (key, value) in [
+            ("logical_cluster", &self.logical_cluster),
+            ("identity_pool", &self.identity_pool),
+        ] {
+            let Some(id) = value else { continue };
+            if self.oidc.is_none() {
+                return Err(format!(
+                    "registry.{key} routes an [oidc] token in Confluent Cloud; it has no \
+                     effect without an [oidc] block"
+                ));
+            }
+            // These become HTTP header values on every request.
+            if id.is_empty()
+                || id.len() > 256
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(format!(
+                    "registry.{key} must be 1-256 characters of [A-Za-z0-9._-]"
+                ));
+            }
+        }
+        if let Some(path) = &self.ca_cert_file
+            && !path.is_file()
+        {
+            return Err(format!(
+                "registry.ca_cert_file '{}' does not exist or is not a file",
+                path.display()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -347,9 +378,13 @@ mod tests {
         ConfluentRegistryConfig {
             url: "https://sr.example.com".to_string(),
             flavor: RegistryFlavor::Confluent,
-            username_env: None,
-            password_env: None,
-            token_env: None,
+            username: None,
+            password: None,
+            token: None,
+            oidc: None,
+            logical_cluster: None,
+            identity_pool: None,
+            ca_cert_file: None,
             subject_name_strategy: SubjectNameStrategy::TopicName,
             allow_insecure: false,
             request_timeout_ms: 30_000,
@@ -365,14 +400,76 @@ mod tests {
         }
     }
 
+    fn oidc() -> Box<OidcClientConfig> {
+        Box::new(OidcClientConfig {
+            token_endpoint: "https://idp.example.com/token".to_string(),
+            client_id: "rustcdc".to_string(),
+            client_secret: SecretString::new("s"),
+            scope: None,
+            form_parameters: Default::default(),
+            request_timeout_ms: 10_000,
+            client_auth: Default::default(),
+        })
+    }
+
     #[test]
-    fn rejects_bearer_and_basic_together() {
+    fn two_credentials_on_one_registry_are_refused() {
         let mut cfg = base();
-        cfg.token_env = Some("SR_TOKEN".to_string());
-        cfg.username_env = Some("SR_USER".to_string());
-        cfg.password_env = Some("SR_PASS".to_string());
+        cfg.token = Some(SecretString::new("t"));
+        cfg.oidc = Some(oidc());
         let err = cfg.validate().expect_err("must reject");
-        assert!(err.contains("mutually exclusive"), "unexpected: {err}");
+        assert!(
+            err.contains("more than one credential (token, [oidc])"),
+            "{err}"
+        );
+
+        let mut cfg = base();
+        cfg.username = Some("u".to_string());
+        let err = cfg.validate().expect_err("username without password");
+        assert!(err.contains("set together"), "{err}");
+    }
+
+    #[test]
+    fn an_oidc_registry_requires_https() {
+        let mut cfg = base();
+        cfg.oidc = Some(oidc());
+        cfg.validate().expect("https");
+        cfg.url = "http://localhost:8081".to_string();
+        cfg.allow_insecure = true;
+        let err = cfg.validate().expect_err("http, even on loopback");
+        assert!(err.contains("must use https:// with [oidc]"), "{err}");
+    }
+
+    #[test]
+    fn an_http_token_endpoint_is_refused_on_any_host() {
+        for endpoint in [
+            "http://idp.example.com/token",
+            "http://127.0.0.1:8080/token",
+        ] {
+            let mut cfg = base();
+            let mut client = oidc();
+            client.token_endpoint = endpoint.to_string();
+            cfg.oidc = Some(client);
+            let err = cfg.validate().expect_err(endpoint);
+            assert!(err.contains("registry.oidc.token_endpoint"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_routing_identifier_outside_the_allowlist_is_refused() {
+        let mut cfg = base();
+        cfg.oidc = Some(oidc());
+        cfg.identity_pool = Some("pool-abc".to_string());
+        cfg.logical_cluster = Some("lsrc-123".to_string());
+        cfg.validate().expect("valid ids");
+        cfg.identity_pool = Some("pool\r\nX-Injected: 1".to_string());
+        let err = cfg.validate().expect_err("CR LF");
+        assert!(err.contains("registry.identity_pool must be"), "{err}");
+
+        let mut cfg = base();
+        cfg.logical_cluster = Some("lsrc-123".to_string());
+        let err = cfg.validate().expect_err("without oidc");
+        assert!(err.contains("without an [oidc] block"), "{err}");
     }
 
     /// Through the Confluent-compatible API the registry picks the id kind; a setting that

@@ -637,29 +637,17 @@ fn a_secret_named_setting_is_typed_as_a_secret() {
     );
 }
 
-/// The redactor must not blank fields an operator needs in order to *find* a credential.
-///
-/// Over-redaction is a real cost. `GET /config` is where someone answers "which variable
-/// holds my token?"; blanking that pushes them to read the config file off the disk, which
-/// is worse for security rather than better.
+/// The redactor must not blank the identity provider an operator needs to see: a token
+/// *endpoint* is a URL, and the URL rule strips any credential inside it.
 #[test]
-fn env_variable_names_and_endpoints_are_not_treated_as_secrets() {
+fn token_endpoints_are_not_treated_as_secrets() {
     use rustcdc_server::redaction::is_sensitive_key_name;
 
-    for name in [
-        "read_token_env",
-        "write_token_env",
-        "password_env",
-        "token_env",
-        "audit_signing_key_env",
-        "token_endpoint",
-    ] {
-        assert!(
-            !is_sensitive_key_name(name),
-            "`{name}` names a variable or an endpoint, not a secret; redacting it hides the \
-             one thing an operator needs to locate the credential"
-        );
-    }
+    assert!(
+        !is_sensitive_key_name("token_endpoint"),
+        "`token_endpoint` names an endpoint, not a secret; redacting it hides which identity \
+         provider the server talks to"
+    );
 
     // …and the actual secrets must still be caught, or this test is a licence.
     for name in [
@@ -1316,21 +1304,15 @@ fn every_configuration_setting_is_read_by_something() {
         ("table_exclude_list", "source.rs: to_runtime_config"),
         ("table_include_list", "source.rs: to_runtime_config"),
         // ── krafka builder mapping, src/config/sink.rs ─────────────────────────
-        (
-            "client_secret",
-            "sink.rs: to_auth_config / OidcTokenProvider builder",
-        ),
         ("connections_max_idle_ms", "sink.rs: krafka client builder"),
         // A per-connection transport setting, not a producer one, so it maps in
         // `KafkaTransportConfig::to_krafka` alongside every other field of that struct.
         ("max_in_flight", "sink.rs: to_krafka (TransportConfig)"),
-        ("form_parameters", "sink.rs: OidcTokenProvider builder"),
         ("max_connections", "sink.rs: krafka client builder"),
         ("mechanism", "sink.rs: to_auth_config"),
         ("ssl_certificate_location", "sink.rs: to_auth_config (mTLS)"),
         ("ssl_key_location", "sink.rs: to_auth_config (mTLS)"),
         ("tcp_keepalive_ms", "sink.rs: krafka client builder"),
-        ("token_endpoint", "sink.rs: OidcTokenProvider builder"),
         // Read by `KafkaTransportConfig::to_krafka_proxy`, which `src/sink/kafka.rs` calls
         // on both producer builders. It is a separate accessor from `to_krafka` because
         // krafka carries the proxy on the client builder, not on `TransportConfig`, so this
@@ -1346,12 +1328,11 @@ fn every_configuration_setting_is_read_by_something() {
         ),
         // ── same-file consumers found once the scanner stopped reading prose ───
         //
-        // These three were never inert. They were *masked*: the corpus included comments
+        // These two were never inert. They were *masked*: the corpus included comments
         // and string literals, so an unrelated doc comment or a validation message that
-        // happened to contain `.scope`, `.extensions` or `.user` counted as an external
+        // happened to contain `.extensions` or `.user` counted as an external
         // reader and the check passed for the wrong reason. With `code_only` in place they
         // surface correctly as same-file consumption, which is what these entries record.
-        ("scope", "sink.rs: OidcTokenProvider::builder().scope()"),
         (
             "extensions",
             "sink.rs: OidcTokenProvider sasl_extension + the static-token arm",
@@ -1359,18 +1340,6 @@ fn every_configuration_setting_is_read_by_something() {
         (
             "user",
             "source.rs: SqlServerProfileConfig::to_runtime_config",
-        ),
-        (
-            "password_env",
-            "registry.rs: resolved into the registry client",
-        ),
-        (
-            "token_env",
-            "registry.rs: resolved into the registry client",
-        ),
-        (
-            "username_env",
-            "registry.rs: resolved into the registry client",
         ),
         (
             "durability_profile",

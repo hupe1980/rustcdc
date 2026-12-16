@@ -276,7 +276,7 @@ sink_flush_interval_events = 1
                     // that an accepted signal always leaves a durable trace.
                     Some(port) => format!(
                         "[admin]\nenabled = true\nbind = \"127.0.0.1:{port}\"\n\
-                         write_token_env = \"RUSTCDC_IT_ADMIN_TOKEN\"\n\
+                         write_token = {{ env = \"RUSTCDC_IT_ADMIN_TOKEN\" }}\n\
                          notification_log_file = \"{notifications}\"\n",
                         notifications = dir.path().join("notifications.jsonl").display(),
                     ),

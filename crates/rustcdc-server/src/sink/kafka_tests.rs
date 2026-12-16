@@ -1812,13 +1812,13 @@ async fn read_raw(
 
 fn header<'a>(
     record: &'a krafka::consumer::ConsumerRecord,
-    name: &str,
+    name: &'a str,
 ) -> Option<std::borrow::Cow<'a, str>> {
     record
         .headers
-        .iter()
-        .find(|(k, _)| k == name)
-        .and_then(|(_, v)| v.as_ref())
+        .get_all(name)
+        .next()
+        .flatten()
         .map(|v| String::from_utf8_lossy(v))
 }
 

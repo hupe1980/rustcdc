@@ -618,7 +618,7 @@ for most production SQL Server deployments.
 
 ## Kafka Topic Naming Issues
 
-For `sink.kafka.topic` templates and tombstones. Configuration:
+For Kafka `sink.topic` templates and tombstones. Configuration:
 [Topic naming](@/docs/configuration.md#topic-naming),
 [Delete tombstones](@/docs/configuration.md#delete-tombstones).
 

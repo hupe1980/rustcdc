@@ -1243,41 +1243,19 @@ The available rules are `MaskRule::UnsaltedSha256`, `Redact(String)`, `Null`, `T
 and `Passthrough`, plus `HmacSha256(SecretString)`, `Encrypt(..)` and `Decrypt(..)` behind the
 `encryption` feature. (There is no `MaskRule::Hash`.)
 
-> **⚠ GDPR / privacy warning**
->
-> `MaskRule::UnsaltedSha256` is, as the name says, **deterministic and unsalted**.  For
-> low-cardinality fields (e.g., `gender`, `country_code`, `status`) or any
-> field whose values are enumerable, an attacker can reverse the hash via a
-> pre-computed lookup table.  **Do not rely on it alone for GDPR
-> pseudonymization compliance.**
->
-> Recommended approaches for GDPR-compliant pseudonymization:
-> - Use **`MaskRule::HmacSha256(secret)`** — a keyed hash with a site-specific secret.
->   This is the shipped, supported way to get salted pseudonymization; do not hand-roll it
->   by pre-hashing `format!("{secret}:{value}")`.
-> - Use `MaskRule::Encrypt` (AES-256-GCM) when you need reversible but opaque tokens.
->   Ciphertexts are bound to `table + JSON path` as associated data, so a value relocated to
->   another column or row fails authentication rather than decrypting as authentic. The wire
->   format is `enc:v1:<nonce>:<ciphertext>`; the `v1` generation marker exists so the format
->   can be rotated, but there is still **no per-key id**, so changing the secret orphans
->   existing ciphertexts rather than allowing a rolling migration. Decrypt and re-encrypt
->   out of band if you need to rotate the key.
-> - Consider `MaskRule::Redact` or `MaskRule::Null` for fields that must be
->   fully suppressed in the downstream stream.
->
-> **Rules match by exact dotted JSON path**, against a `default_rule` of `Passthrough`.
-> A typo, an upstream column rename, or a path-mutating transform (`FieldMappingTransform`,
-> `UnwrapTransform`) placed *earlier* in the pipeline will therefore cause masking to do
-> nothing for that field. Because that failure is invisible in the data, every rule carries a
-> hit counter — see [Unmatched rules](#unmatched-rules) below. **A rule with zero hits after
-> real traffic means the field is not being masked.**
->
-> Rules on object- and array-valued fields **do** apply: a rule on a `jsonb` column masks the
-> whole subtree, and `field.*` covers every element of a variable-length array. Order
-> `MaskHashTransform` before any path-mutating transform.
->
-> `MaskHashConfig::default()` uses `default_rule: MaskRule::Passthrough`: a field with no
-> rule is passed through unchanged. `MaskHashConfig::hash_all()` hashes every field instead.
+**`MaskRule::UnsaltedSha256` is reversible by lookup table** for any field whose values are
+enumerable (`country_code`, `status`); it is not pseudonymisation. Use
+`MaskRule::HmacSha256(secret)` for a keyed hash, `MaskRule::Encrypt` for reversible tokens
+(AES-256-GCM bound to `table + JSON path`, format `enc:v1:<nonce>:<ciphertext>`; there is no key
+id, so rotating the secret means decrypting and re-encrypting out of band), or `Redact` /
+`Null` to suppress a field.
+
+**Rules match by exact dotted JSON path**, and the default rule is `Passthrough`, so a typo, a
+renamed column or a path-mutating transform placed earlier leaves the field unmasked without an
+error. Every rule carries a hit counter ([Unmatched rules](#unmatched-rules)): zero hits after
+real traffic means the field is not masked. A rule on an object or array field masks the whole
+subtree, and `field.*` covers every array element. `MaskHashConfig::hash_all()` hashes every
+field instead of passing unmatched ones through.
 
 `MaskHashTransform::new` returns a `Result`: `MaskHashConfig::validate()` rejects rules that
 cannot do what they appear to. `Truncate(0)` and `Redact("")` both produce an empty string,
@@ -1514,6 +1492,51 @@ let registry = Arc::new(config.build()?);
 let encoder = ConfluentAvroEncoder::new(registry.as_ref(), &config).await?;
 ```
 
+### Registry credentials
+
+`SchemaRegistryConfig::auth` (and the same field on `ApicurioRegistryConfig`) takes one of three
+credentials, each holding its secret as a `SecretString`:
+
+```rust
+use rustcdc::SecretString;
+use rustcdc::codec::{
+    RegistryToken, RegistryTokenSource, SchemaRegistryAuth, SchemaRegistryConfig,
+};
+use std::time::Duration;
+
+let basic = SchemaRegistryAuth::Basic {
+    username: "SR_API_KEY".into(),
+    password: SecretString::new("…"),
+};
+let fixed = SchemaRegistryAuth::BearerToken(SecretString::new("eyJ…"));
+
+// A token the client renews: the callback runs before the first request and again
+// shortly before each token expires. Concurrent requests share one call.
+let renewing = SchemaRegistryAuth::Renewing(
+    RegistryTokenSource::new(|| async {
+        // Ask your identity provider; log a failure's cause here, as the client drops it.
+        Ok(RegistryToken::new(SecretString::new("eyJ…"), Duration::from_secs(300)))
+    })
+    .logical_cluster("lsrc-123")
+    .identity_pool("pool-abc"),
+);
+
+let mut config = SchemaRegistryConfig::new("https://registry.example.com", "cdc-events")
+    .with_ca_certificate_pem(std::fs::read("ca.pem").unwrap_or_default());
+config.auth = Some(renewing);
+# let _ = (basic, fixed, config);
+```
+
+A `Renewing` client requires an `https://` URL. The callback runs before the first request and
+again when half the token's lifetime (at most 30 seconds) is left; concurrent requests share one
+call. A callback that fails or exceeds `refresh_timeout` (10 seconds by default) while the
+current token has time left changes nothing: that token keeps being served, and the callback is
+tried again after at most a second. Once it has expired, a timeout or a callback error whose
+`kind()` is `ErrorKind::Transient` surfaces as a transient error and anything else as
+`SourceErrorKind::AuthFailed`. The registry error does not print the callback's message, so log
+the cause in the callback.
+`with_ca_certificate_pem` adds a PEM bundle to the system roots.
+
 ### Apicurio (native v3)
 
 Apicurio also exposes a Confluent-compatible endpoint that `SchemaRegistryConfig` can talk
@@ -1578,9 +1601,9 @@ decoder resolves the **writer** schema by the header's version UUID and uses it 
 resolution, so a message written under an older compatible schema decodes correctly rather
 than being read positionally against the current one.
 
-`GlueAvroConfig` has no `auto_register = false`: `schemreg`'s Glue client offers no
-lookup-by-name API, so the setting could only be accepted and ignored.
-Glue's `register_schema` is idempotent for identical content.
+`GlueAvroConfig::with_auto_register(false)` looks both schemas up without writing, for a
+role with read access only, and fails construction with
+`SourceErrorKind::SchemaMismatch` naming a schema that has no matching version.
 
 > **Glue is the one backend with no live-service evidence.** It has no self-hostable
 > implementation, so there is no container to point an integration suite at. Everything

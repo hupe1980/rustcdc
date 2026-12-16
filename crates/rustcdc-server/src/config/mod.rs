@@ -4,6 +4,7 @@ pub mod lineage;
 mod loader;
 mod migrations;
 pub(crate) mod net;
+pub mod oidc;
 pub mod pipeline;
 pub mod registry;
 pub mod schema;

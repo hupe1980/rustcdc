@@ -1,5 +1,5 @@
 +++
-title = "Comparison & scope"
+title = "rustcdc vs Debezium Engine, Supabase etl and go-mysql"
 description = "How rustcdc compares to Debezium Engine, Supabase etl, go-mysql and pglogrepl: capabilities it implements, its known limits, and its non-goals."
 weight = 150
 +++

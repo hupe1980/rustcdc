@@ -120,6 +120,14 @@ skip = [
     #       at 0.58 by iceberg-storage-opendal 0.11. Resolves when opendal-core moves to 1.0.
     { name = "jiff" },
     { name = "jiff-core" },
+    # jsonschema 0.64 vs 0.66: rustlineage 0.2.0 (the lineage client, its latest release)
+    #   requires 0.64; schemreg 0.12 moved to 0.66. Verified 2026-12-16 with
+    #   `cargo tree -i jsonschema@0.64.1 -e all`. Resolves when rustlineage moves to 0.66.
+    { name = "jsonschema" },
+    { name = "jsonschema-regex" },
+    { name = "jsonschema-value" },
+    { name = "fancy-regex" },
+    { name = "referencing" },
     { name = "zstd" },
     { name = "zstd-safe" },
     { name = "strum" },

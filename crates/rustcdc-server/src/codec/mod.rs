@@ -31,15 +31,15 @@ use rustcdc::codec::{
 };
 use rustcdc::{
     ApicurioIdKind, ApicurioRegistryConfig, AvroEncoder, ConfluentAvroEncoder,
-    ConfluentJsonSchemaEncoder, DynSchemaRegistryClient, ProtobufEncoder, RetryPolicy,
-    SchemaReference, SchemaRegistryAuth, SchemaRegistryConfig, SchemaType, SubjectNameStrategy,
-    preflight_schema_registry,
+    ConfluentJsonSchemaEncoder, DynSchemaRegistryClient, ProtobufEncoder, RegistryToken,
+    RegistryTokenSource, RetryPolicy, SchemaReference, SchemaRegistryAuth, SchemaRegistryConfig,
+    SchemaType, SubjectNameStrategy, preflight_schema_registry,
 };
 
 use crate::config::codec::DebeziumDecimalHandlingMode;
 pub use crate::config::codec::{CodecConfig, JsonSchemaCodecConfig, RegistryCodecConfig};
 use crate::config::registry::{
-    ApicurioIdKindConfig, ConfluentRegistryConfig, RegistryFlavor, ResolvedRegistryAuth,
+    ApicurioIdKindConfig, ConfluentRegistryConfig, RegistryFlavor,
     SubjectNameStrategy as ConfigStrategy,
 };
 
@@ -137,6 +137,7 @@ async fn build_glue_avro_codec(
     if cfg.zlib_compression {
         glue = glue.with_compression(GlueCompression::Zlib);
     }
+    glue = glue.with_auto_register(cfg.auto_register);
 
     let encoder = GlueAvroEncoder::new(Arc::new(registry), glue)
         .await
@@ -150,6 +151,7 @@ async fn build_glue_avro_codec(
 fn schema_registry_config(
     cfg: &ConfluentRegistryConfig,
     topic: &str,
+    auth: Option<SchemaRegistryAuth>,
 ) -> Result<SchemaRegistryConfig, String> {
     let mut sr = SchemaRegistryConfig::new(cfg.url.as_str(), topic)
         .with_strategy(subject_strategy(cfg))
@@ -157,9 +159,8 @@ fn schema_registry_config(
         .with_references(schema_references(cfg))
         .with_retry_policy(retry_policy(cfg));
 
-    if let Some(auth) = registry_auth(cfg)? {
-        sr.auth = Some(auth);
-    }
+    sr.auth = auth;
+    sr.ca_certificates_pem = registry_ca(cfg)?.into_iter().collect();
     sr.normalize_schemas = cfg.normalize_schemas;
     sr.request_timeout_ms = non_zero(cfg.request_timeout_ms);
     sr.connect_timeout_ms = non_zero(cfg.connect_timeout_ms);
@@ -172,6 +173,7 @@ fn schema_registry_config(
 fn apicurio_registry_config(
     cfg: &ConfluentRegistryConfig,
     topic: &str,
+    auth: Option<SchemaRegistryAuth>,
 ) -> Result<ApicurioRegistryConfig, String> {
     let mut apicurio = ApicurioRegistryConfig::new(cfg.url.as_str(), topic)
         .with_strategy(subject_strategy(cfg))
@@ -183,9 +185,8 @@ fn apicurio_registry_config(
             ApicurioIdKindConfig::GlobalId => ApicurioIdKind::GlobalId,
         });
 
-    if let Some(auth) = registry_auth(cfg)? {
-        apicurio = apicurio.with_auth(auth);
-    }
+    apicurio.auth = auth;
+    apicurio.ca_certificates_pem = registry_ca(cfg)?.into_iter().collect();
     apicurio.request_timeout_ms = non_zero(cfg.request_timeout_ms);
     apicurio.connect_timeout_ms = non_zero(cfg.connect_timeout_ms);
     apicurio.max_cache_entries = non_zero_usize(cfg.max_cache_entries);
@@ -218,16 +219,150 @@ fn retry_policy(cfg: &ConfluentRegistryConfig) -> RetryPolicy {
         .max_backoff(std::time::Duration::from_millis(cfg.retry.max_backoff_ms))
 }
 
-fn registry_auth(cfg: &ConfluentRegistryConfig) -> Result<Option<SchemaRegistryAuth>, String> {
-    Ok(match cfg.resolve_auth()? {
-        ResolvedRegistryAuth::None => None,
-        ResolvedRegistryAuth::Basic { username, password } => {
-            Some(SchemaRegistryAuth::Basic { username, password })
+/// The registry credential. An `[oidc]` one obtains its first token here, so a refused
+/// client fails startup with the identity provider's reason; the registry client reports
+/// a failed renewal without one.
+async fn registry_auth(
+    cfg: &ConfluentRegistryConfig,
+) -> Result<Option<SchemaRegistryAuth>, String> {
+    if let (Some(username), Some(password)) = (&cfg.username, &cfg.password) {
+        return Ok(Some(SchemaRegistryAuth::Basic {
+            username: username.clone(),
+            password: password.clone(),
+        }));
+    }
+    if let Some(token) = &cfg.token {
+        return Ok(Some(SchemaRegistryAuth::BearerToken(token.clone())));
+    }
+    let Some(oidc) = &cfg.oidc else {
+        return Ok(None);
+    };
+    let tokens = Arc::new(RegistryOidcTokens::new(oidc, registry_ca(cfg)?)?);
+    tokens.prime().await?;
+    let mut source = RegistryTokenSource::new(move || Arc::clone(&tokens).next())
+        // The exchange carries its own timeout; this one bounds the whole callback.
+        .refresh_timeout(std::time::Duration::from_millis(oidc.request_timeout_ms) * 2);
+    if let Some(id) = &cfg.logical_cluster {
+        source = source.logical_cluster(id.clone());
+    }
+    if let Some(id) = &cfg.identity_pool {
+        source = source.identity_pool(id.clone());
+    }
+    Ok(Some(SchemaRegistryAuth::Renewing(source)))
+}
+
+/// `ca_cert_file`, read once at build time. A private CA usually signs the identity
+/// provider too, so the token client trusts it as well.
+fn registry_ca(cfg: &ConfluentRegistryConfig) -> Result<Option<Vec<u8>>, String> {
+    cfg.ca_cert_file
+        .as_ref()
+        .map(|path| {
+            std::fs::read(path).map_err(|e| {
+                format!(
+                    "registry.ca_cert_file '{}' cannot be read: {e}",
+                    path.display()
+                )
+            })
+        })
+        .transpose()
+}
+
+/// Token exchange for an `[oidc]` registry. The registry client schedules the calls, and
+/// serves the current token through a failed renewal; this performs them.
+struct RegistryOidcTokens {
+    provider: krafka::auth::oidc::OidcTokenProvider,
+    token_endpoint: String,
+    /// The startup exchange's token and when it expires, for the registry client's first
+    /// request, so a healthy start costs one exchange, not two.
+    primed: std::sync::Mutex<Option<(rustcdc::SecretString, std::time::Instant)>>,
+}
+
+impl RegistryOidcTokens {
+    fn new(
+        oidc: &crate::config::oidc::OidcClientConfig,
+        ca: Option<Vec<u8>>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            provider: crate::oauth::token_provider(
+                oidc,
+                "registry.oidc",
+                ca.as_deref(),
+                &Default::default(),
+            )?,
+            token_endpoint: oidc.token_endpoint.trim().to_string(),
+            primed: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// One exchange. krafka's error carries at most the OAuth error code, never the
+    /// response body.
+    async fn exchange(
+        &self,
+    ) -> Result<(rustcdc::SecretString, std::time::Duration), krafka::KrafkaError> {
+        use krafka::auth::CredentialProvider as _;
+        let token = self.provider.credentials().await?;
+        Ok((
+            rustcdc::SecretString::new(token.expose_token()),
+            crate::oauth::remaining_lifetime(&token),
+        ))
+    }
+
+    /// The startup exchange: a refused or unreachable identity provider fails the build.
+    async fn prime(&self) -> Result<(), String> {
+        let issued = std::time::Instant::now();
+        let (value, lifetime) = self.exchange().await.map_err(|e| {
+            format!(
+                "registry.oidc: no token: token endpoint {}: {e}",
+                self.token_endpoint
+            )
+        })?;
+        *self
+            .primed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((value, issued + lifetime));
+        Ok(())
+    }
+
+    async fn next(self: Arc<Self>) -> rustcdc::core::Result<RegistryToken> {
+        let primed = self
+            .primed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((value, expires)) = primed
+            && let Some(left) = expires
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|left| !left.is_zero())
+        {
+            return Ok(RegistryToken::new(value, left));
         }
-        ResolvedRegistryAuth::Bearer(token) => Some(SchemaRegistryAuth::BearerToken(
-            rustcdc::SecretString::new(token),
-        )),
-    })
+        let (value, lifetime) = self.exchange().await.map_err(|error| {
+            let message = format!("token endpoint {}: {error}", self.token_endpoint);
+            // The registry error does not print the callback's, so this line is the
+            // operator's only explanation.
+            tracing::warn!(
+                error = %message,
+                "schema registry token renewal failed; the current token, if any, is served \
+                 until it expires"
+            );
+            exchange_error(&error, message)
+        })?;
+        Ok(RegistryToken::new(value, lifetime))
+    }
+}
+
+/// Whether the identity provider could not be reached (retried) or refused (stops the
+/// pipeline), as krafka classifies it.
+fn exchange_error(error: &krafka::KrafkaError, message: String) -> rustcdc::core::Error {
+    use rustcdc::core::{Error, SourceErrorKind};
+
+    match error {
+        krafka::KrafkaError::Timeout { .. } => Error::TimeoutError(message),
+        _ if error.is_retriable() => {
+            Error::source_error(SourceErrorKind::NetworkTransient, message)
+        }
+        _ => Error::source_error(SourceErrorKind::AuthFailed, message),
+    }
 }
 
 fn non_zero(value: u64) -> Option<u64> {
@@ -255,7 +390,8 @@ async fn build_registry_client(
     topic: &str,
     schema_type: SchemaType,
 ) -> Result<(DynRegistry, SchemaRegistryConfig), String> {
-    let sr = schema_registry_config(cfg, topic)?;
+    let auth = registry_auth(cfg).await?;
+    let sr = schema_registry_config(cfg, topic, auth.clone())?;
     let client: DynRegistry = match cfg.flavor {
         RegistryFlavor::Confluent => {
             let client = Arc::new(
@@ -270,7 +406,7 @@ async fn build_registry_client(
             client
         }
         RegistryFlavor::Apicurio => {
-            let apicurio = apicurio_registry_config(cfg, topic)?;
+            let apicurio = apicurio_registry_config(cfg, topic, auth)?;
             let client = Arc::new(
                 apicurio
                     .build()
@@ -333,13 +469,48 @@ mod tests {
     use super::*;
     use crate::config::registry::{RegistryRetryConfig, SchemaReferenceConfig};
 
+    /// An identity provider that cannot be reached is retried once the token has expired; one
+    /// that refuses the credential stops the pipeline.
+    #[tokio::test]
+    async fn an_unreachable_identity_provider_is_transient_and_a_refusal_is_not() {
+        use krafka::auth::CredentialProvider as _;
+        use krafka::auth::oidc::{ClientCredentials, OidcTokenProvider};
+        use rustcdc::core::SourceErrorKind;
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        let provider = OidcTokenProvider::builder(format!("https://127.0.0.1:{closed}/token"))
+            .credentials(ClientCredentials::secret("client", "secret".to_string()))
+            .build()
+            .expect("provider");
+        let unreachable = provider.credentials().await.expect_err("nothing listens");
+        assert_eq!(
+            exchange_error(&unreachable, String::new()).source_kind(),
+            Some(SourceErrorKind::NetworkTransient),
+            "{unreachable:?}"
+        );
+
+        let refused =
+            krafka::KrafkaError::auth("token endpoint returned HTTP 401 (invalid_client)");
+        assert_eq!(
+            exchange_error(&refused, String::new()).source_kind(),
+            Some(SourceErrorKind::AuthFailed)
+        );
+    }
+
     fn registry(url: &str) -> ConfluentRegistryConfig {
         ConfluentRegistryConfig {
             url: url.to_string(),
             flavor: RegistryFlavor::Confluent,
-            username_env: None,
-            password_env: None,
-            token_env: None,
+            username: None,
+            password: None,
+            token: None,
+            oidc: None,
+            logical_cluster: None,
+            identity_pool: None,
+            ca_cert_file: None,
             subject_name_strategy: ConfigStrategy::TopicRecordName,
             allow_insecure: true,
             request_timeout_ms: 15_000,
@@ -363,7 +534,7 @@ mod tests {
     /// default is indistinguishable from one the operator never set.
     #[test]
     fn registry_config_is_carried_through_verbatim() {
-        let sr = schema_registry_config(&registry("http://sr:8081/"), "cdc.orders")
+        let sr = schema_registry_config(&registry("http://sr:8081/"), "cdc.orders", None)
             .expect("build config");
 
         assert_eq!(sr.url, "http://sr:8081", "trailing slash must be trimmed");
@@ -385,7 +556,7 @@ mod tests {
     fn apicurio_registry_config_is_carried_through_verbatim() {
         let mut cfg = registry("http://apicurio:8080/");
         cfg.flavor = RegistryFlavor::Apicurio;
-        let apicurio = apicurio_registry_config(&cfg, "cdc.orders").expect("build config");
+        let apicurio = apicurio_registry_config(&cfg, "cdc.orders", None).expect("build config");
 
         assert_eq!(apicurio.url, "http://apicurio:8080");
         assert_eq!(apicurio.topic, "cdc.orders");
@@ -402,7 +573,7 @@ mod tests {
         assert_eq!(apicurio.id_kind, ApicurioIdKind::ContentId);
 
         cfg.apicurio_id_kind = Some(ApicurioIdKindConfig::GlobalId);
-        let apicurio = apicurio_registry_config(&cfg, "cdc.orders").expect("build config");
+        let apicurio = apicurio_registry_config(&cfg, "cdc.orders", None).expect("build config");
         assert_eq!(apicurio.id_kind, ApicurioIdKind::GlobalId);
     }
 
@@ -415,7 +586,7 @@ mod tests {
         cfg.max_cache_entries = 0;
         cfg.pool_max_idle_per_host = 0;
 
-        let sr = schema_registry_config(&cfg, "t").expect("build config");
+        let sr = schema_registry_config(&cfg, "t", None).expect("build config");
         assert_eq!(sr.request_timeout_ms, None);
         assert_eq!(sr.connect_timeout_ms, None);
         assert_eq!(sr.max_cache_entries, None);
@@ -475,17 +646,15 @@ mod tests {
         }
     }
 
-    /// Glue's client has no lookup-by-name API, so `auto_register = false` could only
-    /// be accepted and ignored — the exact failure mode this config surface exists to
-    /// avoid. It is rejected with the remedy named instead.
     #[test]
-    fn glue_rejects_auto_register_false() {
+    fn glue_accepts_auto_register_false() {
         let parsed: CodecConfig = toml::from_str(
             "type = \"glue_avro\"\nschema_name = \"cdc-events\"\nauto_register = false",
         )
         .expect("parse");
-        let err = parsed.validate().expect_err("must reject");
-        assert!(err.contains("lookup-by-name"), "unexpected: {err}");
+        parsed
+            .validate()
+            .expect("a read-only role looks the schemas up");
     }
 
     #[test]

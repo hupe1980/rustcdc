@@ -855,24 +855,9 @@ without `REPLICATION` is `AuthFailed`; a dropped slot or publication (`42704`) i
 broken connection is `NetworkTransient`. Anything else stays unclassified and is retried.
 Fatal errors (`ConfigError`, `ValidationError`, `Unrecoverable`) propagate immediately.
 
-> **Operational warning — `max_retries: None` (indefinite retry):**
-> Setting `max_retries: None` causes the runtime to retry failed source
-> connections forever. This is appropriate for highly-available deployments
-> where the source database is expected to recover (e.g., failover, transient
-> network blips), but it **masks dead source connections indefinitely**.
-> If your monitoring relies on `poll_event_batch` returning an error to
-> trigger alerts or circuit-breaking logic, indefinite retry will prevent
-> that signal from surfacing.
->
-> **Recommendations for `max_retries: None`:**
-> - Set a `replication_lag_ms` alert threshold in your observability stack;
->   rising lag indicates the source is unreachable even when the runtime
->   does not surface an error.
-> - Emit a dead-man's-switch metric: if `total_events_polled` stops growing
->   for an unexpectedly long window, treat the pipeline as stalled.
-> - Consider bounded retry (`max_retries: Some(N)`) with external restart
->   orchestration (e.g., Kubernetes pod restart policy) so stalled pipelines
->   surface cleanly rather than silently burning CPU in a backoff loop.
+**`max_retries: None` retries forever**, so a dead source never surfaces as an error from
+`poll_event_batch`. Alert on rising `replication_lag_ms` or on `total_events_polled` going flat
+instead, or use `Some(N)` and let the orchestrator restart the process.
 
 ### Connector-Specific Post-Commit Confirmation Semantics
 

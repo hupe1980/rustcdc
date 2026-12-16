@@ -1,5 +1,5 @@
 +++
-title = "Performance"
+title = "Throughput and latency"
 description = "rustcdc throughput and latency from PostgreSQL to Kafka: measured rows per second under both delivery contracts, and the one command that reproduces it."
 weight = 135
 +++

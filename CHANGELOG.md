@@ -5,6 +5,203 @@ All notable changes to this project are documented here.
 The project is pre-1.0. Minor version bumps may contain breaking changes; each one lists
 what breaks and what to do about it.
 
+## 0.27.0
+
+A schema registry that takes OAuth bearer tokens gets them from the identity provider itself,
+on Confluent and Apicurio, with Confluent Cloud's routing headers. Every secret in the
+configuration is a reference: the keys that named an environment variable are gone, and the
+rule now follows the field's type rather than a list. krafka is 0.37.0 and schemreg 0.12.0;
+Kafka and the registry share one OIDC client, and Glue takes `auto_register = false`.
+
+### Added: registry credentials that renew
+
+`[registries.<name>.oidc]` (or `[sink.codec.registry.oidc]`) takes a token endpoint, a client id
+and a client secret, and the server performs the OAuth 2 `client_credentials` exchange. The
+first token is obtained at startup, so a refused client fails the start with the token endpoint
+and the provider's OAuth error code, never the secret or the response body. After that a token
+is requested when the registry is next consulted near the current one's expiry: Protobuf and
+JSON Schema subjects resolve at the first event, which can arrive long after a pasted token
+expired. `logical_cluster` and `identity_pool` are sent as Confluent Cloud's routing headers.
+`ca_cert_file` trusts a private CA for the registry and the token endpoint.
+
+- A renewal that fails while the current token is valid is logged at `warn` with its cause, and
+  the current token keeps being used. Once it has expired, an identity provider that times out,
+  cannot be reached or answers 408, 429 or 5xx is retried as transient; a refusal halts as an
+  authentication failure.
+- The registry URL and the token endpoint must be `https://` on every host; redirects are not
+  followed.
+- The Iceberg REST catalog's exchange shares the request form and response reading with the
+  rest of the server instead of parsing token responses itself.
+- Library: `SchemaRegistryAuth::Renewing(RegistryTokenSource)` takes a callback returning a
+  `RegistryToken` and keeps serving the current token through a callback that fails or stalls
+  until that token expires; the callback's `ErrorKind` decides whether a failure after expiry is
+  retried. `with_ca_certificate_pem` adds a root on both registry configs.
+- A preflight against a registry that refuses the credential says so, instead of "not
+  reachable".
+
+- *Evidence*: `tests/registry_oidc.rs` runs an HTTPS identity provider issuing 2-second tokens
+  and a registry that refuses expired ones, through `config::load` and `codec::build`.
+  `a_confluent_registry_renews_the_token_for_the_first_event` (both routing headers) and
+  `an_apicurio_registry_renews_the_token_for_the_first_event` fail when the startup token is
+  served after expiry; `a_refused_registry_credential_fails_startup_without_the_secret` fails
+  without the startup exchange; `a_library_client_renews_across_five_lifetimes` (32 concurrent
+  requests every 250 ms, no refusal, at most two token requests per lifetime) fails with 1 ms
+  lifetimes. `a_token_endpoint_that_never_answers_fails_startup_after_its_timeout` fails
+  without the exchange's timeout; `a_library_token_callback_that_never_returns_fails_as_transient`
+  pins the callback's bound. `a_refused_renewal_serves_the_current_token_until_it_expires` and
+  `a_stalled_renewal_serves_the_current_token_until_it_expires` failed against schemreg 0.10,
+  which dropped a token with time left on the first failed renewal.
+  `token_errors_keep_the_callbacks_classification` (planted: every failure permanent) and
+  `an_unreachable_identity_provider_is_transient_and_a_refusal_is_not` (planted: every exchange
+  failure an auth failure).
+
+### Added: Glue without write permission
+
+`auto_register = false` on the `glue_avro` codec looks both schemas up and never writes, so a role
+with `glue:GetSchemaByDefinition` alone works; a schema with no matching version fails the start
+naming it. It was refused at load before, because the Glue client could not look up without
+registering. Library: `GlueAvroConfig::with_auto_register(false)`.
+
+- *Evidence*: `without_auto_register_the_schemas_are_looked_up_and_never_written` (planted: the
+  setting ignored, so the encoder registers); `glue_accepts_auto_register_false`.
+
+### Changed: every secret is a reference
+
+A plain string in any secret-typed field is refused at load, naming the key: the loader compares
+the file with the parsed configuration and refuses a string wherever the parsed field is a
+`SecretString`. The previous per-field list missed ten of the twenty such fields: the Kafka
+SASL password, token and OIDC client secret, the Snowflake private key, passphrase and token, the
+Zerobus client secret and the state-backend password among them. A state-backend URL without a
+password and a non-secret Iceberg catalog property may still be literal. A secret under
+`[state.backend]` is named as written, once, not as the two stores it is copied into.
+
+- *Evidence*: `every_secret_field_refuses_a_literal_and_loads_from_a_file` (fourteen fields,
+  Snowflake, Zerobus and the Redis state password among them, each refused as a literal and
+  loaded from `{ file }`), `a_state_url_without_a_password_may_be_literal`; both fail with the
+  rule off. `validate_config_prints_no_secret_set_from_a_file` runs `validate-config
+  --print-json` with nine secrets from files and fails when both redaction layers are off.
+
+### Changed: admin tokens and audit keys are secret references
+
+`admin.read_token`, `write_token`, `audit_signing_key` and `audit_ip_salt` take
+`{ env = "VAR" }` or `{ file = "path" }`, so a mounted Kubernetes secret works for them. A token
+that resolves empty fails the load. A signing key that is not 64 hex characters, or a salt that
+is not 32, fails the load instead of starting with unsigned exports or a random salt. The
+configured tokens' ids in the audit trail are `read-config` and `write-config`, and `/status`
+and the `rustcdc_admin_auth_*` metrics label their source `config`. `rustcdc init` writes the
+variable names the docs use, `RUSTCDC_ADMIN_READ_TOKEN` and `RUSTCDC_ADMIN_WRITE_TOKEN`.
+
+- *Evidence*: `an_empty_admin_token_is_refused`, `an_undecodable_audit_signing_key_fails_the_load`,
+  `an_audit_salt_that_is_not_16_bytes_fails_the_load`, `a_removed_env_name_key_names_its_replacement`,
+  each planted; `redacts_a_real_app_config` now carries the admin secrets and a registry client
+  secret and a state-backend URL with a password. Redaction keeps no list of paths any more:
+  every secret is caught by its type, its name or the URL rule, and the list it replaced named
+  fields that no longer exist (planted: URL userinfo left in place).
+
+### Changed: the admin client takes no token on the command line
+
+`rustcdc status` and `rustcdc snapshot` read the read and write tokens from
+`RUSTCDC_ADMIN_READ_TOKEN` and `RUSTCDC_ADMIN_WRITE_TOKEN`, the variables the server's generated
+config reads, so on the server's host they need no flag. `--admin-read-token-file` and
+`--admin-write-token-file` take a mounted secret and win over the variable. A blank or
+unreadable token fails the command naming its source, before any request. `--admin-read-token`
+and `--admin-write-token`, which put the token in `ps` and shell history, are removed with their
+`-env` forms.
+
+- *Evidence*: `tests/admin_client.rs` runs the binary against a mock admin API:
+  `status_presents_the_read_token_from_the_environment`,
+  `snapshot_prefers_the_token_file_over_the_environment`, `a_token_on_the_command_line_is_refused`
+  (all four old flags, no request sent), `a_blank_token_file_fails_before_any_request`.
+
+### Fixed: the registry's Basic password printed in `Debug`
+
+`SchemaRegistryAuth::Basic` held its password as a `String`, so a debug print of a registry
+config showed it. It is a `SecretString`.
+
+- *Evidence*: `basic_auth_debug_redacts_the_password` (failed before the change).
+
+### Changed: krafka 0.37.0, schemreg 0.12.0
+
+Kafka `zstd` decompression runs on `zrip` instead of `ruzstd`. schemreg's token provider carries
+the new registry credentials and keeps serving a valid token through a failed renewal; krafka's
+does the same for Kafka.
+
+- **One OIDC client.** The registry's token exchange is krafka's, the one Kafka OAUTHBEARER
+  uses; the server's own HTTP exchange is gone. It is `https://` only, never follows a redirect,
+  bounds the response, and reports a refusal by its OAuth error code alone.
+- **`client_auth`.** `[oidc]` and `[sink.security.sasl.oidc]` take `client_auth = "basic"`
+  (default, HTTP Basic, which every provider must accept) or `"post"` (the secret in the form).
+- **Reserved form parameters are refused at load.** `form_parameters` cannot set `grant_type`,
+  `client_id`, `client_secret`, `client_assertion`, `client_assertion_type`, `assertion` or
+  `scope`; the error names the key and the setting to use instead. The loader asks krafka's
+  client which keys it sets, so the two cannot disagree.
+- **Token lifetime.** Kafka and registry tokens read `expires_in` as a number or a string of
+  digits, else the token's JWT `exp`, else five minutes, as the Iceberg catalog already did.
+- **Data-contract rules are refused.** A registry schema carrying Confluent data-contract rules
+  (field encryption, migration, domain rules) stops the encoder naming the rules, since rustcdc
+  cannot apply them. Each subject's registered version is read once to check.
+- **The Kafka signal consumer** joins its group with KIP-848 on Kafka 4.0+ and the classic
+  protocol before (krafka's new `GroupProtocol::Auto`).
+- schemreg 0.12 moves to jsonschema 0.66 while rustlineage 0.2 stays on 0.64, so the server
+  builds both; `deny.toml` allows the five duplicated crates and names the cause.
+- **MSK IAM uses krafka's credential chain**, which every connection shares. It adds SSO and
+  `credential_process`, renews a minute before expiry and every five minutes when undated, and
+  resolves the region from the AWS configuration when `region` is unset.
+
+- *Evidence*: `client_auth_post_sends_the_secret_in_the_form` and the Confluent test, which
+  asserts Basic, against a mock identity provider (planted: `client_auth` ignored);
+  `a_reserved_oidc_form_parameter_is_refused`, now with `assertion` and an ordinary key that
+  loads (planted: the krafka query answering "not reserved"); `a_schema_with_data_contract_rules_is_refused`
+  against a mock registry serving an `ENCRYPT` rule (planted: the encoders set to ignore rules).
+
+### Breaking
+
+- Registry `username_env`, `password_env`, `token_env` and admin `read_token_env`,
+  `write_token_env`, `audit_signing_key_env`, `audit_ip_salt_env` are removed; the load fails
+  naming the replacement.
+- A literal in any secret-typed field fails the load, including the Kafka SASL, Snowflake,
+  Zerobus and state-backend credentials that 0.26 accepted.
+- An `[oidc]` token endpoint must be `https://`, on loopback too.
+- Kafka OAUTHBEARER sends the client secret with HTTP Basic by default, as the registry does; a
+  provider that accepts it only in the form needs `client_auth = "post"`.
+- A reserved key in `form_parameters` fails the load.
+- A registry schema with data-contract rules fails the encoder; `auto_register = true` also needs
+  read access to the subject.
+- An audit signing key or salt that does not decode fails the load; the salt must be exactly
+  32 hex characters (0.26 took the first 32 of a longer value).
+- Audit records name the configured admin tokens `read-config` / `write-config`, not
+  `read-env` / `write-env`; `/status` and the `rustcdc_admin_auth_*` metrics label the token
+  source `config`, not `env`.
+- `rustcdc status` / `snapshot`: `--admin-read-token`, `--admin-write-token` and their `-env`
+  forms are removed.
+- Library: `SchemaRegistryAuth::Basic.password` is a `SecretString`; `SchemaRegistryAuth` gains
+  `Renewing`; `SchemaRegistryConfig` and `ApicurioRegistryConfig` gain `ca_certificates_pem`.
+- Library: the re-exported `SchemaRegError` (schemreg 0.12) has `Token(TokenError)` in place of
+  `TokenUnavailable` and `TokenTimeout`; match `Token(e)` and ask `e.is_timeout()` /
+  `e.is_retryable()`. A direct implementor of schemreg's `DynGlueSchemaRegistryClient` adds
+  `lookup_schema`. `PayloadEncoder` and `PayloadDecoder` are no longer re-exported (schemreg
+  0.12 removed them).
+
+### Migrating
+
+| 0.26 | 0.27 |
+|---|---|
+| `username_env = "SR_KEY"` | `username = "the key"` |
+| `password_env = "SR_SECRET"` | `password = { env = "SR_SECRET" }` |
+| `token_env = "SR_TOKEN"` | `token = { env = "SR_TOKEN" }`, or `[oidc]` to have it renewed |
+| `read_token_env = "X"` | `read_token = { env = "X" }` |
+| `write_token_env = "X"` | `write_token = { env = "X" }` |
+| `audit_signing_key_env = "X"` | `audit_signing_key = { env = "X" }` |
+| `audit_ip_salt_env = "X"` | `audit_ip_salt = { env = "X" }`, exactly 32 hex characters |
+| `password = "literal"` anywhere | `password = { env = "VAR" }` or `{ file = "path" }` |
+| `rustcdc status --admin-read-token-env X` | `RUSTCDC_ADMIN_READ_TOKEN="$X" rustcdc status`, or `--admin-read-token-file` |
+| `rustcdc snapshot … --admin-write-token T` | export `RUSTCDC_ADMIN_WRITE_TOKEN`, or `--admin-write-token-file` |
+| a provider that refuses HTTP Basic | `client_auth = "post"` in its `oidc` table |
+
+An audit-trail consumer that matched `read-env` / `write-env` matches `read-config` /
+`write-config`. A library caller building `SchemaRegistryAuth::Basic` wraps the password in
+`SecretString::new`.
+
 ## 0.26.0
 
 The Iceberg sink writes one typed table per captured table, types outbox events by a JSON

@@ -608,8 +608,8 @@ dir = "{state}"
         base(
             r#"[admin]
 bind = "0.0.0.0:8080"
-read_token_env  = "CDC_TEST_SOURCE_PASSWORD"
-write_token_env = "CDC_TEST_SOURCE_PASSWORD"
+read_token  = { env = "CDC_TEST_SOURCE_PASSWORD" }
+write_token = { env = "CDC_TEST_SOURCE_PASSWORD" }
 notification_log_file = "/tmp/rustcdc-security-probe-notifications.jsonl""#,
         ),
     )
@@ -676,7 +676,11 @@ dir = "{}"
     );
     let err = rustcdc_server::config::load(&source_literal)
         .expect_err("a literal replication credential must be refused");
-    assert!(err.to_string().contains("deferred secret"), "{err}");
+    assert!(
+        err.to_string().contains("source.password is a secret"),
+        "{err}"
+    );
+    assert!(!err.to_string().contains("hunter2"), "{err}");
 
     let url_userinfo = write(
         "url-userinfo.toml",
@@ -774,7 +778,7 @@ x-api-key     = "{SENTINEL}"
 dir = "{state}"
 
 [admin]
-read_token_env = "CDC_TEST_STATUS_READ_TOKEN"
+read_token = {{ env = "CDC_TEST_STATUS_READ_TOKEN" }}
 "#,
             state = dir.path().join("state").display(),
         ),
@@ -898,4 +902,105 @@ async fn one_peer_exhausting_its_budget_does_not_affect_another() {
         "a second peer must be unaffected by the first exhausting its budget — a \
          globally-keyed limiter would be an unauthenticated denial of service"
     );
+}
+
+/// `validate-config --print-json` through the binary: every secret set from a file, and
+/// none of their values in what it prints.
+#[test]
+fn validate_config_prints_no_secret_set_from_a_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let values = [
+        ("source_password", "v4lue-source-password"),
+        ("registry_password", "v4lue-registry-password"),
+        ("registry_token", "v4lue-registry-token"),
+        ("client_secret", "v4lue-client-secret"),
+        ("read_token", "v4lue-read-token"),
+        ("write_token", "v4lue-write-token"),
+        (
+            "audit_signing_key",
+            "00000000000000000000000000000000000000000000000000000000000000a1",
+        ),
+        ("audit_ip_salt", "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"),
+        ("lineage_key", "v4lue-lineage-key"),
+    ];
+    for (name, value) in values {
+        std::fs::write(dir.path().join(name), value).expect("secret file");
+    }
+    let config = dir.path().join("cdc.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+api_version = "v1"
+
+[source.postgres]
+host = "localhost"
+port = 5432
+user = "cdc"
+password = {{ file = "source_password" }}
+database = "app"
+replication_slot_name = "cdc_slot"
+publication_name = "cdc_pub"
+
+[source.postgres.transport]
+mode = "plaintext"
+
+[registries.basic]
+url = "https://basic.registry.example.com"
+username = "svc"
+password = {{ file = "registry_password" }}
+
+[registries.bearer]
+url = "https://bearer.registry.example.com"
+token = {{ file = "registry_token" }}
+
+[sink]
+type = "kafka"
+brokers = "localhost:9092"
+topic = "cdc.orders"
+
+[sink.codec]
+type = "protobuf_confluent"
+
+[sink.codec.registry]
+url = "https://registry.example.com"
+
+[sink.codec.registry.oidc]
+token_endpoint = "https://idp.example.com/oauth2/token"
+client_id = "rustcdc"
+client_secret = {{ file = "client_secret" }}
+
+[admin]
+read_token = {{ file = "read_token" }}
+write_token = {{ file = "write_token" }}
+notification_log_file = "notifications.jsonl"
+audit_signing_key = {{ file = "audit_signing_key" }}
+audit_ip_salt = {{ file = "audit_ip_salt" }}
+
+[lineage]
+job = "orders"
+url = "https://lineage.example.com"
+api_key = {{ file = "lineage_key" }}
+
+[state]
+dir = "{state}"
+"#,
+            state = dir.path().join("state").display(),
+        ),
+    )
+    .expect("config");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+        .args(["validate-config", "--print-json", "--config-file"])
+        .arg(&config)
+        .output()
+        .expect("run rustcdc");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stdout.contains("\"client_id\": \"rustcdc\""), "{stdout}");
+    for (name, value) in values {
+        assert!(!stdout.contains(value), "{name} printed: {stdout}");
+        assert!(!stderr.contains(value), "{name} logged: {stderr}");
+    }
 }

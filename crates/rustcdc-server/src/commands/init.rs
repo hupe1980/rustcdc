@@ -179,8 +179,8 @@ max_delay_ms = 10000
 
 [admin]
 bind = "{admin_bind}"
-read_token_env = "CDC_ADMIN_READ_TOKEN"
-write_token_env = "CDC_ADMIN_WRITE_TOKEN"
+read_token = {{ env = "RUSTCDC_ADMIN_READ_TOKEN" }}
+write_token = {{ env = "RUSTCDC_ADMIN_WRITE_TOKEN" }}
 # Required whenever write-capable signalling is enabled, and the template used to
 # omit it — so `init --profile prod` produced a config that failed the
 # `validate-config` step this command prints as its own next step. A write signal
@@ -224,14 +224,14 @@ mod tests {
         assert!(rendered.contains("host = \"localhost\""));
         assert!(rendered.contains("mode = \"plaintext\""));
         assert!(!rendered.contains("[admin.tls]"));
-        assert!(!rendered.contains("read_token_env = \"CDC_ADMIN_READ_TOKEN\""));
+        assert!(!rendered.contains("read_token = { env = \"RUSTCDC_ADMIN_READ_TOKEN\" }"));
     }
 
     #[test]
     fn prod_template_enables_tls_and_admin_auth() {
         let rendered = render_template(&args_for(InitProfile::Prod));
         assert!(rendered.contains("mode = \"tls\""));
-        assert!(rendered.contains("read_token_env = \"CDC_ADMIN_READ_TOKEN\""));
+        assert!(rendered.contains("read_token = { env = \"RUSTCDC_ADMIN_READ_TOKEN\" }"));
         assert!(rendered.contains("[admin.tls]"));
     }
 

@@ -89,9 +89,9 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.8.15"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
+checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
@@ -1913,7 +1913,7 @@ checksum = "edc821d1689091a9277e0638a6463d8a013cb1f5cae5d5e68b8582feef7b2e3a"
 
 [[package]]
 name = "crash-workers"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "rustcdc",
  "tokio",
@@ -2610,6 +2610,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fancy-regex"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
+dependencies = [
+ "bit-set",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fastnum"
 version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2636,6 +2647,12 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "fearless_simd"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
 
 [[package]]
 name = "ferroid"
@@ -3928,17 +3945,17 @@ dependencies = [
  "bytecount",
  "data-encoding",
  "email_address",
- "fancy-regex",
+ "fancy-regex 0.20.2",
  "getrandom 0.3.4",
  "itoa",
- "jsonschema-regex",
- "jsonschema-value",
+ "jsonschema-regex 0.64.1",
+ "jsonschema-value 0.64.1",
  "num-bigint 0.4.8",
  "num-cmp",
  "num-integer",
  "num-traits",
  "percent-encoding",
- "referencing",
+ "referencing 0.64.1",
  "regex",
  "serde",
  "serde_json",
@@ -3948,10 +3965,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsonschema"
+version = "0.66.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c61a58bdc092eb91bc2b8753f82109b0a317b892cc74da6e56141375da9326b"
+dependencies = [
+ "ahash",
+ "bytecount",
+ "data-encoding",
+ "email_address",
+ "fancy-regex 0.21.0",
+ "itoa",
+ "jsonschema-graph",
+ "jsonschema-regex 0.66.1",
+ "jsonschema-value 0.66.1",
+ "num-bigint 0.4.8",
+ "num-integer",
+ "num-traits",
+ "percent-encoding",
+ "referencing 0.66.1",
+ "regex",
+ "serde",
+ "serde_json",
+ "strum 0.28.0",
+ "unicode-general-category",
+ "uuid-simd",
+]
+
+[[package]]
+name = "jsonschema-graph"
+version = "0.66.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad5e5b98294f58c524d65562fed8c6d50c6326f4d85bccebe2407e96a004a393"
+dependencies = [
+ "ahash",
+ "jsonschema-value 0.66.1",
+ "referencing 0.66.1",
+ "serde_json",
+]
+
+[[package]]
 name = "jsonschema-regex"
 version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d513bd86526493cd60c1ff718e3d648289fb4f95e47f897bbecb1cae42d4ff2"
+dependencies = [
+ "regex-syntax",
+]
+
+[[package]]
+name = "jsonschema-regex"
+version = "0.66.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f85528c391db0b0197f06b8ebae6e75896619651f94af94d0328488bbda0cad5"
 dependencies = [
  "regex-syntax",
 ]
@@ -3973,6 +4039,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsonschema-value"
+version = "0.66.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a339befdd8d68a7f4c4d0a68cd31daf31808a292395a9a48d193c7cd02fa066"
+dependencies = [
+ "ahash",
+ "bytecount",
+ "memchr",
+ "num-traits",
+ "serde_json",
+ "zmij",
+]
+
+[[package]]
 name = "keyed_priority_queue"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3983,12 +4063,14 @@ dependencies = [
 
 [[package]]
 name = "krafka"
-version = "0.33.0"
+version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa5957aa68e20801ecea8ce99e9117e8747d49d269c4fb6f9fab30f532bbe139"
+checksum = "230fe05af8168edeb798513ba311bc029d392c495c493ce00dc451490a8ffcef"
 dependencies = [
  "ahash",
  "arc-swap",
+ "aws-config",
+ "aws-credential-types",
  "base64 0.22.1",
  "bytes",
  "crc32c",
@@ -4003,7 +4085,6 @@ dependencies = [
  "regex-lite",
  "rustls",
  "rustls-native-certs",
- "ruzstd",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -4018,6 +4099,7 @@ dependencies = [
  "tracing",
  "webpki-roots 1.0.12",
  "zeroize",
+ "zrip",
  "zstd 0.14.5",
 ]
 
@@ -6000,6 +6082,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "referencing"
+version = "0.66.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfcf808dd79a497cf7fac45f1035de324b0a5e2b1da251f63bc7aef1590e6fd5"
+dependencies = [
+ "ahash",
+ "fluent-uri",
+ "hashbrown 0.17.2",
+ "itoa",
+ "micromap",
+ "parking_lot",
+ "percent-encoding",
+ "serde_json",
+]
+
+[[package]]
 name = "regalloc2"
 version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6324,7 +6422,7 @@ dependencies = [
 
 [[package]]
 name = "rustcdc"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "ahash",
@@ -6336,7 +6434,7 @@ dependencies = [
  "futures-util",
  "hkdf 0.13.0",
  "hmac 0.13.0",
- "jsonschema",
+ "jsonschema 0.66.1",
  "md-5 0.11.0",
  "mysql_async",
  "mysql_common",
@@ -6377,13 +6475,12 @@ dependencies = [
 
 [[package]]
 name = "rustcdc-server"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
  "async-trait",
  "aws-config",
- "aws-credential-types",
  "aws-sdk-glue",
  "aws-sdk-sqs",
  "axum",
@@ -6410,6 +6507,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "parquet",
+ "rcgen",
  "reqwest 0.12.28",
  "rsa",
  "rustcdc",
@@ -6422,6 +6520,7 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-postgres",
  "tokio-stream",
@@ -6468,7 +6567,7 @@ dependencies = [
  "async-trait",
  "flate2",
  "jiff 1.0.3",
- "jsonschema",
+ "jsonschema 0.64.1",
  "regex-lite",
  "reqwest 0.13.5",
  "secrecy",
@@ -6567,15 +6666,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
-name = "ruzstd"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
-dependencies = [
- "twox-hash",
-]
-
-[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6640,9 +6730,9 @@ dependencies = [
 
 [[package]]
 name = "schemreg"
-version = "0.8.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5818fdc00fe76f1cceebdc8d2013569c816c34d8beb6e7406c38752f85240448"
+checksum = "a23bb9f6414158d9907e90d211600e9ff3cba6aea09dcd21c62224c10da3a6d2"
 dependencies = [
  "aws-config",
  "aws-sdk-glue",
@@ -6650,7 +6740,7 @@ dependencies = [
  "bytes",
  "flate2",
  "futures",
- "jsonschema",
+ "jsonschema 0.66.1",
  "parking_lot",
  "percent-encoding",
  "prost",
@@ -9319,7 +9409,7 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 
 [[package]]
 name = "xtask"
-version = "0.26.0"
+version = "0.27.0"
 
 [[package]]
 name = "xxhash-rust"
@@ -9471,6 +9561,43 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zrip"
+version = "0.8.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbd672771defaad6be6f2e1162a3d7dca0e48de549e53fc30903385200a01591"
+dependencies = [
+ "zrip-core",
+ "zrip-decode",
+ "zrip-encode",
+]
+
+[[package]]
+name = "zrip-core"
+version = "0.14.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e844454a6c680b855f29249030f9720e692571916eafdcf588fa8a50bc7354a0"
+
+[[package]]
+name = "zrip-decode"
+version = "0.8.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a201ece37017d826bc04ea96fd049400a0feb37aae496af44f7ba1721d3828c9"
+dependencies = [
+ "fearless_simd",
+ "zrip-core",
+]
+
+[[package]]
+name = "zrip-encode"
+version = "0.10.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9da2c55532dbf13078afbebe13275deedfca52a509ae6009d53eff22d129e9eb"
+dependencies = [
+ "fearless_simd",
+ "zrip-core",
+]
 
 [[package]]
 name = "zstd"

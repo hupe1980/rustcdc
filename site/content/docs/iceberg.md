@@ -1,6 +1,6 @@
 +++
 title = "Iceberg sink"
-description = "Write CDC changes to typed Apache Iceberg tables with rustcdc: table layouts, column type mapping, outbox JSON Schema, dead-letter table, exactly once."
+description = "Write CDC changes to typed Apache Iceberg tables with rustcdc: table layouts, column type mapping, outbox JSON Schema, dead-letter table, effectively-once delivery."
 weight = 55
 +++
 
@@ -259,7 +259,7 @@ as the rows around it:
 `CDCIcebergDeadLetterRows` fires on any increase. A dead-lettered row counts as delivered: the
 checkpoint moves past it, and replaying it is a query over `event_json`.
 
-## How does the sink deliver exactly once?
+## How does the sink deliver effectively once?
 
 Every table committed in one flush carries the same commit id and this writer's position in its
 snapshot summary, each table at its own last row. A restart reads each table's newest marker of

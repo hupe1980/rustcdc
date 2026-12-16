@@ -477,8 +477,7 @@ key = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
     );
 
     let error = load(&path).expect_err("a literal signing key").to_string();
-    assert!(error.contains("signing.key"), "{error}");
-    assert!(error.contains("deferred"), "{error}");
+    assert!(error.contains("sink.signing.key is a secret"), "{error}");
 }
 
 #[test]
@@ -867,5 +866,133 @@ fn a_zerobus_endpoint_is_loopback_only_as_a_url() {
     for endpoint in ["localhost:50051", "http://zerobus.example.com"] {
         let error = config(endpoint).validate().expect_err(endpoint);
         assert!(error.contains("must use https://"), "{endpoint}: {error}");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Registry credentials
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A Kafka sink with a Protobuf registry codec whose `[sink.codec.registry]` body is `registry`.
+fn registry_fixture(dir: &Path, registry: &str) -> PathBuf {
+    topic_fixture(
+        dir,
+        &format!(
+            r#"
+[sink]
+type = "kafka"
+brokers = "localhost:9092"
+topic = "cdc.orders"
+
+[sink.codec]
+type = "protobuf_confluent"
+
+[sink.codec.registry]
+{registry}
+"#
+        ),
+    )
+}
+
+const OIDC: &str = r#"
+[sink.codec.registry.oidc]
+token_endpoint = "https://idp.example.com/oauth2/token"
+client_id = "rustcdc"
+client_secret = { env = "CDC_TEST_SOURCE_PASSWORD" }
+"#;
+
+fn registry_load_error(registry: &str) -> String {
+    let dir = tempfile::tempdir().expect("tempdir");
+    load(&registry_fixture(dir.path(), registry))
+        .expect_err(registry)
+        .to_string()
+}
+
+#[test]
+fn an_oidc_registry_loads_with_https_and_routing_ids() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = registry_fixture(
+        dir.path(),
+        &format!(
+            "url = \"https://psrc-1.eu-central-1.aws.confluent.cloud\"\n\
+             logical_cluster = \"lsrc-x1y2\"\nidentity_pool = \"pool-AbC\"\n{OIDC}"
+        ),
+    );
+    load(&path).expect("an https [oidc] registry with routing ids loads");
+}
+
+#[test]
+fn an_oidc_registry_requires_https() {
+    let error = registry_load_error(&format!(
+        "url = \"http://registry.internal:8081\"\nallow_insecure = true\n{OIDC}"
+    ));
+    assert!(
+        error.contains("registry.url") && error.contains("must use https://"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_http_token_endpoint_is_refused_on_any_host() {
+    for host in ["idp.example.com", "127.0.0.1:8080"] {
+        let error = registry_load_error(&format!(
+            "url = \"https://registry.example.com\"\n{}",
+            OIDC.replace(
+                "https://idp.example.com/oauth2/token",
+                &format!("http://{host}/token")
+            )
+        ));
+        assert!(error.contains("token_endpoint"), "{host}: {error}");
+    }
+}
+
+#[test]
+fn a_routing_identifier_outside_the_allowlist_is_refused() {
+    for key in ["logical_cluster", "identity_pool"] {
+        let error = registry_load_error(&format!(
+            "url = \"https://registry.example.com\"\n{key} = \"x-1\\r\\nX-Evil: 1\"\n{OIDC}"
+        ));
+        assert!(error.contains(key), "{key}: {error}");
+        assert!(!error.contains("X-Evil"), "{key} echoes the value: {error}");
+    }
+}
+
+#[test]
+fn two_credentials_on_one_registry_are_refused() {
+    let error = registry_load_error(&format!(
+        "url = \"https://registry.example.com\"\ntoken = {{ env = \"CDC_TEST_SOURCE_PASSWORD\" }}\n{OIDC}"
+    ));
+    assert!(error.contains("more than one credential"), "{error}");
+}
+
+#[test]
+fn a_literal_password_on_a_registry_is_refused() {
+    let error = registry_load_error(
+        "url = \"https://registry.example.com\"\nusername = \"svc\"\npassword = \"hunter2\"",
+    );
+    assert!(error.contains("password is a secret"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
+}
+
+#[test]
+fn a_reserved_oidc_form_parameter_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    load(&registry_fixture(
+        dir.path(),
+        &format!(
+            "url = \"https://registry.example.com\"\n{OIDC}\n\
+             [sink.codec.registry.oidc.form_parameters]\naudience = \"x\"\n"
+        ),
+    ))
+    .expect("an ordinary form parameter loads");
+    for key in ["client_secret", "scope", "grant_type", "assertion"] {
+        let error = registry_load_error(&format!(
+            "url = \"https://registry.example.com\"\n{OIDC}\n\
+             [sink.codec.registry.oidc.form_parameters]\n{key} = \"x\"\n"
+        ));
+        assert!(
+            error.contains(&format!("oidc.form_parameters.{key} is set by the client")),
+            "{key}: {error}"
+        );
     }
 }

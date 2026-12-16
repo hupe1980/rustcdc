@@ -1,5 +1,5 @@
 +++
-title = "Lineage"
+title = "OpenLineage integration"
 description = "Send OpenLineage events from rustcdc to Marquez, DataHub or OpenMetadata: source tables, destinations, column lineage, dataset naming and configuration."
 weight = 66
 +++
@@ -146,7 +146,7 @@ At shutdown, queued events are given 5 seconds to reach the backend.
 `GET /lineage` returns the event last sent and every flow, with the read token:
 
 ```bash
-curl -s -H "Authorization: Bearer $RUSTCDC_READ_TOKEN" http://localhost:8080/lineage | jq .
+curl -s -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" http://localhost:8080/lineage | jq .
 ```
 
 ```json

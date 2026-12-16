@@ -109,8 +109,8 @@ These pages cover both. Where something applies to only one, the page says so at
 
 Both are narrower than the words usually imply:
 
-- **`at_least_once`** — a crash can replay the events of one uncheckpointed batch.
-  Duplicates are possible; loss is not. Sinks must be idempotent on a key you control.
+- **`at_least_once`** — a crash can replay what was delivered since the last checkpoint
+  write: at most one second by default. Duplicates are possible; loss is not. Sinks must be idempotent on a key you control.
 - **`effectively_once`** — a batch's records and its position commit together: in one
   Kafka transaction, or as a position the destination records (a Snowflake channel's offset
   token, a marker in each Iceberg snapshot). It is *not* end-to-end exactly-once in every

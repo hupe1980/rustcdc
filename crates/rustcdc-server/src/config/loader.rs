@@ -41,12 +41,6 @@ pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
     let mut migrated_raw =
         super::migrations::load_and_migrate_value(raw, AppConfig::SUPPORTED_API_VERSION)?;
 
-    // Token-like credentials must never appear as plaintext literals in the
-    // config file. This is checked on the raw document because after
-    // `resolve_secret_references` an env-sourced value and a hardcoded one
-    // are indistinguishable.
-    enforce_deferred_secret_literals(&migrated_raw)?;
-
     // Resolve `{ env = "VAR" }` and `{ file = "path" }` references so every
     // secret-bearing field can be populated without embedding plaintext credentials in
     // the file.
@@ -72,19 +66,30 @@ pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
         }
     })?;
 
+    let state_shorthand = file_only.pointer("/state/backend").is_some();
+    let file_migrated =
+        super::migrations::load_and_migrate_value(file_only, AppConfig::SUPPORTED_API_VERSION).ok();
+    let round_tripped = serde_json::to_value(&config)
+        .map_err(|e| ConfigError::Invalid(format!("failed to re-serialise configuration: {e}")))?;
+
+    // Checked on the *file* before its references resolve: afterwards a value from `{ env }`
+    // and one pasted into the file look the same. A `RUSTCDC_` overlay value comes from the
+    // environment, which is where a secret belongs, so it is not a literal.
+    if let Some(file_migrated) = &file_migrated {
+        reject_literal_secrets(file_migrated, &round_tripped, state_shorthand)?;
+    }
+
     // Typo detection runs against the *file*, never the env-merged document. The
     // `RUSTCDC_` prefix is a shared namespace: `RUSTCDC_ADMIN_READ_TOKEN` and
     // `RUSTCDC_LOG_LEVEL` are read by name elsewhere and are not config keys at all,
     // so diffing the merged document would reject the project's own documented
     // environment variables. A key an operator exports deliberately is also a much
     // weaker typo signal than one they wrote into a config file.
-    if let Ok(mut file_raw) =
-        super::migrations::load_and_migrate_value(file_only, AppConfig::SUPPORTED_API_VERSION)
-    {
+    if let Some(mut file_raw) = file_migrated {
         // Errors here were already reported by the merged pass above; a file that only
         // parses with the env overlay applied simply skips the check.
         if resolve_secret_references(&mut file_raw, "", base_dir).is_ok() {
-            reject_unknown_config_keys(&file_raw, &config)?;
+            reject_unknown_config_keys(&file_raw, &round_tripped)?;
         }
     }
 
@@ -111,18 +116,22 @@ pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
 /// `snapshot_tables` key indented under `[state]` parsed cleanly and did nothing.
 fn reject_unknown_config_keys(
     raw: &serde_json::Value,
-    parsed: &AppConfig,
+    round_tripped: &serde_json::Value,
 ) -> Result<(), ConfigError> {
-    let round_tripped = serde_json::to_value(parsed)
-        .map_err(|e| ConfigError::Invalid(format!("failed to re-serialise configuration: {e}")))?;
-
     let mut unknown = Vec::new();
-    collect_unknown_keys(raw, &round_tripped, String::new(), &mut unknown);
+    collect_unknown_keys(raw, round_tripped, String::new(), &mut unknown);
 
     if unknown.is_empty() {
         return Ok(());
     }
     unknown.sort();
+    let removed: Vec<String> = unknown
+        .iter()
+        .filter_map(|path| removed_key(path))
+        .collect();
+    if !removed.is_empty() {
+        return Err(ConfigError::Invalid(removed.join("; ")));
+    }
     Err(ConfigError::Invalid(format!(
         "unrecognised configuration key(s): {}. A key the schema does not know is \
          silently ignored, so a typo does not disable a setting — it leaves the default \
@@ -130,6 +139,36 @@ fn reject_unknown_config_keys(
          https://hupe1980.github.io/rustcdc/docs/configuration/.",
         unknown.join(", ")
     )))
+}
+
+/// Keys that named an environment variable, and what replaced them.
+const REMOVED_ENV_NAME_KEYS: [(&str, &str); 7] = [
+    ("username_env", "username"),
+    ("password_env", "password"),
+    ("token_env", "token"),
+    ("read_token_env", "read_token"),
+    ("write_token_env", "write_token"),
+    ("audit_signing_key_env", "audit_signing_key"),
+    ("audit_ip_salt_env", "audit_ip_salt"),
+];
+
+/// What to write instead of a removed key, if `path` ends in one.
+fn removed_key(path: &str) -> Option<String> {
+    let (parent, key) = path.rsplit_once('.').unwrap_or(("", path));
+    let (_, replacement) = REMOVED_ENV_NAME_KEYS.iter().find(|(old, _)| *old == key)?;
+    let new_path = if parent.is_empty() {
+        (*replacement).to_string()
+    } else {
+        format!("{parent}.{replacement}")
+    };
+    Some(if *replacement == "username" {
+        format!("{path} was removed: write {new_path} = \"name\", the user name itself")
+    } else {
+        format!(
+            "{path} was removed: write {new_path} = {{ env = \"VAR\" }} or {{ file = \"path\" }}, \
+             naming the variable or file the value is in"
+        )
+    })
 }
 
 /// Walk `raw` against the round-tripped document, recording paths that only exist in
@@ -627,212 +666,116 @@ fn resolve_secret_references(
     Ok(())
 }
 
-/// Every sink document in the raw config, labelled the way the operator wrote it.
+/// What a `SecretString` field serialises as; the round trip marks every secret's path.
+const SECRET_PLACEHOLDER: &str = "[REDACTED]";
+
+/// Refuse a secret written into the config file as a literal.
 ///
-/// Three shapes, and the third is the one that was missing: the default `[sink]`, each
-/// `[[sinks]]` entry, **and every fan-out child underneath either**. A literal
-/// `bearer_token` or webhook signing key inside `[[sink.sinks]]` was accepted, because the
-/// scan looked only at the two top-level positions and a fan sink's own `type` is `"fan"`
-/// — so none of the per-type checks fired for its children.
+/// Which fields are secrets follows from the types, not from a list: every `SecretString`
+/// re-serialises as [`SECRET_PLACEHOLDER`], so a path where the parsed config holds the
+/// placeholder and the file holds a plain string is a credential pasted into the file. A
+/// list of fields is a guard a new field silently escapes; this one it cannot.
 ///
-/// That is the worst position for this particular hole. A leaked signing key does not just
-/// expose data; it lets anyone forge events *as this pipeline*, which is the property the
-/// signature exists to provide.
+/// One allowance: a state backend's `url` is typed as a secret because it *may* carry a
+/// password, and `redis://cache:6379` carries none.
 ///
-/// The path is carried rather than reconstructed so the error names the block to edit —
-/// `sinks.warehouse.sinks[1].bearer_token`, not "the HTTP sink" when three are configured.
-fn sink_documents(raw: &serde_json::Value) -> Vec<(String, &serde_json::Value)> {
-    fn walk<'a>(
-        path: String,
-        sink: &'a serde_json::Value,
-        into: &mut Vec<(String, &'a serde_json::Value)>,
-    ) {
-        if let Some(children) = sink.get("sinks").and_then(serde_json::Value::as_array) {
-            for (index, child) in children.iter().enumerate() {
-                walk(format!("{path}.sinks[{index}]"), child, into);
+/// `state_shorthand` says the file wrote `[state.backend]`, which migration copies into
+/// both stores: the error names the key the operator wrote, once.
+fn reject_literal_secrets(
+    file: &serde_json::Value,
+    round_tripped: &serde_json::Value,
+    state_shorthand: bool,
+) -> Result<(), ConfigError> {
+    let mut found = Vec::new();
+    collect_literal_secrets(file, round_tripped, &mut Vec::new(), &mut found);
+    if state_shorthand {
+        for path in &mut found {
+            for store in ["state.offset.backend.", "state.schema_history.backend."] {
+                if let Some(rest) = path.strip_prefix(store) {
+                    *path = format!("state.backend.{rest}");
+                }
             }
         }
-        into.push((path, sink));
+        let mut seen = std::collections::HashSet::new();
+        found.retain(|path| seen.insert(path.clone()));
     }
-
-    let mut found = Vec::new();
-    if let Some(sink) = raw.get("sink") {
-        walk("sink".to_string(), sink, &mut found);
-    }
-    if let Some(sinks) = raw.get("sinks").and_then(serde_json::Value::as_array) {
-        for (index, named) in sinks.iter().enumerate() {
-            let label = named
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .map(|name| format!("sinks.{name}"))
-                .unwrap_or_else(|| format!("sinks[{index}]"));
-            walk(label, named, &mut found);
+    let Some(first) = found.first() else {
+        return Ok(());
+    };
+    Err(ConfigError::Invalid(format!(
+        "{first} is a secret and must not be written into the config file: use \
+         {{ env = \"VAR\" }} or {{ file = \"path\" }}. A literal is readable by anyone who \
+         can read the file, its backups and the images it is baked into.{}",
+        if found.len() > 1 {
+            format!(" Also: {}.", found[1..].join(", "))
+        } else {
+            String::new()
         }
-    }
-    found
+    )))
 }
 
-/// Reject plaintext literals for credentials in the config file.
-///
-/// Checked on the raw document (before `resolve_secret_references`) because
-/// afterwards an env-sourced secret and a hardcoded one are indistinguishable.
-fn enforce_deferred_secret_literals(raw: &serde_json::Value) -> Result<(), ConfigError> {
-    // The source password is the credential with the widest blast radius in the file —
-    // it grants replication-level read on the whole database. Sink tokens, Iceberg
-    // credentials and masking keys already had to be deferred references; the source
-    // password did not, which is the wrong way round.
-    if let Some(source) = raw.get("source") {
-        // The driver table is either flattened into `[source]` or nested under
-        // `[source.<driver>]`; check both shapes so neither escapes the rule.
-        let candidates = std::iter::once(source).chain(
-            source
-                .as_object()
-                .into_iter()
-                .flat_map(|obj| obj.values())
-                .filter(|value| value.is_object()),
-        );
-        for candidate in candidates {
-            if candidate
-                .get("password")
-                .is_some_and(serde_json::Value::is_string)
-            {
-                return Err(ConfigError::Invalid(
-                    "source password must use a deferred secret reference (for example \
-                     { env = \"POSTGRES_PASSWORD\" }). A replication credential written \
-                     as a literal is readable by anyone who can read the config file, \
-                     and it grants read access to every captured table."
-                        .to_string(),
-                ));
-            }
-        }
-    }
-
-    if raw
-        .get("lineage")
-        .and_then(|lineage| lineage.get("api_key"))
-        .is_some_and(serde_json::Value::is_string)
-    {
-        return Err(ConfigError::Invalid(
-            "lineage.api_key must use a deferred secret reference (for example \
-             { env = \"OPENLINEAGE_API_KEY\" })"
-                .to_string(),
-        ));
-    }
-
-    for (path, sink) in sink_documents(raw) {
-        let sink_type = sink.get("type").and_then(serde_json::Value::as_str);
-
-        if sink_type == Some("http")
-            && let Some(token) = sink.get("bearer_token")
-            && token.is_string()
+/// `segments` are the keys and labels from the root; a key with a dot in it is quoted when
+/// rendered, so `properties."s3.secret-access-key"` stays one key.
+fn collect_literal_secrets(
+    file: &serde_json::Value,
+    known: &serde_json::Value,
+    segments: &mut Vec<String>,
+    found: &mut Vec<String>,
+) {
+    match (file, known) {
+        (serde_json::Value::String(value), serde_json::Value::String(marker))
+            if marker == SECRET_PLACEHOLDER && !literal_allowed(segments, value) =>
         {
-            return Err(ConfigError::Invalid(format!(
-                "{path}.bearer_token must use deferred secret references (for example \
-                 {{ env = \"VAR\" }})"
-            )));
+            found.push(segments.join("."));
         }
-
-        // A signing key written as a literal is a signing key in the config file, in the
-        // `/status` snapshot, and in whatever backs them up. Same rule as `bearer_token`,
-        // and it matters more: a leaked signing key lets anyone forge events *as this
-        // pipeline*, which is the thing the signature exists to make impossible.
-        if sink_type == Some("http")
-            && let Some(signing) = sink.get("signing").and_then(serde_json::Value::as_object)
-        {
-            if signing.get("key").is_some_and(serde_json::Value::is_string) {
-                return Err(ConfigError::Invalid(format!(
-                    "{path}.signing.key must use deferred secret references (for \
-                     example {{ env = \"WEBHOOK_SIGNING_KEY\" }})"
-                )));
-            }
-            if let Some(previous) = signing
-                .get("previous_keys")
-                .and_then(serde_json::Value::as_array)
-                && previous.iter().any(serde_json::Value::is_string)
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "{path}.signing.previous_keys entries must use deferred secret \
-                     references (for example {{ env = \"WEBHOOK_SIGNING_KEY_PREVIOUS\" }})"
-                )));
-            }
-        }
-
-        if sink_type == Some("iceberg") {
-            for field in ["token", "credential"] {
-                let value = sink
-                    .get("catalog")
-                    .and_then(|c| c.get("rest"))
-                    .and_then(|r| r.get(field));
-                if let Some(value) = value
-                    && value.is_string()
-                {
-                    return Err(ConfigError::Invalid(format!(
-                        "{path}.catalog.rest.{field} must use deferred secret references (for example {{ env = \"VAR\" }})"
-                    )));
-                }
-            }
-            let properties = sink
-                .get("catalog")
-                .and_then(|c| c.get("rest"))
-                .and_then(|r| r.get("properties"))
-                .and_then(serde_json::Value::as_object);
-            for (key, value) in properties.into_iter().flatten() {
-                if value.is_string() && crate::config::sink::iceberg_property_is_secret(key) {
-                    return Err(ConfigError::Invalid(format!(
-                        "{path}.catalog.rest.properties.\"{key}\" holds a credential and must use \
-                         a deferred secret reference (for example {{ env = \"VAR\" }})"
-                    )));
+        (serde_json::Value::Object(file_map), serde_json::Value::Object(known_map)) => {
+            for (key, file_child) in file_map {
+                if let Some(known_child) = known_map.get(key) {
+                    segments.push(if key.contains('.') {
+                        format!("\"{key}\"")
+                    } else {
+                        key.clone()
+                    });
+                    collect_literal_secrets(file_child, known_child, segments, found);
+                    segments.pop();
                 }
             }
         }
+        (serde_json::Value::Array(file_items), serde_json::Value::Array(known_items)) => {
+            for (index, (file_item, known_item)) in file_items.iter().zip(known_items).enumerate() {
+                // A named sink is reported by the name the operator gave it.
+                let named = (segments.len() == 1 && segments[0] == "sinks")
+                    .then(|| file_item.get("name").and_then(serde_json::Value::as_str))
+                    .flatten();
+                let saved = segments.pop();
+                let label = match (&saved, named) {
+                    (Some(parent), Some(name)) => format!("{parent}.{name}"),
+                    (Some(parent), None) => format!("{parent}[{index}]"),
+                    (None, _) => format!("[{index}]"),
+                };
+                segments.push(label);
+                collect_literal_secrets(file_item, known_item, segments, found);
+                segments.pop();
+                segments.extend(saved);
+            }
+        }
+        _ => {}
     }
+}
 
-    // Masking keys are the credential whose leak is least recoverable: an HMAC key
-    // published in the config file makes every pseudonymised value re-identifiable
-    // retroactively, and an AES key decrypts everything already written downstream.
-    if let Some(rules) = raw
-        .get("pipeline")
-        .and_then(|p| p.get("transforms"))
-        .and_then(serde_json::Value::as_array)
-    {
-        for rule in rules {
-            let Some(actions) = rule.get("actions").and_then(serde_json::Value::as_array) else {
-                continue;
-            };
-            for action in actions {
-                if action.get("type").and_then(serde_json::Value::as_str) != Some("mask") {
-                    continue;
-                }
-                let mask_rules = action
-                    .get("rules")
-                    .and_then(serde_json::Value::as_object)
-                    .into_iter()
-                    .flatten()
-                    .map(|(path, rule)| (path.as_str(), rule))
-                    .chain(action.get("default_rule").map(|r| ("", r)));
-                for (path, mask_rule) in mask_rules {
-                    if mask_rule
-                        .get("key")
-                        .is_some_and(serde_json::Value::is_string)
-                    {
-                        let where_ = if path.is_empty() {
-                            "default_rule".to_string()
-                        } else {
-                            format!("rules.\"{path}\"")
-                        };
-                        return Err(ConfigError::Invalid(format!(
-                            "pipeline.transforms[..].actions[..] mask {where_}.key must use a \
-                             deferred secret reference (for example {{ env = \"VAR\" }}); a key \
-                             written into the config file makes every value it masked \
-                             re-identifiable for as long as that file exists"
-                        )));
-                    }
-                }
-            }
-        }
+/// The two places a secret-typed value may be literal, because it is only *sometimes* a
+/// credential: a state backend's URL without a password in it, and an Iceberg catalog
+/// property whose key is not a credential (`s3.endpoint`).
+fn literal_allowed(segments: &[String], value: &str) -> bool {
+    let last = segments.last().map(String::as_str).unwrap_or_default();
+    if segments.first().is_some_and(|s| s == "state") && last == "url" {
+        return url::Url::parse(value).is_ok_and(|url| url.password().is_none());
     }
-
-    Ok(())
+    if segments.len() >= 2 && segments[segments.len() - 2] == "properties" {
+        let key = last.trim_matches('"');
+        return !crate::config::sink::iceberg_property_is_secret(key);
+    }
+    false
 }
 
 /// Apply CLI-level overrides to an already-loaded config.
@@ -958,38 +901,31 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
             ));
         }
 
-        if config
-            .admin
-            .read_token_env
-            .as_ref()
-            .is_some_and(|name| name.trim().is_empty())
-        {
-            return Err(ConfigError::Invalid(
-                "admin.read_token_env must not be empty when configured".to_string(),
-            ));
+        for (key, token) in [
+            ("admin.read_token", &config.admin.read_token),
+            ("admin.write_token", &config.admin.write_token),
+        ] {
+            // An empty token would admit a request carrying `Authorization: Bearer `.
+            if let Some(token) = token
+                && token
+                    .resolve()
+                    .map_err(|e| ConfigError::Invalid(format!("{key}: {e}")))?
+                    .trim()
+                    .is_empty()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "{key} resolves to an empty value"
+                )));
+            }
         }
-
-        if config
+        config
             .admin
-            .write_token_env
-            .as_ref()
-            .is_some_and(|name| name.trim().is_empty())
-        {
-            return Err(ConfigError::Invalid(
-                "admin.write_token_env must not be empty when configured".to_string(),
-            ));
-        }
-
-        if config
+            .audit_signing_key_bytes()
+            .map_err(ConfigError::Invalid)?;
+        config
             .admin
-            .audit_signing_key_env
-            .as_ref()
-            .is_some_and(|name| name.trim().is_empty())
-        {
-            return Err(ConfigError::Invalid(
-                "admin.audit_signing_key_env must not be empty when configured".to_string(),
-            ));
-        }
+            .audit_ip_salt_bytes()
+            .map_err(ConfigError::Invalid)?;
 
         if let Some(audit_log_file) = &config.admin.audit_log_file {
             if audit_log_file.as_os_str().is_empty() {
@@ -1078,7 +1014,7 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
                 .map_err(ConfigError::Invalid)?;
         }
 
-        if (config.admin.write_token_env.is_some() || has_manifest_auth)
+        if (config.admin.write_token.is_some() || has_manifest_auth)
             && config.admin.notification_log_file.is_none()
             && config.admin.notification_kafka.is_none()
         {
@@ -1169,15 +1105,15 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
         }
 
         if !admin_addr.ip().is_loopback() {
-            if config.admin.read_token_env.is_none() && !has_manifest_auth {
+            if config.admin.read_token.is_none() && !has_manifest_auth {
                 return Err(ConfigError::Invalid(
-                    "admin.read_token_env or admin.token_manifest_file is required when admin.bind is non-loopback"
+                    "admin.read_token or admin.token_manifest_file is required when admin.bind is non-loopback"
                         .to_string(),
                 ));
             }
-            if config.admin.write_token_env.is_none() && !has_manifest_auth {
+            if config.admin.write_token.is_none() && !has_manifest_auth {
                 return Err(ConfigError::Invalid(
-                    "admin.write_token_env or admin.token_manifest_file is required when admin.bind is non-loopback"
+                    "admin.write_token or admin.token_manifest_file is required when admin.bind is non-loopback"
                         .to_string(),
                 ));
             }
@@ -1736,6 +1672,10 @@ mod source_tests;
 #[cfg(test)]
 #[path = "loader_admin_tests.rs"]
 mod admin_tests;
+
+#[cfg(test)]
+#[path = "loader_secret_tests.rs"]
+mod secret_tests;
 
 #[cfg(test)]
 #[path = "loader_lineage_tests.rs"]

@@ -193,7 +193,7 @@
     </form>
     <p class="fine">
       Kept in this tab only — never in a cookie or a URL — and gone when the tab closes.<br />
-      The token is the one in <code>admin.read_token_env</code>.
+      The token is the one <code>admin.read_token</code> refers to.
     </p>
   </main>
 {:else}
@@ -267,7 +267,7 @@
   {#if writeOpen}
     <Sheet title="Admin write token" onclose={() => (writeOpen = false)}>
       <form id="write-form" onsubmit={saveWrite} class="write">
-        <p class="muted">Snapshots and signals need the token in <code>admin.write_token_env</code>. It stays in this tab.</p>
+        <p class="muted">Snapshots and signals need the token <code>admin.write_token</code> refers to. It stays in this tab.</p>
         <label for="write-token" class="sr-only">Admin write token</label>
         <input id="write-token" type="password" bind:value={writeValue} placeholder="Admin write token" autocomplete="off" spellcheck="false" />
       </form>

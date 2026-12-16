@@ -81,31 +81,28 @@ pub(super) fn auth_token_manifest(id: &str, token: &str, scopes: &[&str]) -> Tok
     }
 }
 
-/// `admin.audit_signing_key_env` must actually be read.
-///
-/// A loader that read a hardcoded `CDC_AUDIT_SIGNING_KEY_HEX` instead would produce
-/// unsigned audit records for a correctly-configured deployment, with no error anywhere.
+/// `admin.audit_signing_key` must actually be read, and a value that is not a key is an
+/// error rather than unsigned exports.
 #[test]
-pub(super) fn the_configured_audit_signing_key_variable_is_the_one_that_is_read() {
+pub(super) fn the_configured_audit_signing_key_is_the_one_that_is_read() {
     let mut admin = crate::config::schema::AdminConfig::default();
     assert!(
-        super::load_audit_signing_key(&admin).is_none(),
-        "no configured variable means no signing key"
+        super::load_audit_signing_key(&admin)
+            .expect("no key configured")
+            .is_none()
     );
 
-    // `.cargo/config.toml` exports this for the whole test run, so the assertion
-    // does not race other tests through a process-global `set_var`.
-    admin.audit_signing_key_env = Some("CDC_TEST_AUDIT_SIGNING_KEY_HEX".to_string());
+    admin.audit_signing_key = Some(rustcdc::SecretString::new(env!(
+        "CDC_TEST_AUDIT_SIGNING_KEY_HEX"
+    )));
     assert!(
-        super::load_audit_signing_key(&admin).is_some(),
-        "the key named by admin.audit_signing_key_env must be resolved"
+        super::load_audit_signing_key(&admin)
+            .expect("a valid key")
+            .is_some()
     );
 
-    admin.audit_signing_key_env = Some("CDC_TEST_SOURCE_PASSWORD".to_string());
-    assert!(
-        super::load_audit_signing_key(&admin).is_none(),
-        "a variable that is set but is not 32 hex-encoded bytes must not yield a key"
-    );
+    admin.audit_signing_key = Some(rustcdc::SecretString::new(env!("CDC_TEST_SOURCE_PASSWORD")));
+    assert!(super::load_audit_signing_key(&admin).is_err());
 }
 
 pub(super) fn sample_config() -> crate::config::AppConfig {
@@ -1619,7 +1616,7 @@ async fn collect_control_notifications_ignores_missing_or_unknown_action_type() 
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "genesis".to_string(),
                 entry_hash_hex: "hash-1".to_string(),
                 ed25519_signature_hex: None,
@@ -1637,7 +1634,7 @@ async fn collect_control_notifications_ignores_missing_or_unknown_action_type() 
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "hash-1".to_string(),
                 entry_hash_hex: "hash-2".to_string(),
                 ed25519_signature_hex: None,
@@ -1655,7 +1652,7 @@ async fn collect_control_notifications_ignores_missing_or_unknown_action_type() 
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "hash-2".to_string(),
                 entry_hash_hex: "hash-3".to_string(),
                 ed25519_signature_hex: None,
@@ -1899,7 +1896,7 @@ async fn signal_notification_timeout_and_lag_metrics_surface_in_slo() {
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "genesis".to_string(),
                 entry_hash_hex: "hash-1".to_string(),
                 ed25519_signature_hex: None,
@@ -1917,7 +1914,7 @@ async fn signal_notification_timeout_and_lag_metrics_surface_in_slo() {
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "hash-1".to_string(),
                 entry_hash_hex: "hash-2".to_string(),
                 ed25519_signature_hex: None,
@@ -1935,7 +1932,7 @@ async fn signal_notification_timeout_and_lag_metrics_surface_in_slo() {
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "hash-2".to_string(),
                 entry_hash_hex: "hash-3".to_string(),
                 ed25519_signature_hex: None,
@@ -1953,7 +1950,7 @@ async fn signal_notification_timeout_and_lag_metrics_surface_in_slo() {
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "hash-3".to_string(),
                 entry_hash_hex: "hash-4".to_string(),
                 ed25519_signature_hex: None,
@@ -2076,7 +2073,7 @@ async fn signal_notification_health_keeps_earliest_started_timestamp() {
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "genesis".to_string(),
                 entry_hash_hex: "hash-1".to_string(),
                 ed25519_signature_hex: None,
@@ -2095,7 +2092,7 @@ async fn signal_notification_health_keeps_earliest_started_timestamp() {
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "hash-1".to_string(),
                 entry_hash_hex: "hash-2".to_string(),
                 ed25519_signature_hex: None,
@@ -2159,7 +2156,7 @@ async fn signal_notification_health_ignores_unknown_action_types() {
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "genesis".to_string(),
                 entry_hash_hex: "hash-1".to_string(),
                 ed25519_signature_hex: None,
@@ -2177,7 +2174,7 @@ async fn signal_notification_health_ignores_unknown_action_types() {
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "hash-1".to_string(),
                 entry_hash_hex: "hash-2".to_string(),
                 ed25519_signature_hex: None,
@@ -2195,7 +2192,7 @@ async fn signal_notification_health_ignores_unknown_action_types() {
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "hash-2".to_string(),
                 entry_hash_hex: "hash-3".to_string(),
                 ed25519_signature_hex: None,
@@ -3342,7 +3339,7 @@ async fn paused_signal_is_treated_as_terminal_for_timeout_health() {
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "genesis".to_string(),
                 entry_hash_hex: "hash-1".to_string(),
                 ed25519_signature_hex: None,
@@ -3360,7 +3357,7 @@ async fn paused_signal_is_treated_as_terminal_for_timeout_health() {
                 })
                 .to_string(),
                 actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-env".to_string()),
+                actor_token_id: Some("write-config".to_string()),
                 prev_hash_hex: "hash-1".to_string(),
                 entry_hash_hex: "hash-2".to_string(),
                 ed25519_signature_hex: None,

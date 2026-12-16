@@ -974,7 +974,7 @@ impl KafkaSink {
             Payload::Record { key: None, value } => Record::new(topic, value),
             Payload::Tombstone { key } => Record::tombstone(topic, key),
         };
-        record.headers = headers;
+        record.headers = headers.into();
         let handle = match producer {
             KafkaProducerClient::Idempotent(producer) => producer.enqueue(record).await?,
             KafkaProducerClient::Transactional(producer) => producer.enqueue(record).await?,

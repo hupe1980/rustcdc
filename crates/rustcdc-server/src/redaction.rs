@@ -1,7 +1,7 @@
-/// Redact secrets using an explicit schema contract.
+/// Redact secrets in a serialised config or status document.
 ///
-/// This operates on parsed JSON so key ordering and whitespace do not matter,
-/// and only known paths/keys are redacted.
+/// A `SecretString` field already serialises as `[REDACTED]`; this catches what is not
+/// typed as one: secret-named keys, header values and credentials inside URLs.
 pub fn redact_secrets(json: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(json) {
         Ok(mut v) => {
@@ -12,38 +12,6 @@ pub fn redact_secrets(json: &str) -> String {
         Err(_) => json.to_string(),
     }
 }
-
-/// Paths that must be redacted **whole**, not merely stripped of userinfo.
-///
-/// Written in the **post-migration** shape: `normalize_source` flattens `source.<kind>.*`
-/// into `source.*`, so a `source.postgres.password` entry would match nothing a snapshot
-/// can produce and imply a coverage it does not have — which is why every entry here is
-/// checked against the schema by [`tests/architecture.rs`]. Connection URLs are listed
-/// whole because the credential is not always in the userinfo: `?sslpassword=` and
-/// friends live in the query string.
-const SENSITIVE_PATHS: &[&str] = &[
-    // Source credentials — flat shape; `type` selects the driver.
-    "source.password",
-    "source.url",
-    // Sink credentials
-    "sink.bearer_token",
-    "sink.kafka.security.sasl_password",
-    "sink.kafka.security.ssl_keystore_password",
-    "sink.kafka.security.ssl_key_password",
-    // State backend credentials
-    "state.backend.postgres.url",
-    "state.backend.kafka_topic.security.sasl_password",
-    // Admin notification channels
-    "admin.notification_kafka.security.sasl_password",
-    "admin.signal_ingress_kafka.security.sasl_password",
-    // Iceberg catalog credentials. Name-covered as well; listed for depth.
-    "sink.catalog.rest.token",
-    "sink.catalog.rest.credential",
-    // Snowflake authentication. Name-covered as well; listed for depth.
-    "sink.auth.private_key",
-    "sink.auth.passphrase",
-    "sink.auth.token",
-];
 
 const SENSITIVE_HEADER_MAP_PATHS: &[&str] = &["sink.headers"];
 
@@ -103,19 +71,6 @@ const NON_SECRET_KEY_NAME_EXCEPTIONS: &[&str] = &[
     "token_endpoint",
 ];
 
-/// Suffixes that mean "this names something, it is not the something".
-///
-/// A `*_env` field holds an **environment variable name**. The secret is whatever that
-/// variable contains, and this server never puts that in the configuration — the whole
-/// point of the `{ env = "…" }` convention. Redacting the name hides the one piece of
-/// information an operator needs to find the credential.
-const NON_SECRET_KEY_NAME_SUFFIXES: &[&str] = &["_env"];
-
-fn is_sensitive_path(path: &[String]) -> bool {
-    let joined = path.join(".");
-    SENSITIVE_PATHS.iter().any(|candidate| joined == *candidate)
-}
-
 fn is_sensitive_header_entry(path: &[String], key: &str) -> bool {
     let parent = path.join(".");
     if !SENSITIVE_HEADER_MAP_PATHS
@@ -146,9 +101,6 @@ pub fn is_sensitive_key_name(key: &str) -> bool {
     if NON_SECRET_KEY_NAME_EXCEPTIONS
         .iter()
         .any(|candidate| normalised == *candidate)
-        || NON_SECRET_KEY_NAME_SUFFIXES
-            .iter()
-            .any(|suffix| normalised.ends_with(suffix))
     {
         return false;
     }
@@ -159,9 +111,6 @@ pub fn is_sensitive_key_name(key: &str) -> bool {
 }
 
 fn should_redact_key(path: &[String], key: &str) -> bool {
-    let mut candidate_path = path.to_vec();
-    candidate_path.push(key.to_string());
-
     if SENSITIVE_HEADER_MAP_PATHS
         .iter()
         .any(|candidate| path.join(".") == *candidate)
@@ -169,32 +118,16 @@ fn should_redact_key(path: &[String], key: &str) -> bool {
         return is_sensitive_header_entry(path, key);
     }
 
-    is_sensitive_path(&candidate_path) || is_sensitive_key_name(key)
+    is_sensitive_key_name(key)
 }
 
 /// Strip credentials out of a URL-shaped string, or return `None` if there are none.
 ///
-/// This is deliberately **value**-driven rather than key-driven. Every other rule in
-/// this module asks "is this field named like a secret?", which only protects fields
-/// somebody remembered to name or list — and `sink.http.url` was neither, so a
-/// connection string with `user:pass@` was returned verbatim by `/status` to any
-/// read-scoped token. A rule that looks at the value catches the next such field
-/// without an edit here.
-///
-/// Two carriers are handled, because a URL has two places to put a secret:
-///
-/// * **userinfo** — `https://user:pass@host/path`
-/// * **query parameters** whose name looks like a secret — `?api_key=…`, `?token=…`.
-///   This is how webhook and ingest endpoints usually carry their credential, and it
-///   was the remaining hole: the loader rejects userinfo in `sink.http.url` outright,
-///   so the only way a credential reaches that field *is* the query string.
-///
-/// The host, path and non-secret parameters are kept, because a redacted snapshot an
-/// operator cannot recognise is a snapshot they stop reading.
-///
-/// Matching is intentionally narrow: a `scheme://` prefix is required. Free-text values
-/// containing an `@` or an `=` (an email in a table comment, say) have no scheme and are
-/// left alone.
+/// Value-driven rather than key-driven, so a URL in a field nobody named like a secret
+/// is still caught. Two carriers: userinfo (`https://user:pass@host`) and secret-named
+/// query parameters (`?api_key=…`). Host, path and other parameters are kept so the
+/// operator can still recognise the endpoint. A `scheme://` prefix is required, which
+/// leaves free text containing `@` or `=` alone.
 fn strip_url_userinfo(text: &str) -> Option<String> {
     let scheme_end = text.find("://")?;
     if scheme_end == 0
@@ -366,21 +299,13 @@ mod tests {
         }
     }
 
-    /// Over-redaction is a cost, not a safe default.
-    ///
-    /// `GET /config` is where an operator answers "which variable holds my token?" and
-    /// "which identity provider am I talking to?". Blanking those sends them to read the
-    /// config file off the disk instead, which is worse for security rather than better.
-    /// Every `*_env` name is treated alike, `read_token_env` and `audit_signing_key_env`
-    /// included.
+    /// Over-redaction is a cost, not a safe default: `GET /config` is where an operator
+    /// answers "which identity provider am I talking to?".
     #[test]
-    fn names_of_variables_and_endpoints_survive_redaction() {
+    fn a_token_endpoint_survives_redaction() {
         let out = super::redact_secrets(
-            r#"{"admin":{"read_token_env":"RUSTCDC_READ_TOKEN","audit_signing_key_env":"SIGN"},
-                "oidc":{"token_endpoint":"https://idp.example.com/oauth2/v1/token"}}"#,
+            r#"{"oidc":{"token_endpoint":"https://idp.example.com/oauth2/v1/token"}}"#,
         );
-        assert!(out.contains("RUSTCDC_READ_TOKEN"), "{out}");
-        assert!(out.contains("SIGN"), "{out}");
         assert!(
             out.contains("https://idp.example.com/oauth2/v1/token"),
             "{out}"
@@ -407,53 +332,6 @@ mod tests {
     use serde_json::Value;
 
     use super::{NON_SECRET_KEY_NAME_EXCEPTIONS, SENSITIVE_KEY_NAME_TOKENS, redact_secrets};
-
-    /// The shape here is the **post-migration, flat** one — `source.password`, not
-    /// `source.postgres.password`.
-    ///
-    /// `normalize_source` flattens the nested shape away before anything is serialised, so
-    /// asserting against it would exercise a document `redacted_config_snapshot` can never
-    /// produce. `redacts_a_real_app_config` below guards that.
-    #[test]
-    fn redacts_schema_sensitive_fields_in_the_flat_source_shape() {
-        let input = r#"{
-    "source": {
-        "type": "postgres",
-        "host": "db.local",
-        "password": "one",
-        "url": "postgres://cdc:pw@db.local:5432/cdc"
-    },
-    "sink": {
-        "type": "http",
-        "bearer_token": "two",
-        "url": "https://admin:hunter2@api.example.com/events"
-    },
-    "state": {
-        "backend": {
-            "postgres": {
-                "url": "postgres://state:pw@db.local:5432/state"
-            }
-        }
-    }
-}"#;
-
-        let out = redact_secrets(input);
-        let v: Value = serde_json::from_str(&out).expect("valid redacted json");
-
-        assert_eq!(v["source"]["password"], "[REDACTED]");
-        assert_eq!(
-            v["source"]["url"], "[REDACTED]",
-            "a source connection URL is redacted whole: a credential can sit in the \
-             query string as well as the userinfo"
-        );
-        assert_eq!(v["sink"]["bearer_token"], "[REDACTED]");
-        assert_eq!(
-            v["sink"]["url"], "https://[REDACTED]@api.example.com/events",
-            "a sink URL keeps its host so the snapshot stays useful for diagnostics, \
-             but never its credentials"
-        );
-        assert_eq!(v["state"]["backend"]["postgres"]["url"], "[REDACTED]");
-    }
 
     /// A credential embedded in a URL must not survive redaction.
     ///
@@ -563,6 +441,32 @@ mod tests {
             "headers": { "authorization": format!("Bearer {SECRET}") },
         }))
         .expect("http sink config");
+        for field in [
+            &mut config.admin.read_token,
+            &mut config.admin.write_token,
+            &mut config.admin.audit_signing_key,
+            &mut config.admin.audit_ip_salt,
+        ] {
+            *field = Some(rustcdc::SecretString::new(SECRET));
+        }
+        config.state.offset.backend = crate::config::state::StateBackend::Postgresql(
+            serde_json::from_value(serde_json::json!({
+                "url": format!("postgres://state:{SECRET}@db.example.com/state"),
+            }))
+            .expect("postgres state config"),
+        );
+        config.registries.insert(
+            "prod".to_string(),
+            serde_json::from_value(serde_json::json!({
+                "url": "https://registry.example.com",
+                "oidc": {
+                    "token_endpoint": "https://idp.example.com/token",
+                    "client_id": "rustcdc",
+                    "client_secret": SECRET,
+                },
+            }))
+            .expect("registry config"),
+        );
 
         let snapshot = redact_secrets(
             &serde_json::to_string_pretty(&config).expect("serialise the real config"),

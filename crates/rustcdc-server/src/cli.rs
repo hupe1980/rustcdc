@@ -84,10 +84,7 @@ pub enum Command {
 
 /// Backfill tables on a **running** pipeline through the admin API.
 ///
-/// The capability existed only as a hand-written `POST /signals` body, while
-/// `--admin-write-token` and `--admin-write-token-env` were accepted by the CLI and read
-/// by nothing — `status` is the only command that talks to the admin API and it only
-/// reads. This is the command those flags were for.
+/// Presents the write token: `--admin-write-token-file`, else `RUSTCDC_ADMIN_WRITE_TOKEN`.
 #[derive(Debug, Parser)]
 pub struct SnapshotArgs {
     /// Fully-qualified `schema.table` names to snapshot. Repeatable.
@@ -232,23 +229,20 @@ pub struct AdminTlsClientArgs {
     pub admin_client_key_file: Option<PathBuf>,
 }
 
+/// Where the admin client finds its bearer tokens.
+///
+/// A token is never a command-line value, where `ps` and shell history would show it. Each
+/// is read from its file when given, else from the variable the server's generated config
+/// reads too, so on the server's own host no flag is needed.
 #[derive(Debug, Clone, Args, Default)]
 pub struct AdminAuthClientArgs {
-    /// Explicit bearer token for admin read endpoints.
-    #[arg(long, value_name = "TOKEN")]
-    pub admin_read_token: Option<String>,
+    /// File holding the read token. Default: the `RUSTCDC_ADMIN_READ_TOKEN` variable.
+    #[arg(long, value_name = "FILE")]
+    pub admin_read_token_file: Option<PathBuf>,
 
-    /// Environment variable name containing the admin read bearer token.
-    #[arg(long, value_name = "ENV_VAR")]
-    pub admin_read_token_env: Option<String>,
-
-    /// Explicit bearer token for admin write endpoints.
-    #[arg(long, value_name = "TOKEN")]
-    pub admin_write_token: Option<String>,
-
-    /// Environment variable name containing the admin write bearer token.
-    #[arg(long, value_name = "ENV_VAR")]
-    pub admin_write_token_env: Option<String>,
+    /// File holding the write token. Default: the `RUSTCDC_ADMIN_WRITE_TOKEN` variable.
+    #[arg(long, value_name = "FILE")]
+    pub admin_write_token_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]

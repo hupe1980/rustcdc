@@ -45,10 +45,10 @@ for the reason given in [§9](#9-environment-variables).
 The `[source]` section is **required**. Exactly one source type is supported per
 pipeline.
 
-The source `password` **must** be a deferred secret reference (`{ env = "VAR" }` or
-`{ file = "path" }`); a literal string is rejected at load, because a replication
-credential reads every captured table and a config file travels into backups, images and
-version control.
+The source `password` **must** be a secret reference (`{ env = "VAR" }` or
+`{ file = "path" }`), like [every secret](#secrets-are-references); a literal string is
+rejected at load, because a replication credential reads every captured table and a config
+file travels into backups, images and version control.
 
 ### PostgreSQL
 
@@ -560,7 +560,7 @@ subject_name_strategy = "record_name"
 | `username` / `password` | — | Required for `plain` and both SCRAM mechanisms. |
 | `token` | — | A pre-issued OAuth 2 bearer token for `oauth_bearer`. Static tokens expire and the broker then rejects every reconnect; prefer `[.oidc]`. |
 | `extensions` | `{}` | SASL extensions sent with an OAUTHBEARER token — Confluent Cloud uses `logicalCluster` and `identityPoolId`. |
-| `region` | — | AWS region for `aws_msk_iam`. Omitted, the AWS SDK's region chain decides (`AWS_REGION`, the profile). Credentials come from the SDK's default chain — environment, profile, EKS web identity, ECS task role, EC2 instance profile — read at the first connection and renewed five minutes before they expire, so temporary credentials do not lapse under a long-running pipeline. |
+| `region` | — | AWS region for `aws_msk_iam`. Omitted, the AWS SDK's region chain decides (`AWS_REGION`, the profile, the instance). Credentials come from the SDK's default chain — environment, profile (SSO and `credential_process` included), EKS web identity, ECS task role, EC2 instance profile — read at the first connection, shared by every connection and renewed a minute before they expire (every five minutes when they carry no expiry), so temporary credentials do not lapse under a long-running pipeline and a reconnect storm is not an STS request per connection. |
 
 **Every mechanism composes with TLS.** `sasl_ssl` + SCRAM-SHA-256/512 — the
 default listener on Redpanda Cloud, Aiven and most Strimzi installs — is
@@ -590,11 +590,27 @@ client_secret   = { env = "OIDC_CLIENT_SECRET" }
 scope           = "kafka"
 form_parameters = { audience = "kafka-cluster" }
 request_timeout_ms = 10000
+client_auth     = "basic"     # basic (default) | post
 ```
 
-The provider is called on **every new broker connection**, including automatic
-reconnects, so tokens are always fresh — the failure mode a static `token` has
-is that it expires and every subsequent reconnect is rejected.
+Broker connections share one token, renewed 30 seconds before it expires, so a reconnect always
+presents a live one; the failure mode of a static `token` is that it expires and every later
+reconnect is rejected. The lifetime is `expires_in` (a number or a string of digits), else the
+token's JWT `exp`, else five minutes. A renewal that fails while the token is valid keeps it.
+
+The block is the same wherever it sits, here and under a schema registry:
+
+| Key | Default | Notes |
+|---|---|---|
+| `token_endpoint` | — | `https://` on every host |
+| `client_id`, `client_secret` | — | The secret is `{ env }` or `{ file }` |
+| `client_auth` | `"basic"` | `basic` sends id and secret as HTTP Basic, which every provider accepts; `post` sends them in the form, for providers that default to it (Auth0) |
+| `scope` | — | Requested scope |
+| `form_parameters` | `{}` | Extra form fields (`audience`). `grant_type`, `client_id`, `client_secret`, `client_assertion`, `client_assertion_type`, `assertion` and `scope` are refused: the client sets them |
+| `request_timeout_ms` | `10000` | Bounds one token request |
+
+A refusal is reported with the provider's OAuth error code (`invalid_client`, `invalid_scope`,
+…), never its response body or the secret.
 
 #### `[sink.transport]` — connection-level tuning
 
@@ -681,11 +697,13 @@ url    = "https://registry.example.com"
 flavor = "confluent"          # confluent | apicurio
 # apicurio_id_kind = "content_id"   # flavor = "apicurio" only: content_id | global_id
 
-# Basic auth (Confluent Cloud API key/secret) …
-username_env = "SCHEMA_REGISTRY_KEY"
-password_env = "SCHEMA_REGISTRY_SECRET"
-# … or an OAuth/IAM bearer token (mutually exclusive with username_env)
-# token_env  = "SCHEMA_REGISTRY_TOKEN"
+# One credential, or none. Basic auth (a Confluent Cloud API key and secret) …
+username = "SR_API_KEY"
+password = { env = "SCHEMA_REGISTRY_SECRET" }
+# … or a static bearer token …
+# token = { file = "/run/secrets/registry-token" }
+# … or OAuth 2 client credentials, renewed by the server: see below.
+# ca_cert_file = "/etc/cdc/registry-ca.pem"   # a private CA; also trusted for the token endpoint
 
 subject_name_strategy = "topic_name"   # topic_name | record_name | topic_record_name
 auto_register         = true
@@ -714,6 +732,63 @@ max_backoff_ms  = 5000
 | `preflight` | `true` | Verify reachability and schema compatibility at **startup**. Schema resolution sits on the encode path, so without this a registry problem surfaces as a failed event mid-pipeline rather than a failed start. Confluent flavour only. |
 | `retry.*` | on, 3 attempts | Jittered exponential back-off honouring `Retry-After`, for transient failures only (transport, 429, 5xx). Not-found, auth and invalid-schema fail immediately, so an outer loop cannot spin on them. |
 | `references` | `[]` | Schema references (`name` / `subject` / `version`), for deployments that register rustcdc's envelope in a shared subject namespace; Apicurio registers them as artifact references. |
+| `username`, `password` | — | Basic auth. Set together or not at all; `password` is a secret reference. |
+| `token` | — | A static bearer token, as a secret reference. It is read once at load and never renewed. |
+| `[oidc]` | — | OAuth 2 client credentials; see below. At most one of `username`, `token` and `[oidc]`. |
+| `ca_cert_file` | — | PEM bundle trusted in addition to the system roots, for the registry and for an `[oidc]` token endpoint. |
+
+**Data-contract rules are refused.** A registered schema that carries Confluent data-contract
+rules (field encryption, migration or domain rules) stops the encoder with an error naming the
+rules: rustcdc cannot apply them, and skipping an encryption rule would write plaintext. Each
+subject's registered version is read once to check, so `auto_register = true` needs read access
+as well as write.
+
+#### OAuth 2 client credentials (`[registries.<name>.oidc]`)
+
+For a registry that accepts bearer tokens from an identity provider — Confluent Cloud, or a
+self-hosted registry behind Keycloak, Okta or Entra ID — give the server the client credential
+and it obtains the tokens itself:
+
+```toml
+[registries.prod]
+url             = "https://psrc-xxxxx.eu-central-1.aws.confluent.cloud"
+logical_cluster = "lsrc-xxxxx"    # Confluent Cloud: sent as target-sr-cluster
+identity_pool   = "pool-xxxx"     # Confluent Cloud: sent as Confluent-Identity-Pool-Id
+
+[registries.prod.oidc]
+token_endpoint = "https://idp.example.com/oauth2/v1/token"
+client_id      = "rustcdc-orders"
+client_secret  = { file = "/run/secrets/registry-client-secret" }
+scope          = "schema-registry"          # optional
+# form_parameters = { audience = "…" }      # extra form fields some providers require
+# client_auth = "post"                       # basic (default) | post
+# request_timeout_ms = 10000
+```
+
+The keys are those of the [Kafka `[oidc]` block](#sink-security-sasl-oidc-oauthbearer-via-client-credentials-kip-768),
+and the same client performs the exchange. The first token is obtained at startup, so a refused
+client fails the start naming the token endpoint and the provider's OAuth error code; neither the
+client secret nor the response body appears in it. After that a token is requested when the
+registry is next consulted and the current one is within 30 seconds of expiry, or past half its
+lifetime if that is shorter. The lifetime is read as for Kafka: `expires_in`, else the JWT
+`exp`, else five minutes.
+
+When the server consults the registry: when the codec is built, and on the first event of each
+subject. Avro resolves its subjects when the codec is built; Protobuf and JSON Schema resolve them
+at the first event, which may arrive long after startup, and that is where a pasted token would
+already have expired.
+
+* The registry `url` and the `token_endpoint` must both be `https://`, on every host: a bearer
+  token or a client secret must not cross a network in cleartext. Trust a private CA with
+  `ca_cert_file`.
+* `logical_cluster` and `identity_pool` are accepted only with `[oidc]` and must match
+  `[A-Za-z0-9._-]{1,256}`, because they are sent as headers.
+* **A renewal that fails while the current token is still valid** is logged at `warn`, naming the
+  endpoint and the cause, and the current token keeps being used.
+* **A renewal that fails after the token expired** fails the registry request. A timeout is
+  transient and the pipeline retries; a refusal **or an unreachable endpoint** is reported as an
+  authentication failure and halts, because the registry client reports both without a cause.
+  The `warn` line before it carries the cause.
 
 ### AWS Glue Schema Registry (`type = "glue_avro"`)
 
@@ -740,7 +815,7 @@ auto_register    = true
 | `schema_name` | — | Required. Glue schema name for the event envelope. |
 | `key_schema_name` | `{schema_name}-key` | Glue schema name for the primary-key envelope. |
 | `zlib_compression` | `false` | Glue's header carries a compression byte; Confluent's does not. |
-| `auto_register` | `true` | **Cannot be `false`.** `schemreg`'s Glue client has no lookup-by-name API, so the setting could only be accepted and ignored — the exact failure mode this config surface exists to avoid. Glue's `register_schema` is idempotent for identical content, so leaving it on is safe even when the schemas are provisioned out of band. |
+| `auto_register` | `true` | Register missing schema versions at startup. `false` only looks them up (`glue:GetSchemaByDefinition`, no write permission needed) and fails the start naming a schema that has no matching version. |
 
 Credentials and region come from the standard AWS chain (environment,
 `~/.aws/credentials`, instance/task role, EKS web identity) — the same chain the
@@ -819,7 +894,7 @@ cause: an event log or dead-letter table whose schema is not the documented one 
 name, type and nullability), and any table that sets `encryption.key-id` — the sink cannot encrypt, and a format version 2 table
 would otherwise receive plaintext.
 
-**Exactly once.** Each commit's snapshot summary, in every table the flush wrote, carries three properties: `rustcdc.writer`,
+**Effectively once.** Each commit's snapshot summary, in every table the flush wrote, carries three properties: `rustcdc.writer`,
 the pipeline that wrote it; `rustcdc.position`, its last event as `<checkpoint>:<n>:<digest>`
 (the `n`th event after durable checkpoint `<checkpoint>`, the same position the
 [Snowflake sink](#snowflake-type-snowflake) uses); and `rustcdc.commit`, a unique id. On start
@@ -950,7 +1025,7 @@ current-row state; that is still a `MERGE INTO` or a view on the reader's side.
 | `table` | `"${schema}_${table}"`, or `"events"` for the event log | The table name template; for the event log, a plain name. Characters outside `[A-Za-z0-9_]` become `_` |
 | `dead_letter_table` | `"dead_letters"` | Where rows that cannot be typed go. `table_per_source` only |
 | `json_schemas` | `{}` | JSON Schema per event type or table, usually `{ file = "…" }`. `table_per_source` only |
-| `writer_id` | the source's slot or `server_id` plus the sink's path | The marker that identifies this pipeline's commits; see Exactly once above |
+| `writer_id` | the source's slot or `server_id` plus the sink's path | The marker that identifies this pipeline's commits; see Effectively once above |
 | `max_pending_events` / `max_pending_bytes` | `100000` / 256 MiB | Flush early when either buffer limit is exceeded |
 | `max_commit_retries` | `5` | Commit retries on a catalog conflict |
 | `retry_backoff_ms` / `retry_backoff_max_ms` | `50` / `1000` | Initial and maximum backoff between commit retries |
@@ -1183,7 +1258,7 @@ CREATE USER cdc_svc TYPE = SERVICE
   );
 ```
 
-**Exactly once without a Kafka transaction,** like the [Iceberg sink](#apache-iceberg).
+**Effectively once without a Kafka transaction,** like the [Iceberg sink](#apache-iceberg).
 
 A Snowpipe Streaming *channel* carries an **offset token** that Snowflake persists with the
 committed rows and returns when the channel is reopened, so after a crash the sink asks
@@ -1530,7 +1605,7 @@ which is the only way to cover a variable-length array — enumerating `emails.0
 `emails.1`, … leaks whatever you did not guess. A rule on an object- or
 array-valued field masks the whole subtree.
 
-Keys **must** be deferred secret references (`{ env = "VAR" }` or `{ file = "path" }`); a literal in the
+Keys **must** be secret references (`{ env = "VAR" }` or `{ file = "path" }`); a literal in the
 config file is rejected at load, because a key written there makes every value it
 masked re-identifiable for as long as that file exists.
 
@@ -1980,7 +2055,7 @@ pipeline through the admin API:
 
 ```bash
 curl -X POST http://localhost:8080/signals \
-  -H "Authorization: Bearer $RUSTCDC_WRITE_TOKEN" \
+  -H "Authorization: Bearer $RUSTCDC_ADMIN_WRITE_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"action_type":"execute_snapshot","tables":["public.invoices"]}'
 ```
@@ -2008,11 +2083,11 @@ bind = "127.0.0.1:8080"   # default (loopback)
 probe_auth_mode = "require_read_token"   # require_read_token | allow_unauthenticated_loopback
 
 # Simple bearer token auth (/status, /metrics, /readyz always require a read token)
-read_token_env  = "RUSTCDC_READ_TOKEN"    # env var containing the read token
-write_token_env = "RUSTCDC_WRITE_TOKEN"   # env var containing the write token
+read_token  = { env = "RUSTCDC_ADMIN_READ_TOKEN" }
+write_token = { file = "/run/secrets/rustcdc-admin-write-token" }
 
 # OR: token manifest (supports rotation + per-token expiry) — replaces the
-# simple token envs above; the manifest keys are only valid together
+# two tokens above; the manifest keys are only valid together
 # token_manifest_file                    = "/etc/rustcdc/tokens.json"
 # token_manifest_trusted_public_keys_hex = ["<ed25519-pubkey-hex>"]
 # token_manifest_refresh_ms              = 30000
@@ -2020,6 +2095,23 @@ write_token_env = "RUSTCDC_WRITE_TOKEN"   # env var containing the write token
 
 # Write-capable signaling requires a durable notification channel
 notification_log_file = "/var/lib/rustcdc/admin-notifications.jsonl"
+
+# Audit trail
+audit_log_file        = "/var/log/rustcdc/audit.jsonl"
+audit_signing_key     = { file = "/run/secrets/rustcdc-audit-signing-key" }  # 64 hex characters
+audit_ip_pseudonymise = true      # default: true (GDPR-compliant)
+audit_ip_salt         = { env = "RUSTCDC_AUDIT_IP_SALT" }  # 32 hex characters; optional
+
+# Rate limiting (per client IP; defaults shown)
+metrics_rate_limit_rps   = 20
+metrics_rate_limit_burst = 40
+readyz_rate_limit_rps    = 20
+readyz_rate_limit_burst  = 40
+status_rate_limit_rps    = 20
+status_rate_limit_burst  = 40
+
+# Trusted proxy IPs (for X-Forwarded-For)
+trusted_proxy_ips = ["10.0.0.1", "10.0.0.2"]
 
 # The operator console at /ui (default: on). It grants nothing: every request it
 # makes needs the tokens above, like any other client's.
@@ -2032,24 +2124,14 @@ cert_file           = "/etc/rustcdc/tls/server.pem"
 key_file            = "/etc/rustcdc/tls/server-key.pem"
 require_client_cert = false                       # true enables mTLS…
 client_ca_file      = "/etc/rustcdc/tls/ca.pem"   # …validated against this CA
-
-# Audit trail
-audit_log_file            = "/var/log/rustcdc/audit.jsonl"
-audit_signing_key_env     = "RUSTCDC_AUDIT_SIGNING_KEY_HEX"
-audit_ip_pseudonymise     = true      # default: true (GDPR-compliant)
-audit_ip_salt_env         = "RUSTCDC_AUDIT_IP_SALT_HEX"   # optional; random salt if unset
-
-# Rate limiting (per client IP; defaults shown)
-metrics_rate_limit_rps   = 20
-metrics_rate_limit_burst = 40
-readyz_rate_limit_rps    = 20
-readyz_rate_limit_burst  = 40
-status_rate_limit_rps    = 20
-status_rate_limit_burst  = 40
-
-# Trusted proxy IPs (for X-Forwarded-For)
-trusted_proxy_ips = ["10.0.0.1", "10.0.0.2"]
 ```
+
+The tokens, the signing key and the salt are secret references. A token that resolves to
+an empty value, a signing key that is not 64 hex characters (32 bytes) and a salt that is
+not 32 hex characters (16 bytes) fail the load, naming the key and never describing the
+value. Without `audit_signing_key` audit-trail exports are unsigned; without
+`audit_ip_salt` each start draws a random salt, so one address's pseudonym does not
+correlate across restarts.
 
 **How the buckets behave.** Each endpoint has its own token bucket **per client key**. One
 noisy peer cannot exhaust another's budget. A client seen for the first time starts with
@@ -2078,7 +2160,7 @@ Rate limiting is evaluated **before** authentication, so an unauthenticated floo
 cheap to refuse. A `429` therefore does not imply your credentials are wrong.
 
 > **Non-loopback binds are locked down.** Setting `bind` to anything other than
-> loopback requires **all** of: `read_token_env`, `write_token_env` (or a token
+> loopback requires **all** of: `read_token`, `write_token` (or a token
 > manifest), `[admin.tls]`, a notification channel for write signaling, and
 > `probe_auth_mode = "require_read_token"`. The config loader rejects anything
 > less at startup.
@@ -2106,7 +2188,7 @@ The configuration this instance is **actually** running — after environment-va
 layering and any config migration — with every credential redacted:
 
 ```bash
-curl -s -H "Authorization: Bearer $RUSTCDC_READ_TOKEN" \
+curl -s -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" \
   http://localhost:8080/config | jq .
 ```
 
@@ -2129,11 +2211,11 @@ pushes each new notification as it is raised. It does not terminate on its own.
 
 ```bash
 # Follow the stream; -N disables curl's output buffering
-curl -N -H "Authorization: Bearer $RUSTCDC_READ_TOKEN" \
+curl -N -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" \
   http://localhost:8080/notifications/stream
 
 # Resume after the last event you processed
-curl -N -H "Authorization: Bearer $RUSTCDC_READ_TOKEN" \
+curl -N -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" \
   -H "Last-Event-ID: 417" \
   http://localhost:8080/notifications/stream
 ```
@@ -2145,21 +2227,21 @@ Use `/notifications` instead if you want a point-in-time snapshot rather than a 
 ```bash
 # Log a deployment marker
 curl -X POST http://localhost:8080/signals \
-  -H "Authorization: Bearer $RUSTCDC_WRITE_TOKEN" \
+  -H "Authorization: Bearer $RUSTCDC_ADMIN_WRITE_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"action_type":"log_marker","message":"deploy v2.4.1"}'
 
 # Snapshot tables on the running pipeline — no restart, no pause.
-# `rustcdc snapshot public.orders --admin-write-token-env RUSTCDC_WRITE_TOKEN`
+# `rustcdc snapshot public.orders` (presenting `$RUSTCDC_ADMIN_WRITE_TOKEN`)
 # is the same request, with the table names validated before they are sent.
 curl -X POST http://localhost:8080/signals \
-  -H "Authorization: Bearer $RUSTCDC_WRITE_TOKEN" \
+  -H "Authorization: Bearer $RUSTCDC_ADMIN_WRITE_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"action_type":"execute_snapshot","tables":["public.orders"]}'
 
 # Backfill one tenant, without touching the config file or restarting.
 curl -X POST http://localhost:8080/signals \
-  -H "Authorization: Bearer $RUSTCDC_WRITE_TOKEN" \
+  -H "Authorization: Bearer $RUSTCDC_ADMIN_WRITE_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
         "action_type": "execute_snapshot",
@@ -2237,7 +2319,7 @@ capability, because the `POST` answers `STARTED` whether or not the pipeline can
 service it:
 
 ```bash
-curl -s -H "Authorization: Bearer $RUSTCDC_READ_TOKEN" \
+curl -s -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" \
   http://localhost:8080/status | jq .slo.snapshot_requests
 # { "available": true, "accepted_total": 3, "refused_total": 0, "tables_enqueued_total": 7 }
 ```
@@ -2253,7 +2335,7 @@ pipeline picks requests up between polls, so expect a delay of up to
 
 ```bash
 # Watch the outcome
-curl -N -H "Authorization: Bearer $RUSTCDC_READ_TOKEN" \
+curl -N -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" \
   http://localhost:8080/notifications/stream
 ```
 
@@ -2272,7 +2354,7 @@ state carried in the checkpoint.
 Progress is observable while any of this is happening:
 
 ```bash
-curl -s -H "Authorization: Bearer $RUSTCDC_READ_TOKEN" \
+curl -s -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" \
   http://localhost:8080/status | jq .incremental_snapshot
 ```
 
@@ -2421,17 +2503,23 @@ These names are built in — each backs a CLI flag:
 | `RUSTCDC_STATE_DIR` | `--state-dir` | State directory override (`run`, `init-state`) |
 | `RUSTCDC_ADMIN_URL` | `--admin-url` | Admin API base URL for `rustcdc status` |
 
-### Operator-named variables
+### Secrets are references
 
-Secrets are **not** read from fixed names; the config names the variable:
+Secrets are **not** read from fixed names, and they are never written into the config
+file. Every secret-typed key — the source password, the admin tokens, the audit signing key
+and salt, sink, registry, SASL and OIDC credentials, the lineage API key, a webhook signing
+key — takes a reference:
 
-| Config key | Holds |
-|---|---|
-| `source.password = { env = "…" }` | Replication credential — **required** to be a reference (`env` or `file`), never a literal |
-| `admin.read_token_env` / `admin.write_token_env` | Admin API bearer tokens |
-| `admin.audit_signing_key_env` | 64-char hex Ed25519 private key for audit-trail signing. Unset means audit records are unsigned. |
-| `admin.audit_ip_salt_env` | 32-char hex salt for audit-IP pseudonymisation. Unset means a random salt per process, so pseudonyms do not correlate across restarts. |
-| `[sink.*]` codec / registry / SASL credentials | See the sink sections above |
+```toml
+password = { env = "POSTGRES_PASSWORD" }             # a variable
+password = { file = "/run/secrets/postgres-password" } # a file, e.g. a mounted Kubernetes secret
+```
+
+A literal string in any of them fails the load, naming the key and not the value. A relative
+`file` path is resolved against the config file's directory; the file is read once, at load,
+so a rotated file takes effect on restart. Two values are not secrets by themselves and may
+be literal: a state-backend `url` that carries no password, and an Iceberg catalog
+`properties` entry whose name does not mark it as a credential.
 
 ### The `RUSTCDC_` config overlay
 
