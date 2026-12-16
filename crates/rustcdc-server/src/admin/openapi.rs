@@ -110,13 +110,13 @@ pub(crate) fn document(version: &str) -> Value {
                 "readToken": {
                     "type": "http",
                     "scheme": "bearer",
-                    "description": "Read-scope bearer token (`admin.read_token_env`)."
+                    "description": "Read-scope bearer token (`admin.read_token`)."
                 },
                 "writeToken": {
                     "type": "http",
                     "scheme": "bearer",
                     "description": concat!(
-                        "Write-scope bearer token (`admin.write_token_env`). This token can ",
+                        "Write-scope bearer token (`admin.write_token`). This token can ",
                         "start and stop backfills; treat it as an operator credential."
                     )
                 }

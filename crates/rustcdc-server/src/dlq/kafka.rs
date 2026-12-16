@@ -118,7 +118,7 @@ impl KafkaDlq {
         // table's failures together and in order — which is how they get triaged.
         let mut kafka_record =
             Record::new(self.topic.as_str(), payload.into_bytes()).key(record.table.clone());
-        kafka_record.headers = dead_letter_headers(record);
+        kafka_record.headers = dead_letter_headers(record).into();
         let metadata = self.producer.send(kafka_record).await.map_err(|e| {
             AppError::Other(format!(
                 "failed writing dead-letter record to topic '{}': {e}",

@@ -63,13 +63,13 @@ truncate_content_length = 400
 [extra]
 repo = "https://github.com/hupe1980/rustcdc"
 repo_name = "hupe1980/rustcdc"
-ghcr = "https://github.com/hupe1980/rustcdc/pkgs/container/rustcdc"
+ghcr = "https://github.com/hupe1980/rustcdc/pkgs/container/rustcdc-server"
 crate_url = "https://crates.io/crates/rustcdc"
 docs_rs_url = "https://docs.rs/rustcdc"
 license = "MIT OR Apache-2.0"
 # Shown in the header and in the structured data. Checked against the workspace
 # manifest by `crates/rustcdc-server/tests/architecture.rs`, so it cannot drift.
-version = "0.26.0"
+version = "0.27.0"
 rust_version = "1.97.0"
 # Used for the Open Graph and Twitter card images.
 og_image = "/og.png"
@@ -92,6 +92,10 @@ a = "Only under effectively_once, and only with a sink that commits the checkpoi
 [[extra.faq]]
 q = "Is rustcdc a server or a library?"
 a = "Both, from one repository at one version. rustcdc-server is a configured binary and container image. rustcdc is a Rust crate you embed, where you own the poll loop and the sink. The server is the library plus configuration, sinks, state backends and an operational surface."
+
+[[extra.faq]]
+q = "How does rustcdc compare to Debezium?"
+a = "Both capture row changes from database logs. Debezium runs on the JVM, usually inside Kafka Connect; rustcdc is a single Rust binary or an embeddable crate with no JVM and no Connect cluster, and it writes to Iceberg, Snowflake, Databricks and HTTP as well as Kafka. Debezium covers more databases. rustcdc can emit Debezium's change-event JSON for PostgreSQL (experimental) and registers Debezium-compatible key schemas."
 
 [[extra.faq]]
 q = "Does rustcdc need Kafka Connect or a JVM?"
@@ -160,7 +164,7 @@ title = "Build on it"
 title = "API guide"
 path = "/docs/api/"
 [[extra.nav.pages]]
-title = "Transforms"
+title = "WASM transforms"
 path = "/docs/transforms/"
 [[extra.nav.pages]]
 title = "WASM transform SDK"
@@ -169,13 +173,13 @@ path = "/docs/wasm-transform-sdk/"
 title = "WASM conformance"
 path = "/docs/wasm-conformance-contract/"
 [[extra.nav.pages]]
-title = "Writing a connector"
+title = "Writing a sink"
 path = "/docs/adapter-sdk/"
 
 [[extra.nav]]
 title = "Run it"
 [[extra.nav.pages]]
-title = "Deployment"
+title = "Embedded deployment"
 path = "/docs/deployment/"
 [[extra.nav.pages]]
 title = "Operations"

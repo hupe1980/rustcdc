@@ -79,7 +79,7 @@
 <section class="hero">
   <div class="wrap">
     <p class="eyebrow">Open source · Apache-2.0 / MIT · Rust {{ config.extra.rust_version }}+</p>
-    <h1>Change data capture<br><span class="grad">built in Rust</span></h1>
+    <h1>rustcdc: change data capture<br><span class="grad">built in Rust</span></h1>
     <p class="lede">
       Stream every <code>INSERT</code>, <code>UPDATE</code> and <code>DELETE</code> from PostgreSQL,
       MySQL, MariaDB and SQL Server into Kafka, Iceberg, Snowflake, Databricks, HTTP or files, with
@@ -127,8 +127,8 @@
           OTLP traces, OpenLineage, dead-letter queue, signed audit trail.
         </p>
         <div class="hero-run">
-          <code>docker run ghcr.io/hupe1980/rustcdc-server:latest run --config-file cdc.toml</code>
-          <button class="copy-btn" type="button" data-copy="docker run ghcr.io/hupe1980/rustcdc-server:latest run --config-file cdc.toml" aria-label="Copy command">Copy</button>
+          <code>docker run -v &quot;$PWD/cdc.toml:/etc/rustcdc/config.toml:ro&quot; ghcr.io/hupe1980/rustcdc-server:latest run --config-file /etc/rustcdc/config.toml</code>
+          <button class="copy-btn" type="button" data-copy="docker run -v &quot;$PWD/cdc.toml:/etc/rustcdc/config.toml:ro&quot; ghcr.io/hupe1980/rustcdc-server:latest run --config-file /etc/rustcdc/config.toml" aria-label="Copy command">Copy</button>
         </div>
         <a href="{{ get_url(path='/docs/getting-started/') }}">Server quickstart →</a>
       </article>
@@ -241,7 +241,7 @@
       <article class="feature">
         <h3>Sandboxed WASM transforms</h3>
         <p>
-          Your own logic in-process, with epoch interruption, fuel metering and no host imports.
+          Your own logic in-process, with epoch interruption, fuel metering and three host imports: log and two metric calls.
           Write it in Rust, AssemblyScript or anything that targets WASM. A masking rule that
           never matches is a metric, not a silent no-op.
         </p>
@@ -292,7 +292,7 @@
         <p>
           About 33 000 rows/s under <code>at_least_once</code> and 26 000 under
           <code>effectively_once</code>, PostgreSQL through the release binary to Kafka, default
-          settings, one laptop, one table. <code>cargo xtask pipeline-bench</code> measures yours.
+          settings, one laptop, one table, measured on 0.23.0. <code>cargo xtask pipeline-bench</code> measures yours.
         </p>
         <a href="{{ get_url(path='/docs/performance/') }}">Performance →</a>
       </article>

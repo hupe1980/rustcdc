@@ -5,8 +5,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use aws_credential_types::provider::{ProvideCredentials as _, SharedCredentialsProvider};
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Sink (transport)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -820,7 +818,7 @@ impl HttpSinkConfig {
         }
         if let Some(token) = &self.bearer_token {
             // Plaintext literals in the config file are rejected earlier, on the raw
-            // document (`enforce_deferred_secret_literals`) — by this point an inline
+            // document (`reject_literal_secrets`) — by this point an inline
             // value is the resolved form of an `{ env = … }` reference.
             let resolved = token
                 .resolve()
@@ -1031,7 +1029,7 @@ fn validate_optional_secret(secret: &Option<SecretString>, field: &str) -> Resul
     };
 
     // Plaintext literals in the config file are rejected at load time on the raw
-    // document (`enforce_deferred_secret_literals` in the loader) — by the time a
+    // document (`reject_literal_secrets` in the loader) — by the time a
     // config reaches this validation, an inline value is the resolved form of an
     // `{ env = … }` reference or was constructed programmatically by an embedder.
     let resolved = secret
@@ -1641,136 +1639,12 @@ pub struct KafkaSaslConfig {
     /// Fetch OAUTHBEARER tokens from an OIDC provider using the `client_credentials`
     /// grant (KIP-768).
     #[serde(default)]
-    pub oidc: Option<Box<KafkaOidcConfig>>,
+    pub oidc: Option<Box<super::oidc::OidcClientConfig>>,
 
     /// AWS region for `aws_msk_iam`. Omitted, the AWS SDK's region chain decides
     /// (`AWS_REGION`, the profile). Credentials always come from the SDK's default chain.
     #[serde(default)]
     pub region: Option<String>,
-}
-
-/// OIDC `client_credentials` token provider for SASL/OAUTHBEARER.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
-pub struct KafkaOidcConfig {
-    /// The provider's token endpoint, e.g. `https://idp.example.com/oauth2/v1/token`.
-    pub token_endpoint: String,
-
-    /// OAuth client id.
-    pub client_id: String,
-
-    /// OAuth client secret.
-    pub client_secret: SecretString,
-
-    /// Requested scope, if the provider requires one.
-    #[serde(default)]
-    pub scope: Option<String>,
-
-    /// Extra form parameters sent with the token request (e.g. `audience`).
-    #[serde(default)]
-    pub form_parameters: BTreeMap<String, String>,
-
-    /// Request timeout for the token endpoint, in milliseconds.
-    #[serde(default = "default_kafka_oidc_timeout_ms")]
-    pub request_timeout_ms: u64,
-}
-
-fn default_kafka_oidc_timeout_ms() -> u64 {
-    10_000
-}
-
-/// AWS credentials for MSK IAM, from the AWS SDK's default chain: the environment, the shared
-/// profile, a web identity (EKS), the container (ECS) or the instance (EC2).
-///
-/// krafka asks on every new broker connection. The chain is loaded at the first ask, not at
-/// startup, and a credential is reused until shortly before it expires: temporary credentials
-/// are renewed rather than failing every connection once they lapse, and a reconnect storm
-/// does not become an STS request per connection.
-pub(crate) struct MskCredentialChain {
-    region: Option<String>,
-    source: tokio::sync::OnceCell<(SharedCredentialsProvider, String)>,
-    cached: std::sync::Mutex<Option<aws_credential_types::Credentials>>,
-}
-
-/// Renewed this long before expiry: a signature made just before it would fail mid-handshake.
-const MSK_CREDENTIAL_RENEWAL: Duration = Duration::from_secs(300);
-
-impl MskCredentialChain {
-    fn new(region: Option<String>) -> Self {
-        Self {
-            region,
-            source: tokio::sync::OnceCell::new(),
-            cached: std::sync::Mutex::new(None),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_provider(region: &str, provider: SharedCredentialsProvider) -> Self {
-        Self {
-            region: Some(region.to_string()),
-            source: tokio::sync::OnceCell::new_with(Some((provider, region.to_string()))),
-            cached: std::sync::Mutex::new(None),
-        }
-    }
-
-    async fn load(&self) -> krafka::Result<(SharedCredentialsProvider, String)> {
-        let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
-        if let Some(region) = &self.region {
-            loader = loader.region(aws_config::Region::new(region.clone()));
-        }
-        let config = loader.load().await;
-        let region = config.region().map(ToString::to_string).ok_or_else(|| {
-            msk_error("no AWS region: set sink.kafka.security.sasl.region or AWS_REGION")
-        })?;
-        let provider = config
-            .credentials_provider()
-            .ok_or_else(|| msk_error("the AWS SDK offers no credential provider"))?;
-        Ok((provider, region))
-    }
-}
-
-fn msk_error(what: impl std::fmt::Display) -> krafka::KrafkaError {
-    krafka::KrafkaError::config(format!("sink.kafka.security.sasl (aws_msk_iam): {what}"))
-}
-
-impl krafka::auth::CredentialProvider<krafka::auth::AwsMskIamCredentials> for MskCredentialChain {
-    async fn credentials(&self) -> krafka::Result<krafka::auth::AwsMskIamCredentials> {
-        let (provider, region) = self.source.get_or_try_init(|| self.load()).await?;
-        let usable = |c: &aws_credential_types::Credentials| {
-            c.expiry()
-                .is_none_or(|at| at > std::time::SystemTime::now() + MSK_CREDENTIAL_RENEWAL)
-        };
-        let cached = self
-            .cached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .filter(usable);
-        let credentials = match cached {
-            Some(credentials) => credentials,
-            None => {
-                let fresh = provider.provide_credentials().await.map_err(|e| {
-                    msk_error(format!(
-                        "no AWS credentials from the environment, profile, web identity, \
-                         container or instance: {e}"
-                    ))
-                })?;
-                *self
-                    .cached
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh.clone());
-                fresh
-            }
-        };
-        let msk = krafka::auth::AwsMskIamCredentials::new(
-            credentials.access_key_id(),
-            credentials.secret_access_key(),
-            region.clone(),
-        );
-        Ok(match credentials.session_token() {
-            Some(token) => msk.with_session_token(token),
-            None => msk,
-        })
-    }
 }
 
 /// Transport-level tuning for every Kafka connection this sink opens.
@@ -2357,9 +2231,12 @@ impl KafkaSecurityConfig {
             KafkaSaslMechanism::OauthBearer => self.oauthbearer_auth(sasl)?,
             // MSK IAM's constructor already implies SASL_SSL; `with_tls` below keeps
             // the protocol and takes our CA / client-certificate / SNI settings.
-            KafkaSaslMechanism::AwsMskIam => {
-                AuthConfig::aws_msk_iam_provider(MskCredentialChain::new(sasl.region.clone()))
-            }
+            // krafka reads the AWS SDK's default chains at the first connection, shares one
+            // credential across connections and renews it a minute before it expires.
+            KafkaSaslMechanism::AwsMskIam => match &sasl.region {
+                Some(region) => AuthConfig::aws_msk_iam_default_chain(region.clone()),
+                None => AuthConfig::aws_msk_iam_auto(),
+            },
         };
 
         Ok(match tls {
@@ -2372,26 +2249,12 @@ impl KafkaSecurityConfig {
         use krafka::auth::{AuthConfig, OAuthBearerToken};
 
         if let Some(oidc) = &sasl.oidc {
-            let mut builder = krafka::auth::oidc::OidcTokenProvider::builder(&oidc.token_endpoint)
-                .credentials(krafka::auth::oidc::ClientCredentials::secret(
-                    oidc.client_id.clone(),
-                    oidc.client_secret
-                        .resolve()
-                        .map_err(|e| format!("sink.kafka.security.sasl.oidc.client_secret: {e}"))?,
-                ))
-                .request_timeout(std::time::Duration::from_millis(oidc.request_timeout_ms));
-            if let Some(scope) = &oidc.scope {
-                builder = builder.scope(scope.clone());
-            }
-            for (key, value) in &oidc.form_parameters {
-                builder = builder.form_parameter(key.clone(), value.clone());
-            }
-            for (key, value) in &sasl.extensions {
-                builder = builder.sasl_extension(key.clone(), value.clone());
-            }
-            let provider = builder
-                .build()
-                .map_err(|e| format!("sink.kafka.security.sasl.oidc: {e}"))?;
+            let provider = crate::oauth::token_provider(
+                oidc,
+                "sink.kafka.security.sasl.oidc",
+                None,
+                &sasl.extensions,
+            )?;
             // TLS is layered on by the caller via `with_tls`, uniformly for every
             // mechanism.
             return Ok(AuthConfig::sasl_oauthbearer_provider(provider));
@@ -2537,26 +2400,7 @@ impl KafkaSecurityConfig {
                     _ => {}
                 }
                 if let Some(oidc) = &sasl.oidc {
-                    if oidc.token_endpoint.trim().is_empty() {
-                        return Err(
-                            "sink.kafka.security.sasl.oidc.token_endpoint must not be empty"
-                                .to_string(),
-                        );
-                    }
-                    if oidc.token_endpoint.starts_with("http://") {
-                        return Err(format!(
-                            "sink.kafka.security.sasl.oidc.token_endpoint '{}' uses plaintext \
-                             HTTP; the client secret and the issued token would both cross \
-                             the wire unencrypted",
-                            oidc.token_endpoint
-                        ));
-                    }
-                    if oidc.request_timeout_ms == 0 {
-                        return Err(
-                            "sink.kafka.security.sasl.oidc.request_timeout_ms must be > 0"
-                                .to_string(),
-                        );
-                    }
+                    oidc.validate("sink.kafka.security.sasl.oidc")?;
                 }
             }
             KafkaSaslMechanism::AwsMskIam => {

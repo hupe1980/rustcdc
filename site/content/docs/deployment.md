@@ -1,5 +1,5 @@
 +++
-title = "Deployment"
+title = "Deploying an embedded pipeline"
 description = "Deploy a pipeline that embeds the rustcdc library: the example container stack, durable checkpoints, backpressure handling, buffer sizing and health probes."
 weight = 90
 +++

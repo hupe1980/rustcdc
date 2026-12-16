@@ -120,11 +120,33 @@ very many distinct client keys and admitting new ones with a single token, so an
 address-rotating client cannot multiply its allowance. That is an attack signature, not a
 misconfiguration.
 
-### `source password must use a deferred secret reference`
+### `… is a secret and must not be written into the config file`
 
-A literal password is refused. Reference it instead:
-`password = { env = "POSTGRES_PASSWORD" }`, or a mounted secret file,
+A literal value in a secret-typed key is refused; the message names the key. Reference it
+instead: `password = { env = "POSTGRES_PASSWORD" }`, or a mounted secret file,
 `password = { file = "/run/secrets/postgres_password" }`.
+
+### `… was removed: write …`
+
+A key that used to take a variable's *name* (`read_token_env`, `password_env`, …). Write the
+key without `_env` as a secret reference to the same variable: `read_token_env = "X"` becomes
+`read_token = { env = "X" }`. `username_env` is the exception: `username` is not a secret,
+so write the name itself, `username = "svc-cdc"`.
+
+### `registry.oidc: no token: …` or `schema registry token renewal failed`
+
+The identity provider refused or could not be reached. The message names the token endpoint and
+carries the provider's OAuth error code (`invalid_client`: wrong `client_id` or secret, or a
+provider that wants `client_auth = "post"`; `invalid_scope`: the scope is not granted to the
+client). At startup it fails the start; in
+flight it is logged at `warn` while the current token is still valid, and a registry request
+fails once it has expired.
+
+### `no AWS region` or `Failed to load AWS credentials` (Kafka, `aws_msk_iam`)
+
+The AWS SDK found no region or no credential at the first broker connection. Set
+`sink.security.sasl.region`, `AWS_REGION` or a region in the AWS profile; for credentials, check the role the process runs as: the EKS service account's
+web identity, the ECS task role or the instance profile. The next connection asks again.
 
 ### `password authentication failed` or `lacks the REPLICATION attribute` (PostgreSQL)
 
@@ -510,16 +532,17 @@ change:
 
 ### Admin tokens
 
-Static tokens (`admin.read_token_env` / `write_token_env`) require a restart. For
+Static tokens (`admin.read_token` / `write_token`) are read at load, so a rotated
+variable or file takes effect on restart. For
 rotation without downtime use a signed token manifest
 (`admin.token_manifest_file`), which is reloaded in place and supports overlapping
 validity and revocation.
 
 ### Audit signing key
 
-Rotating `admin.audit_signing_key_env` invalidates signatures on audit trails **already
-exported** — verify and archive before rotating. Confirm the new key is in effect:
-an unset or malformed key logs at `warn` on startup and exports go out **unsigned**.
+Rotating `admin.audit_signing_key` invalidates signatures on audit trails **already
+exported** — verify and archive before rotating. A malformed new key fails the start
+rather than producing unsigned exports.
 
 ### Masking HMAC key
 

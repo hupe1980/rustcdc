@@ -765,9 +765,9 @@ impl AdminState {
                 audit_entries_total: 0,
                 audit_recent_entries: Vec::new(),
                 signal_worker_panics_total: 0,
-                audit_signing_key: load_audit_signing_key(&config.admin),
+                audit_signing_key: load_audit_signing_key(&config.admin)?,
                 audit_ip_pseudonymise: config.admin.audit_ip_pseudonymise,
-                audit_ip_salt: resolve_audit_ip_salt(&config.admin),
+                audit_ip_salt: resolve_audit_ip_salt(&config.admin)?,
                 runtime_metrics: String::new(),
                 runtime_metrics_generation: 0,
                 config_json,
@@ -2900,81 +2900,23 @@ fn append_audit_entry(
     entry
 }
 
-/// Resolve the Ed25519 key used to sign audit-trail exports.
-///
-/// `admin.audit_signing_key_env` names the variable. Unsigned audit records are exactly
-/// what an audit trail exists to rule out, so every way this can end up without a key
-/// says so at `warn`.
-fn load_audit_signing_key(cfg: &crate::config::schema::AdminConfig) -> Option<SigningKey> {
-    let env_name = cfg.audit_signing_key_env.as_deref()?;
-    let Ok(hex) = std::env::var(env_name) else {
-        tracing::warn!(
-            env_var = %env_name,
-            "admin.audit_signing_key_env names an unset variable — audit trail exports \
-             will be unsigned"
-        );
-        return None;
-    };
-
-    let decoded = hex::decode(hex.trim())
-        .ok()
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok());
-
-    match decoded {
-        Some(bytes) => Some(SigningKey::from_bytes(&bytes)),
-        None => {
-            // Deliberately no length or prefix in the message: a diagnostic that
-            // describes the shape of a private key is a diagnostic that leaks it.
-            tracing::warn!(
-                env_var = %env_name,
-                "audit signing key is not 64 hex characters (32 bytes) — audit trail \
-                 exports will be unsigned"
-            );
-            None
-        }
-    }
+/// The Ed25519 key signing audit-trail exports, if one is configured.
+fn load_audit_signing_key(
+    cfg: &crate::config::schema::AdminConfig,
+) -> Result<Option<SigningKey>, AppError> {
+    Ok(cfg
+        .audit_signing_key_bytes()
+        .map_err(AppError::Other)?
+        .map(|bytes| SigningKey::from_bytes(&bytes)))
 }
 
-/// Resolve the 16-byte audit IP pseudonymisation salt.
-///
-/// Priority:
-/// 1. If `admin.audit_ip_salt_env` names an env var whose value is ≥ 32 hex
-///    chars, decode the first 16 bytes — provides stable cross-session
-///    pseudonymisation.
-/// 2. Otherwise generate 16 random bytes at startup — IPs from different
-///    process lifetimes cannot be correlated (good for privacy, worse for
-///    forensics).
-fn resolve_audit_ip_salt(cfg: &crate::config::schema::AdminConfig) -> [u8; 16] {
-    if let Some(env_name) = &cfg.audit_ip_salt_env {
-        if let Ok(val) = std::env::var(env_name) {
-            let val = val.trim();
-            // `get` rather than `&val[..32]`: the index is a byte offset, so a value that
-            // is not ASCII — a pasted passphrase rather than hex — would panic at startup
-            // instead of taking the documented warning path below.
-            if let Some(prefix) = val.get(..32)
-                && let Ok(bytes) = hex::decode(prefix)
-                && let Ok(arr) = <[u8; 16]>::try_from(bytes.as_slice())
-            {
-                tracing::debug!(
-                    env_var = %env_name,
-                    "audit IP pseudonymisation: stable salt loaded from env"
-                );
-                return arr;
-            }
-            tracing::warn!(
-                env_var = %env_name,
-                "audit IP pseudonymisation: env salt is not valid 32-char hex \
-                 — falling back to random ephemeral salt"
-            );
-        } else {
-            tracing::warn!(
-                env_var = %env_name,
-                "audit IP pseudonymisation: env var not set \
-                 — falling back to random ephemeral salt"
-            );
-        }
-    }
-    uuid::Uuid::new_v4().into_bytes()
+/// The audit IP pseudonymisation salt: the configured one, which keeps an address's
+/// pseudonym stable across restarts, or a random one per process.
+fn resolve_audit_ip_salt(cfg: &crate::config::schema::AdminConfig) -> Result<[u8; 16], AppError> {
+    Ok(cfg
+        .audit_ip_salt_bytes()
+        .map_err(AppError::Other)?
+        .unwrap_or_else(|| uuid::Uuid::new_v4().into_bytes()))
 }
 
 /// Pseudonymise an IP address for audit log storage.

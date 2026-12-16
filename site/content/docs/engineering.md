@@ -27,8 +27,8 @@ string literals do not count as readers), matches need an identifier boundary, a
 between a derive and its struct are skipped rather than ending the scan, and a method call
 such as `addr.port()` is not a read of a field called `port`.
 
-**Caught:** `*_rate_limit_burst` (parsed, validated, and ignored: an operator setting `40`
-got `1`), `--admin-write-token` and `--admin-write-token-env` (read by nothing).
+**Has caught:** a rate-limit burst that was parsed, validated and ignored (an operator
+setting `40` got `1`), and two CLI flags nothing read.
 
 **Does not catch:** a setting that is read and then discarded, or read on a path that never
 executes. It matches by field *name*, so the staleness half of the check is skipped for a
@@ -99,8 +99,9 @@ secret-named field to have the type.
 been redacted anyway. Either way it is a standing licence for the next field to take the name.
 
 **How it works.** Requires every exception to name a field that exists and that the
-sensitive-name rules would otherwise redact. A `*_env` name holds a variable name, not a
-secret, and is not redacted, so `GET /config` shows which variable holds a token.
+sensitive-name rules would otherwise redact. The one exception is `token_endpoint`: a URL,
+whose credentials the value rule strips, kept so `GET /config` shows which identity provider
+the server talks to.
 
 **Caught:** five of six entries: two named fields that exist nowhere, three were no-ops.
 

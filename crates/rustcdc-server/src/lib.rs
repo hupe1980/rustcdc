@@ -38,6 +38,8 @@ pub mod config;
 pub mod dlq;
 pub mod error;
 pub mod lineage;
+/// The OAuth 2 `client_credentials` exchange the registry and the Iceberg catalog share.
+pub(crate) mod oauth;
 /// Secret redaction for the `/status` config snapshot.
 ///
 /// Public so the randomised property suite in `tests/fuzz_properties.rs` and the

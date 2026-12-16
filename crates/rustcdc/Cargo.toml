@@ -155,7 +155,7 @@ prost = { version = "0.14", optional = true }
 prost-reflect = { version = "0.16", optional = true }
 apache-avro = { version = "0.21", optional = true }
 bytes = { workspace = true, optional = true }
-schemreg = { version = "0.8.0", default-features = false, features = ["confluent", "json"], optional = true }
+schemreg = { version = "0.12.0", default-features = false, features = ["confluent", "json"], optional = true }
 
 [build-dependencies]
 # Pure-Rust protobuf compiler: builds the descriptor set for Confluent Protobuf framing
@@ -168,7 +168,7 @@ criterion = { workspace = true, default-features = true }
 # Validates real events against the published `EVENT_JSON_SCHEMA`. Pinned to the same
 # version `schemreg` validates with, so the test agrees with the encoder rather than with
 # a second implementation's reading of the spec.
-jsonschema = { version = "0.64", default-features = false }
+jsonschema = { version = "0.66", default-features = false }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "mysql", "json"] }
 tempfile = "3.23.0"
 testcontainers = "0.28"

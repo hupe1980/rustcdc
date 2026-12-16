@@ -160,12 +160,9 @@ pub struct GlueCodecConfig {
     #[serde(default)]
     pub zlib_compression: bool,
 
-    /// Register the schemas on first use (default: `true`).
-    ///
-    /// Glue's `register_schema` is idempotent for identical content, so leaving this on
-    /// is safe. Unlike the Confluent path there is **no** `false`: `schemreg`'s Glue
-    /// client has no lookup-by-name API, so the setting could only have been accepted
-    /// and ignored — which is the failure mode this whole config surface avoids.
+    /// Register missing schema versions at startup (default: `true`). `false` only looks
+    /// them up, so a role without write permission works, and fails the start when one
+    /// has no matching version.
     #[serde(default = "default_true")]
     pub auto_register: bool,
 }
@@ -188,15 +185,6 @@ impl GlueCodecConfig {
             .is_some_and(|name| name.trim().is_empty())
         {
             return Err("codec.key_schema_name must not be empty when set".to_string());
-        }
-        if !self.auto_register {
-            return Err(
-                "codec.auto_register = false is not supported for the glue_avro codec: \
-                 the Glue client has no lookup-by-name API, so the setting could only be \
-                 accepted and ignored. Register the schemas out of band and leave it true \
-                 — Glue's register_schema is idempotent for identical content."
-                    .to_string(),
-            );
         }
         Ok(())
     }

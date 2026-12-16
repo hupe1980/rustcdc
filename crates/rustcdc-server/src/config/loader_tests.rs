@@ -1461,7 +1461,7 @@ dir = "/tmp/cdc-state"
     let err = load(&config_path).expect_err("expected inline bearer token literal to be rejected");
     assert!(
         err.to_string()
-            .contains("sink.bearer_token must use deferred secret references")
+            .contains("sink.bearer_token is a secret and must not be written into the config file")
     );
 }
 
@@ -1709,10 +1709,9 @@ dir = "/tmp/cdc-state"
     .expect("write config");
 
     let err = load(&config_path).expect_err("expected inline iceberg token literal to be rejected");
-    assert!(
-        err.to_string()
-            .contains("sink.catalog.rest.token must use deferred secret references")
-    );
+    assert!(err.to_string().contains(
+        "sink.catalog.rest.token is a secret and must not be written into the config file"
+    ));
 }
 
 fn iceberg_properties_config(properties: &str) -> Result<crate::config::AppConfig, String> {

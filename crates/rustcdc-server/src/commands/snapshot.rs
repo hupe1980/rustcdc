@@ -1,7 +1,7 @@
 //! `rustcdc snapshot` — backfill tables on a running instance.
 //!
 //! The runtime capability is otherwise reachable only by hand-writing a `POST /signals`
-//! body, and this is the only command that uses `--admin-write-token` — `status` is the
+//! body, and this is the only command that presents the write token — `status` is the
 //! only other one that talks to the admin API, and it only reads.
 //!
 //! It deliberately does **not** wait for the snapshot to finish. The signal is
@@ -38,7 +38,7 @@ pub async fn execute(args: SnapshotArgs) -> Result<(), AppError> {
 
     let url = format!("{}/signals", args.admin_url.trim_end_matches('/'));
     let tls = AdminTlsClientConfig::from(&args.admin_tls);
-    let auth = AdminAuthClientConfig::from(&args.admin_auth);
+    let auth = AdminAuthClientConfig::resolve(&args.admin_auth)?;
 
     let mut body = serde_json::json!({
         "action_type": "execute_snapshot",
@@ -80,7 +80,7 @@ pub async fn execute(args: SnapshotArgs) -> Result<(), AppError> {
          reports the outcome — including how many tables it enqueued — on the notification\n\
          stream, not here:\n\
          \n\
-         \x20 curl -N -H \"Authorization: Bearer $RUSTCDC_READ_TOKEN\" \\\n\
+         \x20 curl -N -H \"Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN\" \\\n\
          \x20   {}/notifications/stream\n\
          \n\
          Look for signal_id={signal_id}.",

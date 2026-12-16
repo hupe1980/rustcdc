@@ -39,10 +39,12 @@ CDC_TEST_WEBHOOK_PREVIOUS = "whsk_cHJldmlvdXMta2V5LWV4YWN0bHktMzItYnl0ZXNsbmc="
 # the suite fails wholesale rather than only in production.
 RUSTCDC_LOG_LEVEL = "info"
 RUSTCDC_ADMIN_READ_TOKEN = "test-only-not-a-real-token"
+RUSTCDC_ADMIN_WRITE_TOKEN = "test-only-not-a-real-write-token"
 
-# A syntactically valid (and entirely fake) Ed25519 signing key, so the audit-signing
-# test can assert that `admin.audit_signing_key_env` resolves the variable it names.
+# A syntactically valid (and entirely fake) Ed25519 signing key and IP salt, so the audit
+# tests load `admin.audit_signing_key` and `admin.audit_ip_salt` through `{ env }`.
 CDC_TEST_AUDIT_SIGNING_KEY_HEX = "0000000000000000000000000000000000000000000000000000000000000001"
+CDC_TEST_AUDIT_IP_SALT_HEX = "000102030405060708090a0b0c0d0e0f"
 
 # The negative-path security suite plants this value in every credential-bearing field
 # a config has and then asserts it never appears in `/status`. Exported here so the

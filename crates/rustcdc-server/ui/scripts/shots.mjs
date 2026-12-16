@@ -1,5 +1,5 @@
 // Screenshots of the console, light and dark, from a running server — for the docs and for review.
-// Usage: RUSTCDC_URL=http://127.0.0.1:8080 RUSTCDC_READ_TOKEN=… OUT=../../../site/static/console \
+// Usage: RUSTCDC_URL=http://127.0.0.1:8080 RUSTCDC_ADMIN_READ_TOKEN=… OUT=../../../site/static/console \
 //          PLACES=health,snapshots,activity,shapes/<id> NAME=prefix node scripts/shots.mjs
 // Writes <name><place>-<scheme>.webp.
 import puppeteer from "puppeteer-core";
@@ -14,8 +14,8 @@ await page.setViewport({ width: 1280, height: 800, deviceScaleFactor: 2 });
 for (const scheme of ["light", "dark"]) {
   await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: scheme }]);
   await page.goto(`${url}/ui/`, { waitUntil: "networkidle0" });
-  if (process.env.RUSTCDC_READ_TOKEN && (await page.$("#token"))) {
-    await page.type("#token", process.env.RUSTCDC_READ_TOKEN);
+  if (process.env.RUSTCDC_ADMIN_READ_TOKEN && (await page.$("#token"))) {
+    await page.type("#token", process.env.RUSTCDC_ADMIN_READ_TOKEN);
     await page.keyboard.press("Enter");
   }
   for (const place of (process.env.PLACES ?? "health,snapshots,activity,shapes").split(",")) {

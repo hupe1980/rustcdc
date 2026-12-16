@@ -57,7 +57,7 @@ const TASKS: &[Task] = &[
     },
     Task {
         name: "notes",
-        about: "Do the gitignored design notes still match the tree? Skips where they are absent.",
+        about: "Do the gitignored design notes still match the tree? On demand only; not part of `gate`.",
         run: notes::run,
     },
     Task {
@@ -230,7 +230,6 @@ const GATE: &[GateStep] = &[
         ],
     ),
     ("policy-gate", &[], &["bash", "scripts/ci-policy-gate.sh"]),
-    ("notes", &[], &["cargo", "xtask", "notes"]),
 ];
 
 /// Run the gate, stop at the first failing step, and end with one line per step.

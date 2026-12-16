@@ -4,6 +4,7 @@ pub use super::source::*;
 pub use super::state::*;
 
 use super::registry::ConfluentRegistryConfig;
+use rustcdc::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -317,13 +318,14 @@ pub struct AdminConfig {
     #[serde(default = "default_admin_status_rate_limit_burst")]
     pub status_rate_limit_burst: u32,
 
-    /// Environment variable containing bearer token for read-only admin endpoints.
+    /// Bearer token for the read-only admin endpoints, as `{ env = "VAR" }` or
+    /// `{ file = "path" }`.
     #[serde(default)]
-    pub read_token_env: Option<String>,
+    pub read_token: Option<SecretString>,
 
-    /// Environment variable containing bearer token for write admin endpoints.
+    /// Bearer token for the write admin endpoints, as `{ env = "VAR" }` or `{ file = "path" }`.
     #[serde(default)]
-    pub write_token_env: Option<String>,
+    pub write_token: Option<SecretString>,
 
     /// Readiness probe auth policy.
     #[serde(default)]
@@ -346,10 +348,10 @@ pub struct AdminConfig {
     #[serde(default)]
     pub token_manifest_max_staleness_ms: Option<u64>,
 
-    /// Optional environment variable containing hex-encoded Ed25519 private key
-    /// used to sign support-bundle audit trail exports.
+    /// Ed25519 private key, 64 hex characters, signing support-bundle audit trail exports.
+    /// A secret reference; a value that does not decode fails the load.
     #[serde(default)]
-    pub audit_signing_key_env: Option<String>,
+    pub audit_signing_key: Option<SecretString>,
 
     /// Pseudonymise source IP addresses in the audit trail.
     ///
@@ -364,13 +366,11 @@ pub struct AdminConfig {
     #[serde(default = "bool_true")]
     pub audit_ip_pseudonymise: bool,
 
-    /// Environment variable containing a 32-byte (64 lowercase hex character)
-    /// pseudonymisation salt.  When set the same salt is used across process
-    /// restarts, enabling cross-session IP correlation for forensic analysis.
-    /// When unset a random 16-byte salt is generated at startup — IPs from
-    /// different process lifetimes cannot be correlated.
+    /// IP pseudonymisation salt, 32 hex characters (16 bytes), as a secret reference. Set,
+    /// the same salt survives restarts, so one address correlates across them; unset, each
+    /// start draws a random salt. A value that does not decode fails the load.
     #[serde(default)]
-    pub audit_ip_salt_env: Option<String>,
+    pub audit_ip_salt: Option<SecretString>,
 
     /// Optional append-only JSONL file receiving durable control-plane audit entries.
     #[serde(default)]
@@ -432,16 +432,16 @@ impl Default for AdminConfig {
             readyz_rate_limit_burst: default_admin_readyz_rate_limit_burst(),
             status_rate_limit_rps: default_admin_status_rate_limit_rps(),
             status_rate_limit_burst: default_admin_status_rate_limit_burst(),
-            read_token_env: None,
-            write_token_env: None,
+            read_token: None,
+            write_token: None,
             probe_auth_mode: AdminProbeAuthMode::RequireReadToken,
             token_manifest_file: None,
             token_manifest_trusted_public_keys_hex: Vec::new(),
             token_manifest_refresh_ms: default_admin_token_manifest_refresh_ms(),
             token_manifest_max_staleness_ms: None,
-            audit_signing_key_env: None,
+            audit_signing_key: None,
             audit_ip_pseudonymise: true,
-            audit_ip_salt_env: None,
+            audit_ip_salt: None,
             audit_log_file: None,
             notification_log_file: None,
             signal_ingress_file: None,
@@ -462,6 +462,40 @@ impl AdminConfig {
     pub fn base_url(&self) -> String {
         format!("{}://{}", self.endpoint_scheme(), self.bind)
     }
+
+    /// The audit signing key's 32 bytes. The loader refuses a value this rejects, so the
+    /// admin server never starts with exports it cannot sign.
+    pub fn audit_signing_key_bytes(&self) -> Result<Option<[u8; 32]>, String> {
+        decode_hex_secret(
+            self.audit_signing_key.as_ref(),
+            "admin.audit_signing_key",
+            64,
+        )
+    }
+
+    /// The audit IP salt's 16 bytes; see [`Self::audit_signing_key_bytes`].
+    pub fn audit_ip_salt_bytes(&self) -> Result<Option<[u8; 16]>, String> {
+        decode_hex_secret(self.audit_ip_salt.as_ref(), "admin.audit_ip_salt", 32)
+    }
+}
+
+/// Decode a hex secret of exactly `hex_len` characters. The error never describes the
+/// value: its length or prefix is part of the secret.
+fn decode_hex_secret<const N: usize>(
+    secret: Option<&SecretString>,
+    key: &str,
+    hex_len: usize,
+) -> Result<Option<[u8; N]>, String> {
+    let Some(secret) = secret else {
+        return Ok(None);
+    };
+    let refused = || format!("{key} must be {hex_len} hex characters ({N} bytes)");
+    let value = secret.resolve().map_err(|e| format!("{key}: {e}"))?;
+    hex::decode(value.trim())
+        .ok()
+        .and_then(|bytes| <[u8; N]>::try_from(bytes.as_slice()).ok())
+        .map(Some)
+        .ok_or_else(refused)
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -1158,7 +1192,7 @@ fn bool_true() -> bool {
 mod tests {
     use super::{
         AdminSignalIngressKafkaConfig, IcebergCatalogConfig, IcebergRestCatalogConfig,
-        IcebergSinkConfig, KafkaCompression, KafkaDeliveryMode, KafkaOidcConfig, KafkaSaslConfig,
+        IcebergSinkConfig, KafkaCompression, KafkaDeliveryMode, KafkaSaslConfig,
         KafkaSaslMechanism, KafkaSecurityConfig, KafkaSecurityProtocol, KafkaSinkConfig,
         KafkaStateDurabilityProfile, KafkaTopicStateConfig, PostgresStateConfig,
         RuntimeConnectionRetryConfig, RuntimeTuningConfig, TransformActionConfig,
@@ -1375,14 +1409,16 @@ mod tests {
         security.sasl.as_mut().expect("sasl").token = Some(SecretString::new("jwt".to_string()));
         security.validate().expect("static token is enough");
 
-        security.sasl.as_mut().expect("sasl").oidc = Some(Box::new(KafkaOidcConfig {
-            token_endpoint: "https://idp.example.com/token".to_string(),
-            client_id: "cdc".to_string(),
-            client_secret: SecretString::new("s3cret".to_string()),
-            scope: None,
-            form_parameters: Default::default(),
-            request_timeout_ms: 10_000,
-        }));
+        security.sasl.as_mut().expect("sasl").oidc =
+            Some(Box::new(crate::config::oidc::OidcClientConfig {
+                token_endpoint: "https://idp.example.com/token".to_string(),
+                client_id: "cdc".to_string(),
+                client_secret: SecretString::new("s3cret".to_string()),
+                scope: None,
+                form_parameters: Default::default(),
+                request_timeout_ms: 10_000,
+                client_auth: Default::default(),
+            }));
         let err = security.validate().expect_err("both configured");
         assert!(err.contains("pick one"), "unexpected: {err}");
     }
@@ -1394,16 +1430,17 @@ mod tests {
         let sasl_cfg = security.sasl.as_mut().expect("sasl");
         sasl_cfg.username = None;
         sasl_cfg.password = None;
-        sasl_cfg.oidc = Some(Box::new(KafkaOidcConfig {
+        sasl_cfg.oidc = Some(Box::new(crate::config::oidc::OidcClientConfig {
             token_endpoint: "http://idp.example.com/token".to_string(),
             client_id: "cdc".to_string(),
             client_secret: SecretString::new("s3cret".to_string()),
             scope: None,
             form_parameters: Default::default(),
             request_timeout_ms: 10_000,
+            client_auth: Default::default(),
         }));
         let err = security.validate().expect_err("must reject");
-        assert!(err.contains("plaintext"), "unexpected: {err}");
+        assert!(err.contains("must use https://"), "unexpected: {err}");
     }
 
     /// MSK IAM's constructor already implies `SASL_SSL`. Layering our TLS settings on
@@ -1432,91 +1469,6 @@ mod tests {
             Some(ca.display().to_string().as_str()),
             "our CA path must reach the MSK connection"
         );
-    }
-
-    /// The SDK's credential, with its session token, signs for the configured region: MSK
-    /// rejects a SigV4 signature made without the token of a temporary credential.
-    #[tokio::test]
-    async fn msk_credentials_carry_the_session_token_and_region() {
-        use krafka::auth::CredentialProvider as _;
-        let provider = aws_credential_types::provider::SharedCredentialsProvider::new(
-            aws_credential_types::Credentials::new(
-                "AKIA_TEST",
-                "secret",
-                Some("session-token".to_string()),
-                None,
-                "test",
-            ),
-        );
-        let chain = super::super::sink::MskCredentialChain::with_provider("eu-central-1", provider);
-        let credentials = chain.credentials().await.expect("credentials");
-        assert_eq!(credentials.region(), "eu-central-1");
-        assert!(credentials.has_session_token());
-    }
-
-    /// A temporary credential is renewed before it lapses, and reused while it holds: an
-    /// instance role or web identity outlives its first credential.
-    #[tokio::test]
-    async fn msk_credentials_are_renewed_before_they_expire() {
-        use krafka::auth::CredentialProvider as _;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::{Duration, SystemTime};
-        let calls = std::sync::Arc::new(AtomicUsize::new(0));
-        let counted = std::sync::Arc::clone(&calls);
-        let provider = aws_credential_types::provider::SharedCredentialsProvider::new(
-            aws_credential_types::credential_fn::provide_credentials_fn(move || {
-                let call = counted.fetch_add(1, Ordering::SeqCst);
-                // The first expires within the renewal window, the next an hour out.
-                let lifetime = if call == 0 { 60 } else { 3600 };
-                async move {
-                    Ok(aws_credential_types::Credentials::new(
-                        "AKIA_TEST",
-                        "secret",
-                        Some("token".to_string()),
-                        Some(SystemTime::now() + Duration::from_secs(lifetime)),
-                        "test",
-                    ))
-                }
-            }),
-        );
-        let chain = super::super::sink::MskCredentialChain::with_provider("eu-central-1", provider);
-        for _ in 0..3 {
-            chain.credentials().await.expect("credentials");
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "renewed once, then reused");
-    }
-
-    /// The broker's own rejection would name neither the setting nor where the SDK looked;
-    /// and a failure is not cached, so the next connection asks again.
-    #[tokio::test]
-    async fn a_missing_msk_credential_names_the_setting_and_is_asked_again() {
-        use krafka::auth::CredentialProvider as _;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let calls = std::sync::Arc::new(AtomicUsize::new(0));
-        let counted = std::sync::Arc::clone(&calls);
-        let provider = aws_credential_types::provider::SharedCredentialsProvider::new(
-            aws_credential_types::credential_fn::provide_credentials_fn(move || {
-                counted.fetch_add(1, Ordering::SeqCst);
-                async {
-                    Err(
-                        aws_credential_types::provider::error::CredentialsError::not_loaded(
-                            "no providers in chain",
-                        ),
-                    )
-                }
-            }),
-        );
-        let chain = super::super::sink::MskCredentialChain::with_provider("eu-central-1", provider);
-        for _ in 0..2 {
-            let error = chain
-                .credentials()
-                .await
-                .expect_err("no credential")
-                .to_string();
-            assert!(error.contains("sink.kafka.security.sasl"), "{error}");
-            assert!(error.contains("web identity"), "{error}");
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "a failure is not cached");
     }
 
     /// A certificate without its key falls back to a server-only handshake, and
@@ -2084,7 +2036,7 @@ topic = "cdc-checkpoint-state"
     }
 
     /// Plaintext literals in the config *file* are rejected by the loader's
-    /// raw-document check (`enforce_deferred_secret_literals`); at the struct
+    /// raw-document check (`reject_literal_secrets`); at the struct
     /// level a token is the resolved form of an `{ env = … }` reference, so
     /// validate() only enforces non-emptiness.
     #[test]

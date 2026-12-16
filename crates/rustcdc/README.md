@@ -23,14 +23,11 @@ binary and runs on your Tokio runtime, with no JVM and no Kafka Connect.
 ## Why this exists
 
 Embedding multi-database CDC usually means embedding a JVM (Debezium's engine) or running a
-platform; the Rust alternatives are single-database, and Supabase's `etl` is a Git dependency
-because stock `tokio-postgres` has no replication-mode API. rustcdc implements
-`START_REPLICATION ... LOGICAL` and its own pgoutput parser against stock `tokio-postgres`, on
-the same `rustls` stack as the rest of the crate, so it installs as an ordinary dependency. A
-SQL-based fallback (`WalTransport::SqlPeek`) serves environments without a replication
-connection; the two are asserted to decode identical event streams against a live server. The
+platform, and the Rust alternatives are single-database. rustcdc is an ordinary crates.io
+dependency on one `rustls` stack: it speaks the PostgreSQL replication protocol with its own
+client, and decodes pgoutput, the MySQL binlog and SQL Server change tables itself. The
 [comparison page](https://hupe1980.github.io/rustcdc/docs/library-parity-matrix/) has the
-side-by-side, including where `etl` is the better pick.
+side-by-side, including where Supabase `etl` is the better pick.
 
 ## Status
 
@@ -422,7 +419,7 @@ zola --root site serve
 | [API guide](https://hupe1980.github.io/rustcdc/docs/api/) | The embedding model: lifecycle, acknowledgement, transforms, codecs |
 | [Configuration reference](https://hupe1980.github.io/rustcdc/docs/config-reference/) | Every option, with the failure it prevents |
 | [Schema evolution](https://hupe1980.github.io/rustcdc/docs/schema-evolution/) | DDL handling, schema history, registry compatibility |
-| [Adapter SDK](https://hupe1980.github.io/rustcdc/docs/adapter-sdk/) | Writing a connector the runtime treats as first-class |
+| [Adapter SDK](https://hupe1980.github.io/rustcdc/docs/adapter-sdk/) | Writing a sink the runtime treats as first-class |
 | [WASM transform SDK](https://hupe1980.github.io/rustcdc/docs/wasm-transform-sdk/) | Sandboxed transforms, ABI and limits |
 | [Deployment](https://hupe1980.github.io/rustcdc/docs/deployment/) | Running it in production |
 | [Runbook](https://hupe1980.github.io/rustcdc/docs/runbook/) | Alert thresholds, recovery procedures, disaster recovery |
@@ -430,7 +427,7 @@ zola --root site serve
 | [Security](https://hupe1980.github.io/rustcdc/docs/security/) | Transport defaults, secret handling, known exposure |
 | [Reliability testing](https://hupe1980.github.io/rustcdc/docs/reliability-testing/) | Replay, fault injection, conformance |
 | [Snowflake source](https://hupe1980.github.io/rustcdc/docs/snowflake/) | Reading Snowflake with `CHANGES`, and why Streams are unsafe for an external reader |
-| [Library parity matrix](https://hupe1980.github.io/rustcdc/docs/library-parity-matrix/) | Scope-aware comparison against alternatives |
+| [Comparison](https://hupe1980.github.io/rustcdc/docs/library-parity-matrix/) | Scope-aware comparison against alternatives |
 
 ## MSRV
 

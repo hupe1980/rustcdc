@@ -240,7 +240,8 @@ Events stream to stdout as JSON lines — the full rustcdc event envelope
 
 Check the admin API (available on port 8080). With the dev profile, `/healthz`,
 `/livez`, and `/readyz` need no token; `/status` and `/metrics` always require a
-read token — configure `[admin] read_token_env` and export the variable first:
+read token — set `[admin] read_token = { env = "RUSTCDC_ADMIN_READ_TOKEN" }` and export the
+variable before starting:
 
 ```bash
 # Liveness / readiness (no token needed with the dev profile)
@@ -248,7 +249,7 @@ curl http://localhost:8080/livez
 curl http://localhost:8080/readyz
 
 # Pipeline status and Prometheus metrics (read token required)
-export RUSTCDC_ADMIN_READ_TOKEN="my-dev-read-token"   # matches [admin] read_token_env
+export RUSTCDC_ADMIN_READ_TOKEN="my-dev-read-token"   # the variable [admin] read_token refers to
 curl -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" http://localhost:8080/status
 curl -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" http://localhost:8080/metrics
 ```

@@ -33,10 +33,7 @@ use apache_avro::Schema;
 
 pub use ::schemreg::confluent::ConfluentSchemaRegistry;
 pub use ::schemreg::wire::{decode_wire_format, encode_wire_format};
-pub use ::schemreg::{
-    AnySchemaCache, DynSchemaRegistryClient, PayloadDecoder, PayloadEncoder, SchemaReference,
-    SchemaVersion,
-};
+pub use ::schemreg::{AnySchemaCache, DynSchemaRegistryClient, SchemaReference, SchemaVersion};
 pub use ::schemreg::{
     CachedSchemaRegistry, CompatibilityLevel, DEFAULT_BASE_BACKOFF, DEFAULT_MAX_BACKOFF,
     DEFAULT_MAX_RETRIES, EncodeTarget, RetryPolicy, SchemaId, SchemaRegistryClient, SchemaType,
@@ -74,20 +71,198 @@ pub const KEY_AVRO_SCHEMA: &str = r#"{
 
 // ─── SchemaRegistryAuth ───────────────────────────────────────────────────────
 
-/// Authentication credentials for the Confluent Schema Registry HTTP client.
+/// Authentication credentials for a schema registry's REST API.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum SchemaRegistryAuth {
-    /// HTTP Basic authentication (username + password).
     /// HTTP Basic authentication.
     Basic {
-        /// Registry username.
+        /// Registry username, or a Confluent Cloud API key.
         username: String,
-        /// Registry password.
-        password: String,
+        /// Registry password, or a Confluent Cloud API secret.
+        password: SecretString,
     },
-    /// OAuth / IAM bearer token stored as a [`SecretString`] to prevent accidental logging.
+    /// A static bearer token. It is never renewed: for a token that expires, use
+    /// [`Renewing`](Self::Renewing).
     BearerToken(SecretString),
+    /// A bearer token fetched from `source` and renewed before it expires. Requires an
+    /// `https://` registry URL.
+    Renewing(RegistryTokenSource),
+}
+
+/// A bearer token and how long it is good for, as a [`RegistryTokenSource`] returns it.
+pub struct RegistryToken {
+    value: SecretString,
+    lifetime: Duration,
+}
+
+impl RegistryToken {
+    /// `lifetime` counts from now: subtract the time spent obtaining the token.
+    pub fn new(value: SecretString, lifetime: Duration) -> Self {
+        Self { value, lifetime }
+    }
+}
+
+impl std::fmt::Debug for RegistryToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistryToken")
+            .field("lifetime", &self.lifetime)
+            .finish_non_exhaustive()
+    }
+}
+
+type TokenFetch =
+    dyn Fn() -> futures_util::future::BoxFuture<'static, Result<RegistryToken>> + Send + Sync;
+
+/// Where a renewing registry client gets its bearer tokens.
+///
+/// The callback runs on demand: before the first request, and again shortly before the
+/// current token expires (30 seconds, or halfway through a shorter lifetime). Concurrent
+/// requests share one call, and nothing runs in the background.
+///
+/// A renewal that fails or exceeds [`refresh_timeout`](Self::refresh_timeout) while the current
+/// token has time left keeps serving that token, and is tried again after at most a second.
+/// Once it has expired, the callback's error decides: a [`Transient`](crate::core::ErrorKind::Transient)
+/// error or a timeout surfaces as a transient registry error, anything else as
+/// [`SourceErrorKind::AuthFailed`](crate::core::SourceErrorKind::AuthFailed). The registry
+/// error does not print the callback's message, so log the cause inside the callback.
+///
+/// ```
+/// use rustcdc::codec::{RegistryToken, RegistryTokenSource, SchemaRegistryAuth};
+/// use rustcdc::SecretString;
+/// use std::time::Duration;
+///
+/// let source = RegistryTokenSource::new(|| async {
+///     // Ask your identity provider here.
+///     Ok(RegistryToken::new(SecretString::new("eyJ…"), Duration::from_secs(300)))
+/// })
+/// .logical_cluster("lsrc-123")
+/// .identity_pool("pool-abc");
+/// let auth = SchemaRegistryAuth::Renewing(source);
+/// # let _ = auth;
+/// ```
+#[derive(Clone)]
+pub struct RegistryTokenSource {
+    fetch: Arc<TokenFetch>,
+    logical_cluster: Option<String>,
+    identity_pool: Option<String>,
+    refresh_timeout: Option<Duration>,
+}
+
+impl RegistryTokenSource {
+    /// A source that calls `fetch` for each new token.
+    pub fn new<F, Fut>(fetch: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<RegistryToken>> + Send + 'static,
+    {
+        Self {
+            fetch: Arc::new(move || Box::pin(fetch())),
+            logical_cluster: None,
+            identity_pool: None,
+            refresh_timeout: None,
+        }
+    }
+
+    /// Confluent Cloud: the logical Schema Registry cluster id (`lsrc-…`), sent as
+    /// `target-sr-cluster` on every request.
+    #[must_use]
+    pub fn logical_cluster(mut self, id: impl Into<String>) -> Self {
+        self.logical_cluster = Some(id.into());
+        self
+    }
+
+    /// Confluent Cloud: the identity pool id (`pool-…`), sent as `Confluent-Identity-Pool-Id`.
+    #[must_use]
+    pub fn identity_pool(mut self, id: impl Into<String>) -> Self {
+        self.identity_pool = Some(id.into());
+        self
+    }
+
+    /// Bound one call of the callback (default 10 seconds). A call that runs out of time is
+    /// a failed renewal, classified as transient.
+    #[must_use]
+    pub fn refresh_timeout(mut self, timeout: Duration) -> Self {
+        self.refresh_timeout = Some(timeout);
+        self
+    }
+
+    fn provider(&self) -> ::schemreg::TokenProvider {
+        let fetch = Arc::clone(&self.fetch);
+        let mut provider = ::schemreg::TokenProvider::new(move || {
+            let call = fetch();
+            async move {
+                let token = call.await.map_err(token_error)?;
+                let value = token.value.resolve().map_err(token_error)?;
+                ::schemreg::AccessToken::new(value, token.lifetime)
+            }
+        });
+        if let Some(timeout) = self.refresh_timeout {
+            provider = provider.refresh_timeout(timeout);
+        }
+        if let Some(id) = &self.logical_cluster {
+            provider = provider.logical_cluster(id.clone());
+        }
+        if let Some(id) = &self.identity_pool {
+            provider = provider.identity_pool(id.clone());
+        }
+        provider
+    }
+}
+
+/// The registry client retries a transient token failure and stops on a permanent one, so
+/// the callback's error kind decides which this is.
+fn token_error(error: Error) -> ::schemreg::TokenError {
+    let classified = match &error {
+        Error::TimeoutError(_) => ::schemreg::TokenError::timeout(),
+        _ if error.kind() == crate::core::ErrorKind::Transient => {
+            ::schemreg::TokenError::transient()
+        }
+        _ => ::schemreg::TokenError::permanent(),
+    };
+    classified.with_cause(error)
+}
+
+impl std::fmt::Debug for RegistryTokenSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistryTokenSource")
+            .field("logical_cluster", &self.logical_cluster)
+            .field("identity_pool", &self.identity_pool)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Credentials and trust roots, applied the same way to both REST builders.
+macro_rules! apply_auth_and_roots {
+    ($builder:expr, $auth:expr, $roots:expr) => {{
+        let mut builder = $builder;
+        let mut provider = None;
+        match $auth {
+            None => {}
+            Some(SchemaRegistryAuth::Basic { username, password }) => {
+                let password = password
+                    .resolve()
+                    .map_err(|e| Error::ConfigError(format!("registry password: {e}")))?;
+                builder = builder.basic_auth(username, password);
+            }
+            Some(SchemaRegistryAuth::BearerToken(token)) => {
+                let token = token
+                    .resolve()
+                    .map_err(|e| Error::ConfigError(format!("bearer token: {e}")))?;
+                builder = builder.bearer_token(token);
+            }
+            Some(SchemaRegistryAuth::Renewing(source)) => provider = Some(source.provider()),
+        }
+        for pem in $roots {
+            let certificates = ::schemreg::tls::Certificate::from_pem_bundle(pem).map_err(|e| {
+                Error::ConfigError(format!("registry CA certificate is not PEM: {e}"))
+            })?;
+            for certificate in certificates {
+                builder = builder.add_root_certificate(certificate);
+            }
+        }
+        (builder, provider)
+    }};
 }
 
 // ─── SchemaRegistryConfig ─────────────────────────────────────────────────────
@@ -163,6 +338,9 @@ pub struct SchemaRegistryConfig {
     /// Set [`RetryPolicy::none`] if you retry at a higher layer and do not want the two
     /// to multiply.
     pub retry_policy: RetryPolicy,
+    /// PEM certificates trusted as roots in addition to the system's, for a registry behind
+    /// a private CA.
+    pub ca_certificates_pem: Vec<Vec<u8>>,
 }
 
 impl SchemaRegistryConfig {
@@ -181,7 +359,15 @@ impl SchemaRegistryConfig {
             pool_max_idle_per_host: None,
             references: Vec::new(),
             retry_policy: RetryPolicy::default(),
+            ca_certificates_pem: Vec::new(),
         }
+    }
+
+    /// Trust `pem` (one or more PEM certificates) as an additional root.
+    #[must_use]
+    pub fn with_ca_certificate_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.ca_certificates_pem.push(pem.into());
+        self
     }
 
     /// Declare the schema references this schema depends on.
@@ -319,7 +505,7 @@ impl SchemaRegistryConfig {
         ) {
             Some(SchemaRegistryAuth::Basic {
                 username: user,
-                password: pass,
+                password: SecretString::new(pass),
             })
         } else {
             None
@@ -356,23 +542,14 @@ impl SchemaRegistryConfig {
             normalize_schemas,
             pool_max_idle_per_host,
             retry_policy,
+            ca_certificates_pem,
         } = self;
 
-        let mut builder = ConfluentSchemaRegistry::builder().url(url);
-
-        if let Some(auth) = auth {
-            builder = match auth {
-                SchemaRegistryAuth::Basic { username, password } => {
-                    builder.basic_auth(username, password)
-                }
-                SchemaRegistryAuth::BearerToken(token) => {
-                    let tok = token
-                        .expose_secret()
-                        .map_err(|e| Error::ConfigError(format!("bearer token: {e}")))?;
-                    builder.bearer_token(tok)
-                }
-            };
-        }
+        let (mut builder, provider) = apply_auth_and_roots!(
+            ConfluentSchemaRegistry::builder().url(url),
+            auth,
+            ca_certificates_pem
+        );
 
         if let Some(ms) = request_timeout_ms {
             builder = builder.request_timeout(Duration::from_millis(*ms));
@@ -389,12 +566,14 @@ impl SchemaRegistryConfig {
         builder = builder.normalize_schemas(*normalize_schemas);
         builder = builder.retry_policy(retry_policy.clone());
 
-        let registry = builder
-            .build()
-            .map_err(|e| Error::ConfigError(format!("schema registry build: {e}")))?;
+        let registry = match provider {
+            Some(provider) => builder.build_with_token_provider(provider),
+            None => builder.build(),
+        }
+        .map_err(|e| Error::ConfigError(format!("schema registry build: {e}")))?;
 
         let cached = match max_cache_entries {
-            Some(n) => CachedSchemaRegistry::with_max_entries(registry, *n),
+            Some(n) => CachedSchemaRegistry::with_capacity(registry, *n),
             None => CachedSchemaRegistry::new(registry),
         };
 
@@ -438,7 +617,7 @@ fn map_registry_error(context: &str, error: ::schemreg::SchemaRegError) -> Error
             ),
         );
     }
-    if matches!(error, ::schemreg::SchemaRegError::Auth { .. }) {
+    if error.is_auth_error() {
         return Error::source_error(SourceErrorKind::AuthFailed, format!("{context}: {error}"));
     }
 
@@ -631,6 +810,15 @@ where
                 target: "rustcdc::codec::schema_registry",
                 "registry does not implement a health endpoint; skipping reachability check",
             );
+        }
+        Err(error) if error.is_auth_error() => {
+            return Err(Error::source_error(
+                crate::core::SourceErrorKind::AuthFailed,
+                format!(
+                    "schema registry at '{}' refused the credential: {error}",
+                    config.url
+                ),
+            ));
         }
         Err(error) => {
             return Err(Error::ConfigError(format!(
@@ -1461,7 +1649,7 @@ where
             // them made registration fail against a subject namespace whose referenced
             // types cannot be resolved — the failure `references` exists to prevent.
             .references(config.references.clone())
-            .validate_on_encode(validate)
+            .validate(validate)
             .resolution(resolution_for(config.auto_register))
             .build()
             .map_err(|e| Error::ConfigError(format!("json schema value encoder build: {e}")))?;
@@ -1473,7 +1661,7 @@ where
             .schema(KEY_JSON_SCHEMA)
             .record_name("io.rustcdc.EventKey")
             .strategy(config.strategy.clone())
-            .validate_on_encode(validate)
+            .validate(validate)
             .resolution(resolution_for(config.auto_register))
             .build()
             .map_err(|e| Error::ConfigError(format!("json schema key encoder build: {e}")))?;
@@ -1501,7 +1689,7 @@ where
     pub async fn encode_event(&self, event: &Event) -> Result<EncodedOutput> {
         let bytes = self
             .value_encoder
-            .encode_ser(event, &self.topic, EncodeTarget::Value)
+            .encode(event, &self.topic, EncodeTarget::Value, ())
             .await
             .map_err(|e| map_registry_error("json schema encode event", e))?;
         Ok(EncodedOutput::new(
@@ -1529,7 +1717,7 @@ where
             .and_then(|v| serde_json::to_string(&v).ok());
         let key_value = serde_json::json!({"key": key_json});
         self.key_encoder
-            .encode(&key_value, &self.topic, EncodeTarget::Key)
+            .encode(&key_value, &self.topic, EncodeTarget::Key, ())
             .await
             .map_err(|e| map_registry_error("json schema encode event key", e))
     }
@@ -1880,7 +2068,7 @@ where
             .descriptor(event_message_descriptor()?)
             .strategy(config.strategy.clone())
             .references(config.references.clone())
-            .max_subject_cache_entries(config.max_cache_entries.unwrap_or(1_000))
+            .cache_capacity(config.max_cache_entries.unwrap_or(1_000))
             .resolution(resolution_for(config.auto_register))
             .build()
             .map_err(|error| {
@@ -1896,7 +2084,7 @@ where
             .schema(KEY_PROTO_SCHEMA)
             .descriptor(event_key_message_descriptor()?)
             .strategy(config.strategy.clone())
-            .max_subject_cache_entries(config.max_cache_entries.unwrap_or(1_000))
+            .cache_capacity(config.max_cache_entries.unwrap_or(1_000))
             .build()
             .map_err(|error| {
                 Error::ConfigError(format!("confluent protobuf key encoder build: {error}"))
@@ -1941,7 +2129,7 @@ where
         let message = crate::codec::protobuf::ProtoEvent::from_event(event)?;
         let framed = self
             .inner
-            .encode(&message, &self.topic, EncodeTarget::Value)
+            .encode(&message, &self.topic, EncodeTarget::Value, ())
             .await
             .map_err(|error| map_registry_error("confluent protobuf encode", error))?;
         Ok(framed.to_vec())
@@ -1963,7 +2151,7 @@ where
         let message = crate::codec::protobuf::ProtoEventKey::from_event(event)?;
         let framed = self
             .key_encoder
-            .encode(&message, &self.topic, EncodeTarget::Key)
+            .encode(&message, &self.topic, EncodeTarget::Key, ())
             .await
             .map_err(|error| map_registry_error("confluent protobuf encode key", error))?;
         Ok(framed.to_vec())
@@ -2023,8 +2211,10 @@ where
     /// Returns [`Error::ConfigError`] if the expected descriptor cannot be loaded.
     pub fn new(registry: C) -> Result<Self> {
         let descriptor = event_message_descriptor()?;
-        let inner = ::schemreg::ProtobufSchemaDecoder::new(registry)
-            .with_expected_descriptor(&descriptor)
+        let inner = ::schemreg::ProtobufSchemaDecoder::builder()
+            .registry(registry)
+            .expected_descriptor(descriptor)
+            .build()
             .map_err(|error| {
                 Error::ConfigError(format!("confluent protobuf decoder build: {error}"))
             })?;
@@ -2107,6 +2297,9 @@ pub struct ApicurioRegistryConfig {
     /// Retry policy for transient registry failures. See
     /// [`SchemaRegistryConfig::retry_policy`].
     pub retry_policy: RetryPolicy,
+    /// PEM certificates trusted as roots in addition to the system's. See
+    /// [`SchemaRegistryConfig::ca_certificates_pem`].
+    pub ca_certificates_pem: Vec<Vec<u8>>,
 }
 
 /// Which Apicurio identifier the numeric schema id in a record names.
@@ -2139,7 +2332,15 @@ impl ApicurioRegistryConfig {
             pool_max_idle_per_host: None,
             references: Vec::new(),
             retry_policy: RetryPolicy::default(),
+            ca_certificates_pem: Vec::new(),
         }
+    }
+
+    /// Trust `pem` (one or more PEM certificates) as an additional root.
+    #[must_use]
+    pub fn with_ca_certificate_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.ca_certificates_pem.push(pem.into());
+        self
     }
 
     /// Set the subject name strategy.
@@ -2238,28 +2439,19 @@ impl ApicurioRegistryConfig {
             max_cache_entries,
             pool_max_idle_per_host,
             retry_policy,
+            ca_certificates_pem,
         } = self;
 
-        let mut builder = ::schemreg::ApicurioSchemaRegistry::builder()
-            .url(url)
-            .id_kind(match id_kind {
-                ApicurioIdKind::ContentId => ::schemreg::ApicurioIdKind::ContentId,
-                ApicurioIdKind::GlobalId => ::schemreg::ApicurioIdKind::GlobalId,
-            });
-
-        if let Some(auth) = auth {
-            builder = match auth {
-                SchemaRegistryAuth::Basic { username, password } => {
-                    builder.basic_auth(username, password)
-                }
-                SchemaRegistryAuth::BearerToken(token) => {
-                    let token = token
-                        .expose_secret()
-                        .map_err(|error| Error::ConfigError(format!("bearer token: {error}")))?;
-                    builder.bearer_token(token)
-                }
-            };
-        }
+        let (mut builder, provider) = apply_auth_and_roots!(
+            ::schemreg::ApicurioSchemaRegistry::builder()
+                .url(url)
+                .id_kind(match id_kind {
+                    ApicurioIdKind::ContentId => ::schemreg::ApicurioIdKind::ContentId,
+                    ApicurioIdKind::GlobalId => ::schemreg::ApicurioIdKind::GlobalId,
+                }),
+            auth,
+            ca_certificates_pem
+        );
 
         if let Some(ms) = request_timeout_ms {
             builder = builder.request_timeout(Duration::from_millis(*ms));
@@ -2272,12 +2464,14 @@ impl ApicurioRegistryConfig {
         }
         builder = builder.retry_policy(retry_policy.clone());
 
-        let registry = builder
-            .build()
-            .map_err(|error| Error::ConfigError(format!("apicurio registry build: {error}")))?;
+        let registry = match provider {
+            Some(provider) => builder.build_with_token_provider(provider),
+            None => builder.build(),
+        }
+        .map_err(|error| Error::ConfigError(format!("apicurio registry build: {error}")))?;
 
         Ok(match max_cache_entries {
-            Some(n) => CachedSchemaRegistry::with_max_entries(registry, *n),
+            Some(n) => CachedSchemaRegistry::with_capacity(registry, *n),
             None => CachedSchemaRegistry::new(registry),
         })
     }
@@ -2326,6 +2520,7 @@ impl ApicurioRegistryConfig {
             pool_max_idle_per_host,
             references,
             retry_policy,
+            ca_certificates_pem,
         } = self;
 
         let mut config = SchemaRegistryConfig::new(url, topic)
@@ -2333,6 +2528,7 @@ impl ApicurioRegistryConfig {
             .with_auto_register(*auto_register)
             .with_references(references.clone())
             .with_retry_policy(retry_policy.clone());
+        config.ca_certificates_pem.clone_from(ca_certificates_pem);
         if let Some(auth) = auth {
             config = config.with_auth(auth.clone());
         }
@@ -2427,12 +2623,9 @@ pub mod glue {
         /// Payload compression. Glue's header carries a compression byte; Confluent's
         /// does not.
         pub compression: GlueCompression,
-        /// Register the schemas on first use rather than requiring them to exist.
-        ///
-        /// Glue's `register_schema` is idempotent for identical content, so `true` is safe
-        /// to leave on. Unlike the Confluent path there is no lookup-by-name API in
-        /// `schemreg`'s Glue client, so `false` is **not** offered rather than being
-        /// offered and silently ignored.
+        /// Register the schemas on first use (default). `false` only looks them up, never
+        /// writes, and fails construction when Glue has no matching version: for a role
+        /// with read access only.
         pub auto_register: bool,
     }
 
@@ -2462,6 +2655,46 @@ pub mod glue {
             self.compression = compression;
             self
         }
+
+        /// Register missing schemas (`true`, the default) or require them to exist.
+        #[must_use]
+        pub fn with_auto_register(mut self, auto_register: bool) -> Self {
+            self.auto_register = auto_register;
+            self
+        }
+    }
+
+    /// One schema's version id: registered, or only looked up when the encoder may not write.
+    async fn resolve_schema<C: GlueSchemaRegistryClient>(
+        registry: &C,
+        name: &str,
+        definition: &str,
+        auto_register: bool,
+        role: &str,
+    ) -> Result<GlueSchemaVersionId> {
+        if auto_register {
+            return registry
+                .register_schema(name, definition, GlueDataFormat::Avro)
+                .await
+                .map_err(|error| {
+                    super::map_registry_error(&format!("glue register {role} schema"), error)
+                });
+        }
+        registry
+            .lookup_schema(name, definition, GlueDataFormat::Avro)
+            .await
+            .map_err(|error| {
+                super::map_registry_error(&format!("glue look up {role} schema"), error)
+            })?
+            .ok_or_else(|| {
+                Error::source_error(
+                    crate::core::SourceErrorKind::SchemaMismatch,
+                    format!(
+                        "glue schema '{name}' has no version matching rustcdc's {role} schema, \
+                         and auto_register is off: register it, or turn auto_register on"
+                    ),
+                )
+            })
     }
 
     /// CDC [`Event`] → AWS Glue-framed Avro encoder.
@@ -2513,12 +2746,13 @@ pub mod glue {
     }
 
     impl<C: GlueSchemaRegistryClient> GlueAvroEncoder<C> {
-        /// Register (or resolve) both schemas and build the encoder.
+        /// Register (or, without `auto_register`, look up) both schemas and build the
+        /// encoder.
         ///
         /// # Errors
         ///
-        /// Returns a classified source error when Glue is unreachable (`Transient`) or
-        /// rejects the schema (`Terminal`).
+        /// Returns a classified source error when Glue is unreachable (`Transient`), rejects
+        /// the schema, or has no matching version without `auto_register` (`Terminal`).
         pub async fn new(registry: Arc<C>, config: GlueAvroConfig) -> Result<Self> {
             let avro = crate::codec::avro::AvroEncoder::new()?;
             let key_schema = Schema::parse_str(super::KEY_AVRO_SCHEMA).map_err(|error| {
@@ -2527,22 +2761,22 @@ pub mod glue {
                 ))
             })?;
 
-            let value_version_id = registry
-                .register_schema(
-                    &config.schema_name,
-                    crate::codec::avro::AVRO_SCHEMA,
-                    GlueDataFormat::Avro,
-                )
-                .await
-                .map_err(|error| super::map_registry_error("glue register value schema", error))?;
-            let key_version_id = registry
-                .register_schema(
-                    &config.key_schema_name,
-                    super::KEY_AVRO_SCHEMA,
-                    GlueDataFormat::Avro,
-                )
-                .await
-                .map_err(|error| super::map_registry_error("glue register key schema", error))?;
+            let value_version_id = resolve_schema(
+                registry.as_ref(),
+                &config.schema_name,
+                crate::codec::avro::AVRO_SCHEMA,
+                config.auto_register,
+                "value",
+            )
+            .await?;
+            let key_version_id = resolve_schema(
+                registry.as_ref(),
+                &config.key_schema_name,
+                super::KEY_AVRO_SCHEMA,
+                config.auto_register,
+                "key",
+            )
+            .await?;
 
             Ok(Self {
                 registry,
@@ -2757,6 +2991,22 @@ pub mod glue {
                     })
             }
 
+            async fn lookup_schema<'a>(
+                &'a self,
+                schema_name: &'a str,
+                schema: &'a str,
+                _data_format: GlueDataFormat,
+            ) -> ::schemreg::Result<Option<GlueSchemaVersionId>> {
+                let id = self.by_name.lock().expect("lock").get(schema_name).copied();
+                Ok(id.filter(|id| {
+                    self.by_id
+                        .lock()
+                        .expect("lock")
+                        .get(id.as_bytes())
+                        .is_some_and(|found| &*found.schema_definition == schema)
+                }))
+            }
+
             async fn register_schema<'a>(
                 &'a self,
                 schema_name: &'a str,
@@ -2798,6 +3048,46 @@ pub mod glue {
                 .primary_key(["id"])
                 .ts(1_700_000_000)
                 .build()
+        }
+
+        /// Without auto_register the encoder never writes: an existing schema is found, a
+        /// missing one fails construction naming the schema.
+        #[tokio::test]
+        async fn without_auto_register_the_schemas_are_looked_up_and_never_written() {
+            let registry = Arc::new(FakeGlue::default());
+            let provisioned =
+                GlueAvroEncoder::new(Arc::clone(&registry), GlueAvroConfig::new("cdc-events"))
+                    .await
+                    .expect("provisioned out of band");
+            registry.registrations.lock().expect("lock").clear();
+
+            let read_only = GlueAvroEncoder::new(
+                Arc::clone(&registry),
+                GlueAvroConfig::new("cdc-events").with_auto_register(false),
+            )
+            .await
+            .expect("found");
+            assert_eq!(
+                read_only.value_schema_version_id(),
+                provisioned.value_schema_version_id()
+            );
+            assert_eq!(
+                read_only.key_schema_version_id(),
+                provisioned.key_schema_version_id()
+            );
+
+            let error = GlueAvroEncoder::new(
+                Arc::clone(&registry),
+                GlueAvroConfig::new("orders").with_auto_register(false),
+            )
+            .await
+            .expect_err("never registered");
+            assert_eq!(
+                error.source_kind(),
+                Some(crate::core::SourceErrorKind::SchemaMismatch)
+            );
+            assert!(error.to_string().contains("'orders'"), "{error}");
+            assert!(registry.registrations.lock().expect("lock").is_empty());
         }
 
         #[tokio::test]
@@ -3167,7 +3457,7 @@ mod tests {
             .with_strategy(SubjectNameStrategy::RecordName)
             .with_auth(SchemaRegistryAuth::Basic {
                 username: "u".to_string(),
-                password: "p".to_string(),
+                password: SecretString::new("p"),
             })
             .with_auto_register(false)
             .with_request_timeout_ms(11_000)
@@ -3306,14 +3596,29 @@ mod tests {
         );
     }
 
+    /// 0.26 held the password as a `String`, so `{auth:?}` printed it.
     #[test]
-    fn basic_auth_debug_shows_username() {
+    fn basic_auth_debug_redacts_the_password() {
         let auth = SchemaRegistryAuth::Basic {
             username: "alice".into(),
-            password: "hunter2".into(),
+            password: SecretString::new("hunter2"),
         };
         let dbg = format!("{auth:?}");
-        assert!(dbg.contains("alice"));
+        assert!(dbg.contains("alice"), "{dbg}");
+        assert!(!dbg.contains("hunter2"), "the password leaked: {dbg}");
+    }
+
+    #[test]
+    fn a_token_source_debug_shows_neither_token_nor_callback() {
+        let source = RegistryTokenSource::new(|| async {
+            Ok(RegistryToken::new(
+                SecretString::new("tok-1"),
+                Duration::from_secs(60),
+            ))
+        })
+        .logical_cluster("lsrc-1");
+        let dbg = format!("{:?}", SchemaRegistryAuth::Renewing(source));
+        assert!(dbg.contains("lsrc-1") && !dbg.contains("tok-1"), "{dbg}");
     }
 
     // ─── pool_max_idle_per_host ───────────────────────────────────────────────
@@ -3774,6 +4079,38 @@ mod tests {
         );
         assert_eq!(error.kind(), ErrorKind::Terminal);
         assert_eq!(error.source_kind(), Some(SourceErrorKind::AuthFailed));
+    }
+
+    /// The callback's error kind survives the registry client: an identity provider that is
+    /// down or slow is retried, a refused credential stops the pipeline as an auth failure.
+    #[test]
+    fn token_errors_keep_the_callbacks_classification() {
+        use crate::core::{ErrorKind, SourceErrorKind};
+
+        let surfaced = |callback: Error| {
+            map_registry_error(
+                "lookup",
+                ::schemreg::SchemaRegError::Token(token_error(callback)),
+            )
+        };
+
+        for transient in [
+            Error::TimeoutError("token endpoint".into()),
+            Error::source_error(SourceErrorKind::NetworkTransient, "connection refused"),
+        ] {
+            let error = surfaced(transient);
+            assert_eq!(error.kind(), ErrorKind::Transient, "{error}");
+            assert_eq!(error.source_kind(), Some(SourceErrorKind::NetworkTransient));
+        }
+
+        for permanent in [
+            Error::source_error(SourceErrorKind::AuthFailed, "invalid_client"),
+            Error::ConfigError("no secret".into()),
+        ] {
+            let error = surfaced(permanent);
+            assert_eq!(error.kind(), ErrorKind::Terminal, "{error}");
+            assert_eq!(error.source_kind(), Some(SourceErrorKind::AuthFailed));
+        }
     }
 
     #[test]

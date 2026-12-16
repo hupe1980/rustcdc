@@ -77,8 +77,8 @@ dir = "/tmp/cdc-state"
 
 [admin]
 bind = "0.0.0.0:8080"
-read_token_env = "RUSTCDC_ADMIN_READ_TOKEN"
-write_token_env = "RUSTCDC_ADMIN_WRITE_TOKEN"
+read_token = { env = "RUSTCDC_ADMIN_READ_TOKEN" }
+write_token = { env = "RUSTCDC_ADMIN_WRITE_TOKEN" }
 notification_log_file = "/tmp/cdc-test-notifications.jsonl"
 "#,
     )
@@ -702,7 +702,7 @@ type = "stdout"
 dir = "/tmp/cdc-state"
 
 [admin]
-write_token_env = "RUSTCDC_ADMIN_WRITE_TOKEN"
+write_token = { env = "RUSTCDC_ADMIN_WRITE_TOKEN" }
 "#,
     )
     .expect("write config");
@@ -755,7 +755,7 @@ type = "stdout"
 dir = "/tmp/cdc-state"
 
 [admin]
-write_token_env = "RUSTCDC_ADMIN_WRITE_TOKEN"
+write_token = {{ env = "RUSTCDC_ADMIN_WRITE_TOKEN" }}
 notification_log_file = "{}"
 "#,
             notification_log_file.display()
@@ -1011,7 +1011,7 @@ notification_log_file = "/tmp/cdc-test-notifications.jsonl"
 }
 
 #[test]
-fn rejects_non_loopback_admin_without_write_token_env() {
+fn rejects_non_loopback_admin_without_write_token() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path: PathBuf = dir.path().join("cdc.toml");
     let cert_path = dir.path().join("admin-cert.pem");
@@ -1051,7 +1051,7 @@ dir = "/tmp/cdc-state"
 
 [admin]
 bind = "0.0.0.0:8080"
-read_token_env = "RUSTCDC_ADMIN_READ_TOKEN"
+read_token = {{ env = "RUSTCDC_ADMIN_READ_TOKEN" }}
 
 [admin.tls]
 cert_file = "{}"
@@ -1064,7 +1064,7 @@ key_file = "{}"
     .expect("write config");
 
     let err = load(&config_path).expect_err("expected write token requirement failure");
-    assert!(err.to_string().contains("admin.write_token_env"));
+    assert!(err.to_string().contains("admin.write_token"));
 }
 
 #[test]
@@ -1389,8 +1389,8 @@ dir = "/tmp/cdc-state"
 
 [admin]
 bind = "0.0.0.0:8080"
-read_token_env = "RUSTCDC_ADMIN_READ_TOKEN"
-write_token_env = "RUSTCDC_ADMIN_WRITE_TOKEN"
+read_token = {{ env = "RUSTCDC_ADMIN_READ_TOKEN" }}
+write_token = {{ env = "RUSTCDC_ADMIN_WRITE_TOKEN" }}
 probe_auth_mode = "allow_unauthenticated_loopback"
 
 [admin.tls]

@@ -1,11 +1,13 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use rustcdc::SecretString;
 
 use crate::{cli::StatusArgs, error::AppError};
 
 pub async fn execute(args: StatusArgs) -> Result<(), AppError> {
     let url = format!("{}/status", args.admin_url.trim_end_matches('/'));
     let tls = AdminTlsClientConfig::from(&args.admin_tls);
-    let auth = AdminAuthClientConfig::from(&args.admin_auth);
+    let auth = AdminAuthClientConfig::resolve(&args.admin_auth)?;
 
     let resp = http_get(&url, &tls, &auth).await?;
 
@@ -72,12 +74,11 @@ pub(super) struct AdminTlsClientConfig {
     admin_client_key_file: Option<PathBuf>,
 }
 
+/// The admin client's tokens, resolved once before any request is sent.
 #[derive(Debug, Clone, Default)]
 pub(super) struct AdminAuthClientConfig {
-    admin_read_token: Option<String>,
-    admin_read_token_env: Option<String>,
-    admin_write_token: Option<String>,
-    admin_write_token_env: Option<String>,
+    read_token: Option<SecretString>,
+    write_token: Option<SecretString>,
 }
 
 impl From<&crate::cli::AdminTlsClientArgs> for AdminTlsClientConfig {
@@ -90,14 +91,18 @@ impl From<&crate::cli::AdminTlsClientArgs> for AdminTlsClientConfig {
     }
 }
 
-impl From<&crate::cli::AdminAuthClientArgs> for AdminAuthClientConfig {
-    fn from(value: &crate::cli::AdminAuthClientArgs) -> Self {
-        Self {
-            admin_read_token: value.admin_read_token.clone(),
-            admin_read_token_env: value.admin_read_token_env.clone(),
-            admin_write_token: value.admin_write_token.clone(),
-            admin_write_token_env: value.admin_write_token_env.clone(),
-        }
+impl AdminAuthClientConfig {
+    pub(super) fn resolve(args: &crate::cli::AdminAuthClientArgs) -> Result<Self, AppError> {
+        Ok(Self {
+            read_token: resolve_token(
+                args.admin_read_token_file.as_deref(),
+                "RUSTCDC_ADMIN_READ_TOKEN",
+            )?,
+            write_token: resolve_token(
+                args.admin_write_token_file.as_deref(),
+                "RUSTCDC_ADMIN_WRITE_TOKEN",
+            )?,
+        })
     }
 }
 
@@ -114,11 +119,8 @@ pub(super) async fn http_post_json(
     let client = admin_http_client(std::time::Duration::from_secs(30), tls)?;
 
     let mut request = client.post(url).json(body);
-    if let Some(token) = resolve_token(
-        auth.admin_write_token.as_deref(),
-        auth.admin_write_token_env.as_deref(),
-    )? {
-        request = request.bearer_auth(token);
+    if let Some(token) = &auth.write_token {
+        request = request.bearer_auth(token.expose_secret().map_err(AppError::from)?);
     }
 
     send_and_read(request, url).await
@@ -132,11 +134,8 @@ async fn http_get(
     let client = admin_http_client(std::time::Duration::from_secs(5), tls)?;
 
     let mut request = client.get(url);
-    if let Some(token) = resolve_token(
-        auth.admin_read_token.as_deref(),
-        auth.admin_read_token_env.as_deref(),
-    )? {
-        request = request.bearer_auth(token);
+    if let Some(token) = &auth.read_token {
+        request = request.bearer_auth(token.expose_secret().map_err(AppError::from)?);
     }
 
     send_and_read(request, url).await
@@ -174,41 +173,29 @@ async fn send_and_read(
     Ok(body)
 }
 
-fn resolve_token(
-    explicit_token: Option<&str>,
-    token_env_name: Option<&str>,
-) -> Result<Option<String>, AdminClientError> {
-    if let Some(token) = explicit_token {
-        let token = token.trim();
-        if token.is_empty() {
-            return Err(AdminClientError::Setup(AppError::Http(
-                "explicit admin token must not be empty".to_string(),
-            )));
-        }
-        return Ok(Some(token.to_string()));
-    }
-
-    let Some(env_name) = token_env_name
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return Ok(None);
+/// The token file when given, else the variable; neither is fine (an unauthenticated
+/// admin API). A blank or unreadable source is an error naming it, never its value.
+fn resolve_token(file: Option<&Path>, variable: &str) -> Result<Option<SecretString>, AppError> {
+    let (value, source) = match file {
+        Some(path) => (
+            std::fs::read_to_string(path).map_err(|e| {
+                AppError::Other(format!("admin token file {}: {e}", path.display()))
+            })?,
+            format!("admin token file {}", path.display()),
+        ),
+        None => match std::env::var(variable) {
+            Ok(value) => (value, variable.to_string()),
+            Err(std::env::VarError::NotPresent) => return Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(AppError::Other(format!("{variable} is not valid UTF-8")));
+            }
+        },
     };
-
-    let token = std::env::var(env_name).map_err(|_| {
-        AdminClientError::Setup(AppError::Http(format!(
-            "admin token env var '{env_name}' is not set"
-        )))
-    })?;
-
-    let token = token.trim().to_string();
+    let token = value.trim();
     if token.is_empty() {
-        return Err(AdminClientError::Setup(AppError::Http(format!(
-            "admin token env var '{env_name}' is empty"
-        ))));
+        return Err(AppError::Other(format!("{source} is empty")));
     }
-
-    Ok(Some(token))
+    Ok(Some(SecretString::new(token)))
 }
 
 fn admin_http_client(

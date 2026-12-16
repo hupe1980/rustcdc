@@ -187,7 +187,7 @@ pub use crate::codec::{
     ConfluentProtobufEncoder, ConfluentSchemaRegistry, DEFAULT_BASE_BACKOFF, DEFAULT_MAX_BACKOFF,
     DEFAULT_MAX_RETRIES, DecodedMessage, DetectedWireFormat, DynSchemaRegistryClient,
     EVENT_JSON_SCHEMA, EncodeTarget, KEY_AVRO_SCHEMA, KEY_JSON_SCHEMA, KEY_PROTO_SCHEMA,
-    PayloadDecoder, PayloadEncoder, RetryPolicy, SchemaFormat, SchemaId, SchemaReference,
+    RegistryToken, RegistryTokenSource, RetryPolicy, SchemaFormat, SchemaId, SchemaReference,
     SchemaRegError, SchemaRegistryAuth, SchemaRegistryClient, SchemaRegistryConfig, SchemaType,
     SchemaVersion, SubjectNameStrategy, WireFormatDecoder, decode_wire_format, detect_wire_format,
     encode_wire_format, preflight_schema_registry, warm_schema_cache,

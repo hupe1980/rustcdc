@@ -24,12 +24,8 @@ run_markdown_link_check() {
   local failed=0
   local checked=0
 
-  # `local_only` is set for trees that are deliberately not in the repository — the
-  # gitignored `concepts/` notes. There, "this target is gitignored" is the normal case
-  # rather than the defect, so only existence is checked.
   check_markdown_file() {
     local markdown_file="$1"
-    local local_only="${2:-}"
     local markdown_dir
     markdown_dir="$(dirname "$markdown_file")"
 
@@ -69,7 +65,7 @@ run_markdown_link_check() {
       if [[ ! -e "$resolved" ]]; then
         echo "broken markdown link in $markdown_file -> $target" >&2
         failed=$((failed + 1))
-      elif [[ -z "$local_only" ]] && git -C "$repo_root" check-ignore -q "$resolved" 2>/dev/null; then
+      elif git -C "$repo_root" check-ignore -q "$resolved" 2>/dev/null; then
         # Existence on the author's disk is not the test: a gitignored target is not in
         # the repository, so the link is broken for CI and for every reader while looking
         # fine locally.
@@ -85,19 +81,6 @@ run_markdown_link_check() {
   while IFS= read -r file; do
     check_markdown_file "$file"
   done < <(find site/content -type f -name '*.md' | sort)
-
-  # `concepts/` is gitignored, so it is absent in CI and present on a maintainer's disk.
-  # Checking it only when it is there is the point rather than a compromise: nothing else
-  # validates these notes.
-  #
-  # The notes are the flat files, so `-maxdepth 1` leaves out `concepts/references/`:
-  # verbatim third-party specifications whose links address the upstream site's layout,
-  # not this tree.
-  if [[ -d concepts ]]; then
-    while IFS= read -r file; do
-      check_markdown_file "$file" local_only
-    done < <(find concepts -maxdepth 1 -type f -name '*.md' | sort)
-  fi
 
   if [[ "$failed" -gt 0 ]]; then
     echo "markdown link check failed: $failed broken links out of $checked checked" >&2

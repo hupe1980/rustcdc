@@ -273,7 +273,7 @@ fn create_topic(topic: &str) {
             // Already-exists is fine: the suite reuses one broker across tests and a rerun
             // against a surviving container must not fail on the second pass.
             match result {
-                Ok(())
+                Ok(_)
                 | Err(krafka::KrafkaError::Broker {
                     code: krafka::error::ErrorCode::TopicAlreadyExists,
                     ..

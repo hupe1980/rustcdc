@@ -640,7 +640,7 @@ protocol = "sasl_ssl"
 [sink.security.sasl]
 mechanism = "plain"
 username = "api-key"
-password = "api-secret"
+password = {{ env = "CDC_TEST_SOURCE_PASSWORD" }}
 
 [sink.transport]
 tcp_keepalive_ms = 30000
@@ -898,7 +898,8 @@ ssn = {{ type = "hmac_sha256", key = "hardcoded-key" }}
     ))
     .expect_err("an inline masking key must be rejected");
     assert!(
-        err.to_string().contains("deferred secret reference"),
+        err.to_string()
+            .contains("pipeline.transforms[0].actions[0].rules.ssn.key is a secret"),
         "unexpected: {err}"
     );
 }
@@ -1090,7 +1091,7 @@ dir = "/tmp/cdc-test"
     )
     .expect_err("a literal source password must be rejected");
     assert!(
-        err.to_string().contains("deferred secret reference"),
+        err.to_string().contains("source.password is a secret"),
         "unexpected: {err}"
     );
 }

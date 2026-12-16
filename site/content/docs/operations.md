@@ -1,5 +1,5 @@
 +++
-title = "Operations"
+title = "Running the server in production"
 description = "Run the rustcdc server in production: CLI commands, liveness and readiness probes, key metrics, replay, state migration, tuning and Kubernetes manifests."
 weight = 60
 +++
@@ -66,8 +66,7 @@ Options:
   --admin-ca-file <FILE>          Custom CA for TLS
   --admin-client-cert-file <FILE> Client cert for mTLS
   --admin-client-key-file <FILE>  Client key for mTLS
-  --admin-read-token <TOKEN>      Read bearer token
-  --admin-read-token-env <VAR>    Env var containing the read token
+  --admin-read-token-file <FILE>  Read token file [default: env RUSTCDC_ADMIN_READ_TOKEN]
 ```
 
 ### `rustcdc snapshot`
@@ -79,12 +78,14 @@ Options:
   --admin-url <URL>                 Admin API base URL [env: RUSTCDC_ADMIN_URL]
   --signal-id <ID>                  Correlate with an incident or change id
   --message <TEXT>                  Note recorded in the audit trail
-  --admin-write-token <TOKEN>       Write bearer token
-  --admin-write-token-env <VAR>     Env var containing the write token
+  --admin-write-token-file <FILE>   Write token file [default: env RUSTCDC_ADMIN_WRITE_TOKEN]
   --admin-ca-file <FILE>            Custom CA for TLS
   --admin-client-cert-file <FILE>   Client cert for mTLS
   --admin-client-key-file <FILE>    Client key for mTLS
 ```
+
+No command takes a token as a value: `ps` and shell history would show it. A token file
+wins over the variable; a blank one fails the command, naming the file, before any request.
 
 Requires `[incremental_snapshot]` on the running instance. Returns as soon as the signal
 is accepted — see [§6b](#6b-backfill-a-table-without-a-restart).
@@ -120,13 +121,13 @@ curl http://localhost:8080/livez     # 200 = alive; 503 = restart this pod
 curl http://localhost:8080/readyz    # 200 = ready; 503 = initialising, degraded or stalled
 
 # Full status JSON
-curl -H "Authorization: Bearer $RUSTCDC_READ_TOKEN" http://localhost:8080/status
+curl -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" http://localhost:8080/status
 
 # The configuration this instance is actually running, credentials redacted
-curl -H "Authorization: Bearer $RUSTCDC_READ_TOKEN" http://localhost:8080/config
+curl -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" http://localhost:8080/config
 
 # Prometheus metrics
-curl -H "Authorization: Bearer $RUSTCDC_READ_TOKEN" http://localhost:8080/metrics
+curl -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" http://localhost:8080/metrics
 
 # The API's own contract — unauthenticated, and the right place to start
 curl http://localhost:8080/openapi.json
@@ -215,13 +216,14 @@ endpoint or calling one that 404s.
 
 ### `rustcdc status`
 
-`status` talks to the admin API directly — it does not read the config file:
+`status` talks to the admin API directly — it does not read the config file. It presents
+`RUSTCDC_ADMIN_READ_TOKEN`, the variable the generated config reads, so on the server's host
+it needs no flag:
 
 ```bash
-rustcdc status --admin-url http://127.0.0.1:8080 \
-  --admin-read-token-env RUSTCDC_READ_TOKEN
+rustcdc status --admin-url http://127.0.0.1:8080
 # Exit code 0 = Running; 1 = not Running (use with --require-running in CI)
-rustcdc status --admin-read-token-env RUSTCDC_READ_TOKEN --require-running
+rustcdc status --require-running --admin-read-token-file /run/secrets/rustcdc-admin-read-token
 ```
 
 ### Key metrics to watch
@@ -430,27 +432,25 @@ downstream. `execute_snapshot` reads it into the live stream — no restart, and
 stream is never paused:
 
 ```bash
-rustcdc snapshot public.invoices \
-  --admin-url https://localhost:8080 \
-  --admin-write-token-env RUSTCDC_WRITE_TOKEN
+rustcdc snapshot public.invoices --admin-url https://localhost:8080
 ```
 
-`rustcdc snapshot` takes the same `--admin-*` TLS and token flags as `rustcdc status`,
+It presents `RUSTCDC_ADMIN_WRITE_TOKEN`, or the file `--admin-write-token-file` names.
+`rustcdc snapshot` takes the same `--admin-*` TLS flags as `rustcdc status`,
 validates the table names before sending, and prints the `signal_id` to follow. Several
 tables in one request are applied atomically — one bad name fails the whole call rather
 than half-applying it:
 
 ```bash
 rustcdc snapshot public.invoices public.invoice_lines \
-  --message "backfill for INC-4821" --signal-id INC-4821 \
-  --admin-write-token-env RUSTCDC_WRITE_TOKEN
+  --message "backfill for INC-4821" --signal-id INC-4821
 ```
 
 The equivalent HTTP call, if you would rather not shell out to the binary:
 
 ```bash
 curl -X POST https://localhost:8080/signals \
-  -H "Authorization: Bearer $RUSTCDC_WRITE_TOKEN" \
+  -H "Authorization: Bearer $RUSTCDC_ADMIN_WRITE_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"action_type":"execute_snapshot","tables":["public.invoices"]}'
 ```
@@ -463,7 +463,7 @@ report success.
 The call answers `STARTED` immediately. Watch the outcome:
 
 ```bash
-curl -N -H "Authorization: Bearer $RUSTCDC_READ_TOKEN" \
+curl -N -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" \
   https://localhost:8080/notifications/stream
 ```
 
@@ -792,34 +792,32 @@ Configure Ed25519 signing and GDPR-compliant IP pseudonymisation:
 
 ```toml
 [admin]
-audit_log_file         = "/var/log/rustcdc/audit.jsonl"
-audit_signing_key_env  = "RUSTCDC_AUDIT_SIGNING_KEY_HEX"
-audit_ip_pseudonymise  = true    # default: true
-audit_ip_salt_env      = "RUSTCDC_AUDIT_IP_SALT_HEX"
+audit_log_file        = "/var/log/rustcdc/audit.jsonl"
+audit_signing_key     = { file = "/run/secrets/rustcdc-audit-signing-key" }
+audit_ip_pseudonymise = true    # default: true
+audit_ip_salt         = { file = "/run/secrets/rustcdc-audit-ip-salt" }
 ```
 
 Generate an Ed25519 signing key:
 
 ```bash
-# Generate a 32-byte key and encode as hex
-openssl rand -hex 32
-# Export the result as RUSTCDC_AUDIT_SIGNING_KEY_HEX
+# 32 bytes, 64 hex characters
+openssl rand -hex 32 > /run/secrets/rustcdc-audit-signing-key
 ```
 
 For forensic IP correlation across sessions, set a stable salt:
 
 ```bash
-openssl rand -hex 16
-# Export as RUSTCDC_AUDIT_IP_SALT_HEX
+# 16 bytes, 32 hex characters
+openssl rand -hex 16 > /run/secrets/rustcdc-audit-ip-salt
 ```
 
-When `audit_ip_salt_env` is unset, a random salt is generated at startup —
+When `audit_ip_salt` is unset, a random salt is generated at startup —
 pseudonyms are not correlatable across restarts.
 
-**Verify signing is on.** Both settings degrade to "no signature" / "ephemeral salt"
-rather than refusing to start, so an audit-trail misconfiguration does not stop the
-pipeline. An unset or malformed `audit_signing_key_env` variable logs at `warn` on startup
-and exports carry no signature: check the log after any change to these settings.
+A key or salt that does not decode fails the load, naming the key: an audit trail that
+silently stops being signed is what the signature exists to rule out. A reference to a
+variable that is unset or a file that is missing fails the load the same way.
 
 ### Admin API hardening
 
@@ -919,12 +917,12 @@ spec:
                 secretKeyRef:
                   name: rustcdc-secrets
                   key: postgres-password
-            - name: RUSTCDC_WRITE_TOKEN
+            - name: RUSTCDC_ADMIN_WRITE_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: rustcdc-secrets
                   key: write-token
-            - name: RUSTCDC_READ_TOKEN
+            - name: RUSTCDC_ADMIN_READ_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: rustcdc-secrets
@@ -956,7 +954,7 @@ spec:
                   # /readyz requires the read token (probe_auth_mode default).
                   # Kubelet probes cannot read Secrets into headers — either
                   # template this value in via your deploy tooling, or use an
-                  # exec probe with curl reading $RUSTCDC_READ_TOKEN.
+                  # exec probe with curl reading $RUSTCDC_ADMIN_READ_TOKEN.
                   value: "Bearer <read-token>"
             initialDelaySeconds: 5
             periodSeconds: 5
@@ -1090,8 +1088,8 @@ data:
     # Non-loopback bind so the kubelet and Service can reach the admin API.
     # This requires tokens + TLS (enforced at config load).
     bind            = "0.0.0.0:8080"
-    read_token_env  = "RUSTCDC_READ_TOKEN"
-    write_token_env = "RUSTCDC_WRITE_TOKEN"
+    read_token  = { env = "RUSTCDC_ADMIN_READ_TOKEN" }
+    write_token = { env = "RUSTCDC_ADMIN_WRITE_TOKEN" }
     notification_log_file = "/var/lib/rustcdc/state/admin-notifications.jsonl"
 
     [admin.tls]

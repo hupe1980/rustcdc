@@ -281,7 +281,7 @@ without touching the live stream, and its per-table progress is reported on
 no restart, no pause of the live stream:
 
 ```bash
-rustcdc snapshot public.invoices --admin-write-token-env RUSTCDC_WRITE_TOKEN
+rustcdc snapshot public.invoices   # presents $RUSTCDC_ADMIN_WRITE_TOKEN
 ```
 
 This is the equivalent of Debezium's `execute-snapshot` signal without its
@@ -460,7 +460,7 @@ rustcdc --config-file <FILE> <COMMAND>
 ```bash
 # Backfill a table added to the publication after the pipeline started.
 # No restart, and the live stream is never paused.
-rustcdc snapshot public.invoices --admin-write-token-env RUSTCDC_WRITE_TOKEN
+rustcdc snapshot public.invoices   # presents $RUSTCDC_ADMIN_WRITE_TOKEN
 ```
 
 ---
@@ -472,7 +472,7 @@ rustcdc snapshot public.invoices --admin-write-token-env RUSTCDC_WRITE_TOKEN
 docker pull ghcr.io/hupe1980/rustcdc-server:latest
 
 # Pin to a specific version
-docker pull ghcr.io/hupe1980/rustcdc-server:0.26.0
+docker pull ghcr.io/hupe1980/rustcdc-server:0.27.0
 ```
 
 Images are built on distroless/cc (no shell, no package manager), signed with SLSA provenance, and include a software bill of materials (SBOM). [See the Dockerfile](../../Dockerfile) for build details.
@@ -495,12 +495,12 @@ Images are built on distroless/cc (no shell, no package manager), signed with SL
 
 ## 🔒 Security
 
-- **Ed25519-signed audit trail** — every admin action is signed; tamper detection is built in
+- **Ed25519-signed audit trail** — every admin action is signed when `admin.audit_signing_key` is set
 - **Token-manifest auth** — rotate tokens without restarting
 - **Per-IP rate limiting** — configurable RPS + burst on the admin API
-- **IP pseudonymisation** — GDPR-compliant SHA-256 pseudonymisation of actor IPs (on by default)
+- **IP pseudonymisation** — salted SHA-256 pseudonymisation of actor IPs (on by default)
 - **Field-level masking** — keyed HMAC-SHA256 pseudonymisation and AES-256-GCM encryption bound to `table + path`, so a value relocated to another column fails authentication instead of decrypting as authentic
-- **Kafka SASL** — PLAIN, SCRAM-SHA-256/512, OAUTHBEARER (with a built-in OIDC `client_credentials` provider that refreshes per connection), AWS MSK IAM (credentials from the AWS SDK chain, renewed before they expire) — every mechanism composes with TLS, so `sasl_ssl` + SCRAM-SHA-512 (the default on Redpanda Cloud, Aiven and Strimzi) is a supported combination
+- **Kafka SASL** — PLAIN, SCRAM-SHA-256/512, OAUTHBEARER (with a built-in OIDC `client_credentials` provider whose token every connection shares and which is renewed before it expires), AWS MSK IAM (credentials from the AWS SDK chain, SSO included, shared by every connection and renewed before they expire) — every mechanism composes with TLS, so `sasl_ssl` + SCRAM-SHA-512 (the default on Redpanda Cloud, Aiven and Strimzi) is a supported combination
 - **mTLS with hot reload** — client certificates re-read on an interval (KIP-1288), so a rotated cert does not need a restart
 - **Secrets are references, never literals** — registry credentials, SASL passwords and masking keys must be `{ env = "VAR" }` or `{ file = "path" }` (a mounted secret); a literal in the config file is rejected at load
 - **`GET /config`** — the configuration this instance is *actually* running, after env-var layering and migration, with three independent redaction rules: enumerated paths, secret-looking key names (separator-insensitive, so `x-api-key` matches), and a value-driven URL rule that strips userinfo *and* secret-named query parameters under any key. Held by a property test that generates names rather than listing them

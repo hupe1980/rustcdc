@@ -138,7 +138,7 @@ tokio-postgres = "0.7"
 # One crypto backend for the process (aws-lc-rs, matching main.rs), and `zstd` because
 # krafka encodes zstd only behind that feature — without it a documented `compression =
 # "zstd"` fails validation at startup. Gzip, Snappy and LZ4 are always compiled in.
-krafka = { version = "0.33.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots"] }
+krafka = { version = "0.37.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "aws-msk"] }
 # OpenLineage events for `[lineage]`: the typed model and the client's bounded, drop-not-block
 # delivery queue. Only the client; no server, console or CLI.
 rustlineage = { version = "0.2.0", default-features = false, features = ["client"] }
@@ -149,8 +149,6 @@ rustlineage = { version = "0.2.0", default-features = false, features = ["client
 # No `rustls` feature on this or the other AWS SDK crates: that name selects
 # `legacy-rustls-ring` (rustls 0.21), a second TLS stack the architecture guard rejects.
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest"] }
-# The credential type and provider trait of the SDK chain `aws-config` loads, for MSK IAM.
-aws-credential-types = "1"
 aws-sdk-glue = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 
 # Snowflake key-pair JWT via `rsa` (RS256, see `mint_jwt`); no extra crypto stack. `rsa` is
@@ -205,6 +203,11 @@ tower = { version = "0.5", features = ["util"] }
 # the HTML report is not what CI consumes. `async_tokio` for `benches/throughput.rs`.
 criterion = { workspace = true, default-features = false, features = ["cargo_bench_support", "async_tokio"] }
 tempfile = "3"
+# A private CA and a server certificate for the HTTPS identity provider and registry the
+# token-renewal suite runs in-process; `time` bounds the validity, which the macOS
+# platform verifier checks even for an extra root.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
+time = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util", "process", "test-util"] }
 # test-harnesses: rustcdc's `testkit::AdapterConformanceSuite`, so the sinks are
 # checked against the library's own adapter contract instead of a local restatement.
@@ -215,6 +218,6 @@ wat = "1"
 tokio-stream = { version = "0.1", features = ["net"] }
 # test-broker: krafka's in-process fake Kafka broker — real protocol round-trips
 # in unit tests without Docker.
-krafka = { version = "0.33.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "test-broker"] }
+krafka = { version = "0.37.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "aws-msk", "test-broker"] }
 # `testing`: a recording client that checks each event against the official OpenLineage schemas.
 rustlineage = { version = "0.2.0", default-features = false, features = ["client", "testing"] }

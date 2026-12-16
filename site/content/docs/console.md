@@ -1,5 +1,5 @@
 +++
-title = "Console"
+title = "Operator console"
 description = "The rustcdc operator console at /ui: pipeline health and who owns a stall, replication slot headroom, incremental snapshots, activity, shapes and lineage."
 weight = 65
 +++
@@ -103,8 +103,8 @@ section the page shows the two lines that turn it on. See [Lineage](@/docs/linea
 The console is a client of the [admin API](@/docs/operations.md) and nothing more: it has no
 endpoint, session or privilege of its own.
 
-- **With admin tokens configured** it asks for the read token (`admin.read_token_env`), and for the
-  write token (`admin.write_token_env`) the first time an action needs it. Both stay in the tab's
+- **With admin tokens configured** it asks for the read token (`admin.read_token`), and for the
+  write token (`admin.write_token`) the first time an action needs it. Both stay in the tab's
   session storage — never a cookie or a URL — and are gone when the tab closes.
 - **Without tokens** it opens directly, and can do exactly what an unauthenticated `curl` can.
 - Its files are served under their own Content-Security-Policy (this origin only, never framed);

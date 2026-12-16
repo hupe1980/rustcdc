@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::config::schema::AppConfig;
 use crate::error::AppError;
 use crate::token_manifest_policy;
+use rustcdc::SecretString;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AdminScope {
@@ -50,7 +51,8 @@ pub(super) struct AuthState {
 
 #[derive(Debug, Clone)]
 pub(super) enum AuthSource {
-    Env,
+    /// `admin.read_token` and `admin.write_token`.
+    Config,
     Manifest {
         path: std::path::PathBuf,
         trusted_public_keys: Vec<VerifyingKey>,
@@ -59,27 +61,15 @@ pub(super) enum AuthSource {
     },
 }
 
-pub(super) fn load_token(
-    var_name: Option<&str>,
-    field_name: &str,
-) -> Result<Option<String>, AppError> {
-    let Some(var_name) = var_name else {
-        return Ok(None);
-    };
-
-    let token = std::env::var(var_name).map_err(|_| {
-        AppError::Other(format!(
-            "{field_name} points to missing environment variable '{var_name}'"
-        ))
-    })?;
-
-    if token.trim().is_empty() {
-        return Err(AppError::Other(format!(
-            "{field_name} references '{var_name}' but it is empty"
-        )));
-    }
-
-    Ok(Some(token))
+/// A configured admin token's value. The loader has already refused an empty one.
+fn load_token(token: Option<&SecretString>, key: &str) -> Result<Option<String>, AppError> {
+    token
+        .map(|token| {
+            token
+                .resolve()
+                .map_err(|e| AppError::Other(format!("{key}: {e}")))
+        })
+        .transpose()
 }
 
 pub(super) fn load_auth_state(config: &AppConfig) -> Result<AuthState, AppError> {
@@ -116,12 +106,9 @@ pub(super) fn load_auth_state(config: &AppConfig) -> Result<AuthState, AppError>
     let mut read_tokens = Vec::new();
     let mut write_tokens = Vec::new();
 
-    if let Some(read_token) = load_token(
-        config.admin.read_token_env.as_deref(),
-        "admin.read_token_env",
-    )? {
+    if let Some(read_token) = load_token(config.admin.read_token.as_ref(), "admin.read_token")? {
         read_tokens.push(AuthToken {
-            id: "read-env".to_string(),
+            id: "read-config".to_string(),
             token_sha256_hex: token_sha256_hex(&read_token),
             not_before: None,
             expires_at: None,
@@ -129,12 +116,9 @@ pub(super) fn load_auth_state(config: &AppConfig) -> Result<AuthState, AppError>
         });
     }
 
-    if let Some(write_token) = load_token(
-        config.admin.write_token_env.as_deref(),
-        "admin.write_token_env",
-    )? {
+    if let Some(write_token) = load_token(config.admin.write_token.as_ref(), "admin.write_token")? {
         write_tokens.push(AuthToken {
-            id: "write-env".to_string(),
+            id: "write-config".to_string(),
             token_sha256_hex: token_sha256_hex(&write_token),
             not_before: None,
             expires_at: None,
@@ -145,7 +129,7 @@ pub(super) fn load_auth_state(config: &AppConfig) -> Result<AuthState, AppError>
     Ok(AuthState {
         read_tokens,
         write_tokens,
-        source: AuthSource::Env,
+        source: AuthSource::Config,
         manifest_version: 0,
         manifest_reload_ok: true,
         manifest_stale_blocked: false,
@@ -249,7 +233,7 @@ pub(super) fn file_modified_time(path: &Path) -> Result<Option<SystemTime>, AppE
 impl AuthState {
     pub(super) fn source_name(&self) -> &'static str {
         match self.source {
-            AuthSource::Env => "env",
+            AuthSource::Config => "config",
             AuthSource::Manifest { .. } => "manifest",
         }
     }
