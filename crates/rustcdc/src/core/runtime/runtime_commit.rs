@@ -68,6 +68,7 @@ impl CdcRuntime {
             return Ok(());
         }
 
+        self.config.checkpoint.ensure_active()?;
         let pending_remaining = self
             .pending_delivery
             .as_ref()
@@ -189,6 +190,7 @@ impl CdcRuntime {
             .trace_checkpoint_barrier("committed");
         self.record_replication_lag_metric();
 
+        self.config.checkpoint.ensure_active()?;
         self.apply_post_commit_policy(post_commit_failures, count)
     }
 
@@ -238,6 +240,7 @@ impl CdcRuntime {
         self.deferred.events = 0;
         self.deferred.last_durable_at = tokio::time::Instant::now();
         self.last_checkpoint_saved_at_ms = Some(now_millis());
+        self.config.checkpoint.ensure_active()?;
         let lsn = self.deferred.confirmation_lsn.take();
         Ok(self.confirm_durable_position(lsn).await)
     }
@@ -426,6 +429,9 @@ struct Cadence<'a> {
 
 #[async_trait::async_trait]
 impl Checkpoint for Cadence<'_> {
+    fn ensure_active(&self) -> Result<()> {
+        self.store.ensure_active()
+    }
     async fn save(&mut self, offset: &dyn Offset, committed_event_count: u64) -> Result<()> {
         if self.defer {
             *self.held = Some((offset.clone_box(), committed_event_count));

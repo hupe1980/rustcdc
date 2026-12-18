@@ -1,7 +1,6 @@
 //! Parking the process when the source has invalidated its replication slot.
 //!
-//! The slot's discarded WAL is gone from the server, so neither a retry nor a restart can
-//! bring it back, and exiting would hand the orchestrator a crash loop that cannot succeed.
+//! An invalidated slot cannot resume. Exiting would hand the orchestrator a crash loop.
 //! The process stays up instead — not capturing, `/livez` green, `/readyz` red, the verdict
 //! on `/status` and `/metrics` — until an operator recreates the slot, re-snapshots and
 //! stops it. It never re-snapshots on its own: a re-snapshot cannot replay rows deleted in
@@ -34,10 +33,9 @@ pub(crate) async fn park_on_lost_source_position(
 ) -> RuntimeLoopOutcome {
     tracing::error!(
         error = %error.report(),
-        "the source invalidated the replication slot; capture has stopped. This process \
-         stays up to report it and will not restart capture: a restart cannot recreate the \
-         discarded WAL. Recreate the slot, re-snapshot the captured tables (a re-snapshot \
-         does not replay rows deleted during the gap), then stop this process with SIGTERM."
+        "The source invalidated the replication slot. Capture has stopped. Reconcile the gap \
+         from trusted history or plan a fresh snapshot. A snapshot cannot replay deleted rows. \
+         Stop this process with SIGTERM once the recovery plan is ready."
     );
     // The errors that led here say nothing about the source's availability any more, and
     // left standing they would trip `/livez`'s degraded-source timeout into the very

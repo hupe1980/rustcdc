@@ -1,16 +1,14 @@
 +++
 title = "Documentation"
-description = "rustcdc documentation: capture row-level changes from PostgreSQL, MySQL, MariaDB, SQL Server or Snowflake, as a server you run or a Rust crate you embed."
+description = "Configure rustcdc for PostgreSQL, MySQL, MariaDB or SQL Server. Learn to validate a CDC pipeline, manage checkpoints and embed the Rust library."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"
 +++
 
-rustcdc reads a database's replication log and turns every `INSERT`, `UPDATE` and `DELETE`
-into a typed event. You can run it as a **server** or embed it as a **Rust library** —
-same runtime, same version, one set of guarantees.
-
-These pages cover both. Where something applies to only one, the page says so at the top.
+rustcdc captures inserts, updates and deletes from PostgreSQL, MySQL, MariaDB and
+SQL Server. Run the **server** with a TOML profile or embed the **Rust library**
+to control delivery yourself. The library also supports Snowflake as a source.
 
 <figure class="diagram">
 <svg viewBox="0 0 760 190" role="img" aria-labelledby="pipeline-title" class="dg-text">
@@ -109,8 +107,9 @@ These pages cover both. Where something applies to only one, the page says so at
 
 Both are narrower than the words usually imply:
 
-- **`at_least_once`** — a crash can replay what was delivered since the last checkpoint
-  write: at most one second by default. Duplicates are possible; loss is not. Sinks must be idempotent on a key you control.
+- **`at_least_once`** — a crash can replay everything delivered since the last durable
+  checkpoint. Slow operations can extend the default one-second interval. Use a stable
+  key to make repeat deliveries safe.
 - **`effectively_once`** — a batch's records and its position commit together: in one
   Kafka transaction, or as a position the destination records (a Snowflake channel's offset
   token, a marker in each Iceberg snapshot). It is *not* end-to-end exactly-once in every

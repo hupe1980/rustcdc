@@ -456,7 +456,7 @@ impl RecoverableErrorMetrics {
         );
         encoder.counter(
             "rustcdc_runtime_state_opendal_write_failures_total",
-            "Total OpenDAL remote state-backend write failures (checkpoint + schema history)",
+            "Total OpenDAL schema history write failures",
             &[],
             self.opendal_state_write_failures_total,
         );
@@ -813,7 +813,7 @@ impl SinkMetricsSnapshot {
         }
         encoder.counter(
             "rustcdc_runtime_prepare_ops_total",
-            "Total event prepare operations (transform + encode)",
+            "Total event preparations (transform, correctness sample and row shape)",
             &sink_labels,
             self.prepare_ops_total,
         );
@@ -1647,22 +1647,10 @@ pub(crate) struct RuntimeLoopMetricsAccumulator {
     sink_delivery_guarantee: String,
     sink_idempotent_delivery_capable: bool,
     sink_transactional_checkpoint_barrier_capable: bool,
-    sink_send_ops_total: u64,
-    sink_send_latency_us_total: u64,
-    sink_send_latency_us_last: u64,
-    sink_send_latency_us_buckets: [u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    sink_flush_ops_total: u64,
-    sink_flush_latency_us_total: u64,
-    sink_flush_latency_us_last: u64,
-    sink_flush_latency_us_buckets: [u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    transform_ops_total: u64,
-    transform_latency_us_total: u64,
-    transform_latency_us_last: u64,
-    transform_latency_us_buckets: [u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    prepare_ops_total: u64,
-    prepare_latency_us_total: u64,
-    prepare_latency_us_last: u64,
-    prepare_latency_us_buckets: [u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
+    sink_send: batch::StageTiming,
+    sink_flush: batch::StageTiming,
+    transform: batch::StageTiming,
+    prepare: batch::StageTiming,
     batch_delivery_ops_total: u64,
     batch_delivery_latency_us_total: u64,
     batch_delivery_latency_us_last: u64,
@@ -1766,22 +1754,10 @@ impl RuntimeLoopMetricsAccumulator {
             sink_delivery_guarantee: sink_delivery_guarantee.to_string(),
             sink_idempotent_delivery_capable,
             sink_transactional_checkpoint_barrier_capable,
-            sink_send_ops_total: 0,
-            sink_send_latency_us_total: 0,
-            sink_send_latency_us_last: 0,
-            sink_send_latency_us_buckets: [0; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-            sink_flush_ops_total: 0,
-            sink_flush_latency_us_total: 0,
-            sink_flush_latency_us_last: 0,
-            sink_flush_latency_us_buckets: [0; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-            transform_ops_total: 0,
-            transform_latency_us_total: 0,
-            transform_latency_us_last: 0,
-            transform_latency_us_buckets: [0; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-            prepare_ops_total: 0,
-            prepare_latency_us_total: 0,
-            prepare_latency_us_last: 0,
-            prepare_latency_us_buckets: [0; LATENCY_HISTOGRAM_BUCKETS_US.len()],
+            sink_send: Default::default(),
+            sink_flush: Default::default(),
+            transform: Default::default(),
+            prepare: Default::default(),
             batch_delivery_ops_total: 0,
             batch_delivery_latency_us_total: 0,
             batch_delivery_latency_us_last: 0,
@@ -1916,68 +1892,10 @@ impl RuntimeLoopMetricsAccumulator {
             .dlq_events_total
             .saturating_add(stats.delivery.dlq_events_total)
             .saturating_add(stats.prepare.dlq_events_total);
-        self.transform_ops_total = self
-            .transform_ops_total
-            .saturating_add(stats.prepare.transform_ops_total);
-        self.transform_latency_us_total = self
-            .transform_latency_us_total
-            .saturating_add(stats.prepare.transform_latency_us_total);
-        self.transform_latency_us_last = stats.prepare.transform_latency_us_last;
-        for (index, count) in stats
-            .prepare
-            .transform_latency_us_buckets
-            .iter()
-            .enumerate()
-        {
-            self.transform_latency_us_buckets[index] =
-                self.transform_latency_us_buckets[index].saturating_add(*count);
-        }
-
-        self.prepare_ops_total = self
-            .prepare_ops_total
-            .saturating_add(stats.prepare.prepare_ops_total);
-        self.prepare_latency_us_total = self
-            .prepare_latency_us_total
-            .saturating_add(stats.prepare.prepare_latency_us_total);
-        self.prepare_latency_us_last = stats.prepare.prepare_latency_us_last;
-        for (index, count) in stats.prepare.prepare_latency_us_buckets.iter().enumerate() {
-            self.prepare_latency_us_buckets[index] =
-                self.prepare_latency_us_buckets[index].saturating_add(*count);
-        }
-
-        self.sink_send_ops_total = self
-            .sink_send_ops_total
-            .saturating_add(stats.delivery.sink_send_ops_total);
-        self.sink_send_latency_us_total = self
-            .sink_send_latency_us_total
-            .saturating_add(stats.delivery.sink_send_latency_us_total);
-        self.sink_send_latency_us_last = stats.delivery.sink_send_latency_us_last;
-        for (index, count) in stats
-            .delivery
-            .sink_send_latency_us_buckets
-            .iter()
-            .enumerate()
-        {
-            self.sink_send_latency_us_buckets[index] =
-                self.sink_send_latency_us_buckets[index].saturating_add(*count);
-        }
-
-        self.sink_flush_ops_total = self
-            .sink_flush_ops_total
-            .saturating_add(stats.delivery.sink_flush_ops_total);
-        self.sink_flush_latency_us_total = self
-            .sink_flush_latency_us_total
-            .saturating_add(stats.delivery.sink_flush_latency_us_total);
-        self.sink_flush_latency_us_last = stats.delivery.sink_flush_latency_us_last;
-        for (index, count) in stats
-            .delivery
-            .sink_flush_latency_us_buckets
-            .iter()
-            .enumerate()
-        {
-            self.sink_flush_latency_us_buckets[index] =
-                self.sink_flush_latency_us_buckets[index].saturating_add(*count);
-        }
+        self.transform.merge(&stats.prepare.transform);
+        self.prepare.merge(&stats.prepare.preparation);
+        self.sink_send.merge(&stats.delivery.send);
+        self.sink_flush.merge(&stats.delivery.flush);
     }
 
     pub(crate) fn record_checkpoint_commit_latency(&mut self, latency_us: u64) {
@@ -2302,10 +2220,10 @@ impl RuntimeLoopMetricsAccumulator {
         runtime_admin: RuntimeAdminSnapshot,
         recoverable: RecoverableErrorSnapshot,
     ) -> RuntimeMetricsSnapshot {
-        let sink_retry_rate = if self.sink_send_ops_total == 0 {
+        let sink_retry_rate = if self.sink_send.count == 0 {
             0.0
         } else {
-            self.sink_retries_total as f64 / self.sink_send_ops_total as f64
+            self.sink_retries_total as f64 / self.sink_send.count as f64
         };
 
         let mut sink_metrics = sink_metrics_snapshot(
@@ -2315,23 +2233,23 @@ impl RuntimeLoopMetricsAccumulator {
             &self.sink_delivery_guarantee,
             self.sink_idempotent_delivery_capable,
             self.sink_transactional_checkpoint_barrier_capable,
-            self.sink_send_ops_total,
-            self.sink_send_latency_us_total,
-            self.sink_send_latency_us_last,
-            &self.sink_send_latency_us_buckets,
-            self.sink_flush_ops_total,
-            self.sink_flush_latency_us_total,
-            self.sink_flush_latency_us_last,
-            &self.sink_flush_latency_us_buckets,
-            self.transform_ops_total,
-            self.transform_latency_us_total,
-            self.transform_latency_us_last,
-            &self.transform_latency_us_buckets,
+            self.sink_send.count,
+            self.sink_send.elapsed.as_micros() as u64,
+            self.sink_send.last_us,
+            &self.sink_send.buckets,
+            self.sink_flush.count,
+            self.sink_flush.elapsed.as_micros() as u64,
+            self.sink_flush.last_us,
+            &self.sink_flush.buckets,
+            self.transform.count,
+            self.transform.elapsed.as_micros() as u64,
+            self.transform.last_us,
+            &self.transform.buckets,
             &self.wasm_metrics,
-            self.prepare_ops_total,
-            self.prepare_latency_us_total,
-            self.prepare_latency_us_last,
-            &self.prepare_latency_us_buckets,
+            self.prepare.count,
+            self.prepare.elapsed.as_micros() as u64,
+            self.prepare.last_us,
+            &self.prepare.buckets,
             self.batch_delivery_ops_total,
             self.batch_delivery_latency_us_total,
             self.batch_delivery_latency_us_last,
@@ -2387,10 +2305,10 @@ impl RuntimeLoopMetricsAccumulator {
         sink_metrics.end_to_end_ack_lag_ms_last = self.end_to_end_ack_lag_ms_last;
         sink_metrics.end_to_end_ack_lag_ms_buckets = self.end_to_end_ack_lag_ms_buckets;
         sink_metrics.sink_http_requests_total = self.sink_http_requests_total;
-        sink_metrics.sink_http_request_amplification = if self.sink_send_ops_total == 0 {
+        sink_metrics.sink_http_request_amplification = if self.sink_send.count == 0 {
             0.0
         } else {
-            self.sink_http_requests_total as f64 / self.sink_send_ops_total as f64
+            self.sink_http_requests_total as f64 / self.sink_send.count as f64
         };
         sink_metrics.sink_http_batch_size_p50 = quantile_u64_histogram_upper_bound(
             &self.sink_http_batch_size_bucket_counts,
@@ -2706,6 +2624,41 @@ mod tests {
             Some(42)
         );
         assert_eq!(parse_numeric_offset_component("offset=abc"), None);
+    }
+
+    #[test]
+    fn short_preparations_accumulate_across_batches_in_the_scrape() {
+        let mut metrics = RuntimeLoopMetricsAccumulator::new(
+            "kafka",
+            "at_least_once",
+            true,
+            "at_least_once",
+            false,
+            false,
+            8,
+            128,
+        );
+        let mut stats = crate::runtime::batch::BatchProcessingStats::default();
+        for _ in 0..3 {
+            stats
+                .prepare
+                .preparation
+                .record(std::time::Duration::from_nanos(250));
+        }
+        for _ in 0..4 {
+            metrics.merge_batch_processing_stats(&stats);
+        }
+        let recoverable = crate::runtime::recovery::RecoverableErrorState::new(1);
+        let scrape = metrics
+            .build_runtime_metrics_snapshot(healthy_snapshot(), recoverable.snapshot())
+            .render_prometheus();
+        assert!(
+            scrape.lines().any(|line| line
+                == r#"rustcdc_runtime_prepare_latency_seconds_sum{sink="kafka"} 0.000003"#)
+        );
+        assert!(scrape.lines().any(
+            |line| line == r#"rustcdc_runtime_prepare_latency_seconds_count{sink="kafka"} 12"#
+        ));
     }
 
     /// A transform failure is dead-lettered before delivery, so it is counted in the prepare

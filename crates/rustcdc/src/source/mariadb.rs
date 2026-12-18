@@ -48,8 +48,9 @@ use super::mysql::{
 ///     .with_database("mydb".to_string());
 /// # }
 /// ```
+#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(from = "MysqlSourceConfig")]
 pub struct MariaDbSourceConfig(pub(crate) MysqlSourceConfig);
 
 impl Default for MariaDbSourceConfig {
@@ -182,6 +183,25 @@ pub type MariaDbIncrementalSnapshotHandle = MysqlIncrementalSnapshotHandle;
 #[cfg(test)]
 mod tests {
     use super::{MariaDbSourceConfig, ServerFlavor};
+
+    #[test]
+    fn deserialization_preserves_mariadb_dialect_and_rejects_mysql_positioning() {
+        let mut config: MariaDbSourceConfig = serde_json::from_value(serde_json::json!({
+            "host":"localhost", "port":3306, "user":"cdc", "password":"fixture",
+            "database":"example", "server_id":7,"gtid_mode_enabled":true
+        }))
+        .unwrap();
+        assert_eq!(config.server_flavor, ServerFlavor::MariaDb);
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("gtid_mode_enabled")
+        );
+        config.gtid_mode_enabled = false;
+        config.validate().unwrap();
+    }
 
     #[test]
     fn default_flavor_is_mariadb() {

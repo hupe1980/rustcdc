@@ -383,7 +383,6 @@ database = "mydb"
 instance_name = "SQLEXPRESS"
 conn_timeout_secs = 10
 cdc_enabled = true
-cdc_schema = "cdc"
 prereq_pool_size = 2
 stream_poll_interval_ms = 1000
 max_events_per_poll = 1000
@@ -660,86 +659,36 @@ kafka_topic = { brokers = "localhost:9092", topic = "cdc-state", min_replication
 }
 
 #[test]
-fn accepts_source_kind_when_matching_configured_profile() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let config_path: PathBuf = dir.path().join("cdc.toml");
-
-    std::fs::write(
-        &config_path,
-        r#"
-api_version = "v1alpha1"
-
-[source]
-kind = "postgres"
-
+#[cfg(feature = "postgres")]
+fn nested_source_rejects_redundant_and_conflicting_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cdc.toml");
+    let config = r#"api_version = "v1"
 [source.postgres]
 host = "localhost"
-port = 5432
 user = "cdc_user"
 password = { env = "CDC_TEST_SOURCE_PASSWORD" }
 database = "mydb"
 replication_slot_name = "cdc_slot"
 publication_name = "cdc_pub"
-conn_timeout_secs = 10
-stream_poll_interval_ms = 100
-max_events_per_poll = 1000
-table_include_list = []
-table_exclude_list = []
-
-[source.postgres.transport]
-mode = "plaintext"
 
 [sink]
 type = "stdout"
 
 [state]
 dir = "/tmp/cdc-state"
-"#,
-    )
-    .expect("write config");
-
-    load(&config_path).expect("matching source.kind should load");
-}
-
-/// A `[source.mysql]` block under `kind = "postgres"` must not load.
-///
-/// Gated on `mysql` because the *reason* it fails differs by build: with the connector
-/// compiled in, deserialization fails on the mismatch this test is about; without it, the
-/// config is rejected earlier by `reject_uncompiled_source_driver`, which is a different
-/// property with its own tests in `tests/config_roundtrip.rs`.
-#[test]
-#[cfg(feature = "mysql")]
-fn rejects_source_kind_when_not_matching_configured_profile() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let config_path: PathBuf = dir.path().join("cdc.toml");
-
-    std::fs::write(
-        &config_path,
-        r#"
-api_version = "v1alpha1"
-
-[source]
-kind = "postgres"
-
-[source.mysql]
-host = "mysql.internal"
-port = 3306
-
-[sink]
-type = "stdout"
-
-[state]
-dir = "/tmp/cdc-state"
-"#,
-    )
-    .expect("write config");
-
-    let err = load(&config_path).expect_err("mismatched source.kind should fail");
-    assert!(
-        err.to_string().contains("missing field")
-            || err.to_string().contains("failed to deserialize"),
-        "unexpected error: {err}"
-    );
+"#;
+    std::fs::write(&path, config).unwrap();
+    load(&path).expect("the table alone selects the driver");
+    for kind in ["postgres", "mysql"] {
+        let with_kind = config.replace(
+            "[source.postgres]",
+            &format!("[source]\nkind = '{kind}'\n[source.postgres]"),
+        );
+        std::fs::write(&path, with_kind).unwrap();
+        let err = load(&path).expect_err("kind must never be silently discarded");
+        assert!(err.to_string().contains("remove source.kind"), "{err}");
+    }
 }
 
 /// `write_mode` is not a key: a knob with one legal value invited operators to believe an
@@ -1172,7 +1121,7 @@ type = "stdout"
 [state]
 dir = "/tmp/cdc-state"
 
-[transform_runtime]
+[pipeline.transform_runtime]
 mode = "wasm"
 "#,
     )
@@ -1218,7 +1167,7 @@ type = "stdout"
 [state]
 dir = "/tmp/cdc-state"
 
-[[transforms]]
+[[pipeline.transforms]]
 name = "bad"
 "#,
     )

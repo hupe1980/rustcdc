@@ -65,7 +65,7 @@ change history.
 | `delete` | WAL / binlog | A row was deleted |
 | `read` | snapshot | Row captured during initial snapshot; logically equivalent to `insert` for consumers |
 | `schema_change` | DDL log, or capture metadata | Captured DDL: `CREATE_TABLE`/`ALTER_TABLE`/`DROP_TABLE` report a change to a table. Rows do not depend on these events: each carries its own `shape`. See [Schema Evolution](@/docs/schema-evolution.md#every-row-carries-its-shape) |
-| `truncate` | WAL / binlog / DDL trigger | The table was truncated. PostgreSQL (pgoutput) and MySQL/MariaDB (binlog query event) emit it natively; SQL Server requires `capture_truncate_events = true` |
+| `truncate` | WAL / binlog | PostgreSQL, MySQL and MariaDB report table truncation. SQL Server rejects TRUNCATE on CDC-enabled tables. |
 | `message` | WAL | A logical decoding message the application wrote with `pg_logical_emit_message()` — the table-free transactional outbox. PostgreSQL only, and opt-in via [`capture_logical_messages`](@/docs/config-reference.md#capture-logical-messages). `table` is the synthetic `<prefix>__messages`; `before` is always absent |
 
 ### `before` field availability
@@ -179,15 +179,16 @@ delivery_contract = "at_least_once"   # default
 | Property | Value |
 |---|---|
 | Checkpoint advances | **after** successful delivery |
-| Duplicates after a crash | possible: what was delivered since the last checkpoint write — at most `runtime.checkpoint_interval_ms` (1 s) or `checkpoint_max_events` (100 000) events |
+| Duplicates after a crash | Everything delivered since the last durable checkpoint can replay |
 | Data gaps | impossible |
 | Compatible sinks | all |
 
-This is the safe default. The checkpoint is written once a second, and the source is only
-told a position once it is written, so a crash replays at most the last second of delivered
-events and loses none. Idempotent consumers (Kafka deduplication,
-upsert sinks) handle this transparently. A clean shutdown writes it first and replays
-nothing. Set `checkpoint_interval_ms = 0` to write per batch, at a throughput cost.
+By default the runtime checks whether a second has elapsed or 100,000 events have
+accumulated. These thresholds trigger a write at a checkpoint opportunity. A slow sink,
+large batch or delayed store can extend the replay window. The runtime confirms a source
+position only after persistence. A successful shutdown flushes pending progress.
+Use an idempotent destination. Set `checkpoint_interval_ms = 0` to persist each
+acknowledged batch, at a throughput cost.
 
 ### `effectively_once`
 

@@ -10,32 +10,49 @@ use super::metrics::{
     CorrectnessSample, LATENCY_HISTOGRAM_BUCKETS_US, observe_latency_histogram_bucket,
 };
 
+/// Fast native transforms can finish in less than a microsecond. Preserve the
+/// fractions across batches and convert only when exporting a snapshot.
+#[derive(Debug, Default)]
+pub(crate) struct StageTiming {
+    pub(crate) count: u64,
+    pub(crate) elapsed: std::time::Duration,
+    pub(crate) last_us: u64,
+    pub(crate) buckets: [u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
+}
+
+impl StageTiming {
+    pub(crate) fn record(&mut self, elapsed: std::time::Duration) {
+        self.count = self.count.saturating_add(1);
+        self.elapsed = self.elapsed.saturating_add(elapsed);
+        self.last_us = elapsed.as_micros() as u64;
+        observe_latency_histogram_bucket(&mut self.buckets, self.last_us);
+    }
+
+    pub(crate) fn merge(&mut self, batch: &Self) {
+        if batch.count == 0 {
+            return;
+        }
+        self.count = self.count.saturating_add(batch.count);
+        self.elapsed = self.elapsed.saturating_add(batch.elapsed);
+        self.last_us = batch.last_us;
+        for (sum, count) in self.buckets.iter_mut().zip(batch.buckets) {
+            *sum = sum.saturating_add(count);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct BatchPrepareStats {
-    pub(crate) transform_ops_total: u64,
-    pub(crate) transform_latency_us_total: u64,
-    pub(crate) transform_latency_us_last: u64,
-    pub(crate) transform_latency_us_buckets: [u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    pub(crate) prepare_ops_total: u64,
-    pub(crate) prepare_latency_us_total: u64,
-    pub(crate) prepare_latency_us_last: u64,
-    pub(crate) prepare_latency_us_buckets: [u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    /// Events whose transforms failed and were dead-lettered during this batch.
+    pub(crate) transform: StageTiming,
+    pub(crate) preparation: StageTiming,
     pub(crate) dlq_events_total: u64,
 }
 
 #[derive(Debug, Default)]
 pub struct SinkDeliveryStats {
-    /// Events quarantined to the dead-letter queue during this batch.
+    pub(crate) send: StageTiming,
+    pub(crate) flush: StageTiming,
     pub(crate) dlq_events_total: u64,
-    pub(crate) sink_send_ops_total: u64,
-    pub(crate) sink_send_latency_us_total: u64,
-    pub(crate) sink_send_latency_us_last: u64,
-    pub(crate) sink_send_latency_us_buckets: [u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    pub(crate) sink_flush_ops_total: u64,
-    pub(crate) sink_flush_latency_us_total: u64,
-    pub(crate) sink_flush_latency_us_last: u64,
-    pub(crate) sink_flush_latency_us_buckets: [u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
 }
 
 #[derive(Debug, Default)]
@@ -127,8 +144,8 @@ pub async fn process_batch_events(
         /// The event as it arrived and the error, when a transform failed on it under
         /// `transform_error_policy = "dead_letter"`.
         transform_failure: Option<(rustcdc::core::Event, rustcdc::core::Error)>,
-        transform_latency_us: u64,
-        prepare_latency_us: u64,
+        transform_latency: std::time::Duration,
+        prepare_latency: std::time::Duration,
     }
 
     // The sample travels *with* the event and is collected only after a successful send,
@@ -142,15 +159,6 @@ pub async fn process_batch_events(
     );
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Delivery>(sink_delivery_queue_capacity.max(1));
 
-    // `move` + the explicit `drop(tx)` below are load-bearing. The consumer's exit
-    // condition is `rx.recv() == None`, which only happens once every sender is
-    // gone. Capturing `tx` by reference (the pre-`move` behaviour) left the
-    // original sender alive in this function's scope for as long as
-    // `try_join!` ran — and `try_join!` was waiting on the consumer, which was
-    // waiting on `recv()`. The result was a deadlock on every batch: all events
-    // of the first batch were delivered, then the pipeline hung forever with no
-    // checkpoint written and no error logged.
-    // Captured before the consumer borrows the sink for the batch.
     let sink_name = sink.name().to_string();
     let dead_letter_transform_failures = transform_pipeline.dead_letters_failures();
     let producer = async move {
@@ -172,7 +180,7 @@ pub async fn process_batch_events(
                     None => return Err(error.into()),
                 },
             };
-            let transform_latency_us = transform_started.elapsed().as_micros() as u64;
+            let transform_latency = transform_started.elapsed();
             let prepared = transformed.map(|mut event| {
                 let sample = CorrectnessSample::from_event(&event);
                 let shape = transform_pipeline.row_shapes().prepare(&mut event);
@@ -182,33 +190,16 @@ pub async fn process_batch_events(
             Ok::<EventPrepareResult, AppError>(EventPrepareResult {
                 prepared,
                 transform_failure,
-                transform_latency_us,
-                prepare_latency_us: prepare_started.elapsed().as_micros() as u64,
+                transform_latency,
+                prepare_latency: prepare_started.elapsed(),
             })
         }))
         .buffered(prepare_parallelism.max(1));
 
         let mut stats = BatchPrepareStats::default();
         while let Some(event_result) = per_event_results.try_next().await? {
-            stats.transform_ops_total = stats.transform_ops_total.saturating_add(1);
-            stats.transform_latency_us_total = stats
-                .transform_latency_us_total
-                .saturating_add(event_result.transform_latency_us);
-            stats.transform_latency_us_last = event_result.transform_latency_us;
-            observe_latency_histogram_bucket(
-                &mut stats.transform_latency_us_buckets,
-                event_result.transform_latency_us,
-            );
-
-            stats.prepare_ops_total = stats.prepare_ops_total.saturating_add(1);
-            stats.prepare_latency_us_total = stats
-                .prepare_latency_us_total
-                .saturating_add(event_result.prepare_latency_us);
-            stats.prepare_latency_us_last = event_result.prepare_latency_us;
-            observe_latency_histogram_bucket(
-                &mut stats.prepare_latency_us_buckets,
-                event_result.prepare_latency_us,
-            );
+            stats.transform.record(event_result.transform_latency);
+            stats.preparation.record(event_result.prepare_latency);
 
             if let Some((event, error)) = event_result.transform_failure {
                 dead_letter_transform_failure(dlq, &sink_name, &event, error.into()).await?;
@@ -222,10 +213,8 @@ pub async fn process_batch_events(
             }
         }
 
-        // Close the delivery channel so the consumer's `recv()` observes
-        // end-of-batch and exits. A completed future inside `try_join!` is not
-        // dropped until the join resolves, so relying on the future's drop to
-        // release the sender would deadlock — the drop must be explicit.
+        // The consumer needs EOF to finish. Keeping a sender until try_join!
+        // returns would leave both sides waiting forever.
         drop(tx);
 
         Ok::<BatchPrepareStats, AppError>(stats)
@@ -250,8 +239,7 @@ pub async fn process_batch_events(
                         if buffered_since_flush > 0 {
                             let sink_flush_started = std::time::Instant::now();
                             flush_sink_with_timeout(sink, sink_flush_timeout_ms).await?;
-                            let sink_flush_latency_us = sink_flush_started.elapsed().as_micros() as u64;
-                            record_sink_flush(&mut stats, sink_flush_latency_us);
+                            stats.flush.record(sink_flush_started.elapsed());
                             buffered_since_flush = 0;
                         }
                         continue;
@@ -342,24 +330,14 @@ pub async fn process_batch_events(
                 lineage_flows.record_through(origin, target, &event, shape.as_ref(), children);
             }
 
-            let sink_send_latency_us = sink_send_started.elapsed().as_micros() as u64;
-            stats.sink_send_ops_total = stats.sink_send_ops_total.saturating_add(1);
-            stats.sink_send_latency_us_total = stats
-                .sink_send_latency_us_total
-                .saturating_add(sink_send_latency_us);
-            stats.sink_send_latency_us_last = sink_send_latency_us;
-            observe_latency_histogram_bucket(
-                &mut stats.sink_send_latency_us_buckets,
-                sink_send_latency_us,
-            );
+            stats.send.record(sink_send_started.elapsed());
 
             buffered_since_flush += 1;
             if buffered_since_flush >= flush_interval {
                 let sink_flush_started = std::time::Instant::now();
                 flush_sink_with_timeout(sink, sink_flush_timeout_ms).await?;
 
-                let sink_flush_latency_us = sink_flush_started.elapsed().as_micros() as u64;
-                record_sink_flush(&mut stats, sink_flush_latency_us);
+                stats.flush.record(sink_flush_started.elapsed());
                 buffered_since_flush = 0;
             }
         }
@@ -368,8 +346,7 @@ pub async fn process_batch_events(
             let sink_flush_started = std::time::Instant::now();
             flush_sink_with_timeout(sink, sink_flush_timeout_ms).await?;
 
-            let sink_flush_latency_us = sink_flush_started.elapsed().as_micros() as u64;
-            record_sink_flush(&mut stats, sink_flush_latency_us);
+            stats.flush.record(sink_flush_started.elapsed());
         }
 
         Ok::<_, AppError>((stats, committed_correctness_samples, lineage_flows))
@@ -517,18 +494,6 @@ pub(crate) async fn process_batch_events_with_optional_checkpoint_barrier(
             Err(err)
         }
     }
-}
-
-fn record_sink_flush(stats: &mut SinkDeliveryStats, sink_flush_latency_us: u64) {
-    stats.sink_flush_ops_total = stats.sink_flush_ops_total.saturating_add(1);
-    stats.sink_flush_latency_us_total = stats
-        .sink_flush_latency_us_total
-        .saturating_add(sink_flush_latency_us);
-    stats.sink_flush_latency_us_last = sink_flush_latency_us;
-    observe_latency_histogram_bucket(
-        &mut stats.sink_flush_latency_us_buckets,
-        sink_flush_latency_us,
-    );
 }
 
 async fn send_event_with_timeout(
@@ -680,7 +645,7 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("process_batch_events deadlocked (batch_len={batch_len})"))
             .expect("batch must succeed");
-            assert_eq!(stats.delivery.sink_send_ops_total, batch_len as u64);
+            assert_eq!(stats.delivery.send.count, batch_len as u64);
         }
     }
 

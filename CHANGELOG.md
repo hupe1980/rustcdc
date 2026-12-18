@@ -5,6 +5,62 @@ All notable changes to this project are documented here.
 The project is pre-1.0. Minor version bumps may contain breaking changes; each one lists
 what breaks and what to do about it.
 
+## 0.28.0
+
+Check your profile with `rustcdc validate-config -c cdc.toml`, then run
+`rustcdc doctor pipeline -c cdc.toml --json` against the target services.
+
+### Breaking changes and upgrade steps
+
+- **PostgreSQL and Redis checkpoints** verify ownership on each mutation. Stop old
+  writers and [plan a fresh snapshot or replay](https://hupe1980.github.io/rustcdc/docs/operations/#remote-checkpoint-recovery).
+  Initialize new namespaces with `init-state`. Old blobs and mirrors cannot be imported.
+  PostgreSQL requires verified TLS. Redis requires a durable single primary and
+  `EVAL_RO` for inspection.
+- **Configuration** requires driver settings and filters inside the selected source
+  table. Remove inner `type` and `source.kind`, and set `require_primary` once.
+  Use `[[pipeline.transforms]]`, `[pipeline.transform_runtime]` and per-sink codecs
+  instead of root transforms and `[format]`. Give each named sink a unique nonblank
+  name and its own route binding.
+- **Capture** enforces `source.require_primary`. MySQL and MariaDB require full row
+  images and metadata, a direct global `REPLICATION SLAVE` grant and readable binlog
+  coordinates. Set `gtid_mode_enabled = false` for MariaDB and verify its own file
+  and position before resuming.
+- **PostgreSQL** rejects incompatible or busy slots, including ordinary slots when
+  `failover_slot = true`. Preserve slot progress before migrating. Remove
+  `[incremental_snapshot]` for blocking snapshots, including `--snapshot-table`.
+  Reconcile skipped bootstraps and review keys and in-flight snapshots for covering
+  primary keys. Event keys and cursors exclude `INCLUDE` columns.
+- **PostgreSQL API** changes `PostgresPrerequisites::slot` to
+  `Option<PostgresSlotStatus>`. Pass a table slice to `prerequisites_with_timeout`
+  or `&[]` to skip table checks. Replace `postgres_slot_visible` with
+  `postgres_slot_compatible` in automation.
+- **SQL Server** needs SELECT on CDC metadata, captured tables and change functions.
+  Remove `cdc_schema` and `capture_truncate_events` from profiles and Rust initializers.
+  Review any leftover `cdc.rustcdc_truncate_events` manually.
+- **Kafka** targets 256 KiB per partition with zero linger. Set `batch_size = 16384`
+  to keep the smaller memory target. The maximum is 32 MiB. A permanent broker
+  rejection after enqueue halts the batch even with dead lettering enabled.
+- **JSONL** requires a regular file. Final symlinks and special files are rejected.
+  Reopen after an interrupted flush. Rotation avoids archive name collisions.
+- **Benchmarking** replaces raw TOML overrides with
+  [numeric settings](https://hupe1980.github.io/rustcdc/docs/performance/#trying-a-setting).
+
+### Diagnostics and performance
+
+- `doctor pipeline` checks source prerequisites, PostgreSQL publication coverage,
+  snapshot keys, failover readiness, offsets and sink destinations. Kafka checks send
+  rendered names to the broker with auto-creation disabled. Review every `sink.topic`
+  finding by `route_index`. Missing permissions data leaves write access unknown.
+- `doctor state` inspects PostgreSQL and Redis checkpoints without taking ownership.
+- Starter profiles link to a versioned editor schema. Use `init --offline` for a local
+  copy or `config-schema` for stdout. Starter generation escapes TOML and refuses symlinks.
+- Kafka uses Krafka 0.40.0 and collects ordered acknowledgements without rescanning
+  the window. Cancelled flushes retain the first failure.
+- `scripts/sustained-load.sh` checks PostgreSQL-to-Kafka throughput, replay and broker
+  pauses. Stage timings retain fractional microseconds. Benchmark cards include
+  partition counts and numeric overrides.
+
 ## 0.27.0
 
 A schema registry that takes OAuth bearer tokens gets them from the identity provider itself,

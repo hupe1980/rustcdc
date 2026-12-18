@@ -20,11 +20,7 @@ pub async fn execute(args: RunArgs, config_path: Option<&Path>) -> Result<(), Ap
     let config_path = config_path.ok_or(crate::error::ConfigError::NoConfigFile)?;
 
     let mut app_config = config::load(config_path)?;
-    config::apply_run_overrides(
-        &mut app_config,
-        args.state_dir.clone(),
-        args.snapshot_tables.clone(),
-    );
+    config::apply_run_overrides(&mut app_config, args.state_dir, args.snapshot_tables)?;
 
     run_pipeline(app_config, args.checkpoint_parity_mode).await
 }
@@ -43,23 +39,22 @@ async fn run_pipeline(
     // Applies to all connector types; each source config validates via its own
     // server-specific mechanism (pg_is_in_recovery, @@global.read_only, etc.).
     if app_config.source.require_primary {
-        match &app_config.source.driver {
+        let primary = match &app_config.source.driver {
             #[cfg(feature = "postgres")]
-            crate::config::schema::SourceDriver::Postgres(pg) => {
-                pg.check_is_primary().await?;
-            }
+            crate::config::schema::SourceDriver::Postgres(pg) => pg.check_is_primary().await?,
             #[cfg(feature = "mysql")]
-            crate::config::schema::SourceDriver::Mysql(mysql) => {
-                mysql.check_is_primary().await?;
-            }
+            crate::config::schema::SourceDriver::Mysql(mysql) => mysql.check_is_primary().await?,
             #[cfg(feature = "mysql")]
             crate::config::schema::SourceDriver::Mariadb(mariadb) => {
-                mariadb.check_is_primary().await?;
+                mariadb.check_is_primary().await?
             }
             #[cfg(feature = "sqlserver")]
             crate::config::schema::SourceDriver::Sqlserver(sqlserver) => {
-                sqlserver.to_runtime_config().check_is_primary().await?;
+                sqlserver.to_runtime_config().check_is_primary().await?
             }
+        };
+        if !primary {
+            return Err(AppError::Other("source.require_primary rejected a read-only or standby endpoint. Connect to the writable primary.".into()));
         }
     }
 
@@ -265,9 +260,6 @@ async fn run_with_runtime_state(
     let runtime_config =
         RuntimeConfig::new(source_config, checkpoint, schema_history).with_options(options);
 
-    // `snapshot_tables` and `incremental_snapshot` are two bootstrapping paths for the
-    // same job, and the loader rejects setting both — a runtime that received both would
-    // read every listed table twice.
     let runtime_config = if let Some(incremental) = app_config.incremental_snapshot.as_ref() {
         // Installed even when `tables` is empty: the driver is what services
         // `execute_snapshot` on a running pipeline, and it adopts unfinished tables from

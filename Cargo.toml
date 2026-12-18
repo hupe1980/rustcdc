@@ -1,21 +1,5 @@
-# rustcdc — workspace root.
-#
-# This manifest defines no package. See `crates/` for the crates themselves:
-#
-#   crates/rustcdc         the library, published to crates.io
-#   crates/rustcdc-server  the server binary and container image
-#   crates/crash-workers   binaries the process-crash suites spawn
-#   crates/xtask           the `cargo xtask` task runner
-#
 [workspace]
-# A virtual manifest: the root defines the workspace and owns nothing itself. Every crate
-# lives under `crates/`, so `cargo package` collects one crate's directory and nothing else
-# — a package at the root would collect the whole repository.
 members = ["crates/*"]
-# `cargo build` builds the product: library *and* server binary. `crash-workers` and `xtask`
-# are members but not default ones: the suites build the workers, `cargo xtask` builds the
-# runner. CI addresses packages explicitly with `-p`, because a bare `--features …` is
-# ambiguous across members.
 default-members = ["crates/rustcdc", "crates/rustcdc-server"]
 # The libFuzzer targets need a nightly toolchain and `cargo fuzz`. Excluding them keeps
 # `cargo build` on stable from depending on either; `crates/rustcdc-server/tests/fuzz_properties.rs`
@@ -23,17 +7,10 @@ default-members = ["crates/rustcdc", "crates/rustcdc-server"]
 exclude = ["crates/rustcdc-server/fuzz"]
 resolver = "2"
 
-# One version for the repository. The library and the server ship from the same commit
-# and are tested only against each other, so a split version line would encode a
-# compatibility question that does not exist.
 [workspace.package]
-version = "0.27.0"
+version = "0.28.0"
 edition = "2024"
-# `wasmtime` 51 sets this floor; krafka 0.37 and iceberg 0.11 are the next constraint at
-# 1.95. Declaring a lower number would hand anyone a resolver error instead of a documented
-# requirement.
-# It covers the server with every feature, which is what the MSRV job checks: `wasm` is
-# optional, but a floor that only held for the default build is not the one the image needs.
+# Wasmtime 51 sets the MSRV for the all-features server.
 rust-version = "1.97.0"
 authors = ["hupe1980"]
 license = "MIT OR Apache-2.0"
@@ -50,7 +27,7 @@ homepage = "https://hupe1980.github.io/rustcdc"
 # two copies of the same crate. A member narrows what it takes with
 # `default-features = false` and adds the features it needs; it cannot pick its own version.
 [workspace.dependencies]
-rustcdc = { path = "crates/rustcdc", version = "0.27.0", default-features = false }
+rustcdc = { path = "crates/rustcdc", version = "0.28.0", default-features = false }
 
 base64 = "0.23"
 bytes = "1"

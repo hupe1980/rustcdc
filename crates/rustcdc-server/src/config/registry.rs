@@ -9,6 +9,7 @@ use super::oidc::OidcClientConfig;
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Determines how the schema subject name is constructed for a given event.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SubjectNameStrategy {
@@ -31,6 +32,7 @@ pub enum SubjectNameStrategy {
 ///
 /// Both flavours emit the **same Confluent 5-byte wire framing**; they differ only in
 /// the HTTP API used to register and resolve schemas.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RegistryFlavor {
@@ -56,6 +58,7 @@ pub enum RegistryFlavor {
 /// At most one credential: `username` + `password`, a static `token`, or an `[oidc]`
 /// client whose token is renewed before it expires. Secrets are references
 /// (`{ env = "…" }`, `{ file = "…" }`); the loader refuses a literal.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct ConfluentRegistryConfig {
     /// Schema registry URL.
@@ -183,6 +186,7 @@ pub struct ConfluentRegistryConfig {
 }
 
 /// `registry.apicurio_id_kind`.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ApicurioIdKindConfig {
@@ -192,6 +196,7 @@ pub enum ApicurioIdKindConfig {
 }
 
 /// One Confluent schema reference.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct SchemaReferenceConfig {
     /// The name used inside the schema to refer to the dependency
@@ -204,6 +209,7 @@ pub struct SchemaReferenceConfig {
 }
 
 /// Jittered exponential back-off for transient registry failures.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct RegistryRetryConfig {
     /// Set `false` to disable retries entirely — use this when an outer layer already

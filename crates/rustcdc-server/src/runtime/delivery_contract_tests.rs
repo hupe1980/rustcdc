@@ -22,6 +22,7 @@
 //! is real, and that the reconciliation marker detects it.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -74,6 +75,7 @@ fn resume_sequence(resume_from: Option<&dyn Offset>) -> u64 {
 /// deliberate — it isolates the property under test. Any event missing from the
 /// output is the pipeline's loss, never the source's.
 struct ScriptedStream {
+    read_through: Arc<AtomicU64>,
     total: u64,
     next_seq: u64,
     batch_size: usize,
@@ -107,6 +109,7 @@ impl StreamHandle for ScriptedStream {
             self.next_seq += 1;
             events.push(scripted_event(self.next_seq));
         }
+        self.read_through.store(self.next_seq, Ordering::Relaxed);
         Ok(events)
     }
 
@@ -152,6 +155,7 @@ impl SnapshotHandle for EmptySnapshot {
 }
 
 struct ScriptedSource {
+    read_through: Arc<AtomicU64>,
     total: u64,
     batch_size: usize,
     /// Where `start_stream` was asked to resume from, recorded for assertion.
@@ -178,6 +182,7 @@ impl Source for ScriptedSource {
         let next_seq = resume_sequence(resume_from);
         *self.resumed_from.lock().expect("resume lock") = Some(next_seq);
         Ok(Box::new(ScriptedStream {
+            read_through: Arc::clone(&self.read_through),
             total: self.total,
             next_seq,
             batch_size: self.batch_size,
@@ -208,6 +213,7 @@ impl Source for ScriptedSource {
 
 /// One process lifetime: a runtime, its router, and everything the batch handler needs.
 struct Pipeline {
+    read_through: Arc<AtomicU64>,
     runtime: CdcRuntime,
     router: crate::pipeline::router::TableRouter,
     sink_metrics: crate::sink::SinkMetricsRegistry,
@@ -371,7 +377,9 @@ impl Pipeline {
             runtime_config.options.health_stall_threshold_ms = Some(threshold_ms);
         }
         let mut runtime = CdcRuntime::new(runtime_config).expect("runtime");
+        let read_through = Arc::new(AtomicU64::new(0));
         runtime.register_source(Box::new(ScriptedSource {
+            read_through: Arc::clone(&read_through),
             total,
             batch_size,
             resumed_from: Arc::clone(&resumed_from),
@@ -419,6 +427,7 @@ impl Pipeline {
                 1024,
             ),
             runtime,
+            read_through,
             resumed_from,
         }
     }
@@ -708,6 +717,128 @@ async fn a_shutdown_request_interrupts_a_retry_backoff() {
     );
 }
 
+/// Stall the first HTTP request after the source handed over two rows. A process
+/// loss here must leave the entire stream replayable, including the unread suffix.
+#[tokio::test]
+async fn a_blocked_batch_neither_reads_a_successor_nor_advances_the_checkpoint() {
+    use tokio::io::AsyncReadExt;
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.jsonl");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut p = Pipeline::start(dir.path(), &output, 4, 2, &[]).await;
+    let config = serde_json::from_value(serde_json::json!({
+        "type":"http", "url":format!("http://{}/events",listener.local_addr().unwrap()),
+        "batch_max_events":1, "max_retries":0
+    }))
+    .unwrap();
+    let binding = crate::sink::build_binding(&config, &crate::sink::SinkBuildContext::new(1 << 20))
+        .await
+        .unwrap();
+    p.router = crate::pipeline::router::single(binding);
+    let (_trigger, signals) = super::event_loop::ShutdownSignals::for_tests();
+    let mut exit = None;
+    let loop_config = loop_config_for(&config_for(dir.path(), &output));
+    let _peer = tokio::select! {
+        _ = super::event_loop::execute_event_loop(
+            &mut p.runtime, &mut p.router, &p.transform_pipeline, &p.admin_state,
+            &mut exit, &p.checkpoint_age_source, &mut p.reconciler,
+            &p.sink_metrics, None, loop_config, signals,
+        ) => panic!("delivery exited before the peer replied"),
+        socket = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read_u8().await.unwrap();
+            socket
+        } => socket,
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no request"),
+    };
+    assert_eq!(p.read_through.load(Ordering::Relaxed), 2);
+    p.crash();
+    let mut restarted = Pipeline::start(dir.path(), &output, 4, 2, &[]).await;
+    assert_eq!(restarted.resumed_from(), 0);
+    restarted.pump(2).await;
+    assert_eq!(delivered_ids(&output), vec![1, 2, 3, 4]);
+}
+
+async fn file_dlq(dlq_path: &Path) -> tokio::sync::Mutex<crate::dlq::DeadLetterQueue> {
+    tokio::sync::Mutex::new(
+        crate::dlq::DeadLetterQueue::build(&crate::config::dlq::DlqConfig {
+            enabled: true,
+            target: crate::config::dlq::DlqTarget::File(crate::config::dlq::FileDlqConfig {
+                path: dlq_path.display().to_string(),
+                max_bytes: 1 << 20,
+            }),
+        })
+        .await
+        .expect("dlq builds")
+        .expect("enabled dlq is present"),
+    )
+}
+
+/// A rejection of row one can surface while row two tries to enter a full window.
+/// Only a failure attributable to row two could justify quarantining it.
+#[tokio::test]
+async fn a_deferred_kafka_rejection_cannot_quarantine_the_next_row() {
+    use krafka::testing::{ApiKey, Control, FakeBroker};
+    let broker = FakeBroker::start().await.unwrap();
+    let topic = "cdc.reject";
+    broker.create_topic(topic, 1);
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.jsonl");
+    let dlq_path = dir.path().join("dlq.jsonl");
+    let mut pipeline = Pipeline::start(dir.path(), &output, 2, 2, &[]).await;
+    let config = serde_json::from_value(serde_json::json!({
+        "type":"kafka", "brokers":broker.bootstrap_servers(), "topic":topic,
+        "max_pipelined_sends":1
+    }))
+    .unwrap();
+    let binding = crate::sink::build_binding(&config, &crate::sink::SinkBuildContext::new(1 << 20))
+        .await
+        .unwrap();
+    pipeline.router = crate::pipeline::router::single(binding);
+    pipeline.loop_config.sink_flush_interval_events = 2;
+    broker.on_once(ApiKey::Produce, |_| {
+        Control::Error(krafka::error::ErrorCode::InvalidRecord)
+    });
+
+    std::fs::File::create(&dlq_path).unwrap();
+    let dlq = file_dlq(&dlq_path).await;
+
+    let batch = pipeline.runtime.poll_event_batch().await.expect("poll");
+    let outcome = handle_polled_batch(
+        &mut pipeline.runtime,
+        &mut pipeline.router,
+        &pipeline.transform_pipeline,
+        &pipeline.admin_state,
+        &pipeline.checkpoint_age_source,
+        &mut pipeline.reconciler,
+        &pipeline.loop_config,
+        &pipeline.recovery_policy,
+        &mut pipeline.recoverable,
+        &mut pipeline.metrics,
+        &pipeline.sink_metrics,
+        Some(&dlq),
+        None,
+        batch,
+    )
+    .await;
+
+    assert_eq!(broker.request_count(ApiKey::Produce), 1);
+    pipeline.crash();
+    let mut restarted = Pipeline::start(dir.path(), &output, 2, 2, &[]).await;
+    assert_eq!(
+        restarted.resumed_from(),
+        0,
+        "checkpoint passed a rejected record"
+    );
+    assert!(outcome.is_some(), "a permanent batch failure must halt");
+    assert!(
+        std::fs::read(&dlq_path).unwrap().is_empty(),
+        "the successor was quarantined"
+    );
+    restarted.pump(1).await;
+    assert_eq!(delivered_ids(&output), vec![1, 2]);
+}
+
 /// **A poison event must not be retried.**
 ///
 /// An event that exceeds `runtime.max_event_bytes` is the same size on every attempt.
@@ -772,18 +903,7 @@ async fn a_poison_event_is_quarantined_and_the_batch_completes() {
     let mut pipeline =
         Pipeline::start_with_max_event_bytes(dir.path(), &output, 3, 3, &[], 1).await;
 
-    let dlq = tokio::sync::Mutex::new(
-        crate::dlq::DeadLetterQueue::build(&crate::config::dlq::DlqConfig {
-            enabled: true,
-            target: crate::config::dlq::DlqTarget::File(crate::config::dlq::FileDlqConfig {
-                path: dlq_path.display().to_string(),
-                max_bytes: 1 << 20,
-            }),
-        })
-        .await
-        .expect("dlq builds")
-        .expect("enabled dlq is present"),
-    );
+    let dlq = file_dlq(&dlq_path).await;
 
     let batch = pipeline.runtime.poll_event_batch().await.expect("poll");
     let outcome = handle_polled_batch(

@@ -9,6 +9,7 @@ use std::time::Duration;
 // Sink (transport)
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SinkConfig {
@@ -54,6 +55,7 @@ impl SinkConfig {
 /// The token-type header is documented as optional, and it is sent anyway: without it
 /// Snowflake *guesses*, and its guess is `OAUTH`. A key-pair JWT that arrives unlabelled is
 /// therefore judged as an OAuth token and rejected with a message about the wrong thing.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SnowflakeAuthConfig {
@@ -102,6 +104,7 @@ pub enum SnowflakeAuthConfig {
 }
 
 /// Identity providers Snowflake accepts an attestation from.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SnowflakeWorkloadIdentityProvider {
@@ -230,6 +233,7 @@ impl SnowflakeAuthConfig {
 /// it is why this sink reports `idempotent_delivery_capable = true`.
 ///
 /// [api]: https://docs.snowflake.com/en/user-guide/snowpipe-streaming/snowpipe-streaming-high-performance-rest-api
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SnowflakeSinkConfig {
@@ -430,6 +434,7 @@ impl SnowflakeSinkConfig {
 /// Deduplicate downstream on the primary key plus `source.offset`, or use a `MERGE INTO`.
 ///
 /// [zb]: https://docs.databricks.com/aws/en/ingestion/zerobus-overview
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ZerobusSinkConfig {
@@ -476,6 +481,7 @@ pub struct ZerobusSinkConfig {
 }
 
 /// How the Zerobus sink authenticates to Databricks.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ZerobusAuthConfig {
@@ -597,6 +603,7 @@ impl ZerobusSinkConfig {
 /// table_pattern = "public.orders"
 /// sink          = "orders_kafka"
 /// ```
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct NamedSinkConfig {
     /// Unique name referenced by `[[pipeline.routes]]`.
@@ -607,6 +614,7 @@ pub struct NamedSinkConfig {
 }
 
 /// Configuration for the fan-out meta-sink.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct FanSinkConfig {
     /// The children, in order. Each receives every event, shaped by its own `transforms`.
@@ -614,6 +622,7 @@ pub struct FanSinkConfig {
 }
 
 /// One fan-out child: a sink, and the rules that shape this child's copy of each event.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct FanChildConfig {
     #[serde(flatten)]
@@ -624,12 +633,14 @@ pub struct FanChildConfig {
     pub transforms: Vec<super::pipeline::TransformRuleConfig>,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct StdoutSinkConfig {}
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct FileJsonlSinkConfig {
-    /// Destination file path.  The parent directory must exist.
+    /// Destination file path. Startup creates missing parent directories.
     pub path: PathBuf,
 
     /// Rotate after this many bytes (0 = never rotate, default 100 MiB).
@@ -649,6 +660,7 @@ fn default_fsync_every() -> u32 {
     1
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct HttpSinkConfig {
     /// Target endpoint URL.
@@ -737,6 +749,7 @@ pub struct HttpSinkConfig {
 }
 
 /// Standard Webhooks signing for the HTTP sink.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct HttpSigningConfig {
     /// Signature scheme — `hmac_sha256` (`v1`) or `ed25519` (`v1a`).
@@ -893,6 +906,7 @@ fn default_http_backoff_multiplier() -> f64 {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// What the Iceberg sink writes.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum IcebergLayout {
@@ -908,6 +922,7 @@ pub enum IcebergLayout {
 /// Exactly one variant, chosen by the table key: `[sink.catalog.rest]` or
 /// `[sink.catalog.s3tables]`. A flattened enum rather than two `Option` fields, so
 /// "both" and "neither" are unrepresentable instead of validated.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub enum IcebergCatalogConfig {
@@ -946,6 +961,7 @@ impl IcebergCatalogConfig {
 /// Credentials come from the standard AWS chain (environment, profile, IMDS, EKS web
 /// identity) rather than from this file — the same chain the `glue` codec and the MSK IAM
 /// SASL mechanism use. There is deliberately no place to write an access key here.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct IcebergS3TablesCatalogConfig {
@@ -958,6 +974,7 @@ pub struct IcebergS3TablesCatalogConfig {
     pub endpoint_url: Option<String>,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct IcebergRestCatalogConfig {
     /// Iceberg REST catalog base URI.
@@ -1042,6 +1059,7 @@ fn validate_optional_secret(secret: &Option<SecretString>, field: &str) -> Resul
     Ok(())
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct IcebergSinkConfig {
     /// Iceberg catalog backend configuration.
@@ -1121,6 +1139,7 @@ pub struct IcebergSinkConfig {
 /// flush — metadata that is read in full on every planning pass and never shrinks on
 /// its own. Expiry drops snapshots past the retention window and the manifests only
 /// they referenced.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct IcebergSnapshotExpiryConfig {
     /// Run expiry after commits (default: `false`).
@@ -1450,6 +1469,7 @@ fn default_iceberg_retry_backoff_max_ms() -> u64 {
 // Kafka sink + shared Kafka types
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KafkaSecurityProtocol {
@@ -1485,6 +1505,7 @@ impl KafkaSecurityProtocol {
 }
 
 /// SASL mechanism.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KafkaSaslMechanism {
@@ -1506,6 +1527,7 @@ pub enum KafkaSaslMechanism {
     AwsMskIam,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KafkaCompression {
@@ -1517,6 +1539,7 @@ pub enum KafkaCompression {
     Zstd,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KafkaDeliveryMode {
@@ -1546,6 +1569,7 @@ impl KafkaCompression {
     }
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct KafkaSecurityConfig {
     /// Kafka security protocol.
@@ -1608,6 +1632,7 @@ impl Default for KafkaSecurityConfig {
 }
 
 /// SASL authentication parameters.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct KafkaSaslConfig {
     /// Mechanism to negotiate.
@@ -1648,6 +1673,7 @@ pub struct KafkaSaslConfig {
 }
 
 /// Transport-level tuning for every Kafka connection this sink opens.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default)]
 pub struct KafkaTransportConfig {
     /// TCP keepalive probe interval, in milliseconds. `0` leaves the OS default.
@@ -1753,6 +1779,7 @@ impl KafkaTransportConfig {
     }
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct KafkaSinkConfig {
     /// Comma-separated broker list.
@@ -1813,11 +1840,12 @@ pub struct KafkaSinkConfig {
     #[serde(default)]
     pub compression_level: Option<i32>,
 
-    /// Bytes accumulated per partition batch before a send (default: 16 KiB).
+    /// Kafka producer batch target in bytes per partition (default 256 KiB).
     ///
-    /// Larger batches compress better and cost fewer round-trips; they also raise the
-    /// latency floor of the first event in each batch by up to `linger_ms`.
+    /// Larger batches can reduce requests during bursts and use more memory.
+    /// A flush or the linger deadline can send a smaller batch.
     #[serde(default = "default_kafka_batch_size")]
+    #[cfg_attr(test, schemars(range(min = 1, max = KAFKA_PRODUCER_BUFFER_BYTES)))]
     pub batch_size: usize,
 
     /// How long a partially-filled batch waits for more events (default: `0`).
@@ -1833,19 +1861,10 @@ pub struct KafkaSinkConfig {
     #[serde(default = "default_kafka_linger_ms")]
     pub linger_ms: u64,
 
-    /// Records accepted for delivery before the sink waits for an acknowledgement
-    /// (default: 128).
-    ///
-    /// This is the pipelining window; `1` means one broker round-trip per record. Records still reach the broker in submission order — see
-    /// `KafkaSink::send_encoded` for why that survives pipelining — so per-partition
-    /// ordering is unaffected.
-    ///
-    /// Two other settings cap the effective depth: `runtime.sink_flush_interval_events`,
-    /// because a flush drains the window, and `runtime.sink_delivery_queue_capacity`,
-    /// because it bounds how far the prepare stage may run ahead. Raising this alone past
-    /// either has no effect.
-    ///
-    /// Memory cost is bounded by this many encoded payloads held for retry.
+    /// Maximum queued Kafka records awaiting confirmation per sink (default 128).
+    /// At the limit the next send waits for the oldest acknowledgement. A flush
+    /// drains all responses. A delete and its tombstone count separately.
+    /// The preparation queue has its own limit. Neither limit bounds bytes.
     #[serde(default = "default_kafka_max_pipelined_sends")]
     pub max_pipelined_sends: usize,
 
@@ -1916,6 +1935,7 @@ fn default_tombstones_on_delete() -> bool {
 }
 
 /// Which Kafka record headers the sink attaches to every record it publishes.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KafkaRecordHeaders {
@@ -1945,7 +1965,19 @@ pub enum KafkaRecordHeaders {
     None,
 }
 
+/// Keep offline checks and the producer's byte budget in sync.
+pub(crate) const KAFKA_PRODUCER_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+
 impl KafkaSinkConfig {
+    pub(crate) fn validate_batch_size(&self) -> Result<(), String> {
+        if !(1..=KAFKA_PRODUCER_BUFFER_BYTES).contains(&self.batch_size) {
+            return Err(format!(
+                "sink.kafka.batch_size must be between 1 and {KAFKA_PRODUCER_BUFFER_BYTES} bytes to fit the producer buffer"
+            ));
+        }
+        Ok(())
+    }
+
     /// Parse [`topic`](Self::topic) into the literal name or template it describes.
     ///
     /// The same parser runs at config validation, at sink construction and at preflight,
@@ -2057,9 +2089,7 @@ impl KafkaSinkConfig {
             return Err("sink.kafka.retry_max_attempts must be > 0".to_string());
         }
 
-        if self.batch_size == 0 {
-            return Err("sink.kafka.batch_size must be > 0".to_string());
-        }
+        self.validate_batch_size()?;
 
         if self.max_pipelined_sends == 0 {
             return Err(
@@ -2437,17 +2467,14 @@ fn default_kafka_delivery_mode() -> KafkaDeliveryMode {
 }
 
 fn default_kafka_batch_size() -> usize {
-    16 * 1024
+    256 * 1024
 }
 
 fn default_kafka_linger_ms() -> u64 {
     0
 }
 
-/// Deep enough to fill a 16 KiB batch from typical CDC payloads without waiting, and
-/// bounded so a stalled broker cannot pin an unbounded number of encoded records in
-/// memory. Matches `runtime.sink_delivery_queue_capacity`'s default, which is the other
-/// half of the same window.
+/// The preparation queue can refill while these confirmations are outstanding.
 fn default_kafka_max_pipelined_sends() -> usize {
     128
 }
@@ -2473,6 +2500,7 @@ fn default_kafka_transaction_timeout_ms() -> u64 {
 // Admin Kafka configs (Kafka-backed notification fan-out + signal ingress)
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct AdminNotificationKafkaConfig {
     /// Comma-separated broker list.
@@ -2506,6 +2534,7 @@ pub struct AdminNotificationKafkaConfig {
     pub security: KafkaSecurityConfig,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct AdminSignalIngressKafkaConfig {
     /// Comma-separated broker list.

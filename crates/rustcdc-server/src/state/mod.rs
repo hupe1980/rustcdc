@@ -27,6 +27,10 @@ pub(crate) struct CheckpointBox {
 
 #[async_trait]
 impl Checkpoint for CheckpointBox {
+    fn ensure_active(&self) -> rustcdc::core::Result<()> {
+        self.inner.ensure_active()
+    }
+
     async fn save(&mut self, offset: &dyn Offset, committed_event_count: u64) -> RtResult<()> {
         self.inner.save(offset, committed_event_count).await?;
         self.durable.set(committed_event_count);
@@ -128,13 +132,13 @@ pub(crate) struct RuntimeState {
 /// A state-directory or remote-store lease this process holds.
 ///
 /// One type so shutdown has one thing to release. The two backends fence very differently
-/// — an OpenDAL key with a TTL versus a file in the state directory — but the contract they
+/// — an atomic store mutation versus a file in the state directory — but the contract they
 /// present is identical by design: acquire-or-refuse at startup, re-assert before durable
 /// writes, release on a clean exit so a successor need not wait out the TTL.
 #[derive(Clone)]
 pub(crate) enum StateLease {
-    /// `redis` / `postgresql`, held as an OpenDAL key.
-    Remote(std::sync::Arc<offset::opendal::OwnedLease>),
+    /// `redis` / `postgresql`, conditional on the acquisition token.
+    Remote(std::sync::Arc<offset::remote::Owner>),
     /// `local_fs`, held as a file beside the checkpoint.
     LocalFs(std::sync::Arc<offset::local_fs::OwnedStateDir>),
 }
@@ -157,6 +161,7 @@ impl StateLease {
 /// Source of checkpoint freshness metrics, resolved at build time.
 #[derive(Clone)]
 pub(crate) enum CheckpointAgeSource {
+    Remote(Arc<offset::remote::Owner>),
     LocalFs {
         checkpoint_dir: PathBuf,
         schema_history_path: PathBuf,
@@ -169,6 +174,7 @@ pub(crate) enum CheckpointAgeSource {
 impl CheckpointAgeSource {
     pub(crate) async fn checkpoint_age_seconds(&self) -> Option<f64> {
         match self {
+            Self::Remote(owner) => owner.age(),
             Self::LocalFs {
                 checkpoint_dir,
                 schema_history_path,
@@ -179,6 +185,7 @@ impl CheckpointAgeSource {
 
     pub(crate) fn backend_name(&self) -> &'static str {
         match self {
+            Self::Remote(owner) => owner.backend_name(),
             Self::LocalFs { .. } => "local_fs",
             Self::KafkaTopic { .. } => "kafka_topic",
         }

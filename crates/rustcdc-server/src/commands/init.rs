@@ -1,10 +1,34 @@
+use std::{fs::File, io::Write};
+
 use crate::{
     cli::{InitArgs, InitProfile},
     error::AppError,
 };
 
+const LOCAL_SCHEMA: &str = "rustcdc.schema.json";
+
 pub async fn execute(args: InitArgs) -> Result<(), AppError> {
-    if args.output.exists() && !args.force {
+    if args.state_dir.to_str().is_none() {
+        return Err(AppError::Other(
+            "--state-dir must be valid UTF-8 for TOML".into(),
+        ));
+    }
+    let Some(name) = args.output.file_name() else {
+        return Err(AppError::Other("--output must name a file".into()));
+    };
+    if args.offline && name.eq_ignore_ascii_case(LOCAL_SCHEMA) {
+        return Err(AppError::Other(format!(
+            "choose an --output distinct from {LOCAL_SCHEMA}"
+        )));
+    }
+    let replace = args.output.is_file();
+    if args.output.is_symlink() || args.output.is_dir() {
+        return Err(AppError::Other(format!(
+            "expected a regular file at {}",
+            args.output.display()
+        )));
+    }
+    if replace && !args.force {
         return Err(AppError::Other(format!(
             "config file already exists at {}. Re-run with --force to replace it.",
             args.output.display()
@@ -26,7 +50,23 @@ pub async fn execute(args: InitArgs) -> Result<(), AppError> {
     std::fs::create_dir_all(&args.state_dir)?;
 
     let template = render_template(&args);
-    std::fs::write(&args.output, template)?;
+    if args.offline {
+        let path = args.output.with_file_name(LOCAL_SCHEMA);
+        // --force applies exclusively to the requested config, never to its sibling.
+        let mut schema = File::create_new(&path).map_err(|e| {
+            AppError::Other(format!(
+                "cannot create {}: {e}. Choose a fresh directory or use config-schema to refresh it",
+                path.display()
+            ))
+        })?;
+        schema.write_all(super::CONFIG_SCHEMA)?;
+    }
+    let mut output = if replace {
+        File::create(&args.output)?
+    } else {
+        File::create_new(&args.output)?
+    };
+    output.write_all(template.as_bytes())?;
 
     let (_profile, next_steps) = match &args.profile {
         InitProfile::Dev => (
@@ -40,7 +80,7 @@ pub async fn execute(args: InitArgs) -> Result<(), AppError> {
     };
 
     println!(
-        "Created secure starter config at {}\n\nNext steps:\n{}\n3. run: cdc --config-file {} validate-config\n4. run: cdc --config-file {} run",
+        "Created secure starter config at {}\n\nNext steps:\n{}\n3. run: rustcdc --config-file {} validate-config\n4. run: rustcdc --config-file {} run",
         args.output.display(),
         next_steps,
         args.output.display(),
@@ -51,10 +91,17 @@ pub async fn execute(args: InitArgs) -> Result<(), AppError> {
 }
 
 fn render_template(args: &InitArgs) -> String {
-    match &args.profile {
+    let body = match &args.profile {
         InitProfile::Dev => render_dev_template(args),
         InitProfile::Prod => render_prod_template(args),
+    };
+    if args.offline {
+        return format!("#:schema ./{LOCAL_SCHEMA}\n{body}");
     }
+    format!(
+        "#:schema https://raw.githubusercontent.com/hupe1980/rustcdc/v{}/crates/rustcdc-server/schema/config.json\n{body}",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 fn render_dev_template(args: &InitArgs) -> String {
@@ -86,7 +133,7 @@ mode = "plaintext"
 type = "stdout"
 
 [state]
-dir = "{state_dir}"
+dir = {state_dir}
 
 [runtime]
 max_buffer_size = 1000
@@ -103,14 +150,14 @@ initial_delay_ms = 300
 max_delay_ms = 10000
 
 [admin]
-bind = "{admin_bind}"
+bind = {admin_bind}
 probe_auth_mode = "allow_unauthenticated_loopback"
 
 [observability]
 service_name = "cdc-server-dev"
 "#,
-        state_dir = args.state_dir.display(),
-        admin_bind = args.admin_bind
+        state_dir = toml::Value::String(args.state_dir.display().to_string()),
+        admin_bind = toml::Value::String(args.admin_bind.clone())
     )
 }
 
@@ -161,7 +208,7 @@ tables = []
 type = "stdout"
 
 [state]
-dir = "{state_dir}"
+dir = {state_dir}
 
 [runtime]
 max_buffer_size = 1000
@@ -178,7 +225,7 @@ initial_delay_ms = 300
 max_delay_ms = 10000
 
 [admin]
-bind = "{admin_bind}"
+bind = {admin_bind}
 read_token = {{ env = "RUSTCDC_ADMIN_READ_TOKEN" }}
 write_token = {{ env = "RUSTCDC_ADMIN_WRITE_TOKEN" }}
 # Required whenever write-capable signalling is enabled, and the template used to
@@ -186,7 +233,7 @@ write_token = {{ env = "RUSTCDC_ADMIN_WRITE_TOKEN" }}
 # `validate-config` step this command prints as its own next step. A write signal
 # whose outcome is only visible in the admin process's memory is not an audit trail;
 # swap in `[admin.notification_kafka]` if the durable channel should be a topic.
-notification_log_file = "{state_dir}/admin-notifications.jsonl"
+notification_log_file = {notification_log_file}
 
 [admin.tls]
 cert_file = "/etc/cdc/admin/tls.crt"
@@ -197,8 +244,14 @@ client_ca_file = "/etc/cdc/admin/clients-ca.crt"
 [observability]
 service_name = "cdc-server"
 "#,
-        state_dir = args.state_dir.display(),
-        admin_bind = args.admin_bind
+        state_dir = toml::Value::String(args.state_dir.display().to_string()),
+        notification_log_file = toml::Value::String(
+            args.state_dir
+                .join("admin-notifications.jsonl")
+                .display()
+                .to_string()
+        ),
+        admin_bind = toml::Value::String(args.admin_bind.clone())
     )
 }
 
@@ -212,6 +265,7 @@ mod tests {
         InitArgs {
             output: PathBuf::from("cdc.toml"),
             force: false,
+            offline: false,
             profile,
             state_dir: PathBuf::from("/var/lib/cdc/state"),
             admin_bind: "127.0.0.1:8080".to_string(),

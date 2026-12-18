@@ -27,6 +27,7 @@ fn bool_true() -> bool {
 /// [pipeline.transforms.actions]
 /// # ...
 /// ```
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct PipelineConfig {
     /// Ordered transform rules applied before sink delivery.
@@ -58,6 +59,7 @@ pub struct PipelineConfig {
 /// table_pattern = "public.orders"   # glob (supports * and ?)
 /// sink = "kafka_avro"               # references [[sinks]] name
 /// ```
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct RouteConfig {
     /// Glob pattern matched against `event.table` (e.g. `"public.*"`, `"*.orders"`).
@@ -66,10 +68,55 @@ pub struct RouteConfig {
     pub sink: String,
 }
 
+/// Resolve in first-match order before any destination opens a connection.
+/// Two bindings with the same name would silently replace one another.
+pub(crate) fn resolve_routes<'a>(
+    routes: &[RouteConfig],
+    sinks: &'a [super::sink::NamedSinkConfig],
+) -> Result<Vec<&'a super::sink::SinkConfig>, crate::error::ConfigError> {
+    use crate::error::ConfigError::Invalid;
+    let mut declared = BTreeMap::new();
+    for (i, sink) in sinks.iter().enumerate() {
+        if sink.name.trim().is_empty() {
+            return Err(Invalid(format!("sinks[{i}].name must not be blank")));
+        }
+        if declared
+            .insert(sink.name.as_str(), Some(&sink.sink))
+            .is_some()
+        {
+            return Err(Invalid(format!(
+                "duplicate sinks[{i}].name. Give each destination a unique name."
+            )));
+        }
+    }
+    let mut resolved = Vec::with_capacity(routes.len());
+    for (i, route) in routes.iter().enumerate() {
+        let slot = declared.get_mut(route.sink.as_str()).ok_or_else(|| {
+            Invalid(format!(
+                "pipeline.routes[{i}] references unknown sink {:?}",
+                route.sink
+            ))
+        })?;
+        resolved.push(slot.take().ok_or_else(|| {
+            Invalid(format!(
+                "Named sink {:?} must be owned by exactly one route",
+                route.sink
+            ))
+        })?);
+    }
+    if let Some((name, _)) = declared.into_iter().find(|(_, s)| s.is_some()) {
+        return Err(Invalid(format!(
+            "No route references named sink {name:?}. Add a route or remove that sink."
+        )));
+    }
+    Ok(resolved)
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Transform runtime
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct TransformRuntimeConfig {
     #[serde(default)]
@@ -79,6 +126,7 @@ pub struct TransformRuntimeConfig {
     pub wasm: WasmTransformConfig,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TransformRuntimeMode {
@@ -87,6 +135,7 @@ pub enum TransformRuntimeMode {
     Wasm,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct WasmTransformConfig {
     /// Path to a compiled `.wasm` module implementing the transform ABI.
@@ -210,6 +259,7 @@ fn default_wasm_instance_pool_size() -> usize {
 // Transform rules
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct TransformRuleConfig {
     /// Rule name for logs and debugging.
@@ -224,6 +274,7 @@ pub struct TransformRuleConfig {
     pub actions: Vec<TransformActionConfig>,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct TransformWhenConfig {
     #[serde(default)]
@@ -237,6 +288,7 @@ pub struct TransformWhenConfig {
     pub ops: Vec<String>,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TransformActionConfig {
@@ -363,6 +415,7 @@ pub enum TransformActionConfig {
 }
 
 /// One masking rule.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MaskRuleConfig {
@@ -416,6 +469,7 @@ fn default_redact_placeholder() -> String {
     "***".to_string()
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TransformMetadataField {
@@ -429,6 +483,7 @@ pub enum TransformMetadataField {
     PrimaryKey,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TransformKeySource {

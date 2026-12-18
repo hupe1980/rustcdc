@@ -20,15 +20,6 @@ binary and runs on your Tokio runtime, with no JVM and no Kafka Connect.
 > container image is [`rustcdc-server`](https://github.com/hupe1980/rustcdc/tree/main/crates/rustcdc-server),
 > in the same repository and at the same version.
 
-## Why this exists
-
-Embedding multi-database CDC usually means embedding a JVM (Debezium's engine) or running a
-platform, and the Rust alternatives are single-database. rustcdc is an ordinary crates.io
-dependency on one `rustls` stack: it speaks the PostgreSQL replication protocol with its own
-client, and decodes pgoutput, the MySQL binlog and SQL Server change tables itself. The
-[comparison page](https://hupe1980.github.io/rustcdc/docs/library-parity-matrix/) has the
-side-by-side, including where Supabase `etl` is the better pick.
-
 ## Status
 
 **Pre-1.0.** The public API may still change, and minor versions may contain breaking
@@ -112,6 +103,11 @@ something the runtime cannot see — your own transaction, a two-phase commit, a
 per-branch error handling. The full loop, and why the acknowledgement is a separate step, is in
 the **[getting started guide](https://hupe1980.github.io/rustcdc/docs/embedding/)**.
 
+For JSONL output, `FileJsonlSink::inspect_path` checks path structure without opening
+the destination. Use one writer per path. After a failed or cancelled flush, discard
+the handle, inspect the last line for partial output and resume from the durable
+checkpoint. A replay may duplicate records.
+
 ## Read this before writing a sink
 
 Not every event carries a complete row. Applying one as if it were complete writes `NULL` over
@@ -179,7 +175,13 @@ them and fails loud. Check these before your first run:
 
 - **MySQL / MariaDB:** `binlog_row_metadata=FULL` (⚠️ MySQL 8 defaults to `MINIMAL`, under which
   the binlog carries no column names or primary-key flags), `binlog_row_image=FULL`,
-  `binlog_row_value_options=''`, `binlog_format=ROW`, and a unique non-zero `server_id`.
+  `binlog_format=ROW` and a unique non-zero `server_id`. Leave MySQL `binlog_row_value_options` empty.
+  Use `MysqlSourceConfig::prerequisites` to inspect defaults, a direct global `REPLICATION SLAVE`
+  grant and readable log coordinates before connecting. Missing evidence is unknown.
+  `prerequisites_with_tables` also matches visible tables across databases on the same connection.
+  Hidden tables may still generate binlog events.
+  Use `MariaDbSourceConfig` and file-and-position resume on MariaDB. Verify existing binlogs
+  and writer session settings independently.
 - **PostgreSQL:** the replication slot must exist. rustcdc will **not** create it automatically —
   a slot that disappeared mid-life is a data-loss event, and recreating it silently restarts
   capture at the current WAL position. Provision it out of band, or set
@@ -187,7 +189,8 @@ them and fails loud. Check these before your first run:
   **`REPLICATION`** attribute and a direct (non-pooled) connection for the default WAL transport;
   see [`wal_transport`](https://hupe1980.github.io/rustcdc/docs/config-reference/#wal-transport)
   for the fallback when neither is possible.
-- **SQL Server:** CDC enabled on the database and on each captured table. Adding a table later
+- **SQL Server:** CDC enabled on the database and on each captured table. Grant the reader SELECT on [CDC metadata, source tables and capture functions](https://hupe1980.github.io/rustcdc/docs/connectors/sqlserver/).
+  Adding a table later
   with `sys.sp_cdc_enable_table` is supported while the stream is running.
 
 Settings that need **no** change, but whose behaviour is worth knowing:
@@ -225,6 +228,10 @@ source, which for a streaming connector is the normal case. A transaction larger
 `max_buffer_size` is still delivered split, with a WARN naming the transaction id, because a
 permanent silent stall would be worse.
 
+A shared checkpoint store can implement `Checkpoint::ensure_active` to stop new polls
+and source confirmations after ownership loss. Keep this check local and nonblocking.
+The store must also reject stale writes atomically. An in-flight request can still finish.
+
 A checkpoint inside a split transaction records how much of it was delivered, so on PostgreSQL,
 MySQL and MariaDB a restart resumes inside the transaction rather than repeating it.
 
@@ -232,7 +239,7 @@ MySQL and MariaDB a restart resumes inside the transaction rather than repeating
 
 | | |
 |---|---|
-| **Connectors** | PostgreSQL (logical replication / pgoutput; on 14+ a large transaction streams while it runs and is released at its commit), MySQL and MariaDB (binlog, GTID), SQL Server (CDC capture tables) |
+| **Connectors** | PostgreSQL (logical replication / pgoutput; on 14+ a large transaction streams while it runs and is released at its commit), MySQL (GTID or binlog position), MariaDB (binlog position), SQL Server (CDC capture tables) |
 | **Snapshots** | DBLog-style resumable incremental snapshot, pausable and stoppable in flight, implemented once and shared by every connector — including yours. Never writes to the source, so it works on a read replica. Chunk cursors persist inside the checkpoint offset, so a restart resumes at the chunk boundary; `request_incremental_snapshot` adds tables to a running pipeline |
 | **Checkpoints** | In-memory and file-backed; file writes are atomic, fsynced and SHA-256 checksummed, with a single-writer lease, and every filesystem call runs on a blocking worker rather than on your executor |
 | **Transforms** | Masking, filtering, projection, field mapping, routing, unwrapping, outbox — plus a sandboxed WASM stage |
@@ -275,6 +282,7 @@ as `rustcdc_runtime_health{verdict="stalled"} == 1`. See the
 
 | Flag | Enables |
 |---|---|
+| `config-schema` | Derive Schemars metadata for connector settings used by the server’s editor schema generator |
 | `postgres` *(default)* | PostgreSQL connector (pulls in `tls`) |
 | `tls` *(default)* | TLS transport surface |
 | `mysql` / `mariadb` | MySQL and MariaDB connectors (shared transport stack, distinct source identity) |
@@ -403,6 +411,9 @@ The evidence policy, including release-grade classification, is documented under
 [benchmark evidence](https://hupe1980.github.io/rustcdc/docs/reliability-testing/#benchmark-evidence);
 the throughput harness has its own
 [section](https://hupe1980.github.io/rustcdc/docs/reliability-testing/#end-to-end-runtime-throughput).
+
+For a whole pipeline, the [sustained load guide](https://hupe1980.github.io/rustcdc/docs/performance/#sustained-load)
+shows how to measure backlog, tail latency and recovery with a release server, PostgreSQL and Kafka.
 
 The documentation site lives in [`site/`](https://github.com/hupe1980/rustcdc/tree/main/site) and is built with [Zola](https://www.getzola.org/):
 

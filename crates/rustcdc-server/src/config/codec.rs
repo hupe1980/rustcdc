@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::registry::ConfluentRegistryConfig;
 
 /// Per-sink output serialisation codec.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CodecConfig {
@@ -78,6 +79,7 @@ pub enum CodecConfig {
 }
 
 /// Configuration for the `debezium_json` codec.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DebeziumJsonCodecConfig {
@@ -101,6 +103,7 @@ pub struct DebeziumJsonCodecConfig {
 }
 
 /// `decimal_handling_mode` of the `debezium_json` codec.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DebeziumDecimalHandlingMode {
@@ -139,6 +142,7 @@ impl DebeziumJsonCodecConfig {
 /// Credentials and region come from the standard AWS chain (environment,
 /// `~/.aws/credentials`, instance/task role, EKS web identity) — the same chain the
 /// Kafka sink's `aws_msk_iam` mechanism uses, so one IAM identity covers both.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct GlueCodecConfig {
     /// Glue registry name (default: `default-registry`).
@@ -253,6 +257,7 @@ impl CodecConfig {
 /// `[registries.<name>]` pool. Naming the pool keeps one URL, one credential pair and
 /// one retry policy for every sink that talks to the same registry — repeating the
 /// block per sink is how two of them drift apart.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default)]
 pub struct RegistryBinding {
     /// Inline registry connection parameters.
@@ -305,6 +310,7 @@ impl RegistryBinding {
 }
 
 /// Configuration for a registry-backed codec that needs nothing beyond the registry.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default)]
 pub struct RegistryCodecConfig {
     /// Where the schema registry connection comes from.
@@ -319,6 +325,7 @@ impl RegistryCodecConfig {
 }
 
 /// Configuration for the Confluent JSON Schema codec.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct JsonSchemaCodecConfig {
     /// Where the schema registry connection comes from.

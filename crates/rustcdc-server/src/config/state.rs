@@ -13,6 +13,7 @@ fn default_state_dir() -> PathBuf {
 }
 
 /// Per-store (offset) state configuration.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct OffsetStoreConfig {
     /// Root directory for checkpoint files.
@@ -33,6 +34,7 @@ impl Default for OffsetStoreConfig {
 }
 
 /// Per-store (schema history) state configuration.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct SchemaHistoryStoreConfig {
     /// Root directory for schema-history files.
@@ -52,6 +54,7 @@ impl Default for SchemaHistoryStoreConfig {
     }
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct StateConfig {
     /// Offset / checkpoint store configuration.
@@ -63,6 +66,7 @@ pub struct StateConfig {
     pub schema_history: SchemaHistoryStoreConfig,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum StateBackend {
@@ -74,18 +78,19 @@ pub enum StateBackend {
     /// Kafka-topic backed state with checkpoint and schema-history storage in compacted topics.
     KafkaTopic(KafkaTopicStateConfig),
 
-    /// OpenDAL-backed Redis state — checkpoint and schema history stored under two keys.
+    /// Single-primary Redis checkpoint and schema history.
     Redis(RedisStateConfig),
 
-    /// OpenDAL-backed PostgreSQL state — checkpoint and schema history stored in two tables.
+    /// PostgreSQL checkpoint namespace and a separate schema history table.
     Postgresql(PostgresStateConfig),
 }
 
-/// Configuration for the Redis state backend (backed by OpenDAL `services-redis`).
+/// Configuration for the Redis state backend (single primary).
 ///
 /// Credentials are **never** stored inline as plain strings.  Use
 /// `SecretString` inline values (`"redis://localhost"`) or env-var references
 /// (`{ env = "REDIS_URL" }`) for all credential-bearing fields.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct RedisStateConfig {
     /// Redis connection URL, e.g. `redis://localhost:6379` or
@@ -108,7 +113,7 @@ pub struct RedisStateConfig {
     #[serde(default)]
     pub db: i64,
 
-    /// Key prefix for all state records (default `cdc-state/`).
+    /// Key prefix for all state records (default `rustcdc-state/`).
     #[serde(default = "default_redis_key_root")]
     pub key_root: String,
 }
@@ -125,10 +130,43 @@ impl Default for RedisStateConfig {
     }
 }
 
+impl RedisStateConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        use redis::{ConnectionAddr, IntoConnectionInfo};
+        let url = self.url.resolve().unwrap_or_default();
+        let info = url
+            .as_str()
+            .into_connection_info()
+            .map_err(|_| "invalid Redis state URL")?;
+        let secure = match info.addr() {
+            ConnectionAddr::TcpTls {
+                insecure: false, ..
+            } => true,
+            ConnectionAddr::Tcp(host, _) => {
+                matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+                    && info.redis_settings().username().is_none()
+                    && info.redis_settings().password().is_none()
+                    && self.username.is_none()
+                    && self.password.is_none()
+            }
+            _ => false,
+        };
+        if !secure
+            || url.contains('#')
+            || self.key_root.trim_end_matches('/').trim().is_empty()
+            || self.db < 0
+        {
+            return Err("Redis state requires verified rediss:// (redis:// only on credential-free loopback), a nonnegative db and a key_root".into());
+        }
+        Ok(())
+    }
+}
+
 fn default_redis_key_root() -> String {
     "rustcdc-state/".to_string()
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct PostgresStateConfig {
     /// PostgreSQL connection URL used for the durable state backend.
@@ -139,7 +177,7 @@ pub struct PostgresStateConfig {
     /// (`{ env = "POSTGRES_STATE_URL" }`) instead of an inline value.
     pub url: SecretString,
 
-    /// Table storing the checkpoint artifact.
+    /// Bound namespace in the fixed checkpoint table.
     #[serde(default = "default_checkpoint_table")]
     pub checkpoint_table: String,
 
@@ -164,6 +202,23 @@ impl PostgresStateConfig {
         if resolved.trim().is_empty() {
             return Err("state.backend.postgres.url must not be empty".to_string());
         }
+        let table = &self.schema_history_table;
+        if self.checkpoint_table.trim().is_empty()
+            || table.is_empty()
+            || table.len() > 63
+            || table == "rustcdc_checkpoints"
+            || !table
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Err("PostgreSQL state needs a checkpoint namespace and a separate simple schema_history_table identifier".into());
+        }
+        let options = resolved
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .map_err(|_| "invalid PostgreSQL state URL")?;
+        if options.get_socket().is_some() || options.get_host().starts_with('/') {
+            return Err("PostgreSQL state requires TCP with verified TLS".into());
+        }
         Ok(())
     }
 }
@@ -176,6 +231,7 @@ fn default_schema_history_table() -> String {
     "rustcdc_state_schema_history".to_string()
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KafkaStateDurabilityProfile {
@@ -184,6 +240,7 @@ pub enum KafkaStateDurabilityProfile {
     Development,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct KafkaTopicStateConfig {
     /// Comma-separated broker list.

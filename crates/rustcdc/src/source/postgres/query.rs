@@ -213,7 +213,8 @@ pub(super) async fn query_publication_primary_keys(
             JOIN pg_catalog.pg_index index_def
               ON index_def.indrelid = class_def.oid
              AND index_def.indisprimary
-            JOIN LATERAL unnest(index_def.indkey) WITH ORDINALITY AS key_attnum(attnum, ord) ON TRUE
+            JOIN LATERAL unnest(index_def.indkey) WITH ORDINALITY AS key_attnum(attnum, ord)
+              ON key_attnum.ord <= index_def.indnkeyatts
             JOIN pg_catalog.pg_attribute attribute
               ON attribute.attrelid = class_def.oid
              AND attribute.attnum = key_attnum.attnum
@@ -255,7 +256,8 @@ pub(super) async fn query_primary_key_columns_and_types(
             FROM pg_catalog.pg_index index_def
             JOIN pg_catalog.pg_class class_def ON class_def.oid = index_def.indrelid
             JOIN pg_catalog.pg_namespace namespace_def ON namespace_def.oid = class_def.relnamespace
-            JOIN LATERAL unnest(index_def.indkey) WITH ORDINALITY AS key_attnum(attnum, ord) ON TRUE
+            JOIN LATERAL unnest(index_def.indkey) WITH ORDINALITY AS key_attnum(attnum, ord)
+              ON key_attnum.ord <= index_def.indnkeyatts
             JOIN pg_catalog.pg_attribute attribute
               ON attribute.attrelid = index_def.indrelid
              AND attribute.attnum = key_attnum.attnum
@@ -420,13 +422,18 @@ fn parse_slot_state(row_json: &str) -> Result<super::parser::SlotState> {
             "pg_replication_slots returned a row that is not JSON: {error}"
         ))
     })?;
+    Ok(slot_state_from_row(&row))
+}
+
+pub(super) fn slot_state_from_row(row: &serde_json::Value) -> super::parser::SlotState {
     let text = |field: &str| row.get(field).and_then(serde_json::Value::as_str);
-    Ok(super::parser::SlotState {
+    super::parser::SlotState {
         wal_status: text("wal_status").and_then(crate::core::SlotWalStatus::from_pg),
         safe_wal_size: row.get("safe_wal_size").and_then(serde_json::Value::as_i64),
         invalidation_reason: text("invalidation_reason").map(str::to_string),
+        conflicting: row["conflicting"] == true,
         decoding: None,
-    })
+    }
 }
 
 pub(super) async fn query_current_wal_lsn(client: &Client) -> Result<u64> {
@@ -568,6 +575,10 @@ mod tests {
         assert_eq!(pg16.wal_status, Some(SlotWalStatus::Unreserved));
         assert_eq!(pg16.safe_wal_size, Some(-1_048_576));
         assert_eq!(pg16.invalidation_reason, None);
+
+        let conflict = parse_slot_state(r#"{"conflicting":true,"wal_status":"reserved"}"#).unwrap();
+        assert!(conflict.is_invalidated());
+        assert_eq!(conflict.invalidation_reason, None);
 
         // PostgreSQL 18, invalidated: `safe_wal_size` is null.
         let pg18 = parse_slot_state(

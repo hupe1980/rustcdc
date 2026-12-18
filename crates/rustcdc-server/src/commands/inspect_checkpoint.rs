@@ -18,6 +18,27 @@ pub async fn execute(
     } else {
         let cfg_path = config_path.ok_or(crate::error::ConfigError::NoConfigFile)?;
         let cfg = config::load(cfg_path)?;
+        use crate::config::schema::StateBackend;
+        let backend = &cfg.state.offset.backend;
+        if matches!(
+            backend,
+            StateBackend::Postgresql(_) | StateBackend::Redis(_)
+        ) {
+            if args.schema_history {
+                return Err(AppError::Other("Remote checkpoint inspection does not include schema history. Omit --schema-history.".into()));
+            }
+            match crate::state::offset::remote::inspect(backend).await? {
+                Some(record) => {
+                    let offset = record
+                        .decode_offset()
+                        .map_err(|_| AppError::Other("Invalid remote checkpoint".into()))?;
+                    println!("Checkpoint offset: {offset:?}");
+                    println!("Committed event count: {}", record.committed_event_count);
+                }
+                None => println!("Checkpoint: no checkpoint saved yet"),
+            }
+            return Ok(());
+        }
         cfg.state.offset.dir
     };
 

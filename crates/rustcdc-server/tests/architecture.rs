@@ -284,40 +284,16 @@ fn no_source_file_grows_past_the_point_of_navigability() {
 // Panicking constructs in production code
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Production code may panic only where a comment argues the case, and only on this list.
-///
-/// The project has claimed a budget of "at most two panicking constructs in production
-/// code" since the first review, and nothing enforced it. An audit found **five**: the one
-/// documented `unreachable!` in the Kafka sink, three `Mutex::lock().expect(..)` in the
-/// signal ledger — where a single poisoning turned into a permanent outage of the whole
-/// signal-ingress path — and a `serde_json::to_vec(..).expect(..)` on the disaster-recovery
-/// path of `migrate-state`. A KPI with no test behind it is a wish.
-///
-/// Test modules are excluded: `expect` in a test *is* the assertion. The exclusion is by
-/// `#[cfg(test)]` block and by `*_tests.rs` filename, matching how this crate splits them.
+/// A panic can leave replication stalled until an operator restarts the server.
 #[test]
-fn production_code_panics_only_where_the_allowlist_says_it_may() {
-    /// Each entry is `(file, snippet)`. A snippet must be specific enough that moving the
-    /// construct somewhere else fails this test rather than silently passing.
-    const ALLOWED: &[(&str, &str)] = &[
-        // Guarded by an observation two lines above: the front of the window was just
-        // matched as `Done`, so the arm cannot be reached.
-        (
-            "src/sink/kafka.rs",
-            "unreachable!(\"front was just observed to be Done\")",
-        ),
-    ];
-
+fn production_code_has_no_explicit_panics() -> std::io::Result<()> {
     let pattern = regex_lite_panics();
     let mut found: Vec<(String, usize, String)> = Vec::new();
 
     let mut stack = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
             if path.is_dir() {
                 stack.push(path);
                 continue;
@@ -332,9 +308,7 @@ fn production_code_panics_only_where_the_allowlist_says_it_may() {
             if name.contains("tests") {
                 continue;
             }
-            let Ok(src) = fs::read_to_string(&path) else {
-                continue;
-            };
+            let src = fs::read_to_string(&path)?;
             let relative = path
                 .strip_prefix(env!("CARGO_MANIFEST_DIR"))
                 .unwrap_or(&path)
@@ -355,34 +329,11 @@ fn production_code_panics_only_where_the_allowlist_says_it_may() {
         }
     }
 
-    let unexpected: Vec<_> = found
-        .iter()
-        .filter(|(file, _, line)| {
-            !ALLOWED
-                .iter()
-                .any(|(allowed_file, snippet)| file == allowed_file && line.contains(snippet))
-        })
-        .collect();
-
     assert!(
-        unexpected.is_empty(),
-        "production code gained panicking constructs that are not on the allowlist in this \
-         test. Either return a `Result`, recover (see `signal_ledger::lock_ledger` for the \
-         poisoned-mutex pattern), or add an entry here with the argument for why it cannot \
-         fire:\n{unexpected:#?}"
+        found.is_empty(),
+        "production code gained panicking constructs. Return a Result or recover safely.\n{found:#?}"
     );
-
-    // The allowlist must not rot: an entry whose construct has been removed should be
-    // deleted, not left as a licence for the next one.
-    for (file, snippet) in ALLOWED {
-        assert!(
-            found
-                .iter()
-                .any(|(f, _, line)| f == file && line.contains(snippet)),
-            "the allowlist still exempts `{snippet}` in {file}, but it is no longer there. \
-             Remove the entry."
-        );
-    }
+    Ok(())
 }
 
 /// The panicking constructs this crate forbids outside tests.
@@ -1294,9 +1245,7 @@ fn every_configuration_setting_is_read_by_something() {
         // struct.
         ("conn_timeout_secs", "source.rs: to_runtime_config"),
         ("database", "source.rs: to_runtime_config"),
-        ("capture_truncate_events", "source.rs: to_runtime_config"),
         ("cdc_enabled", "source.rs: to_runtime_config"),
-        ("cdc_schema", "source.rs: to_runtime_config"),
         ("instance_name", "source.rs: to_runtime_config"),
         ("max_events_per_poll", "source.rs: to_runtime_config"),
         ("prereq_pool_size", "source.rs: to_runtime_config"),

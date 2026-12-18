@@ -71,6 +71,7 @@ target
 # `concepts/` is: they cite its `D` and `R` numbers and describe the private design
 # folder they operate on, none of which resolves for a reader of the published tree.
 /.claude/
+/.agents/skills/speckit-*/
 
 # Feature specifications and the Spec Kit machinery that produces them: one
 # `specs/NNN-slug/` per roadmap item and the constitution plans are checked against.

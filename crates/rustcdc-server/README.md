@@ -2,15 +2,12 @@
 
 # 🔄 rustcdc-server
 
-**Change data capture (CDC) server, built in Rust.**
+**A TOML-configured change data capture server for PostgreSQL, MySQL, MariaDB and SQL Server.**
 
-Streams row-level changes from PostgreSQL, MySQL, MariaDB and SQL Server to Kafka, Apache Iceberg,
-Snowflake, Databricks, HTTP or files — one binary or container image configured by TOML, with
-explicit delivery contracts, WASM transforms and a signed audit trail. For teams that want CDC
-running without a JVM or Kafka Connect.
+Stream row changes to Kafka, Apache Iceberg, Snowflake, Databricks, HTTP or files.
+Run the binary or container with optional WASM transforms and audit logging.
 
 [![CI](https://github.com/hupe1980/rustcdc/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/rustcdc/actions/workflows/ci.yml)
-[![Docker](https://github.com/hupe1980/rustcdc/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/rustcdc/actions/workflows/ci.yml)
 [![GHCR](https://img.shields.io/badge/ghcr.io-hupe1980%2Frustcdc--server-blue?logo=docker)](https://github.com/hupe1980/rustcdc/pkgs/container/rustcdc-server)
 [![Rust 1.97.0+](https://img.shields.io/badge/rust-1.97.0%2B-orange?logo=rust)](https://www.rust-lang.org)
 [![License: Apache 2.0 / MIT](https://img.shields.io/badge/license-Apache%202.0%20%2F%20MIT-green)](#-license)
@@ -76,6 +73,11 @@ Every container suite manages its own broker or database, so a local run and CI 
 same command against the same fixture, and a test asserts that CI still runs every suite
 that exists — an env-gated test nobody runs reports success, which is worse than no test.
 
+**Kafka delivery failures.** The producer queues records in order and the sink waits
+for the oldest acknowledgement when `max_pipelined_sends` is full. A permanent
+rejection of a queued record halts the batch. The next row never goes to the DLQ
+for an earlier failure. At-least-once replay may repeat accepted rows.
+
 **Two brokers, not one.** Redpanda is an independent reimplementation of the Kafka wire
 protocol, so a green run against one says nothing about the other — Apache Kafka propagates
 new-topic metadata asynchronously and elects a group coordinator lazily, and Redpanda does
@@ -96,7 +98,7 @@ neither.
 | [🖥️ Console](https://hupe1980.github.io/rustcdc/docs/console/) | Health, snapshots, activity, shapes and lineage in the browser |
 | [🧭 Lineage](https://hupe1980.github.io/rustcdc/docs/lineage/) | OpenLineage events: datasets, column lineage, backends |
 | [🛠️ Operations guide](https://hupe1980.github.io/rustcdc/docs/operations/) | CLI, health checks, replay, K8s deployment |
-| [📈 Performance](https://hupe1980.github.io/rustcdc/docs/performance/) | Measured rows/s and latency, PostgreSQL → Kafka, and how to reproduce it |
+| [📈 Performance](https://hupe1980.github.io/rustcdc/docs/performance/) | [Compare Kafka batch sizes](https://hupe1980.github.io/rustcdc/docs/performance/#trying-a-setting), check partition distribution and reproduce a run |
 | [🚨 Runbook](https://hupe1980.github.io/rustcdc/docs/runbook/) | Incident procedures, disaster recovery, upgrade and rollback |
 | [🧩 WASM transforms](https://hupe1980.github.io/rustcdc/docs/transforms/) | Rust + AssemblyScript walkthroughs |
 | [🔌 PostgreSQL connector](https://hupe1980.github.io/rustcdc/docs/connectors/postgres/) | WAL, replication slots, cloud databases |
@@ -154,7 +156,7 @@ cargo build -p rustcdc-server --release --all-features
 
 export POSTGRES_PASSWORD="mysecret"
 ./target/release/rustcdc run --config-file config.toml
-# (only the kafka_topic state backend needs a one-time `rustcdc init-state` first)
+# (Kafka, PostgreSQL and Redis checkpoints need a one-time `rustcdc init-state` first)
 ```
 
 **Connectors are cargo features.** `--all-features` above builds them all; the *default*
@@ -352,7 +354,7 @@ delivery_contract = "effectively_once"  # at_least_once | effectively_once
 
 | Contract | Guarantee | Kafka | HTTP |
 |---|---|---|---|
-| `at_least_once` | Delivered ≥ 1×; checkpoint advances only after durable delivery and is written once a second, so a crash replays at most that second | ✅ | ✅ |
+| `at_least_once` | The checkpoint advances after durable delivery. A crash can replay several batches, even with the default one-second interval. | ✅ | ✅ |
 | `effectively_once` | A batch's records and its checkpoint commit together: in one Kafka transaction, or against the position the sink records at the destination (Snowflake's offset token, Iceberg's snapshot marker). A crash keeps both or neither. The Kafka route needs a transactional sink and `state.offset.backend = "kafka_topic"` on the same cluster. It must hold for **every** routed sink; anything that cannot deliver it is rejected at load, naming the sink. [How it works](https://hupe1980.github.io/rustcdc/docs/concepts/#3-delivery-contracts). | ✅ | ❌ |
 
 ---
@@ -441,15 +443,25 @@ Every module runs in a **deterministic sandbox** — no network, no filesystem, 
 
 ## 🛠️ CLI
 
+For a new config on a development build or offline, run
+`rustcdc init --offline --state-dir ./state`. Taplo reads the generated
+`rustcdc.schema.json` beside `cdc.toml`. Without `--offline`, both profiles link
+to the release tag. For an existing config, run `rustcdc config-schema > rustcdc.schema.json`
+beside it and set its first line to `#:schema ./rustcdc.schema.json`.
+Run `rustcdc validate-config -c cdc.toml` for policy checks.
+
 ```
 rustcdc --config-file <FILE> <COMMAND>
 
+  config-schema        Print the embedded v1 editor schema to stdout
   init                 Generate a starter config file (dev/prod profile)
   run                  Start the CDC pipeline
   dry-run              Validate config and connectivity without writing
-  init-state           Seed the kafka_topic state backend (run once before first start)
+  init-state           Provision a new Kafka, PostgreSQL or Redis checkpoint
   migrate-state        Migrate state from one backend to another
   validate-config      Parse and validate the config file; exit 0 if valid
+  doctor pipeline      Inspect source prerequisites, Kafka destinations and remote offsets
+  doctor state         Check PostgreSQL or Redis checkpoint availability
   inspect-checkpoint   Print the current checkpoint offset
   replay               Replay events from a saved JSONL file
   status               Query runtime status via the admin API
@@ -465,6 +477,41 @@ rustcdc snapshot public.invoices   # presents $RUSTCDC_ADMIN_WRITE_TOKEN
 
 ---
 
+For PostgreSQL, MySQL, MariaDB or SQL Server → Kafka or JSONL use `rustcdc doctor pipeline -c cdc.toml --json`.
+For JSONL, check `sink.file` for the path and `sink.route` for route coverage. A path
+pass leaves write access unverified. Use one writer per regular file in a trusted directory.
+For binlog sources, verify full images and metadata, direct global replication
+rights and readable coordinates. Check writer sessions and tables hidden from this account separately.
+For SQL Server, check metadata grants, selected captures and their minimum LSNs.
+[Broker support follows Krafka](../../site/content/docs/supported-versions.md).
+Kafka receives expected names derived from selected tables, potentially across multiple databases.
+For Kafka and Redpanda, inspect `topics.write` on each destination. The check requests
+operations through either broker API. A denial fails the check. If the broker omits
+permissions, verify WRITE separately even when visibility passes.
+The command returns an ordered array of checks and exits nonzero for any failed, unknown or
+unsupported result. It never initializes a producer or creates a slot.
+Read each `sink.topic` finding. The default comes first. Each subsequent
+`route_index` points into `pipeline.routes` starting at zero. Check
+`topics.missing` and `topics.render_errors` together. An unknown selection
+cannot establish template coverage. [See the limits](../../site/content/docs/operations.md#doctor-kafka).
+For PostgreSQL, inspect `source.tables`, `source.replica_identity` and
+`source.projection`. The table summary points to the first unmatched include by
+zero-based index. With startup tables, `source.snapshot` checks publication membership,
+stream selection and primary keys. Use `snapshot_index` to locate the first mismatch.
+Choose either `snapshot_tables` or `[incremental_snapshot]`, even for on-demand use.
+A filtered publication needs review even when the filter is intentional.
+For failover, inspect `source.failover` on both endpoints. A synchronized standby
+copy can pass its local sync checks while `source.slot` blocks capture until promotion.
+[Verify the standby separately](../../site/content/docs/operations.md#doctor-failover).
+For a planned handover, `postgres_slot_active` means the current consumer still holds
+the slot. Wait for release, then recheck. An idle slot alone cannot establish continuity.
+Check
+[coverage and limits](../../site/content/docs/operations.md#doctor-pipeline) before automating startup.
+
+Run `rustcdc doctor state --config-file cdc.toml --json` before a handover.
+[Read the status codes](https://hupe1980.github.io/rustcdc/docs/operations/#doctor-state)
+to distinguish an active lease from missing state. The probe never takes ownership.
+
 ## 🐳 Docker
 
 ```bash
@@ -472,12 +519,26 @@ rustcdc snapshot public.invoices   # presents $RUSTCDC_ADMIN_WRITE_TOKEN
 docker pull ghcr.io/hupe1980/rustcdc-server:latest
 
 # Pin to a specific version
-docker pull ghcr.io/hupe1980/rustcdc-server:0.27.0
+docker pull ghcr.io/hupe1980/rustcdc-server:0.28.0
 ```
 
 Images are built on distroless/cc (no shell, no package manager), signed with SLSA provenance, and include a software bill of materials (SBOM). [See the Dockerfile](../../Dockerfile) for build details.
 
 ---
+
+## Load testing
+
+Kafka targets 256 KiB per partition with zero linger. To test a smaller memory
+footprint, set `batch_size = 16384` in the Kafka sink. Compare [burst throughput
+and p99 latency](https://hupe1980.github.io/rustcdc/docs/performance/#batch-bytes)
+at your partition count before choosing a value.
+
+Run `scripts/sustained-load.sh smoke` from the repository root with Docker.
+Use the [rate ladder and outage trial](https://hupe1980.github.io/rustcdc/docs/performance/#sustained-load)
+to check whether delivery keeps up and how quickly backlog clears after Kafka resumes.
+The harness creates private, disposable services and accepts no deployment configuration.
+Check `prepare_us_per_row`, `send_us_per_row` and `flush_us_per_row` to see which
+stage to investigate first. These times overlap.
 
 ## 🔭 Observability
 
@@ -511,6 +572,17 @@ Images are built on distroless/cc (no shell, no package manager), signed with SL
 ---
 
 ## 🧪 Development
+
+After editing config types, refresh the embedded editor schema and review the diff.
+
+```bash
+cargo test -p rustcdc-server --lib --all-features regenerate_editor_schema -- --ignored
+python3 scripts/check-config-schema.py
+```
+
+For intentional removals or type changes, copy each reported field path in backticks
+into the newest CHANGELOG section and explain how to migrate. The comparison covers
+field names and types. Cross-field policy changes need separate loader tests.
 
 ```bash
 # What CI fails a pull request on, minus Docker: fmt, clippy, tests, policy

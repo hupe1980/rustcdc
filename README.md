@@ -6,11 +6,9 @@
 [![Rust 1.97.0+](https://img.shields.io/badge/rust-1.97.0%2B-orange?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/crates/l/rustcdc.svg)](#license)
 
-**rustcdc is change data capture (CDC) for Rust**: it streams row-level inserts, updates and
-deletes from PostgreSQL, MySQL, MariaDB, SQL Server and Snowflake, with durable checkpoints and
-explicit delivery guarantees. Use it as an embeddable Rust library, or run `rustcdc-server` to
-deliver changes to Kafka, Apache Iceberg, Snowflake, Databricks, HTTP or files — no JVM, no
-sidecar, no control plane.
+**rustcdc streams row changes from PostgreSQL, MySQL, MariaDB and SQL Server.**
+Run the CDC server to deliver events to Kafka, Apache Iceberg, Snowflake, Databricks,
+HTTP or files. Embed the Rust library to use a custom sink or read from Snowflake.
 
 📖 **[Documentation](https://hupe1980.github.io/rustcdc/)** ·
 🚀 **[Server quickstart](https://hupe1980.github.io/rustcdc/docs/getting-started/)** ·
@@ -19,16 +17,10 @@ sidecar, no control plane.
 
 ## Two ways to run it
 
-Both are built and tested from this repository, against each other, at one version.
-
-| | | |
+| Component | Use it when you need | Distribution |
 |---|---|---|
-| **[`rustcdc`](crates/rustcdc/)** | A **library** you link into your own binary. You own the loop, the sink and the process. | [crates.io](https://crates.io/crates/rustcdc) · [guide](https://hupe1980.github.io/rustcdc/docs/) · [README](crates/rustcdc/README.md) |
-| **[`rustcdc-server`](crates/rustcdc-server/)** | A configured **binary and container image**: TOML in, Kafka / Iceberg / Snowflake / Databricks / HTTP / files out, with an operator [console](https://hupe1980.github.io/rustcdc/docs/console/), an admin API, Prometheus metrics, OTLP traces and OpenLineage. | [ghcr.io](https://github.com/hupe1980/rustcdc/pkgs/container/rustcdc-server) · [docs](https://hupe1980.github.io/rustcdc/docs/) · [README](crates/rustcdc-server/README.md) |
-
-If you want change data capture **running**, take the server. If you want it **inside
-something you are building**, take the crate. The server is the crate plus configuration,
-sinks, state backends and an operational surface — not a second implementation.
+| [rustcdc-server](crates/rustcdc-server/) | TOML configuration, built-in sinks, metrics and an [operator console](https://hupe1980.github.io/rustcdc/docs/console/) | [Container](https://github.com/hupe1980/rustcdc/pkgs/container/rustcdc-server) |
+| [rustcdc](crates/rustcdc/) | Control over polling, delivery and acknowledgements in your Rust process | [Crate](https://crates.io/crates/rustcdc) |
 
 ```bash
 # The server, against a seeded PostgreSQL, streaming to your terminal
@@ -58,6 +50,15 @@ working, and if not, who can fix it?* in one sentence:
 </picture></a>
 </p>
 
+## Edit a server configuration
+
+For a new config on a development build or offline, run
+`rustcdc init --offline --state-dir ./state`. Taplo reads the generated
+`rustcdc.schema.json` beside `cdc.toml`. Without `--offline`, both profiles link
+to the release tag. For an existing config, run `rustcdc config-schema > rustcdc.schema.json`
+beside it and set its first line to `#:schema ./rustcdc.schema.json`.
+Run `rustcdc validate-config -c cdc.toml` for policy checks.
+
 ## Repository layout
 
 | Path | What it is |
@@ -78,16 +79,43 @@ Every command runs from the repository root. `cargo build` builds both crates;
 
 ## Delivery guarantees
 
-- **`at_least_once`** — a crash can replay what was delivered since the last checkpoint write:
-  at most one second by default. Duplicates are possible; loss is not. Sinks must be
-  idempotent on a key you control.
+- **`at_least_once`** — a crash can replay everything delivered since the last durable
+  checkpoint. Slow operations can extend the default one-second interval. Use a stable
+  key to make repeat deliveries safe.
 - **`effectively_once`** — a batch's records and its checkpoint commit together: in one
   Kafka transaction, or against a destination-side offset token where the sink offers one.
   A crash keeps both or neither. A configuration that cannot deliver it is rejected at
   startup; [the limits](https://hupe1980.github.io/rustcdc/docs/concepts/#3-delivery-contracts)
   are written down.
 
-Where a guarantee has a limit, the limit is written next to it.
+For PostgreSQL or Redis checkpoints, initialize each new pipeline once with
+`rustcdc init-state --config-file cdc.toml`. Ownership protects checkpoint writes on
+one primary. A destination can still receive duplicates after takeover. Read the
+[recovery guide](site/content/docs/operations.md#remote-checkpoint-recovery) before switching formats.
+
+Before starting PostgreSQL, MySQL, MariaDB or SQL Server → Kafka or JSONL, run
+`rustcdc doctor pipeline --config-file cdc.toml` to [inspect the source, destinations and remote offsets](site/content/docs/operations.md#doctor-pipeline).
+For [JSONL files](site/content/docs/operations.md#doctor-file) it inspects path structure without creating output. Check write permissions separately.
+For [binlog sources](site/content/docs/operations.md#doctor-binlog) it checks server defaults,
+direct replication grants and access to log coordinates. Verify session overrides separately.
+For [SQL Server](site/content/docs/operations.md#doctor-sqlserver) it checks CDC metadata, capture selection and readable LSN floors.
+For PostgreSQL it identifies unmatched table selectors, missing replica identities and
+publication filters that need review. For Kafka it checks the default sink and each route,
+including row topics rendered from visible tables. For binlog sources these can span databases.
+A missing topic, denied topic WRITE or shadowed route fails the check. On Kafka and
+Redpanda, inspect [`topics.write`](site/content/docs/operations.md#doctor-kafka)
+for each destination. A visible topic can still have an unknown WRITE grant.
+For a PostgreSQL startup snapshot, check
+`source.snapshot` for the first table missing from the selected stream or lacking a primary key. The slot check requires an idle, persistent `pgoutput` slot in the selected database
+with no observed invalidation. Verify actual delivery and checkpoint continuity separately.
+
+For PostgreSQL 17+ failover, set `failover_slot = true` to require the flag on the
+existing slot. Run [failover diagnostics](site/content/docs/operations.md#doctor-failover)
+against both endpoints. A primary alone cannot prove the standby has caught up.
+
+Check whether a PostgreSQL or Redis checkpoint is held before a handover with
+`rustcdc doctor state --config-file cdc.toml --json`. A [passing check](site/content/docs/operations.md#doctor-state)
+does not reserve a lease or verify write access.
 
 ## Status
 
@@ -111,6 +139,36 @@ cargo xtask gate    # what CI fails a pull request on, minus Docker
 cargo xtask         # every task, listed
 cargo xtask bench   # benchmarks (never plain `cargo bench`)
 ```
+
+### Test Kafka permissions locally
+
+Choose an unused loopback port and set `RUSTCDC_TEST_BROKER` to `kafka` or `redpanda`.
+The suite shares one disposable broker across tests. If the fixture name is taken, choose
+another port. Remove only the container started by your run.
+
+```bash
+RUSTCDC_INTEGRATION=1 RUSTCDC_TEST_BROKER=kafka RUSTCDC_TEST_KAFKA_PORT=29164 \
+  cargo test -p rustcdc-server --all-features --test integration_kafka -- --test-threads=1
+```
+
+The example names the container `rustcdc-integration-kafka-29164`. The default port is 19092.
+
+### Measure PostgreSQL to Kafka
+
+Run `cargo xtask pipeline-bench --smoke` with Docker to verify both delivery contracts.
+The Kafka data sink targets 256 KiB per partition with zero linger. On the
+[one-partition insert benchmark](site/content/docs/performance.md#batch-bytes),
+it delivered 26,077–42,757 distinct inserts/s at least once and 27,279–27,749
+effectively once. These are local burst rates. For a release build, use
+`cargo xtask pipeline-bench`. Save `target/pipeline-bench.json`
+before the next run. The [comparison guide](site/content/docs/performance.md#trying-a-setting)
+shows how to vary batch bytes and the acknowledgement window while holding partition
+count fixed. Compare distinct rows per second alongside p99 latency and duplicates.
+
+To test a fixed arrival rate, run `scripts/sustained-load.sh smoke` from the repository root.
+Use [the full matrix](site/content/docs/performance.md#sustained-load) to compare checkpoint
+intervals, Kafka batch sizes and recovery while writes continue. Each run keeps its own
+evidence under `target/`.
 
 ## Security
 

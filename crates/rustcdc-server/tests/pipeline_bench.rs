@@ -12,7 +12,12 @@ mod artifacts;
 #[path = "../../rustcdc/tests/support/matrix.rs"]
 mod matrix;
 
-use std::collections::HashMap;
+#[path = "pipeline_bench/observations.rs"]
+mod observations;
+#[path = "pipeline_bench/settings.rs"]
+mod settings;
+use observations::{Consumed, Expected};
+use settings::SETTINGS;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,13 +32,6 @@ const STATE_TOPIC: &str = "__rustcdc_bench_state";
 /// `cargo xtask pipeline-bench --smoke`: the harness as a correctness check.
 fn smoke() -> bool {
     std::env::var_os("PIPELINE_BENCH_SMOKE").is_some()
-}
-
-fn knob(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
 }
 
 fn now_us() -> i64 {
@@ -83,17 +81,19 @@ fn psql(sql: &str) -> String {
 }
 
 /// Removes the containers however the run ends, so a failed run does not hold the ports.
-struct Containers;
+#[derive(Default)]
+struct Containers(Vec<String>);
 
 impl Drop for Containers {
     fn drop(&mut self) {
-        let _ = docker(&["rm", "-f", PG, BROKER]);
+        for id in &self.0 {
+            let _ = docker(&["rm", "-f", id]);
+        }
     }
 }
 
 fn start_containers() -> Containers {
-    let containers = Containers;
-    let _ = docker(&["rm", "-f", PG, BROKER]);
+    let mut containers = Containers::default();
     let pg = docker(&[
         "run",
         "-d",
@@ -104,7 +104,7 @@ fn start_containers() -> Containers {
         "-e",
         "POSTGRES_DB=bench",
         "-p",
-        &format!("{PG_PORT}:5432"),
+        &format!("127.0.0.1:{PG_PORT}:5432"),
         &format!("postgres:{}", matrix::full(matrix::Engine::Postgres)),
         "-c",
         "wal_level=logical",
@@ -118,6 +118,9 @@ fn start_containers() -> Containers {
         "postgres: {}",
         String::from_utf8_lossy(&pg.stderr)
     );
+    containers
+        .0
+        .push(String::from_utf8(pg.stdout).unwrap().trim().to_owned());
     let port = BROKER_PORT.to_string();
     // Apache Kafka, not Redpanda: the `kafka_topic` state backend that effectively_once
     // needs reads `min.insync.replicas` from the topic's config, and Redpanda does not report it.
@@ -127,7 +130,7 @@ fn start_containers() -> Containers {
         "--name",
         BROKER,
         "-p",
-        &format!("{port}:{port}"),
+        &format!("127.0.0.1:{port}:{port}"),
         "-e",
         "KAFKA_NODE_ID=1",
         "-e",
@@ -158,6 +161,12 @@ fn start_containers() -> Containers {
         String::from_utf8_lossy(&broker_run.stderr)
     );
 
+    containers.0.push(
+        String::from_utf8(broker_run.stdout)
+            .unwrap()
+            .trim()
+            .to_owned(),
+    );
     let deadline = Instant::now() + Duration::from_secs(90);
     while !docker(&[
         "exec",
@@ -244,8 +253,16 @@ fn create_topic(topic: &str, configs: &[(&str, &str)]) {
         let results = admin
             .create_topics(
                 vec![{
-                    let mut spec =
-                        krafka::admin::NewTopic::new(topic, 1, 1).expect("valid topic spec");
+                    let mut spec = krafka::admin::NewTopic::new(
+                        topic,
+                        if topic == STATE_TOPIC {
+                            1
+                        } else {
+                            SETTINGS.partitions()
+                        },
+                        1,
+                    )
+                    .expect("valid topic spec");
                     spec.configs = configs
                         .iter()
                         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -270,15 +287,6 @@ fn create_topic(topic: &str, configs: &[(&str, &str)]) {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     });
-}
-
-/// What-if settings: `;`-separated TOML lines for `[runtime]` and `[source.postgres]`. Unset
-/// measures the defaults; the card prints whatever was set, so a tuned number is never mistaken
-/// for the default one.
-const OVERRIDES: [&str; 2] = ["PIPELINE_BENCH_RUNTIME", "PIPELINE_BENCH_POSTGRES"];
-
-fn overrides(var: &str) -> String {
-    std::env::var(var).unwrap_or_default().replace(';', "\n")
 }
 
 /// One delivery contract's run: the server's config, and how a consumer must read it.
@@ -318,21 +326,39 @@ struct Setup {
     top: String,
 }
 
+fn kafka_sink(topic: &str) -> String {
+    let tuning = SETTINGS.section(&[
+        ("BATCH_BYTES", "batch_size"),
+        ("WINDOW", "max_pipelined_sends"),
+    ]);
+    format!(
+        "type = \"kafka\"\nbrokers = \"{}\"\ntopic = \"{topic}\"\n{tuning}",
+        broker()
+    )
+}
+
 impl Setup {
     fn stream(contract: &Contract, topic: &str) -> Self {
         Self {
             slot: format!("bench_{}", contract.name),
             table: "public.bench",
-            sink: format!(
-                "type = \"kafka\"\nbrokers = \"{}\"\ntopic = \"{topic}\"",
-                broker()
-            ),
+            sink: kafka_sink(topic),
             top: String::new(),
         }
     }
 }
 
-fn spawn_server(binary: &str, dir: &std::path::Path, contract: &Contract, setup: &Setup) -> Child {
+// Consumer validation can panic while the server is still connected.
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_server(binary: &str, dir: &std::path::Path, contract: &Contract, setup: &Setup) -> Server {
     let (sink_extra, state_extra) = match contract.extra.split_once("\n\n") {
         Some((sink, state)) => (sink.to_string(), state.to_string()),
         None => (contract.extra.clone(), String::new()),
@@ -380,8 +406,11 @@ enabled = false
         table = setup.table,
         sink = setup.sink,
         state = dir.join("state").display(),
-        runtime = overrides(OVERRIDES[0]),
-        postgres = overrides(OVERRIDES[1]),
+        runtime = SETTINGS.runtime(contract.read_committed),
+        postgres = SETTINGS.section(&[
+            ("POLL_EVENTS", "max_events_per_poll"),
+            ("STREAM_TXNS", "stream_in_progress_transactions")
+        ]),
     );
     let path = dir.join("cdc.toml");
     std::fs::write(&path, config).expect("write config");
@@ -402,13 +431,15 @@ enabled = false
         );
     }
     let log = std::fs::File::create(dir.join("server.log")).expect("log");
-    Command::new(binary)
-        .args(["run", "--config-file", path.to_str().unwrap()])
-        .env("RUSTCDC_BENCH_PG_PASSWORD", PG_PASSWORD)
-        .stdout(log.try_clone().expect("log"))
-        .stderr(log)
-        .spawn()
-        .expect("spawn rustcdc")
+    Server(
+        Command::new(binary)
+            .args(["run", "--config-file", path.to_str().unwrap()])
+            .env("RUSTCDC_BENCH_PG_PASSWORD", PG_PASSWORD)
+            .stdout(log.try_clone().expect("log"))
+            .stderr(log)
+            .spawn()
+            .expect("spawn rustcdc"),
+    )
 }
 
 /// The end of rustcdc's log for a failure message, with the whole log kept under `target/`:
@@ -446,24 +477,13 @@ fn wait_for_slot(server: &mut Child, dir: &std::path::Path, contract: &Contract,
     }
 }
 
-/// What the consumer saw: per id and operation, the row's write time (PostgreSQL clock, µs) and
-/// its arrival (host clock, µs). The first arrival of each wins; at-least-once may repeat a row.
-type Arrivals = HashMap<(i64, String), (i64, i64)>;
-
-/// First arrivals per row, and how many arrived again: a duplicate at a `read_committed`
-/// consumer is the failure `effectively_once` exists to prevent.
-struct Consumed {
-    arrivals: Arrivals,
-    duplicates: usize,
-}
-
 fn consume(
     topic: String,
     read_committed: bool,
-    wanted: usize,
-    op: &'static str,
+    expected: Expected,
     ready: mpsc::Sender<()>,
 ) -> Consumed {
+    let op = expected.op;
     block_on(async move {
         let mut builder = krafka::Kafka::builder(broker())
             .connect()
@@ -482,14 +502,13 @@ fn consume(
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         let _ = ready.send(());
-        let mut seen: Arrivals = HashMap::new();
-        let mut duplicates = 0;
+        let mut seen = Consumed::new(SETTINGS.partitions() as usize);
         let mut last_progress = Instant::now();
         // Read on briefly once every row has arrived, so a duplicate sent after the last
         // first arrival is still counted.
         let mut complete_at: Option<Instant> = None;
         loop {
-            if seen.len() >= wanted {
+            if seen.arrivals.len() >= expected.count() {
                 let since = *complete_at.get_or_insert_with(Instant::now);
                 if since.elapsed() > Duration::from_millis(1500) {
                     break;
@@ -504,42 +523,17 @@ fn consume(
             };
             let at = now_us();
             for record in records {
-                let Some(value) = record.value else { continue };
-                let Ok(event) = serde_json::from_slice::<serde_json::Value>(&value) else {
-                    continue;
-                };
-                let row_op = event["op"].as_str().unwrap_or_default();
-                if row_op != op {
-                    continue;
-                }
-                let after = &event["after"];
-                let id = after["id"]
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .or_else(|| after["id"].as_i64());
-                let written = after["written_us"]
-                    .as_i64()
-                    .or_else(|| after["written_us"].as_str().and_then(|s| s.parse().ok()));
-                // `n` counts a row's updates, so each pass of a long transaction is its own arrival.
-                let n = after["n"]
-                    .as_i64()
-                    .or_else(|| after["n"].as_str().and_then(|s| s.parse().ok()))
-                    .unwrap_or(0);
-                if let (Some(id), Some(written)) = (id, written) {
-                    match seen.entry((id, format!("{row_op}:{n}"))) {
-                        std::collections::hash_map::Entry::Occupied(_) => duplicates += 1,
-                        std::collections::hash_map::Entry::Vacant(slot) => {
-                            slot.insert((written, at));
-                        }
-                    }
+                let value = record.value.expect("unexpected tombstone");
+                let event = serde_json::from_slice(&value).expect("invalid event JSON");
+                if seen
+                    .observe(expected, record.partition as usize, &event, at)
+                    .expect("invalid benchmark event")
+                {
                     last_progress = Instant::now();
                 }
             }
         }
-        Consumed {
-            arrivals: seen,
-            duplicates,
-        }
+        seen
     })
 }
 
@@ -576,10 +570,12 @@ struct Run {
     latency_ms_p95: f64,
     latency_ms_p99: f64,
     duplicates: usize,
+    partition_rows: Vec<usize>,
 }
 
 #[derive(serde::Serialize)]
 struct Bulk {
+    duplicates: usize,
     rows: u64,
     passes: u64,
     transaction_seconds: f64,
@@ -609,6 +605,7 @@ fn slot_bytes(slot: &str) -> (i64, i64) {
 
 #[derive(serde::Serialize)]
 struct Snapshot {
+    kafka_duplicates: usize,
     rows: u64,
     postgres_scan_rows_per_second: f64,
     file_rows_per_second: f64,
@@ -675,21 +672,36 @@ fn measure_snapshot(binary: &str, rows: u64) -> Snapshot {
     let started = Instant::now();
     let mut server = spawn_server(binary, dir.path(), contract, &setup);
     let deadline = Instant::now() + Duration::from_secs(900);
+    use std::io::{BufRead, BufReader};
+    let mut reader = None;
+    let mut line = Vec::new();
+    let mut observed = Consumed::new(1);
     let file_seconds = loop {
-        let handed_off = std::fs::read_to_string(dir.path().join("server.log"))
-            .is_ok_and(|log| log.contains("snapshot-to-stream handoff completed"));
-        if handed_off {
-            let read = std::fs::read_to_string(&file)
-                .unwrap_or_default()
-                .lines()
-                .filter(|line| line.contains("\"op\":\"read\""))
-                .count();
-            if read as u64 >= rows {
-                assert_eq!(read as u64, rows, "the file snapshot wrote rows twice");
+        if reader.is_none() && file.exists() {
+            reader = Some(BufReader::new(
+                std::fs::File::open(&file).expect("open snapshot"),
+            ));
+        }
+        if let Some(input) = &mut reader {
+            while input.read_until(b'\n', &mut line).expect("read snapshot") != 0 {
+                // A concurrent write may end in the middle of a row.
+                if !line.ends_with(b"\n") {
+                    break;
+                }
+                let row = serde_json::from_slice(&line).expect("invalid JSONL");
+                assert!(
+                    observed
+                        .observe(Expected::snapshot(rows), 0, &row, 0)
+                        .expect("invalid snapshot"),
+                    "duplicate snapshot row"
+                );
+                line.clear();
+            }
+            if observed.arrivals.len() as u64 == rows && line.is_empty() {
                 break started.elapsed().as_secs_f64();
             }
         }
-        if let Ok(Some(status)) = server.try_wait() {
+        if let Ok(Some(status)) = server.0.try_wait() {
             panic!(
                 "rustcdc exited ({status}) during the file snapshot:\n{}",
                 log_tail(dir.path())
@@ -702,16 +714,16 @@ fn measure_snapshot(binary: &str, rows: u64) -> Snapshot {
         );
         std::thread::sleep(Duration::from_millis(200));
     };
-    let file_cpu = cpu_seconds(&server);
-    let _ = server.kill();
-    let _ = server.wait();
+    drop(observed);
+    let file_cpu = cpu_seconds(&server.0);
+    drop(server);
 
     let dir = tempfile::tempdir().expect("tempdir");
     let topic = "bench-snapshot";
     create_topic(topic, &[]);
     let (ready_tx, ready_rx) = mpsc::channel();
     let consumer = std::thread::spawn(move || {
-        consume(topic.to_string(), false, rows as usize, "read", ready_tx)
+        consume(topic.to_string(), false, Expected::snapshot(rows), ready_tx)
     });
     ready_rx
         .recv_timeout(Duration::from_secs(90))
@@ -719,18 +731,15 @@ fn measure_snapshot(binary: &str, rows: u64) -> Snapshot {
     let setup = Setup {
         slot: "bench_snap_kafka".into(),
         table: "public.snap",
-        sink: format!(
-            "type = \"kafka\"\nbrokers = \"{}\"\ntopic = \"{topic}\"",
-            broker()
-        ),
+        sink: kafka_sink(topic),
         top,
     };
     let started = now_us();
-    let mut server = spawn_server(binary, dir.path(), contract, &setup);
-    let seen = consumer.join().expect("consumer").arrivals;
-    let kafka_cpu = cpu_seconds(&server);
-    let _ = server.kill();
-    let _ = server.wait();
+    let server = spawn_server(binary, dir.path(), contract, &setup);
+    let consumed = consumer.join().expect("consumer");
+    let seen = consumed.arrivals;
+    let kafka_cpu = cpu_seconds(&server.0);
+    drop(server);
     assert_eq!(
         seen.len() as u64,
         rows,
@@ -741,6 +750,7 @@ fn measure_snapshot(binary: &str, rows: u64) -> Snapshot {
     let kafka_seconds = (last - started) as f64 / 1e6;
 
     Snapshot {
+        kafka_duplicates: consumed.duplicates,
         rows,
         postgres_scan_rows_per_second: rows as f64 / scan_seconds,
         file_rows_per_second: rows as f64 / file_seconds,
@@ -774,16 +784,28 @@ fn pipeline_bench() {
             "run `cargo xtask pipeline-bench`: it builds the binary the image ships and points this at it"
         );
     };
-    let rows = knob("PIPELINE_BENCH_ROWS", 200_000);
-    let per_txn = knob("PIPELINE_BENCH_PER_TXN", 1_000);
-    let bulk_rows = knob("PIPELINE_BENCH_BULK_ROWS", 100_000).min(rows);
+    let path = artifacts::target_dir().join("pipeline-bench.json");
+    if let Err(e) = std::fs::remove_file(&path) {
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::NotFound,
+            "cannot invalidate old result"
+        );
+    }
+    let rows = SETTINGS.get("ROWS", 200_000);
+    let per_txn = SETTINGS.get("PER_TXN", 1_000);
+    let bulk_rows = SETTINGS.get("BULK_ROWS", 100_000).min(rows);
     // Three passes over the bulk rows pass the default 64 MB `logical_decoding_work_mem`.
     // Zero skips the long transaction (the smoke run).
-    let passes = knob("PIPELINE_BENCH_LONG_PASSES", 3);
-    let long_seconds = knob("PIPELINE_BENCH_LONG_SECONDS", 20);
+    let passes = SETTINGS.get("LONG_PASSES", 3);
+    let long_seconds = SETTINGS.get("LONG_SECONDS", 20);
     // Zero skips the initial-snapshot measurement.
-    let snapshot_rows = knob("PIPELINE_BENCH_SNAPSHOT_ROWS", 1_000_000);
+    let snapshot_rows = SETTINGS.get("SNAPSHOT_ROWS", 1_000_000);
 
+    assert!(
+        passes == 0 || (1..=10_000_000).contains(&(bulk_rows * passes)),
+        "set LONG_PASSES=0 or use 1..=10000000 updates"
+    );
     let _containers = start_containers();
     wait_for_broker();
     let pg_version = psql("SHOW server_version");
@@ -797,7 +819,7 @@ fn pipeline_bench() {
         create_topic(&topic, &[]);
         let setup = Setup::stream(contract, &topic);
         let mut server = spawn_server(&binary, dir.path(), contract, &setup);
-        wait_for_slot(&mut server, dir.path(), contract, &setup.slot);
+        wait_for_slot(&mut server.0, dir.path(), contract, &setup.slot);
 
         let first = 1 + index as i64 * rows as i64;
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -805,7 +827,17 @@ fn pipeline_bench() {
             let topic = topic.clone();
             let read_committed = contract.read_committed;
             std::thread::spawn(move || {
-                consume(topic, read_committed, rows as usize, "insert", ready_tx)
+                consume(
+                    topic,
+                    read_committed,
+                    Expected {
+                        op: "insert",
+                        first,
+                        rows,
+                        passes: 0,
+                    },
+                    ready_tx,
+                )
             })
         };
         ready_rx
@@ -818,6 +850,8 @@ fn pipeline_bench() {
         let Consumed {
             arrivals: seen,
             duplicates,
+            partition_rows,
+            ..
         } = consumer.join().expect("consumer");
         assert!(
             !contract.read_committed || duplicates == 0,
@@ -827,11 +861,7 @@ fn pipeline_bench() {
             log_tail(dir.path())
         );
 
-        let mine: Vec<_> = seen
-            .iter()
-            .filter(|((id, _), _)| *id >= first && *id < first + rows as i64)
-            .collect();
-        let missing = rows as usize - mine.len();
+        let missing = rows as usize - seen.len();
         assert_eq!(
             missing,
             0,
@@ -839,10 +869,10 @@ fn pipeline_bench() {
             contract.name,
             log_tail(dir.path())
         );
-        let last_arrival = mine.iter().map(|(_, (_, at))| *at).max().expect("rows");
-        let mut latency: Vec<f64> = mine
-            .iter()
-            .map(|(_, (w, at))| (*at - (*w - offset_us)) as f64 / 1000.0)
+        let last_arrival = seen.values().map(|(_, at)| *at).max().expect("rows");
+        let mut latency: Vec<f64> = seen
+            .values()
+            .map(|(w, at)| (*at - (*w - offset_us)) as f64 / 1000.0)
             .collect();
         latency.sort_by(f64::total_cmp);
         runs.push(Run {
@@ -854,6 +884,7 @@ fn pipeline_bench() {
             latency_ms_p95: percentile(&latency, 95.0),
             latency_ms_p99: percentile(&latency, 99.0),
             duplicates,
+            partition_rows,
         });
 
         if index == 0 && passes > 0 {
@@ -865,7 +896,19 @@ fn pipeline_bench() {
             let (ready_tx, ready_rx) = mpsc::channel();
             let consumer = {
                 let topic = topic.clone();
-                std::thread::spawn(move || consume(topic, false, wanted, "update", ready_tx))
+                std::thread::spawn(move || {
+                    consume(
+                        topic,
+                        false,
+                        Expected {
+                            op: "update",
+                            first,
+                            rows: bulk_rows,
+                            passes,
+                        },
+                        ready_tx,
+                    )
+                })
             };
             ready_rx
                 .recv_timeout(Duration::from_secs(90))
@@ -880,7 +923,8 @@ fn pipeline_bench() {
                 first + bulk_rows as i64
             ));
             let committed = now_us();
-            let seen = consumer.join().expect("consumer").arrivals;
+            let consumed = consumer.join().expect("consumer");
+            let seen = consumed.arrivals;
             assert_eq!(seen.len(), wanted, "the long transaction lost rows");
             let (streamed, spilled) = slot_bytes(&slot);
             assert!(
@@ -891,6 +935,7 @@ fn pipeline_bench() {
             );
             let arrivals: Vec<i64> = seen.values().map(|(_, at)| *at).collect();
             bulk = Some(Bulk {
+                duplicates: consumed.duplicates,
                 rows: bulk_rows,
                 passes,
                 transaction_seconds: (committed - began) as f64 / 1e6,
@@ -902,8 +947,7 @@ fn pipeline_bench() {
                 primary_spilled_bytes: spilled,
             });
         }
-        let _ = server.kill();
-        let _ = server.wait();
+        drop(server);
     }
 
     let snapshot = (snapshot_rows > 0).then(|| measure_snapshot(&binary, snapshot_rows));
@@ -925,13 +969,14 @@ fn pipeline_bench() {
         "postgres": pg_version,
         "broker": format!("Apache Kafka {}", matrix::full(matrix::Engine::Kafka)),
         "rows_per_transaction": per_txn,
-        "overrides": OVERRIDES.map(|var| (var, overrides(var))).iter().filter(|(_, v)| !v.is_empty()).cloned().collect::<HashMap<_, _>>(),
+        "smoke": smoke(),
+        "partitions": SETTINGS.partitions(),
+        "overrides": SETTINGS.0,
         "clock_probe_rtt_ms": probe_rtt_us as f64 / 1000.0,
         "runs": runs,
         "long_transaction": bulk,
         "initial_snapshot": snapshot,
     });
-    let path = artifacts::target_dir().join("pipeline-bench.json");
     std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).expect("write json");
     println!("JSON: {}\n", path.display());
 }
@@ -1035,23 +1080,10 @@ fn card(
     }
     out.push_str(&format!(
         "\nLatency: PostgreSQL's write time to the consumer's arrival, clocks aligned within {:.1} ms.\n\
-         Reproduce: cargo xtask pipeline-bench{}",
+         Kafka data partitions: {}\nReproduce: {}",
         rtt_us as f64 / 2000.0,
-        if smoke() { " --smoke" } else { "" }
+        SETTINGS.partitions(),
+        SETTINGS.command(smoke())
     ));
-    let set: Vec<String> = OVERRIDES
-        .iter()
-        .filter_map(|var| {
-            std::env::var(var)
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(|v| format!("{var}=\"{v}\""))
-        })
-        .collect();
-    out.push_str(&if set.is_empty() {
-        "  (default settings)".to_string()
-    } else {
-        format!(" {}", set.join(" "))
-    });
     out
 }

@@ -104,8 +104,8 @@ server shutting down, or too many connections (`53…`) is retried.
    SHOW GRANTS FOR 'cdc_user'@'%';
    -- Should include: REPLICATION CLIENT, REPLICATION SLAVE, SELECT
    
-   -- SQL Server: the connector needs sysadmin, db_owner or db_ddladmin
-   SELECT IS_SRVROLEMEMBER('sysadmin'), IS_ROLEMEMBER('db_owner'), IS_ROLEMEMBER('db_ddladmin');
+   -- SQL Server, repeat for cdc.captured_columns and cdc.index_columns
+   SELECT HAS_PERMS_BY_NAME('cdc.change_tables', 'OBJECT', 'SELECT');
    -- At least one should return 1
    ```
 
@@ -117,7 +117,7 @@ server shutting down, or too many connections (`53…`) is retried.
 | Database not running | Restart database service |
 | Invalid credentials | Verify in config file; check for special characters |
 | Missing REPLICATION role (PG) | Run: `ALTER ROLE cdc_user WITH REPLICATION;` |
-| Missing role (SQL Server) | Run: `ALTER ROLE db_owner ADD MEMBER cdc_user;` (or `db_ddladmin`) |
+| Missing SQL Server permissions | Verify [reader grants](@/docs/connectors/sqlserver.md) and the gating role for every capture instance |
 | TLS/Certificate error | Verify `transport` is set to `TransportConfig::tls()` or `TransportConfig::tls_with_ca_cert_path(...)` |
 
 ---

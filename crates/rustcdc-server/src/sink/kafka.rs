@@ -1,15 +1,12 @@
 use std::collections::VecDeque;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
-use krafka::admin::DescribeTopicsOptions;
+use krafka::admin::{AclOperation, AclOperations, DescribeTopicsOptions};
 use krafka::auth::AuthConfig;
 use krafka::error::ErrorCode;
-use krafka::producer::{Acks, Producer, RecordMetadata, TransactionalProducer};
+use krafka::producer::{Acks, DeliveryHandle, Producer, TransactionalProducer};
 use krafka::{CloseOptions, Kafka, KafkaBuilder, KrafkaError, Record};
 use rustcdc::core::Error as RtError;
 use tokio::sync::Mutex;
@@ -20,126 +17,9 @@ use crate::topic::{QualifiedTable, TopicResolveError, TopicResolver, TopicTempla
 
 use super::SinkDeliveryGuarantee;
 
-/// An accepted-but-unconfirmed send.
-///
-/// `'static` — hence the `Arc` around each producer — so it can outlive the
-/// `send_encoded` call that created it and sit in [`KafkaSink::inflight`].
-type InFlightSend = Pin<Box<dyn Future<Output = krafka::error::Result<RecordMetadata>> + Send>>;
-
-/// Producers are held behind `Arc` so a send future can be detached from the
-/// `&mut self` that created it. krafka's `send` takes `&self`, so this costs nothing
-/// but the refcount and is what makes pipelining expressible at all.
-#[derive(Clone)]
 enum KafkaProducerClient {
-    Idempotent(Arc<Producer>),
+    Idempotent(Box<Producer>),
     Transactional(Arc<TransactionalProducer>),
-}
-
-enum SendSlot {
-    Pending(InFlightSend),
-    Done(krafka::error::Result<RecordMetadata>),
-}
-
-/// The outstanding-send window, polled in **submission order**.
-///
-/// # Why not `FuturesOrdered`
-///
-/// The obvious spelling of this is `FuturesOrdered`, and it is wrong here. It is built on
-/// `FuturesUnordered`, which links a newly pushed future at the *head* of its intrusive
-/// list and therefore polls a freshly pushed batch in **reverse** insertion order.
-///
-/// That only matters because a krafka send future does two separable things behind one
-/// opaque `Future`: it appends the record to the producer's accumulator, and then it
-/// waits for the broker acknowledgement. A send that has not yet appended — because the
-/// accumulator's channel is momentarily full, which is routine when a whole batch is
-/// submitted without yielding — appends on a *later* poll. Poll them backwards and they
-/// append backwards.
-///
-/// `pipelined_sends_reach_the_partition_in_submission_order` reproduces this against a
-/// real broker: with `FuturesOrdered` in place, 200 records arrive in reversed runs —
-/// exactly the records that queued behind accumulator capacity. For a CDC stream that is
-/// silent replica corruption: `balance=50` applied after `balance=100`.
-///
-/// # The invariant
-///
-/// Every outstanding send is polled on every wake, in submission order, front to back.
-/// Combined with the documented FIFO fairness of the tokio primitives krafka blocks on
-/// (the buffer-memory semaphore, the accumulator's mpsc channel, the in-flight
-/// semaphore), the earliest record always gets the first opportunity at each stage — so
-/// append order matches submission order no matter where a record parks.
-///
-/// The cost is an O(window) poll sweep per wake, bounded by `max_pipelined_sends`.
-/// `FuturesUnordered` exists to avoid exactly that sweep; here the sweep *is* the
-/// guarantee, and 128 cheap polls are worth rather less than ordered change data.
-///
-/// Every slot holds a krafka `DeliveryHandle`, whose record was appended before the
-/// handle existed, so append order does not depend on this sweep. It decides the order
-/// *results* are reported in, which is what attributes a failure to the right record.
-#[derive(Default)]
-struct SendWindow {
-    slots: VecDeque<SendSlot>,
-}
-
-impl SendWindow {
-    fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
-
-    /// Drop every outstanding send without collecting it.
-    ///
-    /// Cancelling a send future does not un-append a record already handed to the
-    /// accumulator; only an aborted transaction, or the idempotent producer's
-    /// deduplication on replay, makes it invisible.
-    fn abandon(&mut self) {
-        self.slots.clear();
-    }
-
-    fn push(&mut self, send: InFlightSend) {
-        self.slots.push_back(SendSlot::Pending(send));
-    }
-
-    fn push_done(&mut self, result: krafka::error::Result<RecordMetadata>) {
-        self.slots.push_back(SendSlot::Done(result));
-    }
-
-    /// Drive every outstanding send, and yield the oldest once it completes.
-    ///
-    /// Returns `None` only when the window is empty.
-    async fn next_completed(&mut self) -> Option<krafka::error::Result<RecordMetadata>> {
-        if self.slots.is_empty() {
-            return None;
-        }
-
-        let slots = &mut self.slots;
-        let completed = std::future::poll_fn(|cx| {
-            // Front to back, every wake. This sweep is the ordering guarantee — see the
-            // type's documentation for why a `FuturesUnordered` cannot provide it.
-            for slot in slots.iter_mut() {
-                // A future must never be polled after it returns `Ready`, so a completed
-                // send is parked in place until the window drains down to it.
-                if let SendSlot::Pending(send) = slot
-                    && let Poll::Ready(result) = send.as_mut().poll(cx)
-                {
-                    *slot = SendSlot::Done(result);
-                }
-            }
-
-            match slots.front() {
-                Some(SendSlot::Done(_)) => match slots.pop_front() {
-                    Some(SendSlot::Done(result)) => Poll::Ready(result),
-                    _ => unreachable!("front was just observed to be Done"),
-                },
-                _ => Poll::Pending,
-            }
-        })
-        .await;
-
-        Some(completed)
-    }
 }
 
 /// Transactional checkpoint barrier state machine.
@@ -313,26 +193,9 @@ impl KafkaTransactionHandle {
 
 /// Re-classify a tombstone failure that would otherwise quarantine its own delete.
 ///
-/// This closes a hole that only exists because the tombstone is the *second* record.
-///
-/// `classify_krafka_error` maps `MessageTooLarge`, `InvalidRecord`, `Serialization` and
-/// `Compression` to `SinkPoisonRecord`, which becomes `ValidationError` and which
-/// `AppError::is_dead_letterable` treats as "quarantine this event and advance". That is
-/// the right answer for a *record*. It is the wrong answer here: by the time the
-/// tombstone is attempted its delete has already been accepted into the send window and
-/// will be published by the next flush. Quarantining the event would advance the
-/// checkpoint past a delete that reaches the topic with no tombstone behind it — a key a
-/// compacted log never reclaims, produced by the very mechanism meant to prevent it, and
-/// silent because every counter reports success.
-///
-/// So a terminal, record-attributable tombstone failure is escalated to `Unrecoverable`,
-/// which halts. Loud and wrong beats quiet and wrong when the quiet failure is
-/// undetectable downstream.
-///
-/// Retriable failures are deliberately left alone. Those surface as `SinkTimeout`, the
-/// batch loop retries the whole batch, and the delete is simply re-sent — a duplicate
-/// that `at_least_once_idempotent` collapses by sequence number and that
-/// `effectively_once` hides behind the aborted barrier.
+/// A delete entered the window before its tombstone. Quarantining only the
+/// latter would leave a key that compaction cannot reclaim. A retry of the
+/// whole batch can repeat the delete under at-least-once delivery.
 fn escalate_tombstone_failure(error: RtError) -> RtError {
     match error {
         RtError::ValidationError(_) => RtError::Unrecoverable(format!(
@@ -491,13 +354,11 @@ pub struct KafkaSink {
     /// `Arc` because the Kafka state backend shares it — see [`KafkaTransactionHandle`].
     barrier: Arc<Mutex<BarrierStateMachine>>,
     closed: bool,
-    /// Sends handed to krafka whose broker acknowledgement has not been collected yet.
-    ///
-    /// Awaiting each send before creating the next would cost one broker round-trip per
-    /// record and make `linger_ms` pure delay, since a batch could never fill.
-    ///
-    /// See [`SendWindow`] for why this is not a `FuturesOrdered`.
-    inflight: SendWindow,
+    /// Enqueue fixes partition order. The producer drives delivery independently,
+    /// so only the oldest response needs a waiter.
+    inflight: VecDeque<DeliveryHandle>,
+    /// A timeout can drop a flush while later responses are still outstanding.
+    drain_error: Option<RtError>,
     /// Ceiling on `inflight`, from `sink.kafka.max_pipelined_sends`.
     max_pipelined_sends: usize,
     /// The connection the producer was built from. Preflight's admin client shares its
@@ -508,7 +369,113 @@ pub struct KafkaSink {
     preflight_timeout: Duration,
 }
 
+// An omitted result and an ACL denial both leave existence unverified.
+fn topic_visible<T>(entry: Option<&Result<T, KrafkaError>>) -> Result<bool, String> {
+    match entry {
+        Some(Ok(_)) => Ok(true),
+        Some(Err(KrafkaError::Broker {
+            code: ErrorCode::UnknownTopicOrPartition,
+            ..
+        })) => Ok(false),
+        Some(Err(error)) => Err(error.to_string()),
+        None => Err("broker omitted the topic description".into()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TopicWrite {
+    Allowed,
+    Denied,
+    Unknown,
+}
+
+impl TopicWrite {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Denied => "denied",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    // One definite denial is decisive. Permission requires positive evidence for every name.
+    fn observe(self, operations: Option<AclOperations>) -> Self {
+        match (self, operations) {
+            (Self::Denied, _) => Self::Denied,
+            (_, None) => Self::Unknown,
+            (_, Some(ops)) if !ops.contains(AclOperation::Write) => Self::Denied,
+            _ => self,
+        }
+    }
+}
+
 impl KafkaSink {
+    async fn connect_broker(
+        config: &KafkaSinkConfig,
+        brokers: &[String],
+    ) -> rustcdc::core::Result<Kafka> {
+        config.security.validate().map_err(RtError::ConfigError)?;
+
+        let auth = config
+            .security
+            .to_auth_config()
+            .map_err(RtError::ConfigError)?;
+
+        // Carries the SOCKS5 proxy and the per-connection in-flight ceiling too — one
+        // accessor for every transport setting, so no client built from this handle can be
+        // given some of them and silently miss the rest.
+        config
+            .transport
+            .apply(kafka_builder(
+                brokers.join(","),
+                config.client_id.clone(),
+                Duration::from_millis(config.ack_timeout_ms),
+                auth,
+            ))
+            .connect()
+            .await
+            .map_err(|e| {
+                RtError::ConfigError(format!(
+                    "failed to connect to Kafka brokers '{}': {e}",
+                    brokers.join(",")
+                ))
+            })
+    }
+
+    pub(crate) async fn topic_evidence(
+        config: &KafkaSinkConfig,
+        expected: &std::collections::HashSet<Arc<str>>,
+    ) -> (Option<usize>, TopicWrite) {
+        if expected.is_empty() {
+            return (Some(0), TopicWrite::Unknown);
+        }
+        let Ok(kafka) = Self::connect_broker(config, &config.normalized_brokers()).await else {
+            return (None, TopicWrite::Unknown);
+        };
+        let options = DescribeTopicsOptions::default()
+            .include_authorized_operations(true)
+            .timeout(Duration::from_millis(config.ack_timeout_ms));
+        let Ok(found) = kafka.admin().describe_topics(expected, options).await else {
+            return (None, TopicWrite::Unknown);
+        };
+        let mut missing = Some(0);
+        let mut write = TopicWrite::Allowed;
+        for topic in expected {
+            let entry = found.get(topic.as_ref());
+            match topic_visible(entry) {
+                Ok(true) => {}
+                Ok(false) => missing = missing.map(|count| count + 1),
+                Err(_) => missing = None,
+            }
+            write = write.observe(
+                entry
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|d| d.authorized_operations),
+            );
+        }
+        (missing, write)
+    }
+
     pub async fn new(config: &KafkaSinkConfig) -> rustcdc::core::Result<Self> {
         let brokers = config.normalized_brokers();
         if brokers.is_empty() {
@@ -552,32 +519,8 @@ impl KafkaSink {
             ));
         }
 
-        config.security.validate().map_err(RtError::ConfigError)?;
-
-        let auth = config
-            .security
-            .to_auth_config()
-            .map_err(RtError::ConfigError)?;
-
-        // Carries the SOCKS5 proxy and the per-connection in-flight ceiling too — one
-        // accessor for every transport setting, so no client built from this handle can be
-        // given some of them and silently miss the rest.
-        let kafka = config
-            .transport
-            .apply(kafka_builder(
-                brokers.join(","),
-                config.client_id.clone(),
-                Duration::from_millis(config.ack_timeout_ms),
-                auth,
-            ))
-            .connect()
-            .await
-            .map_err(|e| {
-                RtError::ConfigError(format!(
-                    "failed to connect to Kafka brokers '{}': {e}",
-                    brokers.join(",")
-                ))
-            })?;
+        config.validate_batch_size().map_err(RtError::ConfigError)?;
+        let kafka = Self::connect_broker(config, &brokers).await?;
 
         let builder = kafka
             .producer()
@@ -589,6 +532,7 @@ impl KafkaSink {
                     .map_err(RtError::ConfigError)?,
             )
             .compression_level(config.compression_level)
+            .buffer_memory(crate::config::sink::KAFKA_PRODUCER_BUFFER_BYTES)
             .batch_size(config.batch_size)
             .linger(Duration::from_millis(config.linger_ms))
             .retry_backoff(Duration::from_millis(config.retry_backoff_ms))
@@ -600,7 +544,7 @@ impl KafkaSink {
                     RtError::ConfigError(format!("failed to build idempotent krafka producer: {e}"))
                 })?;
                 (
-                    KafkaProducerClient::Idempotent(Arc::new(producer)),
+                    KafkaProducerClient::Idempotent(Box::new(producer)),
                     SinkDeliveryGuarantee::AtLeastOnceIdempotent,
                 )
             }
@@ -669,7 +613,8 @@ impl KafkaSink {
             delivery_guarantee,
             barrier: Arc::new(Mutex::new(BarrierStateMachine::new())),
             closed: false,
-            inflight: SendWindow::default(),
+            inflight: VecDeque::new(),
+            drain_error: None,
             max_pipelined_sends: config.max_pipelined_sends.max(1),
             kafka,
             preflight_brokers: brokers.join(","),
@@ -880,14 +825,10 @@ impl KafkaSink {
         // itself rather than as "not found".
         let mut missing = Vec::new();
         for topic in &expected {
-            match found.get(topic) {
-                Some(Ok(_)) => {}
-                None
-                | Some(Err(KrafkaError::Broker {
-                    code: ErrorCode::UnknownTopicOrPartition,
-                    ..
-                })) => missing.push(topic.clone()),
-                Some(Err(error)) => {
+            match topic_visible(found.get(topic)) {
+                Ok(true) => {}
+                Ok(false) => missing.push(topic.clone()),
+                Err(error) => {
                     return Err(AppError::Other(format!(
                         "sink preflight: failed to describe Kafka topic '{topic}' on brokers \
                          '{}': {error}",
@@ -935,29 +876,13 @@ impl KafkaSink {
         Ok(())
     }
 
-    /// Hand one record to the producer and return a future for its acknowledgement.
-    ///
-    /// `Bytes` is refcounted, so neither the key nor the value is copied here. The old
-    /// `send(&topic, Some(&key), &value)` path took byte slices and krafka's convenience
-    /// wrapper did a `Bytes::copy_from_slice` of each — a full duplicate of every payload,
-    /// per record, discarded immediately after the accumulator took ownership.
-    ///
-    /// # Ordering
-    ///
-    /// Both producers' `enqueue` performs the accumulator append *before it returns* and
-    /// hands back an owned `DeliveryHandle`, so produce order is call order — settled here,
-    /// at submission, and not dependent on how the returned handles are polled afterwards.
-    /// [`SendWindow`]'s ordered sweep is kept as a second line, not as the guarantee.
-    ///
-    /// Takes its inputs by value rather than through `&self`: an `InFlightSend` is
-    /// `Send` but not `Sync`, so holding `&KafkaSink` across the enqueue await would make
-    /// the whole `SinkAdapter::send` future non-`Send` and fail the trait's bound.
+    /// Hand owned bytes to the accumulator without copying either payload.
     async fn build_send(
-        producer: KafkaProducerClient,
+        producer: &KafkaProducerClient,
         topic: String,
         payload: Payload,
         headers: Vec<(String, Option<Bytes>)>,
-    ) -> krafka::error::Result<InFlightSend> {
+    ) -> krafka::error::Result<DeliveryHandle> {
         // A present key is set even when empty: an empty key and an absent key partition
         // differently — murmur2("") pins one partition, absent round-robins. An absent key
         // is only ever the codec's choice (`CodecDelivery`), never a default.
@@ -975,63 +900,38 @@ impl KafkaSink {
             Payload::Tombstone { key } => Record::tombstone(topic, key),
         };
         record.headers = headers.into();
-        let handle = match producer {
-            KafkaProducerClient::Idempotent(producer) => producer.enqueue(record).await?,
-            KafkaProducerClient::Transactional(producer) => producer.enqueue(record).await?,
-        };
-        Ok(Box::pin(handle))
+        match producer {
+            KafkaProducerClient::Idempotent(producer) => producer.enqueue(record).await,
+            KafkaProducerClient::Transactional(producer) => producer.enqueue(record).await,
+        }
     }
 
-    /// Convert one collected acknowledgement into this layer's error taxonomy.
-    fn settle(result: krafka::error::Result<RecordMetadata>) -> rustcdc::core::Result<()> {
-        match result {
+    async fn collect_oldest(&mut self) -> Option<rustcdc::core::Result<()>> {
+        // Pop only after await. Cancelling a blocked send or flush must leave
+        // the acknowledgement in the queue for the next drain.
+        let result = self.inflight.front_mut()?.await;
+        self.inflight.pop_front();
+        Some(match result {
             Ok(metadata) => enforce_durable_confirmation(&metadata, "sink"),
-            Err(error) => Err(RtError::from(classify_krafka_error(
-                &error,
-                "sink delivery failed",
-            ))),
-        }
+            Err(error) => {
+                // A full window surfaces an earlier rejection during a *different*
+                // row's send. Quarantining that row would lose the rejected one.
+                let failure = classify_krafka_error(&error, "queued delivery failed");
+                Err(match failure {
+                    AppError::SinkPoisonRecord(message) => RtError::Unrecoverable(message),
+                    other => other.into(),
+                })
+            }
+        })
     }
 
-    /// Collect the oldest outstanding acknowledgement, driving every other outstanding
-    /// send forward in the process.
-    async fn await_oldest_send(&mut self) -> rustcdc::core::Result<()> {
-        let Some(result) = self.inflight.next_completed().await else {
-            return Ok(());
-        };
-        if result.is_err() {
-            // Abandon the rest of the window. The dropped futures are cancelled, but a
-            // record they already appended may still be delivered — under
-            // `at_least_once_idempotent` that is a duplicate the producer's sequence
-            // numbers collapse, and under `effectively_once` the aborted barrier hides it.
-            // Retaining them instead would report this batch's failure against the *next*
-            // batch's send.
-            self.inflight.abandon();
-        }
-        Self::settle(result)
-    }
-
-    /// Collect every outstanding acknowledgement, in submission order.
-    ///
-    /// This is the durability boundary. `process_batch_events` calls `flush` before the
-    /// batch returns, and only a returned `Ok` lets `run_loop_batch` commit the
-    /// checkpoint — so no checkpoint can advance past a send whose acknowledgement was
-    /// never collected.
     async fn drain_inflight(&mut self) -> rustcdc::core::Result<()> {
-        let mut first_error = None;
-        while let Some(result) = self.inflight.next_completed().await {
-            // Keep draining after the first failure: the remaining records are already in
-            // flight, and collecting them is what stops one racing a subsequent
-            // transaction commit. Only the first error — the earliest record to fail —
-            // is reported.
-            if let Err(err) = Self::settle(result) {
-                first_error.get_or_insert(err);
+        while let Some(result) = self.collect_oldest().await {
+            if let Err(error) = result {
+                self.drain_error.get_or_insert(error);
             }
         }
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        self.drain_error.take().map_or(Ok(()), Err)
     }
 
     /// Accept an encoded record for delivery, without waiting for its acknowledgement.
@@ -1115,10 +1015,16 @@ impl KafkaSink {
             return Err(RtError::StateError("sink is closed".to_string()));
         }
 
-        // Bound the window *before* widening it, so `max_pipelined_sends` is a ceiling on
-        // outstanding records rather than on records-plus-one.
-        while self.inflight.len() >= self.max_pipelined_sends {
-            self.await_oldest_send().await?;
+        // Finish an interrupted drain before accepting anything from a retry.
+        if self.drain_error.is_some() {
+            self.drain_inflight().await?;
+        }
+        if self.inflight.len() >= self.max_pipelined_sends
+            && let Some(Err(error)) = self.collect_oldest().await
+        {
+            // The batch failed. At-least-once replay may duplicate queued records.
+            self.inflight.clear();
+            return Err(error);
         }
 
         if let KafkaProducerClient::Transactional(producer) = &self.producer {
@@ -1133,58 +1039,27 @@ impl KafkaSink {
             }
         }
 
-        // An enqueue failure is the record never reaching the accumulator at all —
-        // validation, an unknown topic, or the bounded wait for buffer memory expiring.
-        // It is this record's outcome and belongs to this call, not to the window.
-        let mut send = match Self::build_send(
-            self.producer.clone(),
-            topic.to_string(),
-            payload,
-            headers,
-        )
-        .await
-        {
-            Ok(send) => send,
-            Err(error) => return Self::settle(Err(error)),
-        };
-        match futures::poll!(send.as_mut()) {
-            // Already settled — a small record into a warm accumulator with memory
-            // available can complete without ever suspending.
-            Poll::Ready(result) if self.inflight.is_empty() => Self::settle(result),
-            // Settled, but out of turn: reporting it now would attribute this record's
-            // outcome ahead of records submitted before it. Park it so results are
-            // reported in the same order the records were accepted.
-            Poll::Ready(result) => {
-                self.inflight.push_done(result);
-                Ok(())
-            }
-            Poll::Pending => {
-                self.inflight.push(send);
-                Ok(())
-            }
-        }
+        // A refusal before admission belongs to this event and can still use the DLQ.
+        let handle = Self::build_send(&self.producer, topic.to_string(), payload, headers)
+            .await
+            .map_err(|error| classify_krafka_error(&error, "sink enqueue failed"))?;
+        self.inflight.push_back(handle);
+        Ok(())
     }
 
     pub async fn flush(&mut self) -> rustcdc::core::Result<()> {
         if self.closed {
             return Err(RtError::StateError("sink is closed".to_string()));
         }
-        // Acknowledgements first: krafka's `flush` drains its own accumulator, but a
-        // record still pending on *our* side has not reached the accumulator yet, so
-        // flushing before draining would return success with records still unsent.
+        // A producer flush alone cannot report each record's delivery outcome.
         self.drain_inflight().await?;
         match &mut self.producer {
             KafkaProducerClient::Idempotent(producer) => producer
                 .flush()
                 .await
                 .map_err(|e| RtError::SourceError(format!("Kafka sink flush failed: {e}"))),
-            // Drains the accumulator and waits for the in-flight batches, but does
-            // **not** make the records visible to a `read_committed` consumer — only
-            // `commit_checkpoint_barrier` does that. Draining here is still what makes
-            // the runtime's flush timeout bound anything on this path: before krafka
-            // 0.16 exposed a transactional `flush`, this arm returned immediately while
-            // the records sat in the accumulator, so a stalled broker looked like a
-            // completed flush.
+            // Bound broker waits by the flush timeout. Only the checkpoint
+            // barrier makes records visible to read_committed consumers.
             KafkaProducerClient::Transactional(producer) => producer.flush().await.map_err(|e| {
                 RtError::SourceError(format!("Kafka transactional sink flush failed: {e}"))
             }),
@@ -1267,13 +1142,7 @@ impl KafkaSink {
     }
 
     pub async fn commit_checkpoint_barrier(&mut self) -> rustcdc::core::Result<()> {
-        // Before the lock, because draining needs `&mut self`.
-        //
-        // Load-bearing for `effectively_once`: a pipelined record that has not yet
-        // reached the accumulator would otherwise be appended *after* `EndTxn` and land
-        // in the following transaction, while the checkpoint this commit unblocks claims
-        // the batch is complete. `commit` flushes krafka's accumulator, but
-        // it cannot flush a record that has not arrived there yet.
+        // A checkpoint must never commit past a rejected record.
         if self.transactional_checkpoint_barrier_capable() {
             self.drain_inflight().await?;
         }
@@ -1305,12 +1174,10 @@ impl KafkaSink {
     }
 
     pub async fn abort_checkpoint_barrier(&mut self) -> rustcdc::core::Result<()> {
-        // Drop rather than drain: the transaction these records belong to is being
-        // discarded, so their acknowledgements carry no information and awaiting them
-        // would block the abort behind the very broker that is probably why we are
-        // aborting. Cancelling the futures does not un-append a record already in the
-        // accumulator — `abort` is what makes those invisible.
-        self.inflight.abandon();
+        // Dropping responses does not cancel queued writes. Only aborting the
+        // transaction hides them from read_committed consumers.
+        self.inflight.clear();
+        self.drain_error = None;
 
         let mut barrier = self.barrier.lock().await;
 
@@ -1367,6 +1234,7 @@ pub(crate) fn kafka_builder(
     security: AuthConfig,
 ) -> KafkaBuilder {
     Kafka::builder(brokers)
+        .allow_auto_create_topics(false)
         .client_id(client_id)
         .request_timeout(request_timeout)
         .connect_timeout(kafka_connect_timeout(request_timeout))
@@ -1384,7 +1252,7 @@ pub(crate) fn kafka_builder(
 /// | Class | Example | Response |
 /// |---|---|---|
 /// | Retriable | `LeaderNotAvailable`, `RequestTimedOut`, network | back off, retry the batch |
-/// | Poison record | `MessageTooLarge`, `InvalidRecord` | quarantine the event, advance |
+/// | Poison record | `MessageTooLarge`, `InvalidRecord` | quarantine only if attributable to the current event |
 /// | Fatal | `TopicAuthorizationFailed`, `Auth`, `Config` | halt and page |
 ///
 /// The unclassified default is **fatal**, not poison: halting is loud and recoverable by

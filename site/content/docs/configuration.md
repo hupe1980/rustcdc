@@ -4,9 +4,9 @@ description = "Every rustcdc server cdc.toml key with its default: sources, Kafk
 weight = 30
 +++
 
-The rustcdc server reads one TOML file (default `cdc.toml`) with a required `[source]`, at
-least one sink, and optional state, pipeline, dead-letter, runtime, admin, observability and
-lineage sections; every key and its default is below. Secrets are **never** stored inline — use
+The rustcdc server reads one TOML file (default `cdc.toml`) with `api_version = "v1"` and
+required `[source]`, `[sink]` and `[state]` sections. Pipeline, dead-letter, runtime, admin,
+observability and lineage settings are optional. Secrets are **never** stored inline — use
 `{ env = "VAR" }` or `{ file = "path" }` for any sensitive value. `{ file = … }` reads the
 file's contents, without a trailing newline: a mounted Kubernetes or Docker secret, or any
 longer value such as a JSON Schema. A relative path counts from the config file's directory.
@@ -16,6 +16,42 @@ An unset variable or an unreadable file fails the load, naming it.
 > the fully parsed and redacted config as JSON after applying environment
 > variables and defaults.
 
+
+## Check settings in your editor {#editor-schema}
+
+Both `rustcdc init` profiles put a [Taplo directive](https://taplo.tamasfe.dev/configuration/directives.html)
+on the first line. It points to `crates/rustcdc-server/schema/config.json` at the matching
+release tag. For a source build or an offline editor, generate both files together.
+
+```bash
+rustcdc init --offline --output ./example/cdc.toml --state-dir ./state
+```
+
+Open `example/cdc.toml` in Taplo. Keep `rustcdc.schema.json` beside it when moving
+the config. The command refuses to overwrite an existing schema even with `--force`.
+Choose a regular file for the config. Both profiles reject symlink outputs.
+To refresh the schema after an upgrade or add it to an existing project, run this
+beside `cdc.toml`. It replaces the local schema.
+
+```bash
+rustcdc config-schema > rustcdc.schema.json
+```
+
+Replace the first line of a generated file or prepend this line to an existing file.
+
+```toml
+#:schema ./rustcdc.schema.json
+```
+
+Export reads no configuration or credentials. The schema covers v1 keys and value types
+for all connectors. For example, put `table_include_list` inside `[source.postgres]`.
+With a nested driver, only `require_primary` may sit alongside the driver table.
+Set it in one place. Omit `source.kind` and the inner `type` because the table name
+already selects the driver. For a flat `[source]`, set `type` there instead.
+
+Run `rustcdc validate-config -c cdc.toml` to check your build,
+secret references, environment overrides and cross-field policies. Use
+`rustcdc doctor pipeline -c cdc.toml` for live checks.
 
 ## 1. Top-level fields
 
@@ -67,7 +103,7 @@ replication_slot_name = "cdc_slot"
 
 # Slot lifecycle — see docs/connectors/postgres.md for the full story
 create_replication_slot_if_missing = false   # true only for first-time provisioning
-failover_slot                      = false   # PostgreSQL 17+ failover-enabled slots
+failover_slot                      = false   # require a failover-enabled slot (PostgreSQL 17+)
 slot_idle_advance_interval_ms      = 30000   # idle WAL advance; 0 disables
 
 # How the WAL stream is read — see the connector guide before changing this
@@ -158,6 +194,8 @@ table_exclude_list = []
 mode = "plaintext"             # plaintext | tls
 ```
 
+Keep `gtid_mode_enabled = false` on MariaDB. Check access, full row metadata and images with [pipeline diagnostics](@/docs/operations.md#doctor-binlog).
+
 See the [MySQL connector guide](@/docs/connectors/mysql.md#7-configuration-reference).
 
 ### SQL Server
@@ -172,12 +210,10 @@ password = { env = "MSSQL_PASSWORD" }
 database = "mydb"
 
 cdc_enabled             = true      # verify database-level CDC at connect time
-cdc_schema              = "cdc"
 stream_poll_interval_ms = 500
 max_events_per_poll     = 1000
 conn_timeout_secs       = 15
 prereq_pool_size        = 4
-capture_truncate_events = false     # opt-in TRUNCATE capture via DDL trigger
 
 # "schema.table" names or globs ("app.*"); include takes precedence over exclude
 table_include_list = ["dbo.orders"]
@@ -214,9 +250,19 @@ rotate_size_bytes = 104857600   # 100 MiB; 0 = no rotation
 
 | Field | Default | Description |
 |---|---|---|
-| `path` | — | File path. The parent directory must already exist. |
-| `rotate_size_bytes` | `104857600` (100 MiB) | Rotate when the file exceeds this size. `0` disables rotation. |
-| `fsync_every` | `1` | fsync after every N events (`1` = every event) |
+| `path` | — | Regular file path. Startup creates missing parent directories. |
+| `rotate_size_bytes` | `104857600` (100 MiB) | Rotate before the next line would exceed this size on a nonempty file. `0` disables rotation. |
+| `fsync_every` | `1` | Call `sync_data` every N flushes. Rotation and close always sync. |
+
+Use a trusted local directory with one writer per path. Parent symlinks are followed.
+The destination itself must be a regular file or absent. [Check path structure](@/docs/operations.md#doctor-file)
+before deployment. The check cannot protect against concurrent path changes.
+
+A higher `fsync_every` can acknowledge a batch before its data reaches stable storage.
+File sync does not guarantee directory-entry durability on power loss. An interrupted rotation
+can leave an empty archive reservation. After an interrupted flush, stop the writer, inspect
+the active file and archives for a partial last line, and resume from the durable checkpoint.
+Keep a copy of the output before repairing any incomplete record. Expect possible duplicates.
 
 ### HTTP
 
@@ -338,7 +384,7 @@ delivery_mode = "at_least_once_idempotent"   # at_least_once_idempotent | transa
 # Compression + batching
 compression       = "zstd"   # none | gzip | snappy | lz4 | zstd
 compression_level = 6        # gzip 0–9, zstd 1–22; rejected for codecs without a level
-batch_size        = 16384    # bytes accumulated per partition batch
+batch_size        = 262144    # bytes accumulated per partition batch
 linger_ms           = 0      # ordinary Kafka linger; amortised across the pipelining window
 max_pipelined_sends = 128    # records accepted before waiting for an acknowledgement
 
@@ -369,9 +415,9 @@ registry_ref = "prod"          # or an inline [sink.codec.registry] table
 | `transactional_id` | — | Required for `"transactional"` mode; must be unique per pipeline |
 | `compression` | `"none"` | `none` \| `gzip` \| `snappy` \| `lz4` \| `zstd` |
 | `compression_level` | — | Gzip `0–9`, Zstd `1–22`. Setting one on a codec that has no level is a startup error, not a silent no-op. Available on both delivery modes. |
-| `batch_size` | `16384` | Bytes per partition batch before a send |
+| `batch_size` | `262144` | Kafka producer batch target per partition, 1–33,554,432 bytes. The producer buffer is shared across partitions. Broker and topic limits still apply. Larger batches can reduce requests during bursts and use more memory. [Compare batch sizes](@/docs/performance.md#trying-a-setting) at your partition count. A flush can send a smaller batch. |
 | `linger_ms` | `0` | Ordinary Kafka linger: how long a partially-filled batch waits for more records. Because up to `max_pipelined_sends` records are in flight at once, the wait is amortised across all of them rather than paid per record. The default stays `0` because CDC consumers are usually latency-sensitive, not because linger is harmful. |
-| `max_pipelined_sends` | `128` | Records accepted for delivery before the sink waits for an acknowledgement — the pipelining window. `1` restores one broker round-trip per record. Per-partition ordering is unaffected: records reach the broker in submission order regardless of the depth. Two other settings cap the effective depth, so raising this alone past either has no effect: `runtime.sink_flush_interval_events` (a flush drains the window) and `runtime.sink_delivery_queue_capacity` (bounds how far the prepare stage runs ahead). |
+| `max_pipelined_sends` | `128` | Maximum outstanding Kafka confirmations per sink. At capacity, submission waits for the oldest response. A delete and its tombstone each use a slot. A flush drains the window. The separate `runtime.sink_delivery_queue_capacity` limits prepared events waiting for delivery. Neither limit bounds bytes. |
 | `tombstones_on_delete` | `true` | Follow every delete with a tombstone. See [Delete tombstones](#delete-tombstones) |
 | `record_headers` | `"cdc"` | Provenance headers on every record. `cdc` \| `none`. See [Record headers](#record-headers) |
 | `ack_timeout_ms` / `retry_backoff_ms` / `retry_max_attempts` | — | Producer retry tuning (the TCP connect timeout follows `ack_timeout_ms` down, capped at 10 s) |
@@ -1092,16 +1138,18 @@ source-side `table_include_list` / `table_exclude_list` use the **same** matcher
 > `topic = "cdc.${schema}.${table}"` on a single sink — and keep routes for what they
 > read like, sending *particular* tables somewhere *different*.
 
-**Routes and named sinks must line up exactly**, and startup refuses three mismatches
-before a single connection is opened:
+**Give each destination a unique, nonempty name.** Both `validate-config` and
+startup reject ambiguous or incomplete route bindings before connecting.
 
 | Mistake | Why it is refused |
 |---|---|
+| Two sinks share a name | A route must identify one destination unambiguously |
 | A route names a sink that no `[[sinks]]` entry declares | A typo would otherwise send that table's events to the default `[sink]` |
 | A `[[sinks]]` entry that no route references | It is built — a Kafka producer, an HTTP client, a TLS handshake — and then never receives an event. This is what a mistyped route name leaves behind, and it would otherwise start cleanly |
 | Two routes referencing the same named sink | One binding cannot be owned by two routes. Give the second route its own `[[sinks]]` entry, or merge the patterns |
 
-`rustcdc validate-config` reports all three without contacting anything.
+For PostgreSQL to Kafka, [check live routing](@/docs/operations.md#doctor-kafka)
+to identify shadowed routes and missing rendered topics.
 
 
 ### Fan-out: every event to several sinks (`type = "fan_out"`)
@@ -1337,9 +1385,7 @@ and checkpoint — the window this design exists for) and
 
 **Coverage.** The sink's contract — the commit wait, the stale-sequencer recovery, resume
 filtering, NDJSON framing — is asserted against a local fake of the API in
-`tests/snowflake_contract.rs`, which runs on every build. What the fake cannot prove is that
-the request shapes match the live service; no suite runs against a Snowflake account, and the
-[maturity table](https://github.com/hupe1980/rustcdc/blob/main/crates/rustcdc-server/README.md#connector-maturity) says so.
+`tests/snowflake_contract.rs`, which runs on every build. Request compatibility with a live Snowflake account remains untested.
 
 [sf-api]: https://docs.snowflake.com/en/user-guide/snowpipe-streaming/snowpipe-streaming-high-performance-rest-api
 
@@ -1397,8 +1443,7 @@ duplicate source.
 **Coverage.** The durability wait, the failure path, JSON framing and the advertised contract
 are asserted in `tests/zerobus_contract.rs` against an in-process fake built from the SDK's
 **own generated server trait** — the same protobuf a real server implements, so a contract
-change stops it compiling. There is no workspace-backed suite; the
-[maturity table](https://github.com/hupe1980/rustcdc/blob/main/crates/rustcdc-server/README.md#connector-maturity) says so.
+change stops it compiling. No suite runs against a live Databricks workspace.
 
 [zb]: https://docs.databricks.com/aws/en/ingestion/zerobus-overview
 
@@ -1458,34 +1503,49 @@ does not create it, and refuses one whose configuration it cannot verify.
 
 ### PostgreSQL
 
-```toml
-[state]
-dir = "/var/lib/rustcdc/state"        # local mirror for crash recovery
+Use a distinct namespace per pipeline. This example keeps schema history on local disk.
 
-[state.backend.postgresql]
-url = { env = "STATE_POSTGRES_URL" }  # e.g. postgres://user:pass@pg.example.com:5432/rustcdc_state
-# Optional (with defaults):
-# checkpoint_table     = "rustcdc_state_checkpoint"
-# schema_history_table = "rustcdc_state_schema_history"
+```toml
+[state.offset]
+dir = "/var/lib/rustcdc/orders"
+[state.offset.backend.postgresql]
+url = { env = "STATE_POSTGRES_URL" }
+checkpoint_table = "orders"
+
+[state.schema_history]
+dir = "/var/lib/rustcdc/orders"
 ```
 
-**Two tables, deliberately.** The checkpoint and the schema history have different
-lifecycles: truncating the checkpoint table to force a re-snapshot is a routine recovery
-step, and the schema history is what MySQL and SQL Server need to decode their logs at
-all. Losing it to a checkpoint reset would turn a re-snapshot into a re-provision.
+Set `STATE_POSTGRES_URL` to a TCP URL such as
+`postgres://writer@pg.example.com/state?sslrootcert=/certs/ca.crt`. The client verifies
+the server name and chain and requests synchronous commit. Use a durable primary with
+`fsync` enabled. The value of `checkpoint_table` is a bound namespace inside
+`public.rustcdc_checkpoints`. It defaults to `rustcdc_state_checkpoint`.
+Run `rustcdc init-state --config-file cdc.toml` once for a **new pipeline** with permission
+to create the table and insert the row. The runtime needs SELECT and UPDATE.
 
-Both are created on first write by the OpenDAL PostgreSQL service; the role needs
-`CREATE` on the schema, or you can pre-create them and grant only `SELECT`/`INSERT`/
-`UPDATE`/`DELETE`.
+If you also configure PostgreSQL schema history, provision its separate table first.
+Use a dedicated table per pipeline with columns `key text PRIMARY KEY, value bytea`.
+The default name is `rustcdc_state_schema_history`. Use letters, digits and underscores
+only. The schema history writer needs SELECT, INSERT, UPDATE and DELETE.
 
 ### Redis
 
 ```toml
-[state]
-[state.backend.redis]
-url = { env = "REDIS_URL" }   # e.g. redis://localhost:6379
+[state.offset.backend.redis]
+url = { env = "REDIS_URL" }
+key_root = "orders/"
+db = 0
 ```
 
+Use a dedicated Redis 7+ primary with `rediss://` and a trusted certificate. Plain
+`redis://` is limited to credential-free loopback development. Set `appendonly yes`, `appendfsync always`
+and `maxmemory-policy noeviction`. Startup checks these with `CONFIG GET`. Allow
+`EVAL` for ownership changes and `EVAL_RO` for [diagnosis](@/docs/operations.md#doctor-state)
+and checkpoint inspection. Allow the script's hash, time, existence and TTL operations. Keep these settings
+in place and protect the non-expiring hash at `orders/checkpoint-v2`.
+Initialize once with `rustcdc init-state --config-file cdc.toml`.
+If the service denies these commands, choose another checkpoint backend.
 
 ### Single-writer enforcement
 
@@ -1496,11 +1556,10 @@ backend, and the guarantees differ:
 |---|---|---|
 | `local_fs` | An advisory lock held for the process's lifetime, plus a TTL owner lease renewed on a timer | Strongest on a local path: a second process is refused and a crashed owner is replaced at once. Otherwise the lease decides; see below |
 | `kafka_topic` | Kafka transactional id + `init_transactions()` (KIP-447) | **Strongest.** The broker fences the previous producer by epoch. No TTL, no race |
-| `redis`, `postgresql` | TTL owner lease beside the checkpoint, renewed on a heartbeat and re-verified before each write | Good. Closes the rolling-update overlap; see the caveat below |
+| `redis`, `postgresql` | Redis script or PostgreSQL row lock with a fresh token per acquisition | A delayed save, renewal or release cannot change a successor's checkpoint on the same authoritative primary |
 
-A second instance that tries to start against a held lease refuses to run and names the
-current owner. A crashed owner's lease expires by itself after 60 s, so recovery needs
-no manual step.
+A remote owner renews every 10 seconds, even when idle. A crashed writer's grant
+expires after 60 seconds by store time. See [recovery](@/docs/operations.md#remote-checkpoint-recovery).
 
 **`local_fs`: the lock and the lease.** The owner holds an advisory lock on
 `owner_lease.lock` in the state directory while it runs; the kernel releases it however the
@@ -1517,11 +1576,10 @@ filesystem's device.
 - *Limits:* off Linux there is no boot id, so the lease always decides. The lock is advisory: it
   does not stop another program writing the directory.
 
-**Caveat for `redis` / `postgresql`:** acquisition is read-then-write, not
-compare-and-swap, because OpenDAL exposes no uniform CAS across those services. Two
-instances starting within the same read-write window can both observe a free slot. That
-window is milliseconds; the case this protects — a rolling update where the incumbent's
-lease is live — is fully covered. If you need a hard guarantee, use `kafka_topic`.
+**Limits.** Failover that discards acknowledged writes, split primaries, manual edits
+and storage rollback invalidate this guarantee. It covers checkpoint mutations only.
+Schema history is independent. A call already sent to a source or destination can
+complete after takeover. Use idempotent sinks and retain enough source history for replay.
 
 **This is not a substitute for `strategy: Recreate`.** See the
 [Kubernetes deployment](@/docs/operations.md#11-kubernetes-deployment) section: a Deployment
@@ -1536,6 +1594,10 @@ connector depends entirely on the state lease.
 
 
 ## 5. Pipeline (`[pipeline]`)
+
+Define rules in `[[pipeline.transforms]]` and execution settings in
+`[pipeline.transform_runtime]`. The loader rejects root-level `transforms`,
+`transform_runtime` and `format`. Configure each sink’s codec at the sink.
 
 ### Transform rules
 
@@ -1762,8 +1824,7 @@ fault" are different questions and only their conjunction justifies quarantine.
 identically forever, so skipping is the only way forward:
 
 * an encoded payload over `runtime.max_event_bytes`
-* a broker rejection of the record itself — `MessageTooLarge`, `InvalidRecord`,
-  `RecordListTooLarge`, `InvalidTimestamp`
+* a Kafka producer rejection attributable to the current record before it enters the queue
 * a codec or schema-registry rejection
 
 **Quarantined only when you ask** — a transform that fails on the row: a strict field mapping
@@ -1781,6 +1842,13 @@ policy; dead-lettering them would throw away good data because a dependency blin
 SASL credentials, a revoked topic ACL, a missing topic, an unparseable configuration.
 Quarantining these would drain the whole change stream into the dead-letter queue while
 health checks still reported the pipeline as running, so it stops instead.
+
+**Kafka acknowledgements arrive later.** A broker can reject an earlier record or
+a whole batch while the sink is sending a new row. Even `InvalidRecord` or
+`MessageTooLarge` cannot identify that new row as the culprit. A permanent
+rejection halts the pipeline and leaves the batch uncheckpointed. Check broker
+limits and the rejected payload before restarting. At-least-once replay can
+repeat records the broker already accepted.
 
 ### Operating it
 
@@ -1913,7 +1981,7 @@ max_delay_ms     = 10000
 | `health_stall_threshold_ms` | *(derived)* | How long the poll loop may go without returning before the health verdict becomes `stalled`. Omitted, it derives `max_poll_wait_ms × 6` with a 30 s floor. Must exceed `max_poll_wait_ms`; rejected at load if not. See below |
 | `checkpoint_interval_ms` | `1000` | How long a delivered position may wait before it is written and confirmed to the source. A crash replays at most this much; nothing is lost. `0` = per batch. Per batch under `effectively_once`, which refuses any other value |
 | `checkpoint_max_events` | `100000` | Write the position after this many delivered events, whatever the interval |
-| `prepare_parallelism` | `8` | How many events are transformed and encoded concurrently. **Not a general throughput knob** — see below |
+| `prepare_parallelism` | `8` | Maximum concurrent event preparations within a batch. Kafka encoding happens during delivery. |
 | `sink_send_timeout_ms` | `15000` | Per-request timeout |
 | `sink_flush_timeout_ms` | `60000` | Per-batch flush deadline; set K8s `terminationGracePeriodSeconds` higher |
 | `max_event_bytes` | `1048576` | Maximum serialized event size |
@@ -1956,43 +2024,33 @@ reporting a healthy pipeline as stalled, which is the verdict that pages someone
 
 ### When `prepare_parallelism` actually helps
 
-Only the **prepare** stage — transform and encode — is parallel. Delivery is a single
-sequential loop, and that is deliberate: per-partition ordering is the contract CDC
-consumers depend on, and the sequential consumer is what provides it.
+The prepare stage runs transforms, samples event identity and prepares row shapes.
+It can overlap asynchronous work within a batch while keeping results in order.
+Raising `prepare_parallelism` does not create CPU workers. Kafka encoding and
+submission run in the ordered delivery loop.
 
-So the knob buys throughput only when preparing an event is expensive *relative to
-delivering* it. Measured on the reference machine (`benches/BASELINES.md`):
-
-| Stage | Cost per event |
-|---|---|
-| Transform, no rules | 0.42 µs |
-| Transform, one mask rule | 0.92 µs |
-| Full batch through a `file_jsonl` sink | 47.6 µs |
-
-Delivery is roughly **100×** the transform, so raising `prepare_parallelism` from 1 to 16
-moves end-to-end throughput by less than measurement noise — it is tuning 1 % of the work.
-
-Raise it when the prepare stage is genuinely expensive:
-
-* **WASM transforms** — guest execution is CPU-bound and pooled; this is the knob that feeds
-  the pool, and it should be set alongside `transform_runtime.wasm.instance_pool_size`.
-* **A heavy codec** — Avro or Protobuf with schema-registry lookups.
-
-Leave it at the default for a JSON codec and a network or disk sink. For Kafka set it to
-`1`: the producer is already async and pipelined, so the prepare stage is never the
-constraint.
-
+Compare prepare, send and flush timings before tuning. If a transform waits for a
+pooled WASM instance, check the pool size alongside preparation concurrency. If
+Kafka delivery dominates, [compare producer settings](@/docs/performance.md#trying-a-setting)
+while holding the input and partition count fixed.
 
 ## 6b. Snapshots
 
-Two bootstrapping paths exist and **exactly one** may be configured; setting both
-is a startup error, because every listed table would be read twice and the
-duplicate would look like genuine change data downstream.
+Choose **at most one** startup mode. Omit both to stream without a backfill.
+A nonempty `snapshot_tables` list conflicts with any `[incremental_snapshot]` section,
+even with `tables = []`. The latter installs the driver for signals and can resume
+unfinished work from a checkpoint. Remove that entire section for blocking startup. The same restriction applies to
+`rustcdc run --snapshot-table`, which replaces the configured blocking list.
+
+For PostgreSQL, [check snapshot coverage](@/docs/operations.md#doctor-publication)
+before starting. Use one of the following alternatives.
 
 ```toml
 # Blocking: the stream does not start until the snapshot finishes.
 snapshot_tables = ["public.orders", "public.customers"]
+```
 
+```toml
 # Non-blocking (DBLog watermark): chunks interleave with the live stream.
 [incremental_snapshot]
 tables     = ["public.orders", "public.customers"]
@@ -2011,7 +2069,7 @@ position — so a restart resumes mid-backfill instead of re-reading from row ze
 
 | Field | Default | Description |
 |---|---|---|
-| `tables` | `[]` | `"schema.table"` entries, processed in order. Empty disables incremental snapshotting — but see below: an empty table declared section still enables on-demand snapshots. |
+| `tables` | `[]` | `"schema.table"` entries, processed in order. An empty list schedules no new tables. The driver can still resume unfinished work and accept on-demand requests. |
 | `chunk_size` | `5000` | Rows per chunk. Each chunk is one keyset-paginated `SELECT` bracketed by watermarks: bigger chunks backfill faster and hold the override window open longer, smaller ones interleave more finely with the stream. |
 | `table_conditions` | `{}` | Per-table row filter, keyed by `"schema.table"` — Debezium's `additional-condition`. See below. |
 

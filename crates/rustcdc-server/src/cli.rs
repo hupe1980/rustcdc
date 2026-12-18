@@ -46,11 +46,20 @@ pub enum Command {
     /// Create a starter configuration file.
     Init(InitArgs),
 
+    /// Print the v1 JSON Schema for editors without loading configuration.
+    ConfigSchema,
+
     /// Start the CDC capture pipeline and forward events to the configured sink.
     Run(RunArgs),
 
     /// Load, parse, and validate the configuration file without starting the pipeline.
     ValidateConfig(ValidateConfigArgs),
+
+    /// Check a prerequisite without starting capture or changing state.
+    Doctor {
+        #[command(subcommand)]
+        check: DoctorCheck,
+    },
 
     /// Query the status of a running CDC instance via its admin API.
     Status(StatusArgs),
@@ -61,7 +70,7 @@ pub enum Command {
     /// active database connection.
     DryRun(DryRunArgs),
 
-    /// Inspect the checkpoint and schema-history stored on disk.
+    /// Inspect local state or read a PostgreSQL or Redis checkpoint without acquiring it.
     InspectCheckpoint(InspectCheckpointArgs),
 
     /// Replay events from a stored event file against the configured sink.
@@ -159,6 +168,10 @@ impl From<WebhookKeygenScheme> for crate::webhook::WebhookSignatureScheme {
 
 #[derive(Debug, Parser)]
 pub struct InitArgs {
+    /// Create rustcdc.schema.json beside the config for offline editors. Never overwrites it.
+    #[arg(long)]
+    pub offline: bool,
+
     /// Output config file path to create.
     #[arg(long, default_value = "cdc.toml", value_name = "FILE")]
     pub output: PathBuf,
@@ -189,7 +202,7 @@ pub struct RunArgs {
     pub state_dir: Option<PathBuf>,
 
     /// Tables to include in the initial snapshot, e.g. `public.orders`.
-    /// Repeatable; overrides the config-file list.
+    /// Repeat to replace snapshot_tables. Conflicts with [incremental_snapshot].
     #[arg(long = "snapshot-table", value_name = "SCHEMA.TABLE")]
     pub snapshot_tables: Vec<String>,
 
@@ -201,6 +214,22 @@ pub struct RunArgs {
     /// `disabled` — never use barrier commits regardless of sink capability.
     #[arg(long, default_value = "auto", value_enum, value_name = "MODE")]
     pub checkpoint_parity_mode: CheckpointParityMode,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DoctorCheck {
+    /// Inspect source prerequisites, Kafka topics, JSONL paths and configured remote offsets without capture.
+    Pipeline {
+        /// Emit an ordered array of findings.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check PostgreSQL or Redis checkpoint availability without acquiring a lease.
+    State {
+        /// Emit a single JSON report with a stable code and status.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 // ── ValidateConfig ────────────────────────────────────────────────────────────
@@ -390,7 +419,7 @@ pub struct MigrateStateArgs {
 
 #[derive(Debug, Parser)]
 pub struct InitStateArgs {
-    /// Replace existing bootstrap artifacts when they already exist.
+    /// Replace Kafka bootstrap artifacts. PostgreSQL and Redis reject this option.
     #[arg(long)]
     pub force: bool,
 }

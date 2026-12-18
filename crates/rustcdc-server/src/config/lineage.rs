@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Without `url` the transport is configured the way every OpenLineage client reads it:
 /// `openlineage.yml` and the `OPENLINEAGE_*` variables, or standard error when neither is set.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct LineageConfig {
     /// The job's name in the lineage backend. Required: two pipelines with one name are one

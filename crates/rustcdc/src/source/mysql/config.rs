@@ -182,6 +182,9 @@ impl MysqlSourceConfig {
                 "mysql database must not be empty".into(),
             ));
         }
+        if self.server_flavor == ServerFlavor::MariaDb && self.gtid_mode_enabled {
+            return Err(Error::ConfigError("MariaDB requires gtid_mode_enabled=false. MySQL GTID set positioning cannot resume MariaDB transactions.".into()));
+        }
         if self.server_id == 0 {
             return Err(Error::ConfigError(
                 "mysql server_id must be set explicitly to a cluster-unique value in \
@@ -354,48 +357,26 @@ impl MysqlSourceConfig {
         Ok(ssl_opts)
     }
 
-    /// Verify that the target MySQL/MariaDB instance is currently acting as a primary
-    /// (i.e. is not a read-only replica).
-    ///
-    /// Issues a single `SELECT @@global.read_only` query: if the variable is `0`
-    /// the server is a primary and this method returns `Ok(true)`. If it is `1`
-    /// the server is read-only (replica/standby) and this method returns `Ok(false)`.
-    ///
-    /// CDC requires write access for binlog replication. Call this before creating
-    /// or resuming a replication stream whenever topology changes are possible.
+    /// Check whether global read_only is off. This cannot prove a unique primary.
     ///
     /// # Errors
     ///
     /// Returns [`Error::SourceError`] if the connection or query fails.
     pub async fn check_is_primary(&self) -> Result<bool> {
-        use mysql_async::{Pool, prelude::Queryable as _};
-
-        let opts = self.build_pool_opts()?;
-        let pool = Pool::new(opts);
-        // A local pool, built and discarded per call, so its credential is always fresh —
-        // this path is unaffected by the pool-credential constraint in `connections.rs`.
-        let mut conn = pool.get_conn().await.map_err(|e| {
+        use mysql_async::{Conn, prelude::Queryable as _};
+        self.validate()?;
+        let mut conn = Conn::new(self.build_pool_opts()?).await.map_err(|e| {
             Error::SourceError(format!("check_is_primary: mysql connection failed: {e}"))
         })?;
-
-        let row: mysql_async::Row = conn
+        let row: Option<mysql_async::Row> = conn
             .query_first("SELECT @@global.read_only")
             .await
-            .map_err(|e| Error::SourceError(format!("check_is_primary: query failed: {e}")))?
+            .map_err(|e| Error::SourceError(format!("check_is_primary: query failed: {e}")))?;
+        row.and_then(|r| r.get_opt::<String, _>(0)?.ok())
+            .and_then(|v| super::validation::writable(&v))
             .ok_or_else(|| {
-                Error::SourceError("check_is_primary: @@global.read_only returned no rows".into())
-            })?;
-
-        let read_only: u8 = row.get(0).ok_or_else(|| {
-            Error::SourceError(
-                "check_is_primary: could not read @@global.read_only column value".into(),
-            )
-        })?;
-
-        // Disconnect the pool cleanly before returning.
-        pool.disconnect().await.ok();
-
-        Ok(read_only == 0)
+                Error::SourceError("check_is_primary: unknown @@global.read_only".into())
+            })
     }
 }
 

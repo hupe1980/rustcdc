@@ -51,6 +51,7 @@ impl<'de> Deserialize<'de> for RustlsClientConfig {
 }
 
 /// Transport configuration for a connector instance.
+#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum TransportConfig {
@@ -107,6 +108,7 @@ pub enum TransportConfig {
     ///
     /// Requires the `tls` Cargo feature.
     #[cfg(feature = "tls")]
+    #[cfg_attr(feature = "config-schema", schemars(skip))]
     RustlsConfig {
         /// The pre-built rustls client configuration.
         config: RustlsClientConfig,

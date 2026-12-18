@@ -7,7 +7,7 @@ use crate::state::CheckpointAgeSource;
 
 pub(crate) mod kafka;
 pub(crate) mod local_fs;
-pub(crate) mod opendal;
+pub(crate) mod remote;
 
 /// Build the offset (checkpoint) backend from configuration.
 pub(super) async fn build(
@@ -42,23 +42,12 @@ pub(super) async fn build(
                 None,
             ))
         }
-        StateBackend::Redis(redis_config) => {
-            let op = opendal::build_redis_operator(redis_config)?;
-            let checkpoint = opendal::build_checkpoint(op, dir, "redis").await?;
-            let lease = checkpoint.lease();
+        StateBackend::Redis(_) | StateBackend::Postgresql(_) => {
+            let checkpoint = remote::RemoteCheckpoint::open(backend).await?;
+            let lease = checkpoint.owner.clone();
             Ok((
                 Box::new(checkpoint),
-                local_fs::fallback_age_source(dir),
-                Some(crate::state::StateLease::Remote(lease)),
-            ))
-        }
-        StateBackend::Postgresql(pg_config) => {
-            let op = opendal::build_postgresql_operator(pg_config)?;
-            let checkpoint = opendal::build_checkpoint(op, dir, "postgresql").await?;
-            let lease = checkpoint.lease();
-            Ok((
-                Box::new(checkpoint),
-                local_fs::fallback_age_source(dir),
+                CheckpointAgeSource::Remote(lease.clone()),
                 Some(crate::state::StateLease::Remote(lease)),
             ))
         }

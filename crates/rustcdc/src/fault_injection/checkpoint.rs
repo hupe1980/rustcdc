@@ -74,6 +74,10 @@ impl<C> Checkpoint for FaultInjectingCheckpoint<C>
 where
     C: Checkpoint + Send + Sync,
 {
+    fn ensure_active(&self) -> crate::core::Result<()> {
+        self.inner.ensure_active()
+    }
+
     async fn save(&mut self, offset: &dyn Offset, committed_event_count: u64) -> Result<()> {
         let faults = self.active_faults();
         for fault in &faults {

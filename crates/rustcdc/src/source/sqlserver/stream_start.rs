@@ -5,7 +5,7 @@ use crate::{
 
 use super::{
     SqlServerCdcCursor, SqlServerConnection, SqlServerStream, SqlServerStreamHandle, compare_lsn,
-    lsn_bytes_to_hex, lsn_hex_to_bytes, query, sqlserver_cursor_from_offset_bytes,
+    lsn_bytes_to_hex, lsn_hex_to_bytes, sqlserver_cursor_from_offset_bytes,
     sqlserver_resume_lsn_from_offset_bytes,
 };
 
@@ -16,21 +16,15 @@ pub(super) async fn start_sqlserver_stream(
     connection.ensure_connected().await?;
 
     let metas = connection.load_capture_metas().await?;
-    let mut min_lsn: Option<[u8; 10]> = None;
-    for meta in &metas {
-        let min_hex = connection.query_min_lsn_hex(&meta.capture_instance).await?;
-        let min_bytes = lsn_hex_to_bytes(&min_hex)?;
-        if min_lsn
-            .as_ref()
-            .map(|current| compare_lsn(&min_bytes, current).is_lt())
-            .unwrap_or(true)
-        {
-            min_lsn = Some(min_bytes);
-        }
-    }
-    let min_lsn = min_lsn.ok_or_else(|| {
-        Error::SourceError("sqlserver could not determine CDC minimum LSN".into())
-    })?;
+    // The catalog already returned the floor for each selected instance. The
+    // poller still checks a rejected window against the live retention floor.
+    let min_lsn = metas
+        .iter()
+        .map(|meta| meta.capture_floor)
+        .min()
+        .ok_or_else(|| {
+            Error::SourceError("sqlserver could not determine CDC minimum LSN".into())
+        })?;
 
     let max_lsn_hex = connection.query_max_lsn_hex().await?;
     let mut max_lsn = lsn_hex_to_bytes(&max_lsn_hex)?;
@@ -65,12 +59,6 @@ pub(super) async fn start_sqlserver_stream(
     };
     if compare_lsn(&max_lsn, &start_lsn).is_lt() {
         max_lsn = start_lsn;
-    }
-
-    // Set up the truncate-event shadow table and DDL trigger if requested.
-    if connection.config.capture_truncate_events {
-        let mut client = query::connect_client(&connection.config).await?;
-        query::ensure_truncate_capture_setup(&mut client, &connection.config.cdc_schema).await?;
     }
 
     {

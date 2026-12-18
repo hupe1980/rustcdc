@@ -281,6 +281,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check config schema changes against the last release
+        run: |
+          python3 scripts/test_config_schema.py
+          python3 scripts/check-config-schema.py
       - name: install policy gate dependencies
         run: |
           sudo apt-get update
@@ -294,6 +300,8 @@ jobs:
           zola --version
         env:
           ZOLA_VERSION: 0.23.4
+      - name: Check sustained load verdicts against planted faults
+        run: python3 -B -m unittest discover -s scripts/load
       - name: policy gates (schema + deprecated + workflow drift)
         run: bash scripts/ci-policy-gate.sh
       - uses: dtolnay/rust-toolchain@master
@@ -1059,10 +1067,10 @@ jobs:
           # testing Kafka.
           - suite: integration_kafka
             broker: redpanda
-            container: rustcdc-integration-kafka
+            container: rustcdc-integration-kafka-19092
           - suite: integration_kafka
             broker: kafka
-            container: rustcdc-integration-kafka
+            container: rustcdc-integration-kafka-19092
           # A REST catalog with authentication on, and its warehouse in an S3-compatible store.
           - suite: integration_iceberg
             container: rustcdc-integration-iceberg-catalog rustcdc-integration-iceberg-s3
@@ -1079,6 +1087,18 @@ jobs:
           RUSTCDC_INTEGRATION: "1"
           RUSTCDC_TEST_BROKER: ${{ matrix.broker }}
         run: cargo test -p rustcdc-server --all-features --locked --test ${{ matrix.suite }} -- --test-threads=1
+      - name: Exercise remote checkpoint takeover and inspection
+        if: matrix.suite == 'integration_postgres'
+        run: scripts/test-remote-state.sh
+      - name: Verify primary and standby failover diagnostics
+        if: matrix.suite == 'integration_postgres'
+        run: scripts/test-postgres-failover.sh
+      - name: Verify MySQL and MariaDB capture prerequisites
+        if: matrix.suite == 'integration_mysql'
+        run: scripts/test-binlog-preflight.sh
+      - name: Verify SQL Server CDC diagnostics
+        if: matrix.suite == 'integration_mysql'
+        run: scripts/test-sqlserver-preflight.sh
       # Removes the containers **this** job started, not fixed names: otherwise one broker's
       # job removes a container it never started and leaves its own running.
       - name: Clean up the containers

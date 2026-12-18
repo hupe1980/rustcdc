@@ -37,6 +37,19 @@ async fn run_sqlserver_connection_lifecycle(image_tag: &str) -> rustcdc::Result<
         Err(ref e) if sqlserver_testkit::is_skip_error(e) => return Ok(()),
         Err(e) => return Err(e),
     };
+    let observed = config
+        .prerequisites_observing_tables(Duration::from_secs(10), |_, _| {
+            panic!("fresh database has no captured tables")
+        })
+        .await;
+    let db = observed.database.expect("database status");
+    assert!(db.version_supported() && db.is_cdc_enabled);
+    assert_eq!(db.writable, Some(true));
+    assert_eq!(db.metadata_access, Some(true));
+    assert_eq!(
+        observed.captures,
+        rustcdc::source::sqlserver::SqlServerCaptureStatus::Empty
+    );
     let connection = SqlServerConnection::new(config);
     connect_with_retry(&connection).await?;
     assert!(connection.is_connected().await);

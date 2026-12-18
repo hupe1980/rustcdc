@@ -832,14 +832,9 @@ type = "stdout"
     assert!(absent.incremental_snapshot.is_none());
 }
 
-/// An empty section does not conflict with `snapshot_tables`.
-///
-/// The mutual exclusion exists because both would read the same tables; an empty list
-/// reads none, so refusing the combination would rule out "blocking bootstrap now,
-/// on-demand snapshots later" for no reason.
 #[test]
-fn an_empty_incremental_snapshot_section_coexists_with_snapshot_tables() {
-    load_from_str(&format!(
+fn an_empty_incremental_snapshot_cannot_suppress_a_blocking_snapshot() {
+    let err = load_from_str(&format!(
         r#"snapshot_tables = ["public.orders"]
 {SOURCE_AND_STATE}
 
@@ -850,7 +845,8 @@ type = "stdout"
 tables = []
 "#
     ))
-    .expect("an empty incremental section bootstraps nothing and cannot conflict");
+    .expect_err("the runtime cannot install both modes");
+    assert!(err.to_string().contains("exactly one"));
 }
 
 /// Both paths bootstrap the same tables; accepting both would read every table
@@ -1315,7 +1311,6 @@ password = { env = "CDC_TEST_SOURCE_PASSWORD" }
 database = "mydb"
 conn_timeout_secs = 10
 cdc_enabled = true
-cdc_schema = "cdc"
 prereq_pool_size = 2
 stream_poll_interval_ms = 200
 max_events_per_poll = 1000
@@ -1363,7 +1358,6 @@ password = { env = "CDC_TEST_SOURCE_PASSWORD" }
 database = "mydb"
 conn_timeout_secs = 10
 cdc_enabled = true
-cdc_schema = "cdc"
 prereq_pool_size = 2
 stream_poll_interval_ms = 200
 max_events_per_poll = 1000
@@ -1452,4 +1446,86 @@ fn the_landing_page_configuration_sample_loads() {
              It is the first thing a reader sees. Fix the sample, not this test."
         )
     });
+}
+
+#[test]
+fn duplicate_sink_names_cannot_silently_replace_a_destination() {
+    let err = load_from_str(&format!(
+        r#"{SOURCE_AND_STATE}
+[sink]
+type="stdout"
+[[sinks]]
+name="archive"
+type="stdout"
+[[sinks]]
+name="archive"
+type="stdout"
+[[pipeline.routes]]
+table_pattern="public.*"
+sink="archive"
+"#
+    ))
+    .expect_err("ambiguous destination must fail before any connection");
+    assert!(err.to_string().contains("duplicate"), "{err}");
+}
+
+#[test]
+fn blocking_cli_override_cannot_bypass_incremental_mode_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!(
+        r#"{SOURCE_AND_STATE}
+[sink]
+type = "stdout"
+[incremental_snapshot]
+tables = []
+"#
+    )
+    .replace("/tmp/cdc-test", "state")
+    .replace("port = 5432", "port = 1");
+    std::fs::write(dir.path().join("pipeline.toml"), config).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+        .current_dir(dir.path())
+        .args([
+            "run",
+            "-c",
+            "pipeline.toml",
+            "--snapshot-table",
+            "public.orders",
+        ])
+        .env("CDC_TEST_SOURCE_PASSWORD", "fixture")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("exactly one snapshot mode"),
+        "{out:?}"
+    );
+    assert!(!dir.path().join("state").exists());
+}
+
+#[test]
+fn retired_root_keys_cannot_replace_masking_rules() {
+    let config = format!(
+        r#"{SOURCE_AND_STATE}
+[sink]
+type = "stdout"
+
+[[pipeline.transforms]]
+name = "redact"
+[[pipeline.transforms.actions]]
+type = "mask"
+[pipeline.transforms.actions.rules]
+email = {{ type = "redact", placeholder = "***" }}
+"#
+    );
+    load_from_str(&config).expect("valid masking policy");
+    for (key, value) in [
+        ("transforms", "[]"),
+        ("transform_runtime", "{}"),
+        ("format", "{}"),
+    ] {
+        let result = load_from_str(&format!("{key} = {value}\n{config}"));
+        let error = result.expect_err("root keys must never override the pipeline");
+        assert!(error.to_string().contains(key), "{error}");
+    }
 }

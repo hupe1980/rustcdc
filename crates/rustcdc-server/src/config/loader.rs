@@ -779,11 +779,15 @@ fn literal_allowed(segments: &[String], value: &str) -> bool {
 }
 
 /// Apply CLI-level overrides to an already-loaded config.
+///
+/// # Errors
+/// Returns an error before applying either override if the startup modes conflict.
 pub fn apply_run_overrides(
     config: &mut AppConfig,
     state_dir: Option<std::path::PathBuf>,
     snapshot_tables: Vec<String>,
-) {
+) -> Result<(), ConfigError> {
+    validate_snapshot_mode(config, &snapshot_tables)?;
     if let Some(dir) = state_dir {
         config.state.offset.dir = dir.clone();
         config.state.schema_history.dir = dir;
@@ -791,6 +795,7 @@ pub fn apply_run_overrides(
     if !snapshot_tables.is_empty() {
         config.snapshot_tables = snapshot_tables;
     }
+    Ok(())
 }
 
 fn validate(config: &AppConfig) -> Result<(), ConfigError> {
@@ -1178,29 +1183,17 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
 
     validate_delivery_contract(config)?;
 
-    match &config.state.offset.backend {
-        StateBackend::LocalFs => {}
-        StateBackend::KafkaTopic(kafka_state) => {
-            kafka_state.validate().map_err(ConfigError::Invalid)?;
+    for backend in [
+        &config.state.offset.backend,
+        &config.state.schema_history.backend,
+    ] {
+        match backend {
+            StateBackend::LocalFs => Ok(()),
+            StateBackend::KafkaTopic(kafka_state) => kafka_state.validate(),
+            StateBackend::Redis(redis) => redis.validate(),
+            StateBackend::Postgresql(pg) => pg.validate(),
         }
-        StateBackend::Redis(redis_config) => {
-            let resolved_url = redis_config.url.resolve().map_err(|e| {
-                ConfigError::Invalid(format!("state.offset.redis.url could not be resolved: {e}"))
-            })?;
-            if resolved_url.trim().is_empty() {
-                return Err(ConfigError::Invalid(
-                    "state.offset.redis.url must not be empty".to_string(),
-                ));
-            }
-        }
-        StateBackend::Postgresql(pg_config) => {
-            let resolved_url = pg_config.url.resolve().unwrap_or_default();
-            if resolved_url.trim().is_empty() {
-                return Err(ConfigError::Invalid(
-                    "state.offset.postgresql.url must not be empty".to_string(),
-                ));
-            }
-        }
+        .map_err(ConfigError::Invalid)?;
     }
 
     for rule in &config.pipeline.transforms {
@@ -1228,23 +1221,16 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
         lineage.validate().map_err(ConfigError::Invalid)?;
     }
 
-    // Both bootstrap the same tables by different means. Accepting both would read
-    // every listed table twice — once blocking, once through the watermark window —
-    // and the duplicate would look like genuine change data downstream.
-    //
-    // An empty `[incremental_snapshot]` bootstraps nothing, so it does not conflict:
-    // it exists to make `execute_snapshot` reachable, and refusing it alongside
-    // `snapshot_tables` would rule out a combination that has no overlap.
-    if config
-        .incremental_snapshot
-        .as_ref()
-        .is_some_and(crate::config::schema::IncrementalSnapshotConfig::backfills_at_startup)
-        && !config.snapshot_tables.is_empty()
-    {
+    super::pipeline::resolve_routes(&config.pipeline.routes, &config.sinks)?;
+
+    validate_snapshot_mode(config, &config.snapshot_tables)
+}
+
+fn validate_snapshot_mode(config: &AppConfig, blocking: &[String]) -> Result<(), ConfigError> {
+    // Even an idle incremental driver owns startup and may resume a checkpoint.
+    if config.incremental_snapshot.is_some() && !blocking.is_empty() {
         return Err(ConfigError::Invalid(
-            "snapshot_tables and incremental_snapshot.tables are two bootstrapping paths \
-             for the same job; set exactly one. incremental_snapshot does not block the \
-             stream and resumes from its persisted chunk cursor after a restart."
+            "choose exactly one snapshot mode. Remove [incremental_snapshot] for blocking startup or remove snapshot_tables and --snapshot-table for incremental or on-demand snapshots."
                 .to_string(),
         ));
     }

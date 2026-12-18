@@ -138,6 +138,18 @@ async fn mariadb_base_config(version: &str, server_id: u32) -> rustcdc::Result<M
 async fn run_mariadb_connection_lifecycle(version: &str, server_id: u32) -> rustcdc::Result<()> {
     install_rustls_provider();
     let target = mariadb_base_config(version, server_id).await?;
+    let observed = target
+        .config
+        .prerequisites(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .await;
+    assert_eq!(
+        observed.writable,
+        Some(target.config.check_is_primary().await?)
+    );
+    assert_eq!(observed.full_metadata, Some(true));
+    assert_eq!(observed.full_image, Some(true));
+    assert_eq!(observed.replication, Some(true));
+    assert_eq!(observed.position, Some(true));
     let connection = MariaDbConnection::new(target.config.into_inner());
     connect_with_retry(&connection).await?;
     assert!(connection.is_connected().await);
@@ -166,22 +178,19 @@ async fn connect_with_retry(connection: &MariaDbConnection) -> rustcdc::Result<(
     }))
 }
 
-/// Test MariaDB GTID mode support
 #[tokio::test]
-async fn mariadb_gtid_mode_support() -> rustcdc::Result<()> {
+async fn mariadb_refuses_mysql_gtid_positioning() -> rustcdc::Result<()> {
     install_rustls_provider();
-    if skip_mariadb_connection_case("mariadb gtid mode support test") {
+    if skip_mariadb_connection_case("MariaDB positioning") {
         return Ok(());
     }
 
-    let target = mariadb_base_config(matrix::full(matrix::Engine::Mariadb), 102).await?;
-
+    let mut target = mariadb_base_config(matrix::full(matrix::Engine::Mariadb), 102).await?;
+    target.config.gtid_mode_enabled = true;
     let connection = MariaDbConnection::new(target.config.into_inner());
-    connect_with_retry(&connection).await?;
-
-    // MariaDB supports both traditional and GTID binlog mode
-    assert!(connection.is_connected().await);
-    connection.close().await;
+    let error = connection.connect().await.unwrap_err();
+    assert!(error.to_string().contains("gtid_mode_enabled"), "{error}");
+    assert!(!connection.is_connected().await);
     Ok(())
 }
 

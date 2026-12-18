@@ -2,6 +2,8 @@
 
 Stream PostgreSQL changes to your terminal in under two minutes — no Rust toolchain needed.
 
+The demo reads admin tokens through `{ env = "…" }` references. With a matching local server build, run `rustcdc config-schema > rustcdc.schema.json` and point Taplo at the file to check `cdc.toml` without starting Docker.
+
 ## Prerequisites
 
 - [Docker Engine ≥ 23](https://docs.docker.com/engine/install/) with Compose v2

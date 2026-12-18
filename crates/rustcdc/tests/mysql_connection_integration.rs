@@ -82,8 +82,17 @@ async fn mysql_connection_every_tested_version() -> rustcdc::Result<()> {
             ..Default::default()
         };
 
-        let connection = MysqlConnection::new(config);
+        let connection = MysqlConnection::new(config.clone());
         connect_with_retry(&connection).await?;
+        let observed = config
+            .prerequisites(Duration::from_secs(config.conn_timeout_secs))
+            .await;
+        assert_eq!(observed.writable, Some(config.check_is_primary().await?));
+        assert_eq!(observed.full_metadata, Some(true));
+        assert_eq!(observed.full_image, Some(true));
+        assert_eq!(observed.complete_json, Some(true));
+        assert_eq!(observed.replication, Some(true));
+        assert_eq!(observed.position, Some(true));
         assert_eq!(connection.source_type(), "mysql");
 
         assert!(connection.is_connected().await);

@@ -24,11 +24,7 @@
         "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
         "keywords": "change data capture, CDC, Rust, PostgreSQL logical replication, MySQL binlog, MariaDB, SQL Server CDC, Kafka, Apache Iceberg, Snowflake, Debezium alternative",
         "author": { "@type": "Person", "name": {{ config.extra.author | json_encode | safe }} },
-        "applicationCategory": "DeveloperApplication",
-        "operatingSystem": "Linux, macOS",
-        "softwareVersion": {{ config.extra.version | json_encode | safe }},
-        {# The repository ships two artefacts from one version. Describing only the
-           server made the crate invisible to anything reading this graph. #}
+        "version": {{ config.extra.version | json_encode | safe }},
         "hasPart": [
           {
             "@type": "SoftwareApplication",
@@ -81,13 +77,11 @@
     <p class="eyebrow">Open source · Apache-2.0 / MIT · Rust {{ config.extra.rust_version }}+</p>
     <h1>rustcdc: change data capture<br><span class="grad">built in Rust</span></h1>
     <p class="lede">
-      Stream every <code>INSERT</code>, <code>UPDATE</code> and <code>DELETE</code> from PostgreSQL,
-      MySQL, MariaDB and SQL Server into Kafka, Iceberg, Snowflake, Databricks, HTTP or files, with
-      delivery contracts that state their limits, sandboxed WASM transforms and a signed audit trail.
+      Stream row changes from PostgreSQL, MySQL, MariaDB and SQL Server to Kafka,
+      Iceberg, Snowflake, Databricks, HTTP or files.
     </p>
     <p class="lede lede-sub">
-      Run it as a <strong>server</strong> or embed it as a <strong>Rust library</strong>:
-      one runtime, one version ({{ config.extra.version }}), one repository.
+      Run the <strong>server</strong> with TOML or embed the <strong>Rust library</strong> in your application.
     </p>
 
     <div class="cta-row">
@@ -160,7 +154,7 @@
         <ul>
           <li>PostgreSQL <span>logical replication</span></li>
           <li>MySQL <span>binlog + GTID</span></li>
-          <li>MariaDB <span>binlog + GTID</span></li>
+          <li>MariaDB <span>binlog file + position</span></li>
           <li>SQL Server <span>CDC tables</span></li>
         </ul>
       </div>
@@ -199,22 +193,20 @@
 
     <div class="feature-grid">
       <article class="feature">
-        <h3>Records and checkpoint commit together</h3>
+        <h3>What can replay after a crash?</h3>
         <p>
-          With <code>effectively_once</code>, a batch's records and its checkpoint commit together:
-          in one Kafka transaction, by a Snowflake channel's offset token, or by a marker in each
-          Iceberg snapshot. Any other sink is rejected at load, not silently degraded. The default,
-          <code>at_least_once</code>, loses nothing and replays at most about a second.
+          With <code>at_least_once</code>, all events since the durable checkpoint can replay.
+          Transactional Kafka, Snowflake and Iceberg support <code>effectively_once</code>.
+          SQL Server can replay a split transaction from its start.
         </p>
         <a href="{{ get_url(path='/docs/concepts/') }}#3-delivery-contracts">Delivery contracts →</a>
       </article>
 
       <article class="feature">
-        <h3>Failures classified on two axes</h3>
+        <h3>Which errors stop delivery?</h3>
         <p>
-          A record the broker will reject forever is quarantined. A revoked ACL or a refused
-          login, classified by PostgreSQL's SQLSTATE, halts the pipeline instead of draining the
-          stream into the dead-letter queue or retrying forever.
+          A broker rejection after enqueue stops the batch so its checkpoint cannot advance.
+          Local validation failures can go to a dead-letter queue when configured.
         </p>
         <a href="{{ get_url(path='/docs/configuration/') }}#5b-dead-letter-queue-dlq">Dead-letter queue →</a>
       </article>
@@ -290,11 +282,11 @@
       <article class="feature">
         <h3>Throughput you can reproduce</h3>
         <p>
-          About 33 000 rows/s under <code>at_least_once</code> and 26 000 under
-          <code>effectively_once</code>, PostgreSQL through the release binary to Kafka, default
-          settings, one laptop, one table, measured on 0.23.0. <code>cargo xtask pipeline-bench</code> measures yours.
+          PostgreSQL to one Kafka partition delivered 26,077–42,757 unique inserts/s
+          with <code>at_least_once</code> in 200,000-row laptop bursts.
+          Run <code>cargo xtask pipeline-bench</code> to measure your setup.
         </p>
-        <a href="{{ get_url(path='/docs/performance/') }}">Performance →</a>
+        <a href="{{ get_url(path='/docs/performance/') }}#batch-bytes">Compare throughput and latency →</a>
       </article>
 
       <article class="feature">

@@ -793,9 +793,7 @@ impl RuntimeSourceConfig {
             #[cfg(feature = "mariadb")]
             Self::MariaDb(_) => Self::mysql_connector_capabilities(),
             #[cfg(feature = "sqlserver")]
-            Self::SqlServer(config) => {
-                Self::sqlserver_connector_capabilities(config.capture_truncate_events)
-            }
+            Self::SqlServer(_) => Self::sqlserver_connector_capabilities(),
             Self::Disabled => ConnectorCapabilities::none(),
         }
     }
@@ -819,16 +817,8 @@ impl RuntimeSourceConfig {
         }
     }
 
-    /// Capabilities for the SQL Server connector.
-    ///
-    /// `truncate` reflects `SqlServerSourceConfig::capture_truncate_events`:
-    /// SQL Server CDC change tables do not record `TRUNCATE TABLE` natively;
-    /// truncate capture requires an opt-in DDL trigger
-    /// (`capture_truncate_events: true`).
     #[cfg(feature = "sqlserver")]
-    const fn sqlserver_connector_capabilities(
-        capture_truncate_events: bool,
-    ) -> ConnectorCapabilities {
+    const fn sqlserver_connector_capabilities() -> ConnectorCapabilities {
         ConnectorCapabilities {
             snapshot: true,
             snapshot_checkpoint_resume: true,
@@ -837,7 +827,7 @@ impl RuntimeSourceConfig {
             heartbeat: true,
             tls: cfg!(feature = "tls"),
             schema_introspection: true,
-            truncate: capture_truncate_events,
+            truncate: false,
             incremental_snapshot: true,
         }
     }
@@ -2985,24 +2975,7 @@ mod tests {
         assert!(caps.ddl_capture);
         assert!(caps.heartbeat);
         assert!(caps.schema_introspection);
-        assert!(
-            !caps.truncate,
-            "SQL Server connector reports truncate false by default (requires capture_truncate_events: true)"
-        );
-    }
-
-    #[cfg(feature = "sqlserver")]
-    #[test]
-    fn sqlserver_runtime_source_capabilities_truncate_enabled_when_opt_in() {
-        let config = crate::source::SqlServerSourceConfig {
-            capture_truncate_events: true,
-            ..Default::default()
-        };
-        let caps = RuntimeSourceConfig::SqlServer(config).capabilities();
-        assert!(
-            caps.truncate,
-            "SQL Server connector must report truncate when capture_truncate_events is enabled"
-        );
+        assert!(!caps.truncate);
     }
 
     #[test]
@@ -4680,6 +4653,8 @@ mod tests {
     /// a position that did not become durable.
     #[cfg(feature = "postgres")]
     struct SwitchableCheckpoint {
+        lose_after_save: bool,
+        lost: Arc<std::sync::atomic::AtomicBool>,
         inner: InMemoryCheckpoint,
         failing: Arc<std::sync::atomic::AtomicBool>,
     }
@@ -4687,6 +4662,13 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[async_trait]
     impl Checkpoint for SwitchableCheckpoint {
+        fn ensure_active(&self) -> crate::core::Result<()> {
+            if self.lost.load(Ordering::SeqCst) {
+                return Err(Error::StateError("ownership lost".into()));
+            }
+            Ok(())
+        }
+
         async fn save(
             &mut self,
             offset: &dyn crate::core::Offset,
@@ -4695,7 +4677,11 @@ mod tests {
             if self.failing.load(Ordering::SeqCst) {
                 return Err(Error::CheckpointError("simulated store outage".into()));
             }
-            self.inner.save(offset, committed_event_count).await
+            self.inner.save(offset, committed_event_count).await?;
+            if self.lose_after_save {
+                self.lost.store(true, Ordering::SeqCst);
+            }
+            Ok(())
         }
 
         async fn load(&self) -> crate::core::Result<Option<Box<dyn crate::core::Offset>>> {
@@ -4732,6 +4718,8 @@ mod tests {
         let confirmed = source.confirmed_lsns();
         let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let checkpoint = SwitchableCheckpoint {
+            lose_after_save: false,
+            lost: Arc::default(),
             inner: InMemoryCheckpoint::default(),
             failing: Arc::clone(&failing),
         };
@@ -4767,6 +4755,44 @@ mod tests {
             .get_committed_count()
             .await
             .unwrap()
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn unknown_save_blocks_confirmation() {
+        for persisted in [false, true] {
+            let (mut runtime, confirmed, _) =
+                cadence_runtime(&["0/10", "0/20"], std::time::Duration::ZERO, 10).await;
+            runtime.config.checkpoint = Box::new(SwitchableCheckpoint {
+                inner: InMemoryCheckpoint::default(),
+                failing: Arc::new(std::sync::atomic::AtomicBool::new(!persisted)),
+                lost: Arc::default(),
+                lose_after_save: persisted,
+            });
+            let batch = runtime.poll_event_batch().await.unwrap();
+            assert!(runtime.commit_ack(batch.ack_mode()).await.is_err());
+            assert!(confirmed.lock().unwrap().is_empty());
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn ownership_loss_stops_poll_and_confirmation_retry() {
+        let (mut runtime, confirmed, lost) =
+            cadence_runtime(&["0/10", "0/20"], std::time::Duration::ZERO, 10).await;
+        runtime.config.checkpoint = Box::new(SwitchableCheckpoint {
+            lose_after_save: false,
+            inner: InMemoryCheckpoint::default(),
+            failing: Arc::default(),
+            lost: lost.clone(),
+        });
+        runtime.pending_confirmation_lsn = Some(16);
+        lost.store(true, Ordering::SeqCst);
+        let poll = runtime.poll_event_batch().await;
+        assert!(confirmed.lock().unwrap().is_empty());
+        assert!(poll.is_err());
+        runtime.pending_confirmation_lsn = None;
+        assert!(runtime.poll_event_batch().await.is_err());
     }
 
     #[cfg(feature = "postgres")]

@@ -106,7 +106,9 @@ impl CdcRuntime {
             return Err(error);
         }
 
+        self.config.checkpoint.ensure_active()?;
         let outcome = self.poll_event_batch_inner().await;
+        self.config.checkpoint.ensure_active()?;
         if let Err(error) = &outcome {
             self.note_source_position_lost(error);
         }
@@ -190,6 +192,7 @@ impl CdcRuntime {
             return self.flush_pending_source_events();
         }
 
+        self.config.checkpoint.ensure_active()?;
         if let Some(snapshot) = self.snapshot.as_mut() {
             let chunk = snapshot
                 .next_chunk(self.config.options.max_buffer_size)
@@ -222,6 +225,7 @@ impl CdcRuntime {
                 let mut attempt: u32 = 0;
                 let mut delay_ms = policy.initial_delay_ms;
                 loop {
+                    self.config.checkpoint.ensure_active()?;
                     // If stream is None (reconnect failed on a previous attempt), try to
                     // reconnect before polling again.
                     if self.stream.is_none() {
@@ -343,6 +347,7 @@ impl CdcRuntime {
                             "poll loop entered with no active stream".into(),
                         )
                     })?;
+                    self.config.checkpoint.ensure_active()?;
                     let polled = stream
                         .next_events(self.config.options.max_poll_wait_ms)
                         .await;
@@ -458,6 +463,7 @@ impl CdcRuntime {
                     }
                 }
             } else {
+                self.config.checkpoint.ensure_active()?;
                 let polled = self
                     .stream
                     .as_mut()
@@ -602,6 +608,7 @@ impl CdcRuntime {
             return Ok(());
         };
 
+        self.config.checkpoint.ensure_active()?;
         match stream.confirm_lsn(lsn).await {
             Ok(()) => {
                 tracing::info!(

@@ -315,12 +315,12 @@ SHOW MASTER STATUS\G
 **Prerequisites:**
 - A supported SQL Server ([Supported versions](@/docs/supported-versions.md))
 - SQL Server Agent running
-- A login in `sysadmin`, `db_owner` or `db_ddladmin` — the connector checks this at startup
+- A privileged account for setup and a separate reader with the SELECT grants below
 
 **Enable CDC on Database:**
 
 ```sql
--- Connect as sa or db_owner
+-- Connect with a setup account in sysadmin
 USE your_database;
 GO
 
@@ -350,9 +350,12 @@ CREATE LOGIN cdc_user WITH PASSWORD = '<provision-from-secret-manager>';
 USE your_database;
 CREATE USER cdc_user FOR LOGIN cdc_user;
 
--- The connector's startup check requires sysadmin, db_owner or db_ddladmin
-ALTER ROLE db_ddladmin ADD MEMBER cdc_user;
--- Read access to the change tables, through the gating role named at sp_cdc_enable_table
+GRANT SELECT ON cdc.change_tables TO cdc_user;
+GRANT SELECT ON cdc.captured_columns TO cdc_user;
+GRANT SELECT ON cdc.index_columns TO cdc_user;
+-- Repeat for each selected table and each active capture instance.
+GRANT SELECT ON dbo.users TO cdc_user;
+GRANT SELECT ON cdc.fn_cdc_get_all_changes_dbo_users TO cdc_user;
 ALTER ROLE cdc_role ADD MEMBER cdc_user;
 ```
 
@@ -379,73 +382,6 @@ EXEC sys.sp_cdc_cleanup_change_tables
     @low_water_mark = NULL;  -- Use default retention
 GO
 ```
-
-### SQL Server TRUNCATE Capture — DDL Trigger Management
-
-`SqlServerSourceConfig::capture_truncate_events` controls whether `TRUNCATE TABLE` is captured as `Operation::Truncate`. SQL Server's CDC change tables do **not** record it, so the connector installs a DDL trigger when the option is on.
-
-#### Required permissions
-
-The connecting user must have the following permissions to install the trigger:
-
-```sql
--- Verify permissions
-SELECT HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER') AS can_alter_database;
-SELECT HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CREATE TRIGGER') AS can_create_trigger;
-```
-
-If either returns `0`, grant the permissions to the CDC login:
-
-```sql
-GRANT ALTER ON DATABASE::[your_database] TO [cdc_login];
-GRANT CREATE TRIGGER TO [cdc_login];
-```
-
-#### Verify the trigger is installed
-
-After connecting with `capture_truncate_events: true`, verify the trigger exists:
-
-```sql
-SELECT
-    t.name AS trigger_name,
-    te.type_desc AS event_type,
-    t.create_date,
-    t.modify_date
-FROM sys.triggers t
-JOIN sys.trigger_events te ON t.object_id = te.object_id
-WHERE t.parent_class_desc = 'DATABASE'
-  AND t.name LIKE 'rustcdc_%';
-```
-
-Expected: one row with `trigger_name = 'rustcdc_truncate_capture'` (or similar) and `event_type = 'ALTER_TABLE'`.
-
-#### Behaviour when trigger is absent
-
-- If the trigger installation fails (insufficient permissions, quota), `connect()` returns an error. No truncate events are captured, and the connector does not start.
-- If the trigger is deleted after startup while the connector is running, subsequent `TRUNCATE TABLE` statements are silently missed. No error is surfaced at runtime. Re-connect to reinstall.
-
-#### Cleanup on decommission
-
-When removing a `rustcdc` deployment, drop the DDL trigger to avoid orphaned objects:
-
-```sql
--- List all rustcdc DDL triggers
-SELECT name FROM sys.triggers WHERE parent_class_desc = 'DATABASE' AND name LIKE 'rustcdc_%';
-
--- Drop the truncate capture trigger
-DROP TRIGGER IF EXISTS rustcdc_truncate_capture ON DATABASE;
-GO
-```
-
-Also verify no capture instances remain from the CDC setup:
-
-```sql
-SELECT capture_instance, source_schema, source_table
-FROM cdc.change_tables
-WHERE capture_instance LIKE 'rustcdc_%';
-```
-
-Drop them with `sys.sp_cdc_disable_table` if needed.
 
 ### SQL Server Connection and Poll Tuning
 
@@ -522,7 +458,7 @@ Connector log records from `StructuredLogger` are `tracing` events with stable s
 
 ### Example log-aggregation filter (Loki)
 
-```logql
+```text
 {app="rustcdc"} | json | event = "checkpoint_saved" | committed_count > 0
 ```
 
@@ -646,7 +582,7 @@ stable while the condition is, and still changes when one stall becomes a differ
 The same verdict is exposed on the Prometheus surface as a set of gauges of which exactly one
 is `1`, so an alert rule is unambiguous:
 
-```promql
+```text
 rustcdc_runtime_health{verdict="stalled"} == 1
 ```
 
@@ -657,7 +593,7 @@ an incident. It is a diagnostic to read beside the poll age, not a condition.
 
 Route on the cause rather than fanning one page out to everyone:
 
-```promql
+```text
 # The database invalidated the replication slot — re-snapshot, do not restart.
 rustcdc_runtime_stall_cause{cause="source_position_lost"} == 1
 

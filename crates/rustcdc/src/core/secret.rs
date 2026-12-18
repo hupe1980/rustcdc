@@ -38,6 +38,8 @@ enum SecretValue {
 }
 
 /// Redacted secret wrapper for runtime and connector configuration.
+#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "config-schema", schemars(with = "String"))]
 #[derive(Clone)]
 pub struct SecretString {
     value: SecretValue,

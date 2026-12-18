@@ -59,12 +59,32 @@ impl Default for FileJsonlSinkConfig {
 
 // ─── FileJsonlSink ────────────────────────────────────────────────────────────
 
+/// Point-in-time structural evidence for a JSONL destination in a trusted directory.
+/// A usable shape cannot establish write access, free space or future path identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonlPathStatus {
+    /// An existing regular file.
+    Regular,
+    /// A new file, possibly beneath missing directories.
+    Missing,
+    /// No final filename was specified.
+    Invalid,
+    /// A parent component is not a directory.
+    ParentInvalid,
+    /// A directory, symbolic link or special file occupies the destination.
+    NotRegular,
+}
+
 /// Appends CDC events to a file as newline-delimited JSON (NDJSON / JSON Lines).
 ///
 /// Events are queued in an in-memory pending batch and written together when the
 /// batch reaches 128 lines or 256 KiB, whichever comes first.  An explicit
 /// [`flush`](SinkAdapter::flush) always drains the pending batch regardless of
 /// its current size.
+///
+/// Use one writer per path in a trusted directory. A failed or cancelled flush
+/// leaves delivery uncertain. Discard the handle, inspect the last line for partial
+/// output, and replay from the durable checkpoint. Duplicates are possible.
 ///
 /// ## Rotation
 ///
@@ -114,6 +134,7 @@ pub struct FileJsonlSink {
     pending_lines: Vec<Vec<u8>>,
     pending_bytes: usize,
     closed: bool,
+    interrupted: bool,
 }
 
 impl std::fmt::Debug for FileJsonlSink {
@@ -131,6 +152,47 @@ impl std::fmt::Debug for FileJsonlSink {
 }
 
 impl FileJsonlSink {
+    /// Inspect local metadata without creating directories, opening the file or
+    /// testing write permissions. Parent symlinks are resolved by the filesystem.
+    pub fn inspect_path(path: impl AsRef<Path>) -> std::io::Result<JsonlPathStatus> {
+        use std::io::ErrorKind;
+        let path = path.as_ref();
+        // Path::file_name normalizes trailing separators and "/.".
+        let Some(name) = path.file_name() else {
+            return Ok(JsonlPathStatus::Invalid);
+        };
+        if !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+        {
+            return Ok(JsonlPathStatus::Invalid);
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(JsonlPathStatus::Regular),
+            Ok(_) => Ok(JsonlPathStatus::NotRegular),
+            Err(e) if e.kind() == ErrorKind::NotADirectory => Ok(JsonlPathStatus::ParentInvalid),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // ENOENT can also mean a dangling link in a parent component.
+                for parent in path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|p| !p.as_os_str().is_empty())
+                {
+                    match std::fs::symlink_metadata(parent) {
+                        Ok(m) if m.is_dir() => break,
+                        Ok(m) if m.is_symlink() && std::fs::metadata(parent)?.is_dir() => break,
+                        Ok(_) => return Ok(JsonlPathStatus::ParentInvalid),
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(JsonlPathStatus::Missing)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Open (or create and append to) the JSONL file at `path`.
     ///
     /// Uses the default configuration: no rotation, `sync_data` on every flush.
@@ -149,7 +211,17 @@ impl FileJsonlSink {
     pub fn open_with(path: impl AsRef<Path>, config: FileJsonlSinkConfig) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
 
-        if let Some(parent) = path.parent()
+        let create = match Self::inspect_path(&path).map_err(Error::IoError)? {
+            JsonlPathStatus::Regular => false,
+            JsonlPathStatus::Missing => true,
+            _ => {
+                return Err(Error::StateError(
+                    "FileJsonlSink requires a regular file path in a directory".into(),
+                ));
+            }
+        };
+        if create
+            && let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -161,7 +233,7 @@ impl FileJsonlSink {
         }
 
         let std_file = std::fs::OpenOptions::new()
-            .create(true)
+            .create_new(create)
             .append(true)
             .open(&path)
             .map_err(|e| {
@@ -173,7 +245,7 @@ impl FileJsonlSink {
 
         // Seed bytes_written from the existing file size so rotation accounts
         // for content written in a previous process lifetime.
-        let bytes_written = std_file.metadata().map(|m| m.len()).unwrap_or(0);
+        let bytes_written = std_file.metadata().map_err(Error::IoError)?.len();
 
         Ok(Self {
             writer: BufWriter::with_capacity(
@@ -190,6 +262,7 @@ impl FileJsonlSink {
             pending_lines: Vec::new(),
             pending_bytes: 0,
             closed: false,
+            interrupted: false,
         })
     }
 
@@ -241,10 +314,10 @@ impl FileJsonlSink {
 
     /// Flush the `BufWriter` to the OS page cache and, every `fsync_every`
     /// flushes, issue a `sync_data()` call for crash-safe durability.
-    async fn flush_writer(&mut self) -> Result<()> {
+    async fn flush_writer(&mut self, closing: bool) -> Result<()> {
         self.writer.flush().await.map_err(Error::IoError)?;
         self.flush_count = self.flush_count.wrapping_add(1);
-        if self.flush_count.is_multiple_of(self.fsync_every) {
+        if closing || self.flush_count.is_multiple_of(self.fsync_every) {
             self.writer
                 .get_ref()
                 .sync_data()
@@ -254,39 +327,34 @@ impl FileJsonlSink {
         Ok(())
     }
 
-    /// Drain the pending batch to disk and flush.
-    ///
-    /// Uses `drain(..)` rather than `mem::take` so the backing allocation of
-    /// `pending_lines` is preserved for the next batch, avoiding reallocation
-    /// on the hot path.
-    async fn flush_pending(&mut self) -> Result<()> {
-        if self.pending_lines.is_empty() {
-            return self.flush_writer().await;
+    fn ensure_ready(&self) -> Result<()> {
+        if self.interrupted {
+            return Err(Error::StateError("JSONL delivery interrupted. Inspect the file and reopen from the durable checkpoint.".into()));
         }
-        // Take the buffer wholesale so we can call async methods on &mut self in the
-        // loop below. This moves the allocation rather than copying each line into a
-        // fresh one; `pending_lines` regrows on the next push.
-        let batch: Vec<Vec<u8>> = std::mem::take(&mut self.pending_lines);
-        self.pending_bytes = 0;
-        for line in batch {
-            self.write_line(&line).await?;
+        if self.closed {
+            return Err(self.closed_err());
         }
-        self.flush_writer().await
+        Ok(())
     }
 
-    /// Atomically rename the active file to a timestamped archive and open a
-    /// fresh active file at the original path.
-    ///
-    /// ## Restart-safety invariant
-    ///
-    /// After rotation the original configured `path` always refers to the
-    /// **current active file**.  On process restart, `open_with(path, ...)` opens
-    /// this file and appends to it — no events are lost and no gap is created.
-    /// The archive files are named `<stem>.<timestamp_ms>.<rotation_count>.<ext>`
-    /// and are never touched again by this sink instance.
-    ///
-    /// Uses `tokio::fs::OpenOptions` for the new-file open to avoid blocking
-    /// the executor on slow or network-backed filesystems.
+    async fn flush_pending(&mut self, closing: bool) -> Result<()> {
+        self.ensure_ready()?;
+        // A dropped future may have written a prefix. A retry must never turn
+        // that uncertain batch into a successful checkpoint barrier.
+        self.interrupted = true;
+        let mut batch = std::mem::take(&mut self.pending_lines);
+        for line in batch.drain(..) {
+            self.write_line(&line).await?;
+        }
+        self.flush_writer(closing).await?;
+        self.pending_lines = batch;
+        self.pending_bytes = 0;
+        self.interrupted = false;
+        Ok(())
+    }
+
+    /// Sync before moving the active file. A crash between rename and reopen
+    /// leaves the archive intact and the active path absent.
     async fn rotate(&mut self) -> Result<()> {
         // Flush + sync before rename so the rotated file is fully consistent.
         self.writer.flush().await.map_err(Error::IoError)?;
@@ -300,16 +368,29 @@ impl FileJsonlSink {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        self.rotation_count = self.rotation_count.saturating_add(1);
-        let rotated = rotated_path(&self.path, ts, self.rotation_count);
+        self.rotate_at(ts).await
+    }
 
+    async fn rotate_at(&mut self, ts: u128) -> Result<()> {
+        // Counters restart at zero and clocks can repeat. Rename may replace
+        // its target, so first claim an unused name under exclusive ownership.
+        let rotated = loop {
+            self.rotation_count += 1;
+            let candidate = rotated_path(&self.path, ts, self.rotation_count);
+            match tokio::fs::File::create_new(&candidate).await {
+                Ok(_) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::IoError(e)),
+            }
+        };
+        // A failed rename may have an uncertain outcome on remote mounts.
+        // Leave the reservation for inspection instead of risking archive deletion.
         tokio::fs::rename(&self.path, &rotated)
             .await
             .map_err(Error::IoError)?;
 
-        // Async open: does not block the executor.
         let new_file = tokio::fs::OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .append(true)
             .open(&self.path)
             .await
@@ -352,40 +433,27 @@ impl SinkAdapter for FileJsonlSink {
     }
 
     async fn send(&mut self, event: &Event) -> Result<()> {
-        if self.closed {
-            return Err(self.closed_err());
-        }
+        self.ensure_ready()?;
         let mut line = serde_json::to_vec(event)?;
         line.push(b'\n');
         self.pending_bytes += line.len();
         self.pending_lines.push(line);
         self.events_sent += 1;
         if self.pending_lines.len() >= BATCH_MAX_LINES || self.pending_bytes >= BATCH_MAX_BYTES {
-            self.flush_pending().await?;
+            self.flush_pending(false).await?;
         }
         Ok(())
     }
 
     async fn flush(&mut self) -> Result<()> {
-        if self.closed {
-            return Err(self.closed_err());
-        }
-        self.flush_pending().await
+        self.flush_pending(false).await
     }
 
     async fn close(&mut self) -> Result<()> {
         if self.closed {
             return Ok(());
         }
-        self.flush_pending().await?;
-        // Force a final sync_data() regardless of the fsync_every cadence.
-        // close() is always a durability boundary — the caller must be able to
-        // rely on all events being on stable storage after this returns.
-        self.writer
-            .get_ref()
-            .sync_data()
-            .await
-            .map_err(Error::IoError)?;
+        self.flush_pending(true).await?;
         self.closed = true;
         Ok(())
     }
@@ -441,6 +509,88 @@ mod tests {
     fn count_lines(path: &std::path::Path) -> usize {
         let f = std::fs::File::open(path).unwrap();
         std::io::BufReader::new(f).lines().count()
+    }
+
+    #[tokio::test]
+    async fn repeated_rotation_timestamp_preserves_the_prior_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let prior = dir.path().join("events.42.1.jsonl");
+        std::fs::write(&prior, b"prior\n").unwrap();
+        let mut sink = FileJsonlSink::open(&path).unwrap();
+        sink.send(&make_event("a")).await.unwrap();
+        sink.flush().await.unwrap();
+        sink.rotate_at(42).await.unwrap();
+        sink.send(&make_event("b")).await.unwrap();
+        sink.close().await.unwrap();
+        assert_eq!(std::fs::read(prior).unwrap(), b"prior\n");
+        assert_eq!(count_lines(&dir.path().join("events.42.2.jsonl")), 1);
+        assert_eq!(count_lines(&path), 1);
+    }
+
+    #[test]
+    fn cancelled_flush_cannot_acknowledge_a_batch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tmp = NamedTempFile::new().unwrap();
+            let mut sink = FileJsonlSink::open(tmp.path()).unwrap();
+            sink.send(&make_event("first")).await.unwrap();
+            // Keep the only filesystem worker busy until the flush future is dropped.
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = wait.recv();
+            });
+            {
+                let mut flush = std::pin::pin!(sink.flush());
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(flush.as_mut().poll(&mut cx).is_pending());
+            }
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            assert!(sink.flush().await.is_err());
+            assert!(sink.close().await.is_err());
+        });
+    }
+
+    #[tokio::test]
+    async fn failed_rotation_cannot_acknowledge_a_lost_batch_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut sink = FileJsonlSink::open_with(
+            &path,
+            FileJsonlSinkConfig {
+                rotate_size_bytes: 1,
+                fsync_every: 1,
+            },
+        )
+        .unwrap();
+        sink.send(&make_event("first")).await.unwrap();
+        sink.flush().await.unwrap();
+        std::fs::rename(&path, dir.path().join("moved")).unwrap();
+        sink.send(&make_event("second")).await.unwrap();
+        assert!(sink.flush().await.is_err());
+        assert!(
+            sink.flush().await.is_err(),
+            "retry acknowledged the missing second line"
+        );
+        assert!(sink.send(&make_event("third")).await.is_err());
+        assert!(sink.close().await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_special_files_and_leaf_symlinks_before_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"existing").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(FileJsonlSink::open(&link).is_err());
+        assert!(FileJsonlSink::open("/dev/null").is_err());
+        assert_eq!(std::fs::read(target).unwrap(), b"existing");
     }
 
     #[tokio::test]
@@ -542,32 +692,22 @@ mod tests {
             fsync_every: 1,
         };
         let mut sink = FileJsonlSink::open_with(&path, config).unwrap();
-        sink.send(&make_event("t1")).await.unwrap();
-        sink.flush().await.unwrap();
-        sink.send(&make_event("t2")).await.unwrap();
-        sink.flush().await.unwrap();
+        let names = ["t1", "t2", "t3", "t4"];
+        for name in names {
+            sink.send(&make_event(name)).await.unwrap();
+        }
         sink.close().await.unwrap();
 
-        let rotated_files: Vec<_> = std::fs::read_dir(dir.path())
+        let mut delivered: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|name| name.starts_with("events.") && name.ends_with(".jsonl"))
+            .map(|entry| {
+                let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+                let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                row["table"].as_str().unwrap().to_owned()
+            })
             .collect();
-
-        let unique_count = rotated_files
-            .iter()
-            .collect::<std::collections::HashSet<_>>()
-            .len();
-        assert_eq!(
-            unique_count,
-            rotated_files.len(),
-            "rotated filenames must be unique: {rotated_files:?}"
-        );
-        assert!(
-            !rotated_files.is_empty(),
-            "expected at least one rotated file"
-        );
+        delivered.sort();
+        assert_eq!(delivered, names);
     }
 
     #[tokio::test]

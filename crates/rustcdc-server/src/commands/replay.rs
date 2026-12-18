@@ -203,7 +203,7 @@ pub async fn execute(args: ReplayArgs, config_path: Option<&Path>) -> Result<(),
         )
         .await?;
 
-        replayed = replayed.saturating_add(batch_stats.delivery.sink_send_ops_total as usize);
+        replayed = replayed.saturating_add(batch_stats.delivery.send.count as usize);
     }
 
     sink.close().await?;
