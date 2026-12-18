@@ -1345,7 +1345,8 @@ fn doctor_checks_the_slot_binding_and_observes_release() {
             .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let expected_exit = if status == "pass" { 0 } else { 1 };
+        assert_eq!(out.status.code(), Some(expected_exit), "{out:?}");
         assert!(out.stderr.is_empty());
         assert!(!String::from_utf8_lossy(&out.stdout).contains("sentinel"));
         let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
