@@ -216,7 +216,7 @@ Full matrix: [configuration reference](https://hupe1980.github.io/rustcdc/docs/c
   records the first position *not* consumed rather than the last event's own position, because
   PostgreSQL logical decoding filters at transaction granularity and resuming from a change's
   LSN replays its whole transaction. See
-  [the checkpoint records a boundary](https://hupe1980.github.io/rustcdc/docs/api/#the-checkpoint-records-a-boundary-not-the-last-events-position).
+  [the checkpoint records a boundary](https://hupe1980.github.io/rustcdc/docs/api/#the-checkpoint-records-a-boundary-not-the-last-event-s-position).
 
 By default a delivered batch may end mid-transaction, because batches are cut on
 `max_buffer_size`, `max_event_bytes` and commit-barrier capacity, none of which know anything
@@ -276,7 +276,7 @@ streaming from a quiet database and one hung on a dead socket both report `Runni
 `Stalled { reason }` or `NotRunning` — where `reason` names both the condition and the remedy.
 `HealthVerdict::is_alertable()` is true for exactly `Stalled`, and the same verdict is exported
 as `rustcdc_runtime_health{verdict="stalled"} == 1`. See the
-[runbook](https://hupe1980.github.io/rustcdc/docs/runbook/#health-verdict-idle-vs-stalled).
+[runbook](https://hupe1980.github.io/rustcdc/docs/embedded-operations/#health-verdict-idle-vs-stalled).
 
 ## Feature flags
 
@@ -408,7 +408,7 @@ you call `commit_ack`, not the poll loop. (`fsync` is unusually expensive on mac
 better absolute numbers on Linux and worse on network storage — re-run it on yours.)
 
 The evidence policy, including release-grade classification, is documented under
-[benchmark evidence](https://hupe1980.github.io/rustcdc/docs/reliability-testing/#benchmark-evidence);
+[benchmark evidence](https://hupe1980.github.io/rustcdc/docs/reliability-testing/#how-are-benchmarks-run);
 the throughput harness has its own
 [section](https://hupe1980.github.io/rustcdc/docs/reliability-testing/#end-to-end-runtime-throughput).
 
