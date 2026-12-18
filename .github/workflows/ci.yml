@@ -1151,7 +1151,10 @@ jobs:
         working-directory: crates/rustcdc-server
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      # OpenDAL 0.58.2 fails with E0477 in simulate.rs on nightly-2026-12-18.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-16
       - uses: ./.github/actions/build-deps
         with:
           packages: protobuf-compiler cmake clang perl pkg-config
@@ -1164,9 +1167,9 @@ jobs:
       # No AddressSanitizer: every crate here forbids `unsafe`, so what the smoke run catches is a
       # panic, and an instrumented build of wasmtime's compiler exhausts a 16 GB runner (SIGKILL,
       # reproduced at 4 CPUs / 16 GB). `run` takes the same flag, or it rebuilds.
-      - run: cargo +nightly fuzz build --sanitizer none
-      - run: cargo +nightly fuzz run --sanitizer none redact_secrets -- -max_total_time=60
-      - run: cargo +nightly fuzz run --sanitizer none config_loader -- -max_total_time=60
+      - run: cargo fuzz build --sanitizer none
+      - run: cargo fuzz run --sanitizer none redact_secrets -- -max_total_time=60
+      - run: cargo fuzz run --sanitizer none config_loader -- -max_total_time=60
 
   # ── The one required status check ───────────────────────────────────────────
   #
