@@ -216,13 +216,33 @@ pub(super) struct SlotState {
     pub(super) safe_wal_size: Option<i64>,
     /// `invalidation_reason` (PostgreSQL 17+): `wal_removed`, `idle_timeout`, ….
     pub(super) invalidation_reason: Option<String>,
+    /// PostgreSQL 16 can signal a recovery conflict without an invalidation reason.
+    pub(super) conflicting: bool,
     /// The slot's `pg_stat_replication_slots` row; `None` when the server returned none.
     pub(super) decoding: Option<crate::core::SlotDecodingStats>,
 }
 
 impl SlotState {
-    fn is_invalidated(&self) -> bool {
-        self.wal_status == Some(SlotWalStatus::Lost) || self.invalidation_reason.is_some()
+    pub(super) fn is_invalidated(&self) -> bool {
+        self.conflicting
+            || self.wal_status == Some(SlotWalStatus::Lost)
+            || self.invalidation_reason.is_some()
+    }
+
+    pub(super) fn invalidation_error(&self, slot_name: &str) -> Error {
+        let why = match &self.invalidation_reason {
+            Some(reason) => format!("invalidation_reason = {reason}"),
+            None if self.conflicting => "conflicting = true".to_string(),
+            None => "wal_status = lost".to_string(),
+        };
+        Error::source_error(
+            SourceErrorKind::SlotInvalidated,
+            format!(
+                "postgres invalidated replication slot '{slot_name}' ({why}). This slot cannot resume. \
+             Reconcile the gap from trusted history or plan a fresh snapshot. A snapshot cannot \
+             replay rows deleted during the gap."
+            ),
+        )
     }
 }
 
@@ -260,9 +280,7 @@ pub(super) fn server_error(sqlstate: Option<&str>, message: String) -> Error {
 /// invalidated — and for much else, which is why the slot state has to confirm it.
 pub(super) const SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE: &str = "55000";
 
-/// The one rule for "the source has invalidated this slot", for every caller: the peek
-/// poll, `START_REPLICATION` on the streaming transport, the periodic slot sample and
-/// startup validation.
+/// Apply the same invalidation predicate as startup to polls and streaming failures.
 ///
 /// Decided by the slot's own state, never by the server's message: the wording differs
 /// between PostgreSQL 16 and 18, and `55000` alone covers unrelated conditions. A caller
@@ -277,19 +295,7 @@ pub(super) fn classify_slot_failure(
         return None;
     }
     let state = slot_state.filter(|state| state.is_invalidated())?;
-    let why = match &state.invalidation_reason {
-        Some(reason) => format!("invalidation_reason = {reason}"),
-        None => "wal_status = lost".to_string(),
-    };
-    Some(Error::source_error(
-        SourceErrorKind::SlotInvalidated,
-        format!(
-            "postgres invalidated replication slot '{slot_name}' ({why}): the WAL between \
-             the last confirmed position and the invalidation is gone, and neither a retry \
-             nor a restart can recover it. Drop and recreate the slot, then re-snapshot the \
-             captured tables; a re-snapshot does not replay rows deleted during the gap."
-        ),
-    ))
+    Some(state.invalidation_error(slot_name))
 }
 
 /// The error for a failed `pg_logical_slot_peek_binary_changes`.
@@ -315,6 +321,7 @@ mod tests {
             wal_status,
             safe_wal_size: None,
             invalidation_reason: reason.map(str::to_string),
+            conflicting: false,
             decoding: None,
         }
     }

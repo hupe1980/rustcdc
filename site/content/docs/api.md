@@ -142,8 +142,7 @@ Key fields include:
 
 `Operation::Truncate` is emitted when a `TRUNCATE` statement removes all rows from a table.
 `before` and `after` are always `None` for truncate events. Only connectors that advertise
-`ConnectorCapabilities::truncate` emit this variant (PostgreSQL, MySQL, MariaDB, and
-SQL Server when `capture_truncate_events` is enabled).
+`ConnectorCapabilities::truncate` emit this variant (PostgreSQL, MySQL and MariaDB).
 `Operation::to_str()` returns a `&'static str` for zero-allocation display and comparison.
 
 ### Constructing events

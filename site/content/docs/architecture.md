@@ -52,7 +52,7 @@ strictly it can compare depends on the source:
 | Source | Compared | Why not more |
 |---|---|---|
 | MySQL / MariaDB, file+position | binlog file sequence, then position | Every event in a transaction carries the *commit* position, and the binlog is written in commit order, so the sequence is monotonic |
-| MySQL / MariaDB, GTID | nothing | Binlog coordinates are server-local; a promoted replica's are routinely lower, and GTID is what actually resumes the stream |
+| MySQL, GTID | nothing | Binlog coordinates are server-local; a promoted replica's are routinely lower, and GTID is what actually resumes the stream |
 | SQL Server | the commit LSN only | Both cursor encodings (`{lsn}` and `{lsn}:{seqval}:{op}`) occur in one stream — the bare form is a prefix of the other, so comparing whole strings would read a graceful restart as a rewind |
 | PostgreSQL | **only a zero LSN** | pgoutput emits changes in *commit* order while each keeps its own WAL position, so two transactions interleaved in the WAL arrive out of LSN order. The checkpoint legitimately moves backwards; resuming from the lower LSN re-reads the later-positioned change, which is the documented at-least-once behaviour. Zero is not a position the stream can reach, so it can only come from a decode defect |
 | anything else | nothing | An unrecognised source type is left alone rather than guessed at |

@@ -36,6 +36,18 @@ async fn main() {
         return;
     }
 
+    // Doctor and schema export own both output streams. Loading config here would leak parser
+    // diagnostics and could start an exporter before the read-only probe.
+    if matches!(
+        cli.command,
+        Some(
+            rustcdc_server::cli::Command::Doctor { .. }
+                | rustcdc_server::cli::Command::ConfigSchema
+        )
+    ) {
+        std::process::exit(i32::from(run(cli).await.is_err()));
+    }
+
     // Pre-read the observability section so we can include the OTel exporter
     // in the single global subscriber initialisation call.  Config errors
     // here are non-fatal (OTel will just be disabled for that run).

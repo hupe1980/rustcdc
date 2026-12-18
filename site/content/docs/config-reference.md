@@ -509,7 +509,7 @@ it is a catch-all, not a no-op.
 | `replication_slot_name` | `String` | — | e.g. `"rustcdc_slot"`. |
 | `publication_name` | `String` | — | Publication used by pgoutput. |
 | `create_replication_slot_if_missing` | `bool` | `false` | **Read the note below before setting this.** |
-| `failover_slot` | `bool` | `false` | Create the slot with `failover = true` (PostgreSQL 17+) so it survives a promotion. Only applies when this connector creates the slot. |
+| `failover_slot` | `bool` | `false` | Require a failover-enabled slot (PostgreSQL 17+), including existing slots. [Check both endpoints](@/docs/operations.md#doctor-failover) before promotion. |
 | `table_include_list` | `Vec<String>` | `[]` | Allowlist of `"schema.table"` [glob patterns](#table-filter-patterns). Non-empty means *only* matching tables; takes precedence over the exclude list. Empty means all tables the publication carries. |
 | `table_exclude_list` | `Vec<String>` | `[]` | Blocklist of `"schema.table"` [glob patterns](#table-filter-patterns). Ignored when the include list is non-empty. |
 | `transport` | `TransportConfig` | TLS | TLS by default when the `tls` feature is on. |
@@ -997,8 +997,7 @@ SET GLOBAL binlog_row_value_options = '';
 Persist these in `my.cnf` so they survive a restart. Note `binlog_row_metadata` only affects binlog
 events written **after** the change — existing binlog content keeps the old encoding.
 
-> **MariaDB:** `binlog_row_metadata` and `binlog_row_value_options` do not exist. The connector
-> detects their absence and skips those two checks rather than failing.
+> **MariaDB** requires full row metadata and images. The JSON diff check is omitted when the server does not expose `binlog_row_value_options`.
 
 ### Binlog transaction compression
 
@@ -1059,7 +1058,7 @@ connector downtime. MySQL 8.4 and later reject `expire_logs_days` at startup.
 | `database` | `String` | — | Database to replicate from. |
 | `server_id` | `u32` | `0` — **invalid on purpose** | Replication server id for the binlog client. MySQL treats `0` as unassigned and `validate()` rejects it, so you must set a unique id per connector instance. |
 | `server_flavor` | `ServerFlavor` | `Mysql` | Set `MariaDb` when connecting to MariaDB: `source_type()` then returns `"mariadb"` and checkpoints use a separate `checkpoint_mariadb.json`. |
-| `gtid_mode_enabled` | `bool` | `false` | Whether GTID mode is enabled on the server. |
+| `gtid_mode_enabled` | `bool` | `false` | Enable MySQL GTID set positioning. Requires MySQL gtid_mode=ON. Leave false for MariaDB. |
 | `binlog_format_check` | `bool` | `true` | Validate `binlog_format = ROW` before streaming. |
 | `table_include_list` | `Vec<String>` | `[]` | Allowlist of `"schema.table"` [glob patterns](#table-filter-patterns); takes precedence over the exclude list. |
 | `table_exclude_list` | `Vec<String>` | `[]` | Blocklist of `"schema.table"` [glob patterns](#table-filter-patterns). |
@@ -1111,16 +1110,11 @@ let runtime_source = RuntimeSourceConfig::mariadb(source);
 # let _ = runtime_source;
 ```
 
-MariaDB supports the same startup, snapshot, and streaming modes as MySQL, but emits `source_type() == "mariadb"` and uses MariaDB-specific checkpoint identifiers.
+MariaDB requires `gtid_mode_enabled = false` for file-and-position resume. It emits `source_type() == "mariadb"` and uses MariaDB-specific checkpoint identifiers.
 
-> **GTID Format Warning:** MariaDB uses a distinct GTID format — `domain_id-server_id-sequence_no`
-> (e.g. `0-1-12345`) — that is **incompatible** with MySQL's `uuid:interval` format
-> (e.g. `3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5`). Never mix checkpoint files between
-> MySQL and MariaDB instances, even if the schemas are identical. Doing so will produce
-> invalid GTID resume positions and cause the connector to silently restart replication
-> from the beginning or raise a fatal position error. Always use
-> `RuntimeSourceConfig::mariadb(...)` (not `RuntimeSourceConfig::mysql(...)`) when
-> connecting to a MariaDB server to ensure correct checkpoint namespace isolation.
+Use `RuntimeSourceConfig::mariadb(...)` and a dedicated checkpoint namespace.
+MariaDB transaction IDs such as `0-1-12345` cannot be used as MySQL GTID sets.
+Verify binlog continuity before switching servers.
 
 ---
 
@@ -1130,13 +1124,11 @@ MariaDB supports the same startup, snapshot, and streaming modes as MySQL, but e
 |---|---|---|---|
 | `host` | `String` | — | Host FQDN or IP. |
 | `port` | `u16` | 1433 | |
-| `user` | `String` | — | Needs the `CDC_ADMIN` role. |
+| `user` | `String` | — | See [reader grants](@/docs/connectors/sqlserver.md). |
 | `password` | `SecretString` | — | |
 | `database` | `String` | — | CDC must be enabled on this database. |
 | `instance_name` | `Option<String>` | `None` | Named instance; `None` uses the default instance. |
 | `cdc_enabled` | `bool` | `true` | Require CDC to be enabled on the database, and fail connect if it is not. |
-| `cdc_schema` | `String` | `"cdc"` | Schema holding the CDC capture tables. |
-| `capture_truncate_events` | `bool` | `false` | Capture `TRUNCATE TABLE` via a DDL trigger; see below. |
 | `table_include_list` | `Vec<String>` | `[]` | Allowlist of `"schema.table"` [glob patterns](#table-filter-patterns); takes precedence over the exclude list. |
 | `table_exclude_list` | `Vec<String>` | `[]` | Blocklist of `"schema.table"` [glob patterns](#table-filter-patterns). |
 | `transport` | `TransportConfig` | TLS | |
@@ -1150,19 +1142,7 @@ MariaDB supports the same startup, snapshot, and streaming modes as MySQL, but e
 > 500–1 000 ms for latency-sensitive workloads, and do not compare SQL Server latency numbers
 > against the log-based connectors as though they measured the same thing.
 
-**Capturing TRUNCATE.** SQL Server's `cdc.fn_cdc_get_all_changes_*` cannot see `TRUNCATE
-TABLE`, because TRUNCATE bypasses row-level logging. With `capture_truncate_events = true`,
-rustcdc creates a shadow table (`[<cdc_schema>].[rustcdc_truncate_events]`) and a
-database-level DDL trigger (`rustcdc_truncate_capture`) on first connect. The trigger records
-the affected schema and table along with the current CDC maximum LSN from
-`sys.fn_cdc_get_max_lsn()`; rustcdc polls that shadow table alongside the change tables and
-emits `Operation::Truncate` positioned after all DML at or before that LSN.
-
-The connected user needs `db_owner`, `db_ddladmin` or `sysadmin` to create those objects —
-already required for CDC administration. They are created idempotently and survive restarts.
-Ordering is **best-effort**: the truncate lands after every DML change whose commit LSN is at
-or before the LSN captured when the trigger fired, which is as precise as SQL Server allows
-for an operation that bypasses row-level logging.
+SQL Server rejects TRUNCATE on CDC-enabled tables. The connector installs no triggers.
 
 ### How the LSN window is read across capture instances
 
@@ -1403,6 +1383,10 @@ cargo run --example seed_checkpoint --features postgres -- \
 Programmatically, the same operation is `FileCheckpoint::restore_from_record`.
 
 ### Custom Durable Checkpoint Backend
+
+A shared checkpoint store can implement `Checkpoint::ensure_active` to stop new polls
+and source confirmations after ownership loss. Keep this check local and nonblocking.
+The store must also reject stale writes atomically. An in-flight request can still finish.
 
 **Use Case:** High-availability or centralized checkpoint management
 

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 /// # ...
 /// require_primary = true   # optional, default true
 /// ```
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct SourceConfig {
     /// When `true` (default), cdc-server validates at startup that the
@@ -61,6 +62,7 @@ fn default_require_primary() -> bool {
 /// Every known driver name is listed there, whether or not it is compiled in, so the two
 /// lists cannot drift apart silently — `every_source_driver_is_known_to_the_gate` fails
 /// if a variant is added here without a matching entry.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SourceDriver {
@@ -161,7 +163,9 @@ impl SourceDriverEntry {
 }
 
 #[cfg(feature = "sqlserver")]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct SqlServerProfileConfig {
     pub host: String,
     #[serde(default = "SqlServerSourceConfig::default_port")]
@@ -179,16 +183,12 @@ pub struct SqlServerProfileConfig {
     pub conn_timeout_secs: u64,
     #[serde(default = "SqlServerSourceConfig::default_cdc_enabled")]
     pub cdc_enabled: bool,
-    #[serde(default = "SqlServerSourceConfig::default_cdc_schema")]
-    pub cdc_schema: String,
     #[serde(default = "SqlServerSourceConfig::default_prereq_pool_size")]
     pub prereq_pool_size: usize,
     #[serde(default = "SqlServerSourceConfig::default_stream_poll_interval_ms")]
     pub stream_poll_interval_ms: u64,
     #[serde(default = "SqlServerSourceConfig::default_max_events_per_poll")]
     pub max_events_per_poll: usize,
-    #[serde(default)]
-    pub capture_truncate_events: bool,
     #[serde(default)]
     pub table_include_list: Vec<String>,
     #[serde(default)]
@@ -208,11 +208,9 @@ impl SqlServerProfileConfig {
             transport: self.transport.clone(),
             conn_timeout_secs: self.conn_timeout_secs,
             cdc_enabled: self.cdc_enabled,
-            cdc_schema: self.cdc_schema.clone(),
             prereq_pool_size: self.prereq_pool_size,
             stream_poll_interval_ms: self.stream_poll_interval_ms,
             max_events_per_poll: self.max_events_per_poll,
-            capture_truncate_events: self.capture_truncate_events,
             table_include_list: self.table_include_list.clone(),
             table_exclude_list: self.table_exclude_list.clone(),
         }

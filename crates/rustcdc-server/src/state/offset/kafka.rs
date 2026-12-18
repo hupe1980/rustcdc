@@ -817,32 +817,21 @@ async fn validate_prerequisites(config: &KafkaTopicStateConfig) -> Result<(), Ap
     })?
     .admin();
 
-    let mut topics = admin
-        .describe_topics(
-            std::slice::from_ref(&config.topic),
-            DescribeTopicsOptions::default(),
-        )
+    let topic = match admin
+        .describe_topic(&config.topic, DescribeTopicsOptions::default())
         .await
-        .map_err(|e| {
-            AppError::Other(format!(
-                "failed to describe kafka topic '{}' for state backend: {e}",
-                config.topic
-            ))
-        })?;
-
-    let topic = match topics.remove(&config.topic) {
-        Some(Ok(topic)) => topic,
-        None
-        | Some(Err(KrafkaError::Broker {
+    {
+        Ok(topic) => topic,
+        Err(KrafkaError::Broker {
             code: ErrorCode::UnknownTopicOrPartition,
             ..
-        })) => {
+        }) => {
             return Err(AppError::Other(format!(
                 "state.backend.kafka_topic.topic '{}' not found in broker metadata",
                 config.topic
             )));
         }
-        Some(Err(e)) => {
+        Err(e) => {
             return Err(AppError::Other(format!(
                 "failed to describe kafka topic '{}' for state backend: {e}",
                 config.topic

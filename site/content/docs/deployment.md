@@ -111,7 +111,7 @@ The runtime pattern is the same; the source config and prerequisites are in
 [Library options](@/docs/config-reference.md) and [Embedded pipelines](@/docs/embedded-operations.md).
 
 At startup the SQL Server connector checks that CDC is enabled on the database
-(`is_cdc_enabled`), that the login holds `db_owner`, `sysadmin` or `db_ddladmin`, and that the
+(`is_cdc_enabled`, by default), that the reader has SELECT on CDC metadata when enabled, and that the
 server is major version 13 (SQL Server 2016) or later; otherwise it fails with
 `Error::SourceError`. The tested releases are on [Supported versions](@/docs/supported-versions.md).
 

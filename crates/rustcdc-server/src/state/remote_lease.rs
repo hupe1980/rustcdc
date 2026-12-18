@@ -1,31 +1,4 @@
-//! Owner lease for network-shared state backends.
-//!
-//! Exactly one process may own a pipeline's state. The two filesystem-scoped mechanisms
-//! that enforce it elsewhere — the state-directory PID file and rustcdc's `OwnerLease`
-//! file — are both no-ops when the authoritative state lives on the network, as it does
-//! for `redis`, `postgresql` and `kafka_topic`: separate containers contend for neither.
-//! Without this lease two instances interleave checkpoint writes last-write-wins, and a
-//! lagging writer moves the durable position **backwards** — a silent replay on the next
-//! restart. A Kubernetes `Deployment` without `strategy: Recreate` surges to two pods on
-//! every rollout, so that is a per-deploy event, not a rare race.
-//!
-//! # What it guarantees
-//!
-//! A second instance starting against a live lease refuses to run and names the owner. A
-//! crashed owner's lease expires after `LEASE_TTL`, so recovery needs no manual step. An
-//! owner partitioned long enough to lose its lease discovers this on its next renewal and
-//! fences *itself* rather than writing blind.
-//!
-//! # What it does not
-//!
-//! This is not a consensus lease: acquisition is read-then-write, not compare-and-swap,
-//! because OpenDAL's Redis and PostgreSQL services expose no uniform CAS. Two instances
-//! starting inside the same millisecond-wide window can both see a free slot — which is
-//! not the rolling-update case this exists for, where the incumbent's lease is live.
-//! A hard guarantee needs a store with real CAS (etcd, ZooKeeper, Consul) or source-level
-//! exclusivity — and that is uneven: a PostgreSQL replication slot admits one connection
-//! and MySQL rejects a duplicate `server_id`, but **SQL Server CDC capture tables are
-//! ordinary reads with no exclusivity at all**, so that connector has only this lease.
+//! Shared lease timing and local filesystem owner records.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,9 +16,6 @@ pub(crate) const LEASE_TTL: Duration = Duration::from_secs(60);
 
 /// How often the owner refreshes its lease.
 pub(crate) const LEASE_HEARTBEAT: Duration = Duration::from_secs(10);
-
-/// The key the lease record is stored under, alongside the checkpoint.
-pub(crate) const LEASE_KEY: &str = "owner_lease";
 
 /// Who owns a pipeline's remote state, and when they last said so.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

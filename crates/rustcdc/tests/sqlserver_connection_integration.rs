@@ -6,7 +6,7 @@ use rustcdc::{SqlServerConnection, SqlServerSourceConfig, source::Source};
 mod sqlserver_testkit;
 
 #[tokio::test]
-async fn sqlserver_connection_2019_and_cdc_validation() -> rustcdc::Result<()> {
+async fn sqlserver_connection_and_cdc_validation() -> rustcdc::Result<()> {
     if sqlserver_testkit::skip_docker_test("sqlserver connection integration test") {
         return Ok(());
     }
@@ -32,12 +32,20 @@ async fn sqlserver_connection_2019_and_cdc_validation() -> rustcdc::Result<()> {
         let config: SqlServerSourceConfig =
             sqlserver_testkit::source_config(host_text.clone(), port, database.into(), 30);
 
-        let connection = SqlServerConnection::new(config);
+        let connection = SqlServerConnection::new(config.clone());
         match connection.connect().await {
             Ok(()) => {
                 assert_eq!(connection.source_type(), "sqlserver");
                 assert!(connection.is_connected().await);
                 connection.close().await;
+                assert!(config.check_is_primary().await?);
+                let mut admin = sqlserver_testkit::connect_admin(&host_text, port).await?;
+                sqlserver_testkit::sql_exec(
+                    &mut admin,
+                    "ALTER DATABASE rustcdc_connection SET READ_ONLY WITH ROLLBACK IMMEDIATE",
+                )
+                .await?;
+                assert!(!config.check_is_primary().await?);
                 return Ok(());
             }
             Err(error) => {

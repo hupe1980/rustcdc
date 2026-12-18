@@ -511,3 +511,63 @@ async fn postgres_slot_decoding_counters() -> rustcdc::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn connection_rejects_foreign_slots_even_with_provisioning_enabled() -> rustcdc::Result<()> {
+    if !docker_enabled("slot binding") {
+        return Ok(());
+    }
+    let container = start_postgres(matrix::full(matrix::Engine::Postgres), &[]).await?;
+    let (admin, host, port) = admin_client(&container).await?;
+    prepare(&admin, "matching").await?;
+    for sql in [
+        "SELECT pg_create_physical_replication_slot('physical_slot')",
+        "SELECT pg_create_logical_replication_slot('wrong_plugin','test_decoding')",
+        "SELECT pg_create_logical_replication_slot('temporary_slot','pgoutput',true)",
+    ] {
+        admin.batch_execute(sql).await.map_err(source_error)?;
+    }
+    let connection = |slot: &str, database: &str| {
+        rustcdc::PostgresConnection::new(PostgresSourceConfig {
+            host: host.clone(),
+            port,
+            database: database.into(),
+            user: "postgres".into(),
+            password: "postgres".into(),
+            replication_slot_name: slot.into(),
+            publication_name: "slot_pub".into(),
+            create_replication_slot_if_missing: true,
+            transport: rustcdc::TransportConfig::plaintext(),
+            ..Default::default()
+        })
+    };
+    for (name, database) in [
+        ("physical_slot", "cdc"),
+        ("wrong_plugin", "cdc"),
+        ("temporary_slot", "cdc"),
+        ("matching", "postgres"),
+    ] {
+        let client = connection(name, database);
+        let err = client
+            .connect()
+            .await
+            .expect_err("an incompatible slot must block connection");
+        assert!(matches!(err, Error::ConfigError(_)), "{name}: {err}");
+        assert!(!client.is_connected().await);
+    }
+    let missing = connection("matching'", "cdc").prerequisites().await?;
+    assert_eq!(
+        missing.slot,
+        Some(rustcdc::source::postgres::PostgresSlotStatus::Missing)
+    );
+    let healthy = connection("matching", "cdc");
+    healthy.connect().await?;
+    healthy.close().await;
+    let count: i64 = admin
+        .query_one("SELECT count(*) FROM pg_replication_slots", &[])
+        .await
+        .map_err(source_error)?
+        .get(0);
+    assert_eq!(count, 4);
+    Ok(())
+}

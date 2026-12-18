@@ -158,12 +158,24 @@ pub(super) fn build_redis_op(config: &RedisStateConfig) -> Result<Operator, AppE
             "failed to resolve Redis URL from secret reference: {e}"
         ))
     })?;
+    use redis::IntoConnectionInfo;
+    config.validate().map_err(AppError::Other)?;
+    // OpenDAL consumes the endpoint as a host and port. Forward URL credentials
+    // explicitly so both state adapters authenticate as the same user.
+    let info = url
+        .as_str()
+        .into_connection_info()
+        .map_err(|_| AppError::Other("invalid Redis state URL".into()))?;
     let mut builder = opendal::services::Redis::default()
         .endpoint(url.trim())
         .db(config.db)
         .root(&config.key_root);
 
-    if let Some(username) = &config.username {
+    if let Some(username) = config
+        .username
+        .as_deref()
+        .or(info.redis_settings().username())
+    {
         builder = builder.username(username);
     }
     if let Some(password) = &config.password {
@@ -172,7 +184,9 @@ pub(super) fn build_redis_op(config: &RedisStateConfig) -> Result<Operator, AppE
                 "failed to resolve Redis password from secret reference: {e}"
             ))
         })?;
-        builder = builder.password(pw.trim());
+        builder = builder.password(&pw);
+    } else if let Some(password) = info.redis_settings().password() {
+        builder = builder.password(password);
     }
 
     Operator::new(builder)
@@ -186,17 +200,14 @@ pub(super) fn build_postgresql_op(config: &PostgresStateConfig) -> Result<Operat
             "state.backend.postgresql.url could not be resolved: {e}"
         ))
     })?;
-    // `schema_history_table`, not `checkpoint_table`.
-    //
-    // This read `checkpoint_table`, so the configured `schema_history_table` — declared in
-    // the schema, defaulted to a distinct name and documented in the reference — was never
-    // used, and both artifacts shared the checkpoint's table. Nothing corrupted (the two
-    // keys differ), but the setting silently did nothing, and the two artifacts have
-    // genuinely different lifecycles: truncating the checkpoint table to force a
-    // re-snapshot is a routine recovery step, and doing it also destroyed the schema
-    // history that MySQL and SQL Server need to decode their logs at all.
+    config.validate().map_err(AppError::Other)?;
+    let mut verified = url::Url::parse(&url)
+        .map_err(|_| AppError::Other("invalid PostgreSQL state URL".into()))?;
+    verified
+        .query_pairs_mut()
+        .append_pair("sslmode", "verify-full");
     let builder = opendal::services::Postgresql::default()
-        .connection_string(&url)
+        .connection_string(verified.as_str())
         .table(&config.schema_history_table)
         .root("/");
 
@@ -227,24 +238,7 @@ mod tests {
         };
 
         let schema_history = build_postgresql_op(&config).expect("schema history operator");
-        let checkpoint = crate::state::offset::opendal::build_postgresql_operator(&config)
-            .expect("checkpoint operator");
-
-        let schema_history_name = schema_history.info().name().to_string();
-        let checkpoint_name = checkpoint.info().name().to_string();
-
-        assert_eq!(
-            schema_history_name, "sh_table",
-            "the schema-history operator must use schema_history_table"
-        );
-        assert_eq!(
-            checkpoint_name, "cp_table",
-            "the checkpoint operator must use checkpoint_table"
-        );
-        assert_ne!(
-            schema_history_name, checkpoint_name,
-            "sharing one table means truncating the checkpoint to force a re-snapshot \
-             also destroys the schema history MySQL and SQL Server need"
-        );
+        assert_eq!(schema_history.info().name(), "sh_table");
+        assert_ne!(schema_history.info().name(), config.checkpoint_table);
     }
 }

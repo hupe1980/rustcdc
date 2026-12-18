@@ -25,13 +25,15 @@ Options:
 Commands:
   init                 Generate a starter config file
   run                  Start the CDC pipeline
+  doctor pipeline      Inspect source prerequisites, Kafka topics, JSONL paths and remote offsets
+  doctor state         Check PostgreSQL or Redis offset ownership without a lease
   validate-config      Parse and validate the config without starting
   status               Query status via the admin API
   dry-run              Test sink delivery with synthetic events
   inspect-checkpoint   Show the stored checkpoint and schema history
   replay               Replay events from a JSONL file
   migrate-state        Migrate state between backends
-  init-state           Seed the kafka_topic state backend (errors for other backends)
+  init-state           Initialize Kafka, PostgreSQL or Redis checkpoint state
   webhook-keygen       Mint a Standard Webhooks signing key for the HTTP sink
   snapshot             Backfill tables on a running instance via the admin API
 ```
@@ -259,7 +261,7 @@ rustcdc status --require-running --admin-read-token-file /run/secrets/rustcdc-ad
 
 #### Freshness: read the percentile, not the average
 
-```promql
+```text
 histogram_quantile(
   0.95,
   sum by (le, sink) (rate(rustcdc_end_to_end_ack_lag_seconds_bucket[5m]))
@@ -352,11 +354,295 @@ Consequences:
     --offset '{"lsn": 281474976711680, "slot_name": "cdc_slot"}'
   ```
 
-  (Embedders: `FileCheckpoint::restore_from_record`.) `migrate-state` and the
-  Redis/PostgreSQL state mirrors use this same path internally, and
-  `migrate-state` verifies every migrated checkpoint by loading it through the
+  (Embedders: `FileCheckpoint::restore_from_record`.) `migrate-state` verifies every migrated checkpoint by loading it through the
   runtime's own checksum/permission/offset gates before reporting success.
 
+
+### Diagnose a pipeline {#doctor-pipeline}
+
+Run this before starting PostgreSQL, MySQL, MariaDB or SQL Server → Kafka or JSONL. Use `validate-config` for offline validation.
+
+```bash
+rustcdc doctor pipeline -c cdc.toml
+rustcdc doctor pipeline -c cdc.toml --json
+```
+
+The command loads configuration and secret references once, then checks independent endpoints concurrently. Configuration and the network phase each have a five-second budget. A stalled endpoint leaves the other results intact. No slot, topic or lease is created. The command starts no producer and sends no events.
+
+| Check | What a pass establishes | What still needs verification |
+|---|---|---|
+| SQL Server | Version, database CDC, metadata grants, configured writability policy, selected captures and minimum LSNs | Capture job progress, table and function grants, checkpoint continuity |
+| MySQL and MariaDB | Global logging, row fidelity, direct replication grant and readable coordinates | Existing binlogs, session overrides, SELECT permissions, server ID uniqueness and replay continuity |
+| PostgreSQL role | The current role has replication privileges or is a superuser | Table grants and access through the replication protocol |
+| Publication | The name exists in this database | Intended operation set and future changes |
+| Slot | Idle, persistent logical `pgoutput` slot in this database, with no observed invalidation or standby synchronization restriction | Checkpoint continuity, retained WAL headroom and future ownership |
+| WAL | Primary configuration permits decoding, or a PostgreSQL 19+ standby reports logical upstream WAL | Slot capacity, lag and continuity |
+| Tables | At least one relation selected and every include matched a published relation | Intended schema coverage, future tables and snapshot scope |
+| Replica identity | Selected relations have identity for published updates and deletes, or neither operation is published | Sink key and before-image requirements |
+| Projection | No row predicates or omitted ordinary columns on selected relations | Generated columns, snapshot alignment and filter intent |
+| Startup snapshot (when configured) | Every named table is selected, published and has a primary key | SELECT grants, row coverage, partition mapping and checkpoint state |
+| Failover (when requested or observed) | Local physical slots or the standby copy satisfy the checks below | Target identity, position and promotion safety |
+| JSONL | A regular file or a structurally valid new path | Write and rotation permissions, free space and durability |
+| Kafka | Literal or predicted row topics appear in the destination catalog, or no rows use a default template | Schema events, snapshot-only tables, future topics, writes and transactions |
+| Remote offsets | The [checkpoint check](#doctor-state) passes for PostgreSQL or Redis | Future ownership and writes |
+
+#### Diagnose MySQL and MariaDB {#doctor-binlog}
+
+Build the server with `--features mysql` for both connectors. Run the check with the capture account. It reads settings, global privileges and binary log status without registering a replica. The output omits account names and coordinates.
+
+| Finding | What to check |
+|---|---|
+| `binlog_primary_required` | With `source.require_primary = true` the endpoint must have global `read_only` off. A writable endpoint alone cannot prove leadership. |
+| `binlog_disabled`, `binlog_format_incompatible` | Enable binary logging and use ROW. Disabling `binlog_format_check` omits this format check. |
+| `binlog_metadata_partial`, `binlog_image_partial` | Set both `binlog_row_metadata` and `binlog_row_image` to FULL. Review retained events before resuming. |
+| `binlog_json_partial` | Clear MySQL `binlog_row_value_options`. The decoder needs complete JSON values. |
+| `binlog_gtid_disabled` | MySQL GTID positioning requires `gtid_mode=ON`. Leave `gtid_mode_enabled=false` for MariaDB. |
+| `binlog_replication_unknown` | Verify a direct global `REPLICATION SLAVE` grant. A role, schema grant or status privilege alone cannot satisfy startup. |
+| `binlog_position_unknown`, `binlog_position_missing` | Check `REPLICATION CLIENT` on MySQL or `BINLOG MONITOR` on MariaDB and confirm a log file is available. |
+
+If all checks are unknown, check connectivity, credentials and TLS first. Global settings cannot repair older events or establish how every writer session is configured. Verify snapshot access separately.
+
+When routes or a topic template require table names, the same connection streams
+`information_schema.TABLES` once. The check applies the stream filters to visible base
+tables and MariaDB system-versioned tables across **all databases**. A default database
+does not restrict replication. Use qualified include patterns to limit what reaches Kafka.
+
+| Finding | Action |
+|---|---|
+| `binlog_tables_visible` | Verify hidden and future tables separately. Replication can include tables this reader cannot list. |
+| `binlog_tables_empty`, `binlog_include_unmatched` | Check exclusions, include patterns and account visibility. A view cannot establish a base-table route. |
+| `binlog_tables_unknown`, `binlog_tables_limit` | Check metadata access and selection size. The probe discards incomplete results. |
+
+#### Diagnose SQL Server {#doctor-sqlserver}
+
+Run the check with the same database and login as the stream. Start with `source.version`
+and `source.cdc`. A disabled database cannot stream even if `cdc_enabled=false` skips
+the startup check. When primary routing is required, `source.topology` checks updateability.
+
+| Finding | Action |
+|---|---|
+| `sqlserver_metadata_denied`, `sqlserver_catalog_denied` | Check [reader grants](@/docs/connectors/sqlserver.md). Grant SELECT on the three CDC metadata tables. Check each source table, function and gating role separately. |
+| `sqlserver_instances_empty`, `sqlserver_catalog_unknown` | Verify capture setup and metadata visibility. A failed or incomplete scan cannot establish an empty selection. |
+| `sqlserver_include_unmatched`, `sqlserver_tables_excluded` | Compare include and exclude patterns with active captures. Overlapping capture generations count once for routing. |
+| `sqlserver_floor_unknown` | Verify access and initialization for each capture instance. A zero minimum LSN cannot establish a readable floor. |
+
+The probe reads metadata without starting capture. Check job progress and retained LSNs
+against the durable cursor before resuming.
+
+#### Diagnose missing changes {#doctor-publication}
+
+The `source.tables` finding includes a `coverage` object when the scan completes. It summarizes current stream selection. No relation names or filter expressions appear in either output.
+
+| Finding | What to check |
+|---|---|
+| `postgres_publication_empty` | PostgreSQL reports no tables for this publication. Verify the database and publication definition. |
+| `postgres_tables_excluded` | The exclude list removes all published relations. |
+| `postgres_include_unmatched` | Start at `coverage.first_unmatched_include`. Index `2` means the third entry of `table_include_list`. Check schema, spelling and partition routing. |
+| `postgres_identity_missing` | Inspect replica identity on selected tables. A deferrable primary key cannot serve as default identity. |
+| `postgres_projection_review` | Compare row predicates and column lists with the intended snapshot and consumer contract. Keep intentional restrictions in place. |
+| `postgres_snapshot_invalid` | Check identifier syntax. Use an exact name and qualify incremental tables with a schema. |
+| `postgres_snapshot_unpublished` | Check spelling, case, schema and the publication's partition routing. |
+| `postgres_snapshot_excluded` | The stream skips this published table. Confirm whether a standalone backfill is intended. |
+| `postgres_snapshot_key_missing` | Use a primary key for pagination. Replica identity FULL alone is insufficient. |
+
+`source.snapshot` appears only for explicit startup tables. On mismatch, `snapshot_index`
+locates the first entry in `snapshot_tables` or `incremental_snapshot.tables`, starting at
+zero. Fix that entry and rerun. A mismatch makes doctor exit nonzero. An intentional
+snapshot outside the stream remains possible, but later changes may never arrive.
+
+`postgres_snapshot_covered` checks table names and keys only. Review snapshot conditions
+against publication filters separately. Extra stream tables, checkpoint work and future
+signal requests are outside this check. A missing publication yields `postgres_snapshot_skipped`.
+An incomplete catalog scan yields `postgres_snapshot_unknown`.
+
+For example, select the summary without relying on array positions.
+
+```bash
+rustcdc doctor pipeline -c cdc.toml --json | jq '.[] | select(.scope == "source.tables")'
+```
+
+This pipeline displays the summary. Use the exit status of `rustcdc` itself for automation.
+An unmatched include can coexist with a missing identity on another relation. The counts
+`published`, `selected`, `missing_identity`, `row_filters` and `column_lists` count relations.
+Overlapping selectors count a relation once. A glob matching one relation does not prove
+every intended table is published.
+
+Missing publications or an empty selection leave dependent checks `skipped`. Unavailable catalog evidence and projection restrictions report `unknown`. An interrupted scan returns no partial counts. These checks do not change what startup permits.
+
+#### Check JSONL paths {#doctor-file}
+
+Run `doctor pipeline` with the service account, working directory and mounts used by
+`run`. It reads metadata without opening the destination or creating files, directories
+or archives. Check each `sink.file` finding. Paths and operating system errors are omitted.
+
+| Code | Operator action |
+|---|---|
+| `file_jsonl_regular` | Verify append access, rotation rights and free space. |
+| `file_jsonl_missing` | Startup creates missing parent directories and the active file. Verify creation rights. |
+| `file_jsonl_invalid`, `file_jsonl_parent_invalid` | Specify a filename and check that each parent is a directory. |
+| `file_jsonl_not_regular` | Choose a regular file. A directory, device, pipe or symbolic link at the destination is rejected. |
+| `file_jsonl_unknown` | Verify mount availability and traversal permissions. A blocked filesystem operation can delay process shutdown. |
+
+A named file destination also gets a `sink.route` finding with its zero-based `route_index`.
+`route_matched` means synthetic rows reached the route. For `route_unmatched` check rule order
+and filters. For `route_selection_unknown` check source coverage and dynamic transforms.
+A route fault leaves the path result visible.
+
+#### Verify Kafka routes {#doctor-kafka}
+
+Read every `sink.topic` finding. The first describes the default `[sink]`.
+For the rest, `route_index` identifies the entry in `[[pipeline.routes]]`, starting
+at zero. The first matching route owns the row. A broad pattern can leave a later
+route with no matches even though the source selection contains its tables.
+
+```bash
+rustcdc doctor pipeline -c cdc.toml --json |
+  jq '.[] | select(.scope == "sink.topic") | {route_index, code, topics}'
+```
+
+| Code | What to check |
+|---|---|
+| `route_unmatched` | Check order, pattern, stream selection and transforms. A route reserved for a future table also fails this check. |
+| `kafka_topic_render_failed` | Check naming policy, length and collisions. Other successfully rendered targets can still be missing. |
+| `kafka_topic_not_visible` | Verify the cluster, topic, Describe permissions and metadata propagation. |
+| `kafka_topic_unknown` | Check connectivity and security settings. A null missing count means topic visibility could not be established. |
+| `kafka_selection_unknown` | Check source coverage, selection size and transform requirements. A template needs a complete, nonempty source selection. |
+| `kafka_fallback_unused` | No predicted rows reached the default template. This passes without proving broker access. |
+| `kafka_topic_visible` | The predicted names are visible. Inspect `topics.write` for this destination. |
+| `kafka_write_denied` | The broker omitted WRITE from at least one reported operation set. Check the client principal and topic ACLs. |
+
+When present, `topics.expected` counts distinct names rendered successfully,
+`topics.missing` counts Krafka unknown-topic results (null on authorization or transport errors), and
+`topics.render_errors` counts failed table resolutions. A literal default topic
+can be checked even when the source is unavailable.
+
+Doctor asks for the configured principal's operations through DescribeTopicPartitions
+or a named Metadata request, including on Redpanda. It disables automatic topic creation
+and sends no records. Read `topics.write` separately from visibility.
+
+| `topics.write` | Evidence | Next step |
+|---|---|---|
+| `allowed` | Every expected topic reports WRITE. | Verify transactional IDs, idempotent production and delivery separately. |
+| `denied` | At least one reported set lacks WRITE. This fails the check even if other grants are unknown. | Check the principal's grants on the topics for this route. |
+| `unknown` | A permission set or description is missing, or a name could not be rendered, with no confirmed denial. | Check the other findings and verify WRITE with the broker administrator. |
+
+A broker can return a visible topic without reporting its operations. That produces
+`kafka_topic_visible` with `topics.write = "unknown"`. If the broker denies the
+description itself, `topics.missing` is null. Check DESCRIBE before creating a topic.
+
+The check uses up to 4,096 distinct selected tables. Larger selections give unknown route coverage.
+Insert, update and delete probes use synthetic rows. A failed transform, an outbox
+or a Wasm module leaves route prediction unknown. Check actual payloads, schema
+changes, truncates and snapshot-only rows separately. A pass cannot guarantee
+future routing or delivery.
+
+The probe sends expected topic names to each configured Kafka destination. Rendered
+names can disclose database, schema and table names to that broker. Neither output format prints them.
+Named lookups disable automatic topic creation. Use a [broker supported by Krafka](@/docs/supported-versions.md).
+Up to four destinations run concurrently under the network deadline.
+
+#### Verify the slot
+
+For `source.slot`, route on the following codes. The check observes the slot without acquiring or advancing it.
+
+| Code | Operator action |
+|---|---|
+| `postgres_slot_compatible` | Compare the checkpoint with the intended slot history. A replacement can reuse the same name. |
+| `postgres_slot_active` | Identify the reader. During a planned handover, stop it cleanly and wait for release. SQL peek can appear idle between polls. |
+| `postgres_slot_wrong_database`, `postgres_slot_wrong_plugin`, `postgres_slot_physical`, `postgres_slot_temporary` | Check the database and [slot setup](@/docs/connectors/postgres.md). Preserve unrelated slots. |
+| `postgres_slot_synced_standby` | Verify routing and promotion before using a synchronized standby copy. |
+| `postgres_slot_invalidated` | Reconcile the gap from trusted history or plan a fresh snapshot. A snapshot cannot replay deletions from the gap. |
+| `postgres_slot_unknown` | Verify connectivity, TLS and catalog access. |
+| `postgres_slot_missing` | Verify the cluster and slot name before provisioning. |
+
+**A missing slot fails even with automatic creation enabled.** For a new pipeline, verify provisioning separately. For an existing pipeline, reconcile durable progress before restart. Creating a replacement at the current WAL position can skip changes.
+
+JSON returns an array in the order above. Each row has `scope`, `code`, `status`, `observed_at`, `guarantee`, `owner`, `action` and `verify`. Route on code and status. For example, `postgres_publication_missing` calls for checking the database and publication, while `kafka_topic_unknown` calls for checking connectivity and Describe access. Invalid configuration produces one finding and stops the probes.
+
+Exit zero requires every reported check to pass. Other sources, other sinks and fan-out report `unsupported`. Unavailable evidence reports `unknown`. Only PostgreSQL and Redis offset stores add a state row. Startup must still enforce all delivery and recovery checks.
+
+#### Check failover on both endpoints {#doctor-failover}
+
+Run `rustcdc doctor pipeline` first against the primary, then with a separate
+configuration pointing to the intended standby and the same logical slot. The
+command only contacts configured endpoints. It never follows `primary_conninfo`
+or promotes a server.
+
+`source.failover` appears when `failover_slot = true` or the observed logical slot
+has the flag. On PostgreSQL 17+ the flag makes a slot eligible for synchronization.
+Startup rejects an ordinary slot when the configuration requires failover.
+The remaining topology checks are diagnostic.
+
+| Finding | Operator action |
+|---|---|
+| `postgres_failover_unsupported` | Failover slots require PostgreSQL 17 or later. |
+| `postgres_failover_disabled` | Preserve the existing slot and reconcile its progress before planning a migration. |
+| `postgres_failover_unlisted` | Check `synchronized_standby_slots` on the primary. Confirm the intended standby uses a listed physical slot. |
+| `postgres_failover_physical_unready` | Check every listed slot. Missing, inactive, temporary or unhealthy physical slots can stall decoding. |
+| `postgres_failover_primary_configured` | The listed physical slots are active, persistent and retaining WAL. Verify the intended standby independently. |
+| `postgres_failover_sync_off` | Verify `sync_replication_slots`, `hot_standby_feedback` and `primary_slot_name`. Check the database in the replication connection locally. |
+| `postgres_failover_standby_unready` | Check for a missing, temporary, invalidated or unsynchronized copy and review synchronization skips. |
+| `postgres_failover_standby_synced` | The local copy passed the sync checks. Compare progress with the consumer before promotion. |
+| `postgres_failover_unknown` | Check slot binding, connectivity and catalog access. |
+
+**Expect a nonzero result on a standby before promotion.** A synchronized copy
+cannot decode there. `postgres_primary_required` also reports an endpoint in
+recovery when `source.require_primary` is enabled. Disabling that guard cannot
+make the copy usable. PostgreSQL 15 cannot decode on a standby. Versions 16–18
+require local `wal_level = logical`. Even then `postgres_standby_wal_unknown`
+requires upstream verification. On 19+ the check
+uses [effective_wal_level](https://www.postgresql.org/docs/19/runtime-config-preset.html)
+to distinguish compatible and incompatible upstream WAL.
+
+[Slot synchronization is asynchronous](https://www.postgresql.org/docs/19/logical-replication-failover.html).
+Neither result establishes that the intended standby is ahead of the consumer.
+Verify the slot, retained WAL, durable checkpoint and destination progress
+together. Fence the old writer before starting capture on a promoted server.
+
+### Check remote checkpoint availability {#doctor-state}
+
+Before a handover, check the PostgreSQL or Redis **offset store** without acquiring a lease.
+
+```bash
+rustcdc doctor state --config-file cdc.toml
+rustcdc doctor state --config-file cdc.toml --json
+```
+
+The check validates configuration and secret references locally. It contacts only the configured offset store, applies the same connection checks as startup, and uses the store's clock. It neither creates state nor starts capture, sends test records or exports telemetry. The remote check has a five-second budget within a ten-second overall diagnostic budget.
+
+**A pass is a point-in-time observation.** The namespace exists, the checkpoint is readable or explicitly empty, and no active lease was observed. Another process can acquire it immediately. Only startup can establish ownership. Write rights, source and destination readiness, schema history and compatibility with the chosen source remain unverified.
+
+| Code | Status | Next action |
+|---|---|---|
+| `checkpoint_available` | `pass` | Start one writer when ready. |
+| `checkpoint_held` | `fail` | Check the current writer. This is expected during capture. Stop it before handover. |
+| `checkpoint_missing` | `fail` | Verify namespace and visibility. Recover lost progress. Use `init-state` only for a new pipeline. |
+| `checkpoint_invalid` | `fail` | Verify the record and recover trusted state. Avoid resetting progress. |
+| `configuration_invalid` | `fail` | Use `validate-config` locally to inspect settings and secret references. |
+| `checkpoint_timeout` or `checkpoint_unverified` | `unknown` | Check latency, credentials, permissions, TLS and durability settings. |
+| `checkpoint_unsupported` | `unsupported` | Local files and Kafka topics have different ownership mechanisms. |
+
+Automation should read `code` and `status` from the single JSON object on stdout. Exit 0 means pass, 1 means any other reported result and 2 means invalid CLI syntax. Each report includes `scope` (`state.offset`), UTC `observed_at`, `owner` (the repair role), `guarantee` (the condition checked), `action` and `verify`. Output omits hostnames, offsets, lease tokens, configuration paths and raw errors. PostgreSQL requires read access to the namespace row. Redis requires `CONFIG GET`, `EVAL_RO` and the read operations in the checkpoint script.
+
+### Remote checkpoint recovery
+
+Run `rustcdc inspect-checkpoint --config-file cdc.toml` without `--state-dir` to read
+the PostgreSQL or Redis checkpoint without acquiring it. An explicit directory selects
+a local file. A local file cannot restore remote ownership.
+
+| Message | What to do |
+|---|---|
+| `ownership_conflict` | Stop the competing writer or wait for its grant to expire. Keep one replica. |
+| `ownership_uncertain` | Restore connectivity, inspect committed progress and restart. A timed-out save might have committed. Expect replay. |
+| `ownership_invalid` | Verify the namespace, permissions, persistence and TLS. Recover missing state from a coordinated backup. Never initialize over a missing production checkpoint. |
+
+**Changing formats.** Stop all writers and revoke old access. Back up the checkpoint,
+schema history and source position together. There is no import from the earlier
+remote format. Start a fresh capture with a new namespace and a coordinated snapshot
+or replay that includes the full required history. Reconcile the destination before
+switching consumers. If that history is unavailable, stop the cutover. Rollback also
+requires stopping all writers and reconciling progress. Never point an old binary at
+a live pipeline. `init-state --force` is Kafka-only.
 
 ## 5. Replay events
 
@@ -620,28 +906,25 @@ cargo xtask bench -p rustcdc-server --bench throughput -- --save-baseline main
 cargo xtask bench -p rustcdc-server --bench throughput -- --baseline main
 ```
 
-The figures are hardware-specific and the full-pipeline one is fsync-dominated, so the
-number that matters is the **ratio to a baseline taken on the same machine**, not the
-absolute value. Two results worth knowing before you tune anything:
+Compare results on the same machine. The full batch benchmark includes a durable file
+write. Use the [pipeline benchmark](@/docs/performance.md#trying-a-setting) for Kafka.
+Check [what preparation covers](@/docs/configuration.md#when-prepare-parallelism-actually-helps)
+before adding concurrency.
 
-* the transform stage costs 0.42-0.92 µs/event, and full batch delivery ~47.6 µs/event — so
-  **delivery dominates by ~100×**;
-* consequently `prepare_parallelism` moves nothing for a JSON codec and a durable sink. See
-  [when it actually helps](@/docs/configuration.md#when-prepare-parallelism-actually-helps).
+### Events per second
 
-### Baseline metrics
+Use this PromQL query for the average runtime commit rate per instance over one minute.
 
-Before tuning, establish a baseline:
-
-```bash
-# Events per second delivered to the sink:
+```text
 rate(rustcdc_runtime_events_committed_total[1m])
-
-# Checkpoint age (how far behind real-time):
-rustcdc_slo_checkpoint_age_seconds
 ```
 
-### High-throughput HTTP (target: 50 k events/s)
+For end-to-end throughput, count distinct source IDs at the consumer. Routing, filtering,
+tombstones and replay can make the record count differ from the runtime commit count.
+Check source lag alongside the rate. `rustcdc_slo_checkpoint_age_seconds` measures file
+age and can grow while the source is idle.
+
+### HTTP batching
 
 ```toml
 [runtime]
@@ -657,37 +940,29 @@ pool_max_idle_per_host = 32
 tcp_keepalive_secs     = 30
 ```
 
-### High-throughput Kafka
+### Kafka batching
 
 ```toml
 [runtime]
-max_buffer_size             = 10000
-sink_flush_interval_events  = 1000   # a flush drains the pipelining window — keep it >= max_pipelined_sends
-sink_delivery_queue_capacity = 1024  # how far the prepare stage may run ahead of delivery
-prepare_parallelism         = 1      # Kafka producer is already async
+sink_flush_interval_events = 1000
 
 [sink]
 type                = "kafka"
 brokers             = "broker1:9092,broker2:9092,broker3:9092"
-compression         = "zstd"
+topic               = "cdc.events"
 delivery_mode       = "at_least_once_idempotent"
-max_pipelined_sends = 512   # records accepted before waiting for an acknowledgement
-linger_ms           = 5     # amortised across the window; trades latency for larger batches
+max_pipelined_sends = 512
 ```
 
-**The three settings interact, and the smallest wins.** The effective pipelining depth is
-`min(max_pipelined_sends, sink_flush_interval_events, sink_delivery_queue_capacity)`,
-because a flush drains the window and the delivery queue bounds how far the prepare stage
-runs ahead. Raising `max_pipelined_sends` alone past either of the others does nothing.
+Treat these values as a [benchmark experiment](@/docs/performance.md#when-does-a-wider-send-window-help).
+A sink waits for its oldest confirmation when its window fills. A flush drains every
+outstanding confirmation. The delivery queue limits prepared events waiting for the
+sink and can refill while the producer has records in flight.
 
-Depth is what makes `linger_ms` worth setting: with records in flight concurrently, a batch
-fills from many sends and the linger is paid once for the batch rather than once per
-record. Measured against an in-process broker, 300 records: a depth-1 window took 712 ms
-and 300 produce requests; a depth-256 window took 7.9 ms and 3. Per-partition ordering is
-identical either way.
-
-Memory cost is bounded by the window: `max_pipelined_sends` encoded payloads held for
-retry, per Kafka sink.
+A larger window can help the producer batch records for the same partition.
+`pipelining_outperforms_one_round_trip_per_record` checks this against an in-process
+broker. Measure consumer latency before adding `linger_ms`. Track memory separately
+because event and record counts do not bound payload bytes.
 
 ### Iceberg (batch-oriented)
 
@@ -1013,34 +1288,18 @@ spec:
 
 ### State ownership
 
-One process owns a pipeline's state. Every backend enforces that, and each enforces it
-with whatever its store makes available:
+Use one writer per pipeline and `strategy: Recreate`. A checkpoint grant cannot
+cancel calls already sent to a destination or protect independent schema history.
 
-| Backend | Fenced by |
+| Backend | What excludes a competing checkpoint writer |
 |---|---|
-| `local_fs` | An owner+epoch lease in `<state.dir>/owner_lease.json`, re-asserted before durable writes |
-| `redis`, `postgresql` | The same lease, held as a key in the remote store |
-| `kafka_topic` | The broker, by transactional id — a second producer with the same id fences the first |
+| `local_fs` | An advisory lock in a shared lock domain and a renewable lease. Use `ReadWriteOnce` and verify filesystem lock semantics. |
+| `redis`, `postgresql` | The primary checks a fresh token and expiry inside each mutation. A crashed writer's grant expires after 60 seconds by store time. |
+| `kafka_topic` | A producer initialized with the same transactional ID fences the previous producer at the broker. |
 
-A second instance starting against a live lease refuses to run and names the holder. A
-crashed owner's lease expires after 60 s, so recovery needs no manual step, and an owner
-whose lease is stolen while it was partitioned discovers this on its next heartbeat and
-stops writing rather than continuing blind.
-
-`local_fs` adds one refinement: if the recorded owner is a process **on this host** whose
-PID is no longer running, the lease is taken over immediately rather than after the TTL — the
-ordinary crash-and-restart case. A lease from another host is never taken over early, because
-a foreign PID means nothing locally.
-
-**What this does not do.** Acquisition is read-then-write, not compare-and-swap, so two
-instances starting inside the same millisecond-scale window can both see a free slot. It turns
-the common case — two writers, last-write-wins, the durable position sliding backwards — into a
-loud refusal, but it is not compare-and-swap, and on a filesystem that does not honour write
-visibility across hosts it guarantees nothing. Configure `strategy: Recreate` and
-`ReadWriteOnce` regardless.
-
-Deleting `owner_lease.json` by hand forces a takeover. Do that only when you are certain no
-other process is running.
+Keep ownership records intact. Follow [remote checkpoint recovery](#remote-checkpoint-recovery)
+after a partition. See [single-writer enforcement](@/docs/configuration.md#single-writer-enforcement)
+for storage assumptions.
 
 ### ConfigMap
 

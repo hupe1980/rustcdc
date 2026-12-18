@@ -1067,6 +1067,9 @@ fn a_startup_backfill_reads_only_the_rows_its_filter_selects() {
     if !setup() {
         return;
     }
+    psql(
+        "ALTER TABLE public.orders DROP CONSTRAINT orders_pkey, ADD PRIMARY KEY (id) INCLUDE (note)",
+    );
 
     psql(
         "INSERT INTO public.orders VALUES
@@ -1099,6 +1102,7 @@ chunk_size = 2
     let captured = fixture.captured();
     shutdown(child);
 
+    assert_eq!(fixture.primary_keys(), vec![vec!["id"], vec!["id"]]);
     let mut notes: Vec<String> = captured.iter().map(|(_, _, note)| note.clone()).collect();
     notes.sort();
     assert_eq!(
@@ -1138,6 +1142,9 @@ fn a_replica_identity_full_table_reports_only_its_real_primary_key() {
     if !setup() {
         return;
     }
+    psql(
+        "ALTER TABLE public.orders DROP CONSTRAINT orders_pkey, ADD PRIMARY KEY (id) INCLUDE (note)",
+    );
 
     let fixture = Fixture::new("streaming_replication", "it_pkey");
     let child = fixture.spawn();
@@ -1182,3 +1189,452 @@ impl Drop for Fixture {
 /// Keep `Path` imported for the signature above without a stray warning.
 #[allow(dead_code)]
 fn _path_marker(_: &Path) {}
+
+// Separate slots and state directories ensure neither the source nor a file
+// lock can accidentally supply the exclusivity this test is checking.
+#[test]
+#[ignore = "scripts/test-remote-state.sh provides a second TLS database"]
+fn remote_checkpoint_fences_a_second_server() {
+    assert!(setup());
+    let fixture = |slot| {
+        let f = Fixture::new("streaming_replication", slot);
+        let text = std::fs::read_to_string(&f.config)
+            .unwrap()
+            .replace("[state]", "[state.offset]");
+        std::fs::write(
+            &f.config,
+            format!(
+                r#"{text}
+[state.offset.backend.postgresql]
+url = {{ env = "TEST_STATE_PG" }}
+checkpoint_table = "server"
+[state.schema_history]
+dir = "{}"
+"#,
+                f.state_path().display()
+            ),
+        )
+        .unwrap();
+        f
+    };
+    let a = fixture("first_owner");
+    let b = fixture("second_owner");
+    let command = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+            .args(args)
+            .arg("--config-file")
+            .arg(&a.config)
+            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+            .output()
+            .unwrap()
+    };
+    let doctor = |code: &str, success: bool| {
+        let out = command(&["doctor", "state", "--json"]);
+        assert_eq!(out.status.success(), success, "{out:?}");
+        assert!(out.stderr.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("fixture"));
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["code"], code, "{report}");
+    };
+    doctor("checkpoint_missing", false);
+    let init = command(&["init-state"]);
+    assert!(init.status.success(), "{init:?}");
+    assert!(!command(&["init-state", "--force"]).status.success());
+    doctor("checkpoint_available", true);
+    let first = a.spawn();
+    wait_for_slot_ready(
+        &a,
+        "first_owner",
+        "streaming_replication",
+        Duration::from_secs(30),
+    );
+    doctor("checkpoint_held", false);
+    let mut second = b.spawn();
+    let start = Instant::now();
+    while second.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let refused = second.try_wait().unwrap();
+    if refused.is_none() {
+        shutdown(second);
+    }
+    psql("INSERT INTO public.orders VALUES (1,'winner');");
+    a.wait_for(1, Duration::from_secs(30));
+    shutdown(first);
+    stop_postgres();
+    assert!(refused.is_some_and(|s| !s.success()));
+    assert!(b.stderr().contains("ownership_conflict"), "{}", b.stderr());
+    assert!(!b.stderr().contains("fixture"));
+    assert!(b.primary_keys().is_empty());
+    let read = command(&["inspect-checkpoint"]);
+    assert!(
+        read.status.success()
+            && String::from_utf8_lossy(&read.stdout).contains("Committed event count: 1"),
+        "{read:?}"
+    );
+}
+
+#[test]
+fn doctor_reports_independent_catalog_faults_without_provisioning() {
+    if !setup() {
+        return;
+    }
+    let fixture = Fixture::new("streaming_replication", "doctor_missing");
+    let probe = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+            .args(["doctor", "pipeline", "--json", "-c"])
+            .arg(&fixture.config)
+            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stderr.is_empty());
+        serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout).unwrap()
+    };
+    let rows = probe();
+    assert_eq!(rows[0]["status"], "pass", "{rows:?}");
+    assert_eq!(rows[1]["status"], "pass");
+    assert_eq!(rows[2]["code"], "postgres_slot_missing");
+    assert_eq!(rows[3]["status"], "pass");
+    assert!(rows.iter().all(|row| row["scope"] != "source.snapshot"));
+    let base = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        format!("snapshot_tables = ['orders']\n{base}"),
+    )
+    .unwrap();
+    psql("DROP PUBLICATION cdc_pub; ALTER ROLE cdc_user NOREPLICATION;");
+    let rows = probe();
+    assert_eq!(rows[0]["code"], "postgres_role_missing");
+    assert_eq!(rows[1]["code"], "postgres_publication_missing");
+    assert!(rows[4..8].iter().all(|row| row["status"] == "skipped"));
+    assert_eq!(rows[2]["code"], "postgres_slot_missing");
+    assert_eq!(
+        psql("SELECT count(*) FROM pg_replication_slots WHERE slot_name='doctor_missing'"),
+        "0"
+    );
+    psql("ALTER ROLE cdc_user SUPERUSER NOREPLICATION;");
+    assert_eq!(probe()[0]["status"], "pass");
+    let text = std::fs::read_to_string(&fixture.config).unwrap();
+    psql("CREATE PUBLICATION \"a'b\" FOR TABLE public.orders;");
+    std::fs::write(&fixture.config, text.replace("cdc_pub", "a'b")).unwrap();
+    let rows = probe();
+    assert_eq!(rows[1]["code"], "postgres_publication_visible");
+    assert_eq!(rows[4]["code"], "postgres_tables_covered");
+    assert_eq!(rows[7]["code"], "postgres_snapshot_covered");
+    std::fs::write(&fixture.config, text.replace("plaintext", "tls")).unwrap();
+    let rows = probe();
+    assert_eq!(rows[0]["status"], "unknown");
+    assert_eq!(rows[4]["status"], "unknown");
+    assert_eq!(rows[7]["code"], "postgres_snapshot_unknown");
+    stop_postgres();
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn doctor_checks_the_slot_binding_and_observes_release() {
+    if !setup() {
+        return;
+    }
+    let slot = "sentinel_slot";
+    let fixture = Fixture::new("streaming_replication", slot);
+    let probe = |expected: &str, status: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+            .args(["doctor", "pipeline", "--json", "-c"])
+            .arg(&fixture.config)
+            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+            .output()
+            .unwrap();
+        let expected_exit = if status == "pass" { 0 } else { 1 };
+        assert_eq!(out.status.code(), Some(expected_exit), "{out:?}");
+        assert!(out.stderr.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("sentinel"));
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(rows[2]["code"], expected, "{rows:?}");
+        assert_eq!(rows[2]["status"], status);
+        assert_eq!(rows[2]["scope"], "source.slot");
+    };
+    psql("SELECT pg_create_physical_replication_slot('sentinel_slot')");
+    probe("postgres_slot_physical", "fail");
+    psql("SELECT pg_drop_replication_slot('sentinel_slot')");
+    psql("SELECT pg_create_logical_replication_slot('sentinel_slot', 'test_decoding')");
+    probe("postgres_slot_wrong_plugin", "fail");
+    assert_eq!(
+        psql("SELECT plugin FROM pg_replication_slots WHERE slot_name='sentinel_slot'"),
+        "test_decoding"
+    );
+    psql("SELECT pg_drop_replication_slot('sentinel_slot')");
+    psql("SELECT pg_create_logical_replication_slot('sentinel_slot', 'pgoutput')");
+    let text = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        text.replace("database = \"cdc\"", "database = \"postgres\""),
+    )
+    .unwrap();
+    probe("postgres_slot_wrong_database", "fail");
+    std::fs::write(&fixture.config, &text).unwrap();
+    let position = || {
+        psql("SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name='sentinel_slot'")
+    };
+    let before = position();
+    probe("postgres_slot_compatible", "pass");
+    assert_eq!(position(), before);
+    let child = fixture.spawn();
+    wait_for_slot_ready(
+        &fixture,
+        slot,
+        "streaming_replication",
+        Duration::from_secs(30),
+    );
+    probe("postgres_slot_active", "fail");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let contender = rustcdc::PostgresConnection::new(rustcdc::PostgresSourceConfig {
+        host: "127.0.0.1".into(),
+        port: HOST_PORT,
+        user: "cdc_user".into(),
+        password: "cdc_pw".into(),
+        database: "cdc".into(),
+        replication_slot_name: slot.into(),
+        publication_name: "cdc_pub".into(),
+        transport: rustcdc::TransportConfig::plaintext(),
+        ..Default::default()
+    });
+    let busy = runtime.block_on(contender.connect());
+    shutdown(child);
+    assert!(busy.unwrap_err().is_recoverable());
+    wait_for_slot_released(slot, Duration::from_secs(20));
+    probe("postgres_slot_compatible", "pass");
+    runtime.block_on(contender.connect()).unwrap();
+    runtime.block_on(contender.close());
+
+    psql("ALTER SYSTEM SET idle_replication_slot_timeout = '1s'");
+    psql("SELECT pg_reload_conf()");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while psql(
+        "SELECT invalidation_reason FROM pg_replication_slots WHERE slot_name='sentinel_slot'",
+    ) != "idle_timeout"
+    {
+        assert!(Instant::now() < deadline, "slot did not time out");
+        std::thread::sleep(Duration::from_millis(500));
+        psql("CHECKPOINT");
+    }
+    probe("postgres_slot_invalidated", "fail");
+    stop_postgres();
+}
+
+#[test]
+fn doctor_checks_publication_coverage_without_disclosing_peer_data() {
+    if !setup() {
+        return;
+    }
+    let fixture = Fixture::new("streaming_replication", "unused_slot");
+    let base = std::fs::read_to_string(&fixture.config).unwrap();
+    let probe = |include: &str, exclude: &str| {
+        let config = base.replace(r#"["public.orders"]"#, include).replace(
+            "table_exclude_list = []",
+            &format!("table_exclude_list = {exclude}"),
+        );
+        std::fs::write(&fixture.config, config).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+            .args(["doctor", "pipeline", "--json", "-c"])
+            .arg(&fixture.config)
+            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stderr.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("sentinel"));
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(rows[4]["scope"], "source.tables", "{rows:?}");
+        assert_eq!(rows[5]["scope"], "source.replica_identity");
+        assert_eq!(rows[6]["scope"], "source.projection");
+        rows
+    };
+    psql(
+        "ALTER ROLE cdc_user NOREPLICATION; ALTER ROLE cdc_user SET default_transaction_read_only = on; CREATE TABLE public.sentinel_changes(id int PRIMARY KEY DEFERRABLE, note text); ALTER PUBLICATION cdc_pub ADD TABLE public.sentinel_changes;",
+    );
+    let rows = probe(
+        r#"["PUBLIC.ord*", "sentinel_changes","public.absent"]"#,
+        r#"["*"]"#,
+    );
+    assert_eq!(rows[0]["code"], "postgres_role_missing");
+    assert_eq!(rows[4]["code"], "postgres_include_unmatched");
+    assert_eq!(rows[4]["coverage"]["first_unmatched_include"], 2);
+    assert_eq!(rows[4]["coverage"]["selected"], 2);
+    assert_eq!(rows[5]["code"], "postgres_identity_missing");
+    assert_eq!(rows[4]["coverage"]["missing_identity"], 1);
+    let terminal = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+        .args(["doctor", "pipeline", "-c"])
+        .arg(&fixture.config)
+        .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(terminal.stdout).unwrap();
+    assert_eq!(terminal.status.code(), Some(1));
+    assert!(terminal.stderr.is_empty());
+    assert!(!text.contains("sentinel"));
+    assert!(text.contains("table_include_list[2]"));
+    assert!(text.contains("postgres_identity_missing"));
+    psql("ALTER TABLE public.orders ADD COLUMN derived bigint GENERATED ALWAYS AS (id * 2) STORED");
+    let rows = probe("[]", r#"["sentinel*"]"#);
+    assert_eq!(rows[6]["code"], "postgres_projection_clear");
+    assert_eq!(rows[4]["code"], "postgres_tables_covered");
+    assert_eq!(rows[4]["coverage"]["selected"], 1);
+    assert_eq!(rows[5]["status"], "pass");
+    let rows = probe("[]", r#"["*"]"#);
+    assert_eq!(rows[4]["code"], "postgres_tables_excluded");
+    assert_eq!(rows[5]["status"], "skipped");
+
+    psql("ALTER PUBLICATION cdc_pub SET (publish='insert')");
+    assert_eq!(
+        probe("[]", "[]")[5]["code"],
+        "postgres_identity_not_required"
+    );
+    psql(
+        "ALTER PUBLICATION cdc_pub SET (publish='delete'); ALTER TABLE public.sentinel_changes REPLICA IDENTITY FULL",
+    );
+    assert_eq!(probe("[]", "[]")[5]["status"], "pass");
+    psql(
+        "CREATE UNIQUE INDEX changes_idx ON public.sentinel_changes(id); ALTER TABLE public.sentinel_changes REPLICA IDENTITY USING INDEX changes_idx",
+    );
+    assert_eq!(probe("[]", "[]")[5]["status"], "pass");
+    psql("ALTER TABLE public.orders REPLICA IDENTITY NOTHING");
+    assert_eq!(probe("[]", "[]")[5]["code"], "postgres_identity_missing");
+    psql(
+        "ALTER TABLE public.orders REPLICA IDENTITY DEFAULT; ALTER PUBLICATION cdc_pub SET TABLE public.orders (id) WHERE (id > 0)",
+    );
+    let rows = probe("[]", "[]");
+    assert_eq!(rows[5]["status"], "pass");
+    assert_eq!(rows[4]["coverage"]["row_filters"], 1);
+    assert_eq!(rows[4]["coverage"]["column_lists"], 1);
+    assert_eq!(rows[6]["code"], "postgres_projection_review");
+    assert_eq!(rows[6]["status"], "unknown");
+    psql("ALTER PUBLICATION cdc_pub DROP TABLE public.orders");
+    assert_eq!(probe("[]", "[]")[4]["code"], "postgres_publication_empty");
+
+    psql(
+        "CREATE SCHEMA sentinel; CREATE TABLE sentinel.root(id int primary key) PARTITION BY RANGE(id); CREATE TABLE sentinel.leaf PARTITION OF sentinel.root DEFAULT; ALTER PUBLICATION cdc_pub ADD TABLES IN SCHEMA sentinel;",
+    );
+    assert_eq!(
+        probe(r#"["sentinel.leaf"]"#, "[]")[4]["code"],
+        "postgres_tables_covered"
+    );
+    psql("ALTER PUBLICATION cdc_pub SET (publish_via_partition_root=true)");
+    let rows = probe(r#"["sentinel.root"]"#, "[]");
+    assert_eq!(rows[4]["code"], "postgres_tables_covered");
+    assert_eq!(rows[4]["coverage"]["published"], 1);
+    psql("REVOKE SELECT ON pg_catalog.pg_publication_tables FROM PUBLIC");
+    let rows = probe("[]", "[]");
+    assert_eq!(rows[1]["status"], "pass");
+    assert_eq!(rows[4]["status"], "unknown");
+    assert_eq!(rows[5]["status"], "unknown");
+    assert_eq!(psql("SELECT count(*) FROM pg_replication_slots"), "0");
+    stop_postgres();
+}
+
+#[test]
+fn doctor_checks_startup_snapshot_coverage_in_configuration_order() {
+    if !setup() {
+        return;
+    }
+    let fixture = Fixture::new("streaming_replication", "unused_slot");
+    let base = std::fs::read_to_string(&fixture.config).unwrap();
+    psql(
+        "CREATE TABLE public.sentinel_extra(id int); ALTER TABLE public.sentinel_extra REPLICA IDENTITY FULL; ALTER PUBLICATION cdc_pub ADD TABLE public.sentinel_extra; ALTER ROLE cdc_user SET default_transaction_read_only = on",
+    );
+    let check = |config: String, code: &str, index: Option<usize>| {
+        std::fs::write(&fixture.config, config).unwrap();
+        for json in [true, false] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustcdc"));
+            cmd.args(["doctor", "pipeline"]);
+            if json {
+                cmd.arg("--json");
+            }
+            let out = cmd
+                .arg("-c")
+                .arg(&fixture.config)
+                .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                !text.contains("sentinel") && out.stderr.is_empty(),
+                "{text}"
+            );
+            assert!(text.contains(code), "expected {code} in {text}");
+            if index.is_some() {
+                assert_eq!(out.status.code(), Some(1));
+            }
+            if json {
+                let rows: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+                let row = rows
+                    .iter()
+                    .find(|r| r["scope"] == "source.snapshot")
+                    .unwrap();
+                assert_eq!(row["code"], code);
+                assert_eq!(row["snapshot_index"].as_u64(), index.map(|i| i as u64));
+            } else if let Some(i) = index {
+                assert!(text.contains(&format!("[{i}]")));
+            }
+        }
+    };
+    check(
+        format!("snapshot_tables = ['orders', 'public.\"orders\"']\n{base}"),
+        "postgres_snapshot_covered",
+        None,
+    );
+    let config = format!(
+        "{base}\n[incremental_snapshot]\ntables = ['public.orders','public.sentinel_extra','public.sentinel_absent']"
+    );
+    check(config.clone(), "postgres_snapshot_excluded", Some(1));
+    let all = config.replace(r#"["public.orders"]"#, r#"["PUBLIC.*"]"#);
+    check(all.clone(), "postgres_snapshot_key_missing", Some(1));
+    psql("ALTER TABLE public.sentinel_extra ADD PRIMARY KEY(id)");
+    check(all.clone(), "postgres_snapshot_unpublished", Some(2));
+    check(
+        all.replace("sentinel_absent", "sentinel;bad"),
+        "postgres_snapshot_invalid",
+        Some(2),
+    );
+    stop_postgres();
+}
+
+#[test]
+fn doctor_never_projects_a_truncated_selection_onto_routes() {
+    if !setup() {
+        return;
+    }
+    let fixture = Fixture::new("streaming_replication", "doctor_projection_limit");
+    let base = std::fs::read_to_string(&fixture.config).unwrap();
+    let config = base.replace(r#"["public.orders"]"#, r#"["public.*"]"#);
+    let config = format!(
+        r#"{config}
+[[sinks]]
+name="sentinel"
+type="kafka"
+topic="events.${{table}}"
+brokers="127.0.0.1:1"
+[[pipeline.routes]]
+table_pattern="public.*"
+sink="sentinel"
+"#
+    );
+    std::fs::write(&fixture.config, config).unwrap();
+    psql("DROP PUBLICATION cdc_pub; CREATE PUBLICATION cdc_pub FOR ALL TABLES;
+          DO $$ BEGIN FOR i IN 1..4096 LOOP EXECUTE format('CREATE TABLE sentinel_%s(id int)', i); END LOOP; END $$;");
+    let out = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+        .args(["doctor", "pipeline", "--json", "-c"])
+        .arg(&fixture.config)
+        .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+        .output()
+        .unwrap();
+    stop_postgres();
+    assert_eq!(out.status.code(), Some(1));
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows[4]["coverage"]["selected"], 4097, "{rows:?}");
+    assert_eq!(rows.last().unwrap()["code"], "kafka_selection_unknown");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("sentinel"));
+}

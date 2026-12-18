@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// An OAuth 2 `client_credentials` client of an identity provider.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OidcClientConfig {
@@ -39,6 +40,7 @@ pub struct OidcClientConfig {
 }
 
 /// `client_secret_basic` or `client_secret_post` (RFC 6749 §2.3.1).
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OidcClientAuth {

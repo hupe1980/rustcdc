@@ -148,7 +148,7 @@ fn rows() -> Vec<Row> {
         row(
             "state.backend.redis.password",
             format!(
-                "{HTTP_SINK}\n[state.backend.redis]\nurl = \"redis://cache:6379\"\n\
+                "{HTTP_SINK}\n[state.backend.redis]\nurl = \"rediss://cache:6379\"\n\
                  password = SECRET\n"
             ),
             "v4lue-redis-password",

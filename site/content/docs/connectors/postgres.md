@@ -194,7 +194,7 @@ expected when `stream_in_progress_transactions = false`, under `wal_transport = 
 always negotiates v1), and for a transaction PostgreSQL cannot stream yet — one with an incomplete
 TOAST or speculative insert. To see whether it is happening now:
 
-```promql
+```text
 rate(rustcdc_replication_slot_spill_bytes_total[15m]) > 0
 ```
 
@@ -487,15 +487,51 @@ SELECT pg_create_logical_replication_slot('cdc_slot', 'pgoutput');
 -- SELECT pg_create_logical_replication_slot('cdc_slot', 'pgoutput', false, false, true);
 ```
 
-```bash
-# Confirm the slot exists:
-SELECT slot_name, active FROM pg_replication_slots;
+Before capture, use [publication diagnostics](@/docs/operations.md#doctor-publication)
+to compare `table_include_list` and `table_exclude_list` with
+[expanded publication membership](https://www.postgresql.org/docs/19/view-pg-publication-tables.html).
+The check follows the same case-insensitive patterns and include precedence as streaming.
+Startup snapshots use exact identifiers. A bare blocking name uses the `public` schema.
+Both snapshot modes need a primary key. For `PRIMARY KEY (id) INCLUDE (note)`, only
+`id` forms the event key and pagination cursor. PostgreSQL records the key width in
+[`indnkeyatts`](https://www.postgresql.org/docs/current/catalog-pg-index.html).
 
-# Confirm publication exists:
-SELECT pubname, puballtables FROM pg_publication;
+With partitioned tables, check whether PostgreSQL publishes changes using the root or leaf name.
 
-# Confirm user has replication privilege:
-SELECT usename, userepl FROM pg_user WHERE usename = 'cdc_user';
+[Replica identity](https://www.postgresql.org/docs/19/logical-replication-publication.html)
+is required for published updates and deletes. The check recognizes `FULL`, a usable
+primary key under `DEFAULT`, or the designated replica identity index. `NOTHING` cannot
+supply an identity, even with a primary key. An insert-only publication can pass without one.
+
+To investigate a review finding locally, inspect the catalog on the source. These fields
+can contain sensitive predicates. Avoid copying them into shared logs.
+
+```sql
+SELECT schemaname, tablename, attnames, rowfilter
+FROM pg_catalog.pg_publication_tables
+WHERE pubname = 'cdc_pub'
+ORDER BY schemaname, tablename;
+```
+
+The diagnostic checks omission of ordinary columns and the presence of a row predicate.
+It cannot prove filter equivalence with a snapshot or validate the identity on every
+partition of a published root. A name match alone does not establish read access.
+
+At connection time rustcdc checks the same slot binding as
+[`doctor pipeline`](@/docs/operations.md#doctor-pipeline). Slot names are cluster-wide.
+Select a persistent logical `pgoutput` slot in the connected database. Another consumer
+must release it before startup. A synchronized standby slot cannot decode while the
+server is still in recovery. A successful check reserves nothing and cannot detect a
+slot recreated under the same name.
+
+```sql
+SELECT slot_name, database, slot_type, plugin, temporary, active, wal_status
+FROM pg_catalog.pg_replication_slots WHERE slot_name = 'cdc_slot';
+
+SELECT pubname, puballtables FROM pg_catalog.pg_publication;
+
+SELECT rolname, rolreplication OR rolsuper AS can_replicate
+FROM pg_catalog.pg_roles WHERE rolname = current_user;
 ```
 
 
@@ -554,29 +590,36 @@ primary. No special configuration is needed.
 
 ### Primary + replicas (streaming replication)
 
-The connector always connects to the **primary**; its slot lives there. On PostgreSQL 17+
-a slot created with `failover_slot = true` is also synchronized to standbys that run with
-`sync_replication_slots = on`, so the pipeline resumes from the promoted standby with no new
-slot and no re-snapshot.
+By default `source.require_primary` rejects a standby. For PostgreSQL 17+,
+`failover_slot = true` requires a failover-enabled slot. The connector requests
+the flag during provisioning and rejects an ordinary existing slot. It never
+converts or replaces that slot.
 
-Synchronization is asynchronous and can be skipped, and the primary cannot see that. Check it
-**on the standby** before relying on it:
+Configure the intended physical slot in `synchronized_standby_slots` on the primary.
+Failover decoding can wait for **every** listed slot. On the standby configure
+`primary_slot_name`, `hot_standby_feedback = on`, `sync_replication_slots = on`
+and a database name in `primary_conninfo`. PostgreSQL 17–18 also require
+`wal_level = logical` locally on the standby. Keep connection credentials private.
+Run [failover diagnostics](@/docs/operations.md#doctor-failover) against each endpoint.
+
+Inspect the logical slot on the standby before relying on it.
 
 ```sql
--- On the standby (PostgreSQL 19+ for slotsync_skip_reason):
-SELECT slot_name, synced, slotsync_skip_reason, confirmed_flush_lsn
-  FROM pg_replication_slots WHERE failover;
+-- PostgreSQL 17+. On 19+ also inspect slotsync_skip_reason.
+SELECT slot_name, synced, temporary, invalidation_reason, confirmed_flush_lsn
+FROM pg_replication_slots
+WHERE failover AND slot_name = 'cdc_slot';
 ```
 
-`synced = true` and a null `slotsync_skip_reason` mean the slot is ready to take over. On the
-primary, list the standby's physical slot in `synchronized_standby_slots`: without it the connector
-can receive a change the standby has not, and after a promotion the pipeline has delivered a change
-the new primary never had.
+Look for a synchronized, persistent copy without invalidation or a reported
+synchronization skip. Check that the standby has received the WAL already
+consumed downstream. A synchronized copy becomes usable only after promotion.
+See [PostgreSQL failover checks](https://www.postgresql.org/docs/19/logical-replication-failover.html).
 
 Without a failover slot, if the primary fails:
 
 1. Promote a standby to primary.
-2. Re-create the replication slot (`rustcdc init-state --drop-existing`).
+2. Re-create the replication slot on PostgreSQL only after arranging a fresh snapshot.
 3. Update `source.host` in `cdc.toml` and restart the connector.
 
 > Some managed services (RDS Multi-AZ, Azure HA) replicate slots automatically.
@@ -584,9 +627,10 @@ Without a failover slot, if the primary fails:
 
 ### Multiple pipelines against the same database
 
-Each pipeline instance must use a **unique** `replication_slot_name` and a dedicated
-publication. Sharing a replication slot between two connector instances causes
-silent data loss (each event is delivered to only one consumer).
+Each independent consumer needs its own **unique** `replication_slot_name`.
+PostgreSQL refuses a second active consumer. Alternating consumers can advance
+the shared slot beyond the other consumer's checkpoint. Publications may be shared
+when both consumers need the same selection.
 
 ```toml
 # Pipeline A
@@ -653,13 +697,12 @@ The connector samples the slot's `wal_status` and `safe_wal_size` with its lag
 `slot_state_sample_interval_ms`). `unreserved` is exported and alerted
 (`RUSTCDCReplicationSlotUnreserved`) while the slot can still be saved.
 
-Once the slot is invalidated, the next poll, reconnect or startup fails with
-`SourceErrorKind::SlotInvalidated`, decided from SQLSTATE `55000` and the slot's
-row in `pg_replication_slots`, and the runtime reports
-`StallCause::SourcePositionLost`. The server parks rather than restarting; see the
-runbook. The sample raises the same error when it reads `lost`, which is what
-names the condition when connection retries are disabled — without it the
-verdict would be `poll_loop_not_turning`.
+Startup and periodic samples recognize `wal_status = lost`, a recovery conflict
+([`conflicting` on PostgreSQL 16+](https://www.postgresql.org/docs/16/view-pg-replication-slots.html))
+or a non-null `invalidation_reason` on PostgreSQL 17+. A poll failure with SQLSTATE
+`55000` requires this catalog evidence before rustcdc classifies it as
+`SourceErrorKind::SlotInvalidated`. The runtime reports
+`StallCause::SourcePositionLost` and the server parks for operator recovery.
 
 Limits:
 
@@ -711,7 +754,7 @@ replication_slot_name = "cdc_slot"      # name of the replication slot
 
 # Slot lifecycle
 create_replication_slot_if_missing = false   # true only for first-time provisioning / ephemeral envs
-failover_slot                      = false   # PostgreSQL 17+: create failover-enabled slots
+failover_slot                      = false   # PostgreSQL 17+ required for failover slots
 slot_idle_advance_interval_ms      = 30000   # idle slot advance; 0 disables (not recommended)
 # slot_state_sample_interval_ms    = 15000   # slot lag/wal_status sample; defaults to the idle-advance cadence
 
@@ -751,7 +794,7 @@ mode = "plaintext"    # plaintext | tls
 | `publication_name` | — | Publication name; must exist before startup |
 | `replication_slot_name` | — | Replication slot name; provision out of band, or set `create_replication_slot_if_missing = true` |
 | `create_replication_slot_if_missing` | `false` | Allow the connector to create a missing slot. Keep `false` in production: a vanished slot is a data-loss event, and recreating it silently resumes from "now" and skips everything in between |
-| `failover_slot` | `false` | PostgreSQL 17+: create the slot with `failover = true` so it is synchronized to standbys and capture survives promotion. Only applies when the connector creates the slot; requires cluster-side sync configuration |
+| `failover_slot` | `false` | Require a failover-enabled slot (PostgreSQL 17+). Configure synchronization separately. |
 | `slot_idle_advance_interval_ms` | `30000` | Advance the slot when no committed events arrive so PostgreSQL can recycle WAL. `0` disables (not recommended for long-lived streams) |
 | `slot_state_sample_interval_ms` | unset | How often to sample the slot's lag and `wal_status`. Unset follows `slot_idle_advance_interval_ms`, or 15 s when that is `0`. Must be greater than zero when set |
 | `wal_transport` | `"streaming_replication"` | How the WAL stream is read. `"sql_peek"` is the fallback for a role without `REPLICATION` or a connection that must route through a pooler — see [WAL transport](#wal-transport-how-the-stream-is-read) for the cost |
@@ -821,25 +864,16 @@ authentication message, or `postgres user lacks the REPLICATION attribute`.
 **Cause:** the slot was dropped (manually or by a DBA), lost in a failover to a
 standby that never had it, or invalidated by `max_slot_wal_keep_size`.
 
-**This is a data-loss event** — the WAL the slot was retaining is gone, and this
-failure is deliberate: recreating the slot silently would resume capture at the
-current WAL position and skip everything in between, which looks exactly like
-healthy operation.
-
-**Resolution:**
-1. Re-create the slot: `SELECT pg_create_logical_replication_slot('cdc_slot', 'pgoutput');`
-   (or start once with `create_replication_slot_if_missing = true`, then revert it).
-2. Re-snapshot the affected tables so the gap is repaired, or accept the gap
-   explicitly if the data is reproducible downstream.
-3. Verify the slot exists: `SELECT * FROM pg_replication_slots WHERE slot_name = 'cdc_slot';`
-4. To survive failovers on PostgreSQL 17+, create the slot with `failover = true`
-   (`failover_slot = true` when the connector provisions it) and configure slot
-   synchronization on the standby.
+**Treat this as a possible data gap.** Check the endpoint, slot identity, checkpoint
+and retained history before changing anything. Recreating the slot at the current WAL
+position can skip changes. Reconcile from trusted history or plan a fresh snapshot and
+destination reconciliation. A snapshot alone cannot recover deletes during the gap.
+For a new failover slot, use the PostgreSQL 17+ provisioning form above.
 
 ### WAL lag / disk pressure
 
-**Symptom:** disk usage grows continuously; `pg_replication_slots.retained_wal`
-is large.
+**Symptom:** disk usage grows and the gap between `pg_current_wal_lsn()`
+and `pg_replication_slots.restart_lsn` increases on the primary.
 
 **Cause:** the connector is stopped or lagging behind.
 
@@ -855,13 +889,14 @@ is large.
 ### `require_primary` rejection
 
 **Symptom:** connector exits immediately with
-`source requires a primary server, but connected to a replica`.
+`source.require_primary rejected a read-only or standby endpoint`.
 
 **Cause:** `source.host` points to a replica, and `require_primary = true` (default).
 
 **Resolution:** update `source.host` to point to the primary, or set
 `require_primary = false` if you intentionally want to capture from a replica
-(read-only; WAL LSN may lag).
+with an independently usable logical slot and verified upstream WAL. A synchronized
+failover copy cannot decode during recovery.
 
 ### `publication` not found
 

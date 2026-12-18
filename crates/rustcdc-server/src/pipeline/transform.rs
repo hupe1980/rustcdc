@@ -736,22 +736,35 @@ pub struct PreflightProbes {
 }
 
 impl PreflightProbes {
+    fn row_probes(tables: &[QualifiedTable]) -> impl Iterator<Item = Event> {
+        tables.iter().flat_map(|table| {
+            [Operation::Insert, Operation::Update, Operation::Delete]
+                .into_iter()
+                .map(|op| {
+                    let mut event = Event::default();
+                    event.op = op;
+                    event.table = table.table.clone();
+                    event.schema = table.schema.clone();
+                    event.after = Some(Value::Object(Map::new()));
+                    event
+                })
+        })
+    }
+
+    /// A failed synthetic row cannot prove which route a real row would take.
+    /// Startup may still check the original table as a conservative fallback.
+    pub(crate) fn predict_rows(tables: &[QualifiedTable], chain: &RuleChain) -> Result<Self> {
+        let mut probes = Self::default();
+        for row in Self::row_probes(tables) {
+            if let Some(shaped) = apply_rules(row, &chain.rules)? {
+                probes.rows.push(shaped);
+            }
+        }
+        Ok(probes)
+    }
+
     pub fn for_tables(tables: &[QualifiedTable]) -> Self {
-        let rows = tables
-            .iter()
-            .flat_map(|table| {
-                [Operation::Insert, Operation::Update, Operation::Delete]
-                    .into_iter()
-                    .map(|op| {
-                        let mut event = Event::default();
-                        event.op = op;
-                        event.table = table.table.clone();
-                        event.schema = table.schema.clone();
-                        event.after = Some(Value::Object(Map::new()));
-                        event
-                    })
-            })
-            .collect();
+        let rows = Self::row_probes(tables).collect();
         let schema_events = tables
             .iter()
             .map(|table| {

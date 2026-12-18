@@ -24,6 +24,7 @@ mod handoff;
 pub mod incremental_snapshot;
 mod parser;
 mod pg_error;
+mod publication;
 mod query;
 mod relation_catalog;
 mod reselect;
@@ -45,6 +46,7 @@ use self::handoff::postgres_handoff_result;
 #[cfg(test)]
 use self::handoff::postgres_handoff_stream_watermark_gap;
 pub use self::incremental_snapshot::IncrementalSnapshotHandle;
+pub use self::publication::{PostgresPublicationCoverage, SnapshotIssue};
 use self::snapshot_chunk::next_postgres_snapshot_chunk;
 use self::snapshot_finalize::{checkpoint_postgres_snapshot, finish_postgres_snapshot};
 use self::snapshot_start::{
@@ -638,6 +640,7 @@ impl PostgresSnapshotHandle {
     }
 }
 
+#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// Configuration for a PostgreSQL CDC connection.
 pub struct PostgresSourceConfig {
@@ -721,15 +724,10 @@ pub struct PostgresSourceConfig {
     /// databases). Prefer creating the slot out of band in production.
     #[serde(default)]
     pub create_replication_slot_if_missing: bool,
-    /// Create the replication slot with `failover = true` (PostgreSQL **17+**).
+    /// Require a failover-enabled logical slot (PostgreSQL **17+**).
     ///
-    /// A failover-enabled slot is synchronized to physical standbys, so logical
-    /// replication can resume from the new primary after a promotion. Without it the
-    /// slot exists only on the old primary and is **lost on failover** — taking with it
-    /// every change since the last confirmed LSN, and forcing a re-snapshot.
-    ///
-    /// Only applies when the slot is created by this connector (see
-    /// [`create_replication_slot_if_missing`](PostgresSourceConfig::create_replication_slot_if_missing)).
+    /// Provisioning requests the flag. Startup refuses an existing ordinary slot
+    /// without altering it. This flag alone cannot establish promotion readiness.
     ///
     /// Slot synchronization additionally requires cluster-side configuration that this
     /// connector cannot set: on the standby `sync_replication_slots = on`,
@@ -844,6 +842,7 @@ pub struct PostgresSourceConfig {
 /// A row a logical-replication subscriber applied carries the replication origin it came
 /// from; a row written by an application on this server carries none. In a bidirectional
 /// setup, capturing applied rows sends every change back to where it started.
+#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -861,6 +860,7 @@ pub enum PostgresOrigin {
 /// PostgreSQL offers two ways to consume a logical replication slot, and they are not
 /// equivalent: one is the protocol logical replication was designed around, the other is
 /// a SQL function that re-does work on every call. The default is the former.
+#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -910,7 +910,135 @@ pub struct PostgresConnection {
     slot_idle_advance_interval_ms: u64,
 }
 
+/// Admission at observation time. No variant proves continuity with a checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostgresSlotStatus {
+    /// An idle, persistent pgoutput slot in the connected database.
+    Compatible,
+    /// No slot with the configured name.
+    Missing,
+    /// A physical replication slot cannot emit logical changes.
+    Physical,
+    /// The slot belongs to another database in the cluster.
+    WrongDatabase,
+    /// A logical decoder other than pgoutput owns the format.
+    WrongPlugin,
+    /// A session-scoped slot cannot retain progress across restarts.
+    Temporary,
+    /// Another session is using the slot.
+    Active,
+    /// A synchronized standby copy cannot decode until promotion.
+    SyncedStandby,
+    /// PostgreSQL invalidated the slot.
+    Invalidated,
+}
+
+/// Local failover evidence. Neither endpoint can prove the other is ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostgresFailoverStatus {
+    /// This server predates failover slots.
+    Unsupported,
+    /// The logical slot lacks the requested failover flag.
+    Disabled,
+    /// No physical slots are listed for synchronization.
+    Unlisted,
+    /// At least one listed physical slot is absent, inactive or cannot retain WAL.
+    PhysicalUnready,
+    /// Every listed physical slot is active and retaining WAL on this primary.
+    PrimaryConfigured,
+    /// The standby lacks automatic synchronization, feedback or a primary slot.
+    SyncOff,
+    /// The standby has no healthy persistent synchronized copy.
+    StandbyUnready,
+    /// The local copy is synchronized with no observed skip or invalidation.
+    StandbySynced,
+    /// The necessary metadata could not be verified.
+    Unknown,
+}
+
+/// Independent catalog observations. A failed query leaves its field unknown.
+/// Observations cannot prove slot continuity or future publication membership.
+#[derive(Debug, Default, Clone, Copy)]
+#[non_exhaustive]
+pub struct PostgresPrerequisites {
+    /// Current role has REPLICATION or SUPERUSER.
+    pub replication: Option<bool>,
+    /// Configured publication exists in this database.
+    pub publication: Option<bool>,
+    /// Current stream selection. Absent for missing publications or incomplete evidence.
+    pub coverage: Option<PostgresPublicationCoverage>,
+    /// Slot binding and availability. None means catalog evidence was unavailable.
+    pub slot: Option<PostgresSlotStatus>,
+    /// Whether this endpoint was in recovery when its WAL settings were read.
+    pub recovery: Option<bool>,
+    /// Local synchronization evidence if failover was requested or observed.
+    pub failover: Option<PostgresFailoverStatus>,
+    /// Primary capability or effective upstream WAL on PostgreSQL 19+ standbys.
+    pub wal: Option<bool>,
+}
+
 impl PostgresConnection {
+    /// Inspect live prerequisites on a separate SQL connection without creating a slot.
+    /// Uses the configured connection timeout as the budget for the entire check.
+    ///
+    /// # Errors
+    /// Returns an error if configuration validation or connection establishment fails.
+    pub async fn prerequisites(&self) -> Result<PostgresPrerequisites> {
+        self.prerequisites_with_timeout(
+            std::time::Duration::from_secs(self.config.conn_timeout_secs),
+            &[],
+        )
+        .await
+    }
+
+    /// Check exact startup snapshot references and live prerequisites within one budget. A slow publication scan leaves
+    /// completed role, slot and WAL observations intact. No partial counts are returned.
+    ///
+    /// # Errors
+    /// Returns an error if configuration validation or connection establishment fails.
+    pub async fn prerequisites_with_timeout(
+        &self,
+        budget: std::time::Duration,
+        snapshots: &[String],
+    ) -> Result<PostgresPrerequisites> {
+        self.prerequisites_observing_tables(budget, snapshots, |_, _| {})
+            .await
+    }
+
+    /// Visit selected schema and table names during the same catalog scan.
+    /// Keep the callback nonblocking and discard its provisional results unless
+    /// the returned [coverage](PostgresPrerequisites::coverage) is present.
+    ///
+    /// # Errors
+    /// Returns an error if configuration validation or connection establishment fails.
+    pub async fn prerequisites_observing_tables(
+        &self,
+        budget: std::time::Duration,
+        snapshots: &[String],
+        mut selected: impl FnMut(&str, &str),
+    ) -> Result<PostgresPrerequisites> {
+        self.config.validate()?;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(budget)
+            .ok_or_else(|| Error::ConfigError("invalid diagnostic timeout".into()))?;
+        let (client, connection) = tokio::time::timeout_at(deadline, self.open_client())
+            .await
+            .map_err(|_| Error::SourceError("postgres diagnostic connection timed out".into()))??;
+        let mut result = PostgresPrerequisites::default();
+        let _ = tokio::time::timeout_at(deadline, async {
+            validation::observe(&self.config, &client, &mut result).await;
+            if result.publication == Some(true) {
+                result.coverage =
+                    publication::observe(&self.config, &client, snapshots, &mut selected)
+                        .await
+                        .ok();
+            }
+        })
+        .await;
+        connection.abort();
+        Ok(result)
+    }
+
     /// Build a connection from configuration. Does not connect; call `connect()`.
     pub fn new(config: PostgresSourceConfig) -> Self {
         let stream_poll_interval_ms = config.stream_poll_interval_ms.max(1);
@@ -945,7 +1073,7 @@ impl PostgresConnection {
     ///
     /// Validation is the point: several PostgreSQL misconfigurations cause **silent**
     /// wrong results rather than errors, so they are rejected here with a remedy in the
-    /// message. Idempotent — connecting an already-connected source succeeds.
+    /// message. Connecting an already-connected source returns a state error.
     ///
     /// # Errors
     ///
@@ -1636,15 +1764,21 @@ mod tests {
 
     #[async_trait]
     impl ValidationBackend for MockValidationBackend {
-        async fn replication_slot_exists(&self, _slot_name: &str) -> crate::core::Result<bool> {
-            Ok(self.slot_exists)
-        }
-
-        async fn replication_slot_state(
+        async fn inspect_slot(
             &self,
             _slot_name: &str,
-        ) -> crate::core::Result<Option<super::parser::SlotState>> {
-            Ok(self.slot_state.clone())
+        ) -> crate::core::Result<super::validation::SlotInspection> {
+            use super::PostgresSlotStatus;
+            Ok(super::validation::SlotInspection {
+                binding: if self.slot_exists {
+                    PostgresSlotStatus::Compatible
+                } else {
+                    PostgresSlotStatus::Missing
+                },
+                state: self.slot_state.clone().unwrap_or_default(),
+                failover: false,
+                sync_skipped: false,
+            })
         }
 
         async fn create_replication_slot(
@@ -4255,6 +4389,7 @@ mod tests {
             wal_status: Some(crate::core::SlotWalStatus::Lost),
             safe_wal_size: None,
             invalidation_reason: Some("idle_timeout".into()),
+            conflicting: false,
             decoding: None,
         };
         let backend = MockValidationBackend {
@@ -4361,6 +4496,7 @@ mod tests {
             wal_status: Some(crate::core::SlotWalStatus::Unreserved),
             safe_wal_size: Some(-4096),
             invalidation_reason: None,
+            conflicting: false,
             decoding: Some(crate::core::SlotDecodingStats::new(
                 Some(1),
                 Some(6_880_000),

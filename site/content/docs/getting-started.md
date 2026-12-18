@@ -122,6 +122,7 @@ Generate a starter file:
 rustcdc init --output cdc.toml --profile dev
 ```
 
+For completion and inline diagnostics, [connect your editor](@/docs/configuration.md#editor-schema).
 Then edit `cdc.toml` to match your environment. The minimal working config:
 
 ```toml
@@ -171,7 +172,7 @@ rustcdc validate-config --config-file cdc.toml
 ```bash
 export POSTGRES_PASSWORD="changeme"
 
-# (Kafka-topic state backend only) seed the state topic first:
+# For a new Kafka, PostgreSQL or Redis checkpoint, initialize once
 # rustcdc init-state --config-file cdc.toml
 
 # Start streaming — the slot is created on first connect thanks to

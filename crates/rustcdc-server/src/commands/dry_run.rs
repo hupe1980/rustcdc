@@ -53,7 +53,7 @@ async fn dry_run_pipeline(
     )
     .await?;
 
-    let events_seen = stats.delivery.sink_send_ops_total as usize;
+    let events_seen = stats.delivery.send.count as usize;
     sink.close().await?;
     tracing::info!(
         events_seen,

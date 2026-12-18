@@ -1,3 +1,4 @@
+mod doctor;
 mod dry_run;
 mod init;
 mod init_state;
@@ -19,11 +20,19 @@ use std::path::Path;
 
 use crate::{cli::Command, error::AppError};
 
+const CONFIG_SCHEMA: &[u8] = include_bytes!("../../schema/config.json");
+
 pub async fn dispatch(command: Command, config_path: Option<&Path>) -> Result<(), AppError> {
     match command {
         Command::Init(args) => init::execute(args).await,
+        Command::ConfigSchema => {
+            use std::io::Write;
+            std::io::stdout().lock().write_all(CONFIG_SCHEMA)?;
+            Ok(())
+        }
         Command::Run(args) => run::execute(args, config_path).await,
         Command::ValidateConfig(args) => validate_config::execute(args, config_path).await,
+        Command::Doctor { check } => doctor::execute(check, config_path).await,
         Command::Status(args) => status::execute(args).await,
         Command::DryRun(args) => dry_run::execute(args, config_path).await,
         Command::MigrateState(args) => migrate_state::execute(args, config_path).await,

@@ -1172,11 +1172,8 @@ async fn fake_broker_aborted_barrier_leaves_an_abort_marker() {
     )
     .await
     .expect("send inside transaction");
-    // Collect the acknowledgement so the record is genuinely in the open transaction
-    // on the broker. Without this the abort has nothing to mark: a pipelined send may
-    // still be outstanding, and `abort_checkpoint_barrier` cancels it rather than
-    // waiting — see `SendWindow::abandon`. Both routes discard the batch, and the
-    // *unflushed* one is covered below; this half needs a record that reached the log.
+    // This case needs a record that reached the log before abort. The next
+    // case aborts with outstanding responses.
     sink.flush().await.expect("flush into the open transaction");
 
     sink.abort_checkpoint_barrier()
@@ -1451,7 +1448,7 @@ async fn fake_broker_reinit_fences_the_previous_producer_epoch() {
 /// `linger_ms` must default to 0.
 ///
 /// `send_encoded` does not await each record's broker confirmation: it returns once the
-/// record is in the accumulator, and acknowledgements are collected by [`SendWindow`] or
+/// record is in the accumulator, and acknowledgements are collected in submission order or
 /// by `flush`. The default is 0 because CDC consumers are latency-sensitive, not because
 /// linger is charged per record. The assertion below measures exactly that.
 #[tokio::test]
@@ -2705,4 +2702,117 @@ async fn debezium_json_delivers_keyless_events_unkeyed_and_splits_key_changes() 
         "keyless events unkeyed, no schema-change record, a key change split"
     );
     binding.close().await.expect("binding close");
+}
+
+#[test]
+fn omitted_description_is_not_evidence_of_a_missing_topic() {
+    assert!(super::topic_visible::<()>(None).is_err());
+}
+
+#[tokio::test]
+async fn doctor_metadata_lookup_never_creates_a_missing_topic() {
+    use krafka::testing::{ApiKey, FakeBroker};
+
+    let broker = FakeBroker::start().await.expect("fake broker");
+    broker.set_node_api_versions(0, ApiKey::DescribeTopicPartitions, None);
+    let absent = "cdc.absent";
+    let present = "cdc.present";
+    broker.create_topic(present, 1);
+    let config = sample_kafka_config(&broker.bootstrap_servers(), absent);
+    let expected = std::collections::HashSet::from([present.into(), absent.into()]);
+
+    broker.set_api_versions(ApiKey::Metadata, 0, 12);
+    let known = std::collections::HashSet::from([present.into()]);
+    assert_eq!(
+        KafkaSink::topic_evidence(&config, &known).await,
+        (Some(0), super::TopicWrite::Allowed)
+    );
+    assert_eq!(
+        KafkaSink::topic_evidence(&config, &expected).await,
+        (Some(1), super::TopicWrite::Unknown)
+    );
+    assert!(broker.request_count(ApiKey::Metadata) > 0);
+    assert_eq!(broker.request_count(ApiKey::DescribeTopicPartitions), 0);
+    assert_eq!(broker.topic_id(absent), None);
+}
+
+#[tokio::test]
+async fn topic_write_requires_positive_evidence_for_every_topic() {
+    use super::TopicWrite::{Allowed, Denied, Unknown};
+    use krafka::admin::AclOperation::{Describe, Write};
+    use krafka::testing::FakeBroker;
+
+    let broker = FakeBroker::start().await.unwrap();
+    let config = sample_kafka_config(&broker.bootstrap_servers(), "events");
+    let expected = std::collections::HashSet::from(["events".into(), "history".into()]);
+    for topic in ["events", "history"] {
+        broker.create_topic(topic, 1);
+    }
+    let writable = Some([Describe, Write].into_iter().collect());
+    let read_only = Some([Describe].into_iter().collect());
+    for (events, history, verdict) in [
+        (writable, writable, Allowed),
+        (writable, None, Unknown),
+        (None, writable, Unknown),
+        (read_only, None, Denied),
+        (None, read_only, Denied),
+        (writable, read_only, Denied),
+    ] {
+        assert!(broker.set_topic_authorized_operations("events", events));
+        assert!(broker.set_topic_authorized_operations("history", history));
+        assert_eq!(
+            KafkaSink::topic_evidence(&config, &expected).await,
+            (Some(0), verdict)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_kafka_drain_keeps_the_first_failure() {
+    use krafka::testing::{ApiKey, Control, FakeBroker};
+    let broker = FakeBroker::start().await.unwrap();
+    let topic = "cdc.cancel.drain";
+    broker.create_topic(topic, 1);
+    let cfg = sample_kafka_config(&broker.bootstrap_servers(), topic);
+    let mut sink = KafkaSink::new(&cfg).await.unwrap();
+    broker.on_once(ApiKey::Produce, |_| {
+        Control::Error(krafka::error::ErrorCode::InvalidRecord)
+    });
+    sink.send_encoded(&sample_event(), topic, None, "first".into())
+        .await
+        .unwrap();
+    // Separate produce requests so that only the first one fails.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while broker.request_count(ApiKey::Produce) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    broker.on_once(ApiKey::Produce, |_| {
+        Control::Delay(Duration::from_millis(300))
+    });
+    sink.send_encoded(&sample_event(), topic, None, "second".into())
+        .await
+        .unwrap();
+
+    // Drop the flush future after it has consumed the rejection but before the
+    // other acknowledgement arrives. Its replacement must still see that error.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sink.inflight.len() == 2 {
+            assert!(futures::poll!(Box::pin(sink.flush())).is_pending());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(sink.inflight.len(), 1);
+    let err = sink
+        .flush()
+        .await
+        .expect_err("the rejected record was forgotten");
+    assert!(!err.is_record_attributable());
+    assert!(!err.is_recoverable());
+    assert!(sink.inflight.is_empty());
+    sink.close().await.unwrap();
 }

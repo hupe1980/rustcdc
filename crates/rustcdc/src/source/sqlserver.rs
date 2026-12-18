@@ -53,7 +53,8 @@ use self::snapshot_start::{
 };
 use self::stream_start::start_sqlserver_stream;
 
-use self::prereq::{LiveSqlServerPrereqProbe, SqlServerPrereqProbe, SqlServerPrereqSnapshot};
+use self::prereq::{LiveSqlServerPrereqProbe, SqlServerPrereqProbe};
+pub use self::prereq::{SqlServerCaptureStatus, SqlServerDatabaseStatus, SqlServerPrerequisites};
 use self::snapshot_fetch::{
     DisconnectedSqlServerSnapshotRowFetcher, LiveSqlServerSnapshotRowFetcher,
     SqlServerSnapshotRowFetcher,
@@ -79,7 +80,7 @@ pub struct SqlServerSourceConfig {
     pub host: String,
     /// SQL Server port. Defaults to 1433.
     pub port: u16,
-    /// Login name. Requires the `CDC_ADMIN` role to read the capture tables.
+    /// Login name. Requires SELECT on CDC metadata and access to the selected changes.
     pub user: String,
     /// Password material for `user`.
     pub password: SecretString,
@@ -96,8 +97,6 @@ pub struct SqlServerSourceConfig {
     /// Disabling this check does not make capture work against a non-CDC database; it
     /// only removes the diagnosis, so the failure surfaces later as missing tables.
     pub cdc_enabled: bool,
-    /// Schema holding the CDC capture tables. Conventionally `"cdc"`.
-    pub cdc_schema: String,
     /// Maximum concurrent SQL Server connections used by prerequisite checks.
     ///
     /// This does not change stream snapshot semantics directly, but it bounds
@@ -109,19 +108,8 @@ pub struct SqlServerSourceConfig {
     ///
     /// SQL Server CDC uses **polling** against the `cdc.fn_cdc_get_all_changes_*`
     /// table-valued functions rather than a push-based protocol like PostgreSQL
-    /// logical replication.  Event-to-consumer latency is therefore bounded by
-    /// this interval: a committed transaction will not be visible to rustcdc until
-    /// the next poll cycle.
-    ///
-    /// - **p50 latency** is typically a fraction of `stream_poll_interval_ms`
-    ///   (events committed just before a poll boundary).
-    /// - **p99 latency** approaches the full `stream_poll_interval_ms` (events
-    ///   committed just after a poll boundary) plus CDC capture agent propagation
-    ///   delay (usually < 5 seconds on an unloaded server).
-    ///
-    /// Lower values reduce tail latency at the cost of higher poll frequency and
-    /// SQL Server query load.  The default (5 000 ms) is a reasonable production
-    /// starting point; latency-sensitive workloads may set this to 500–1 000 ms.
+    /// logical replication. The interval controls polling cadence. Capture job
+    /// lag, query time and downstream backpressure also affect delivery latency.
     pub stream_poll_interval_ms: u64,
     /// Maximum events yielded by a single stream poll cycle.
     pub max_events_per_poll: usize,
@@ -136,33 +124,6 @@ pub struct SqlServerSourceConfig {
     /// Ignored when [`table_include_list`](SqlServerSourceConfig::table_include_list) is non-empty.
     /// An empty list means no tables are excluded.
     pub table_exclude_list: Vec<String>,
-    /// Capture `TRUNCATE TABLE` operations via a database-level DDL trigger.
-    ///
-    /// ## How it works
-    ///
-    /// SQL Server CDC (`cdc.fn_cdc_get_all_changes_*`) cannot capture `TRUNCATE
-    /// TABLE` because TRUNCATE bypasses row-level logging.  When this option is
-    /// `true`, rustcdc creates a shadow table (`[<cdc_schema>].[rustcdc_truncate_events]`)
-    /// and a database-level DDL trigger (`rustcdc_truncate_capture`) on first connect.
-    /// The trigger fires synchronously during each `TRUNCATE TABLE` statement and
-    /// records the affected schema and table, together with the current CDC maximum
-    /// LSN captured via `sys.fn_cdc_get_max_lsn()`.  rustcdc polls the shadow table
-    /// alongside the normal CDC change tables and emits [`crate::Operation::Truncate`] events
-    /// positioned after all DML changes at or before the captured LSN.
-    ///
-    /// ## Setup requirements
-    ///
-    /// The connected user must hold `db_owner`, `db_ddladmin`, or `sysadmin` to
-    /// create the shadow table and DDL trigger (already required for CDC admin
-    /// operations).  The objects are created idempotently and survive restarts.
-    ///
-    /// ## Ordering guarantee
-    ///
-    /// The ordering is *best-effort*: the truncate event is placed after all DML
-    /// changes whose commit LSN ≤ the LSN captured at DDL trigger execution time.
-    /// This is as precise as SQL Server allows for DDL operations that bypass the
-    /// transaction log at the row level.
-    pub capture_truncate_events: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,19 +273,6 @@ struct SqlServerRawChange {
     operation: i32,
     ts_ms: u64,
     row: serde_json::Value,
-}
-
-/// A TRUNCATE TABLE event captured by the `rustcdc_truncate_capture` DDL trigger.
-#[derive(Debug, Clone)]
-struct SqlServerRawTruncate {
-    /// Row ID in the shadow table (used for marking consumed).
-    id: i64,
-    schema_name: String,
-    table_name: String,
-    /// LSN hex captured inside the DDL trigger via `sys.fn_cdc_get_max_lsn()`.
-    /// TRUNCATE events sort after all DML changes at the same LSN.
-    lsn_hex: String,
-    ts_ms: u64,
 }
 
 impl SqlServerHandoff {
@@ -638,6 +586,17 @@ fn capture_instance_is_selected(config: &SqlServerSourceConfig, schema: &str, ta
     )
 }
 
+// Active instances can have a NULL drop flag. Hide only confirmed orphans,
+// so missing source permissions cannot make a partial catalog look complete.
+const CAPTURE_CATALOG: &str = "SELECT ct.capture_instance, sc.name AS source_schema, tb.name AS source_name, \
+             sys.fn_varbintohexstr(sys.fn_cdc_get_min_lsn(ct.capture_instance)) AS min_lsn_hex, \
+             CONVERT(varchar(33), ct.create_date, 126) AS created_at \
+             FROM cdc.change_tables ct \
+             LEFT JOIN sys.tables tb ON ct.source_object_id = tb.object_id \
+             LEFT JOIN sys.schemas sc ON tb.schema_id = sc.schema_id \
+             WHERE tb.object_id IS NOT NULL OR ISNULL(ct.has_drop_pending, 0) = 0 \
+             ORDER BY ct.capture_instance";
+
 async fn load_capture_metas_for_config(
     config: &SqlServerSourceConfig,
     error_prefix: &str,
@@ -646,16 +605,7 @@ async fn load_capture_metas_for_config(
 ) -> Result<Vec<CaptureInstanceMeta>> {
     let mut client = query::connect_client(config).await?;
     let rows = client
-        .query(
-            "SELECT ct.capture_instance, sc.name AS source_schema, tb.name AS source_name, \
-             sys.fn_varbintohexstr(sys.fn_cdc_get_min_lsn(ct.capture_instance)) AS min_lsn_hex, \
-             CONVERT(varchar(33), ct.create_date, 126) AS created_at \
-             FROM cdc.change_tables ct \
-             JOIN sys.tables tb ON ct.source_object_id = tb.object_id \
-             JOIN sys.schemas sc ON tb.schema_id = sc.schema_id \
-             ORDER BY ct.capture_instance",
-            &[],
-        )
+        .query(CAPTURE_CATALOG, &[])
         .await
         .map_err(|error| {
             Error::SourceError(format!("{error_prefix} metadata query failed: {error}"))
@@ -671,7 +621,6 @@ async fn load_capture_metas_for_config(
         let capture_instance = row.get::<&str, _>(0).ok_or_else(|| {
             Error::SourceError(format!("{error_prefix} metadata missing capture_instance"))
         })?;
-        validate_capture_instance_name(capture_instance)?;
         let schema = row
             .get::<&str, _>(1)
             .ok_or_else(|| {
@@ -698,6 +647,7 @@ async fn load_capture_metas_for_config(
             continue;
         }
 
+        validate_capture_instance_name(capture_instance)?;
         let captured_columns =
             load_captured_columns_for_instance(&mut client, capture_instance, error_prefix).await?;
         if require_non_empty_columns && captured_columns.is_empty() {
@@ -1044,22 +994,6 @@ impl StreamHandle for SqlServerStreamHandle {
                     self.window_buffer.append(&mut events);
                 }
 
-                // Merge in any truncate events that fall within the current LSN
-                // window.  Truncate events are positioned after all DML changes
-                // at the same LSN (TRUNCATE bypasses row-level logging, so the
-                // captured LSN is a ceiling bound, not an exact match).
-                let mut truncate_events = self.fetch_and_emit_truncate_events().await?;
-                if !truncate_events.is_empty() {
-                    // Insert each truncate event after all DML events at or
-                    // before its captured LSN.
-                    self.window_buffer.append(&mut truncate_events);
-                    // Re-sort the combined buffer by offset (LSN hex string sort
-                    // is byte-lexicographic, which matches numeric order for the
-                    // 0x-prefixed fixed-width strings SQL Server produces).
-                    self.window_buffer
-                        .sort_by(|a, b| a.source.offset.cmp(&b.source.offset));
-                }
-
                 self.events_polled = self
                     .events_polled
                     .saturating_add(self.window_buffer.len() as u64);
@@ -1078,17 +1012,6 @@ impl StreamHandle for SqlServerStreamHandle {
                     self.settle_drained_window().await?;
                 }
                 return Ok(batch);
-            }
-
-            // No DML changes in this window — still check for truncate events
-            // which may have arrived while the DML window was empty.
-            let truncate_events = self.fetch_and_emit_truncate_events().await?;
-            if !truncate_events.is_empty() {
-                self.events_polled = self
-                    .events_polled
-                    .saturating_add(truncate_events.len() as u64);
-                self.advance_window().await?;
-                return Ok(truncate_events);
             }
 
             // No changes in this window — advance past it and wait.
@@ -1205,9 +1128,9 @@ impl SqlServerConnection {
 
     /// Establish the session and verify the CDC prerequisites.
     ///
-    /// Fails if CDC is not enabled on the database (unless `cdc_enabled` is `false`) or
-    /// the login cannot read the capture tables — both are configuration errors that
-    /// otherwise surface much later as an empty stream.
+    /// Requires database CDC by default. When enabled, the reader must have SELECT
+    /// on the CDC metadata tables. Access to individual change functions is checked
+    /// only when reading changes.
     pub async fn connect(&self) -> Result<()> {
         crate::source::warn_on_schema_agnostic_include_entries(
             "sqlserver",
@@ -1280,39 +1203,6 @@ impl SqlServerConnection {
             .unwrap_or_else(|| ZERO_LSN_HEX.to_string());
 
         Ok(value)
-    }
-
-    async fn query_min_lsn_hex(&self, capture_instance: &str) -> Result<String> {
-        let mut client = query::connect_client(&self.config).await?;
-        let rows = client
-            .query(
-                "SELECT sys.fn_varbintohexstr(sys.fn_cdc_get_min_lsn(@P1))",
-                &[&capture_instance],
-            )
-            .await
-            .map_err(|error| {
-                Error::SourceError(format!(
-                    "sqlserver min LSN query failed for '{capture_instance}': {error}"
-                ))
-            })?
-            .into_first_result()
-            .await
-            .map_err(|error| {
-                Error::SourceError(format!(
-                    "sqlserver min LSN decode failed for '{capture_instance}': {error}"
-                ))
-            })?;
-
-        let value = rows
-            .into_iter()
-            .next()
-            .and_then(|row| row.get::<&str, _>(0).map(ToOwned::to_owned))
-            .unwrap_or_else(|| ZERO_LSN_HEX.to_string());
-        if value.is_empty() {
-            Ok(ZERO_LSN_HEX.to_string())
-        } else {
-            Ok(value)
-        }
     }
 
     async fn load_snapshot_tables(
@@ -1680,7 +1570,7 @@ impl Source for SqlServerConnection {
             heartbeat: true,
             tls: cfg!(feature = "tls"),
             schema_introspection: true,
-            truncate: self.config.capture_truncate_events,
+            truncate: false,
             incremental_snapshot: true,
         }
     }
@@ -1855,18 +1745,18 @@ mod tests {
     type MockSnapshotPages = HashMap<String, VecDeque<Vec<MockSnapshotRow>>>;
 
     struct MockProbe {
-        snapshot: Option<SqlServerPrereqSnapshot>,
+        snapshot: Option<SqlServerDatabaseStatus>,
         error_message: Option<String>,
         heartbeat_calls: Arc<AtomicUsize>,
     }
 
     #[async_trait]
     impl SqlServerPrereqProbe for MockProbe {
-        async fn probe(&self, _config: &SqlServerSourceConfig) -> Result<SqlServerPrereqSnapshot> {
+        async fn probe(&self, _config: &SqlServerSourceConfig) -> Result<SqlServerDatabaseStatus> {
             if let Some(message) = &self.error_message {
                 return Err(Error::SourceError(message.clone()));
             }
-            self.snapshot.clone().ok_or_else(|| {
+            self.snapshot.ok_or_else(|| {
                 Error::SourceError("mock probe missing prerequisite snapshot".into())
             })
         }
@@ -1930,7 +1820,6 @@ mod tests {
             transport: TransportConfig::tls(),
             conn_timeout_secs: 30,
             cdc_enabled: true,
-            cdc_schema: "cdc".into(),
             prereq_pool_size: DEFAULT_POOL_SIZE,
             stream_poll_interval_ms: DEFAULT_STREAM_POLL_INTERVAL_MS,
             max_events_per_poll: MAX_EVENTS_PER_POLL,
@@ -1970,10 +1859,6 @@ mod tests {
 
         cfg = config();
         cfg.password = SecretString::default();
-        assert!(cfg.validate().is_err());
-
-        cfg = config();
-        cfg.cdc_schema = String::new();
         assert!(cfg.validate().is_err());
 
         cfg = config();
@@ -2065,9 +1950,10 @@ mod tests {
         let connection = SqlServerConnection::with_probe(
             config(),
             Arc::new(MockProbe {
-                snapshot: Some(SqlServerPrereqSnapshot {
-                    cdc_enabled: true,
-                    has_cdc_admin_role: true,
+                snapshot: Some(SqlServerDatabaseStatus {
+                    writable: Some(true),
+                    metadata_access: Some(true),
+                    is_cdc_enabled: true,
                     major_version: 16,
                 }),
                 error_message: None,
@@ -2086,9 +1972,10 @@ mod tests {
     #[tokio::test]
     async fn connect_succeeds_when_prerequisites_pass() {
         let probe = Arc::new(MockProbe {
-            snapshot: Some(SqlServerPrereqSnapshot {
-                cdc_enabled: true,
-                has_cdc_admin_role: true,
+            snapshot: Some(SqlServerDatabaseStatus {
+                writable: Some(true),
+                metadata_access: Some(true),
+                is_cdc_enabled: true,
                 major_version: 16,
             }),
             error_message: None,
@@ -2116,9 +2003,10 @@ mod tests {
     #[tokio::test]
     async fn connect_fails_when_cdc_is_disabled() {
         let probe = Arc::new(MockProbe {
-            snapshot: Some(SqlServerPrereqSnapshot {
-                cdc_enabled: false,
-                has_cdc_admin_role: true,
+            snapshot: Some(SqlServerDatabaseStatus {
+                writable: Some(true),
+                metadata_access: Some(true),
+                is_cdc_enabled: false,
                 major_version: 16,
             }),
             error_message: None,
@@ -2130,27 +2018,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_fails_when_role_is_missing() {
+    async fn reader_requires_positive_metadata_access() {
         let probe = Arc::new(MockProbe {
-            snapshot: Some(SqlServerPrereqSnapshot {
-                cdc_enabled: true,
-                has_cdc_admin_role: false,
+            snapshot: Some(SqlServerDatabaseStatus {
+                writable: Some(true),
+                metadata_access: Some(true),
+                is_cdc_enabled: true,
                 major_version: 16,
             }),
             error_message: None,
             heartbeat_calls: Arc::new(AtomicUsize::new(0)),
         });
-        let connection = SqlServerConnection::with_probe(config(), probe);
-        let error = connection.connect().await.unwrap_err();
-        assert!(matches!(error, Error::SourceError(_)));
+        let reader = SqlServerConnection::with_probe(config(), probe.clone());
+        reader.connect().await.unwrap();
+        reader.close().await;
+        for access in [None, Some(false)] {
+            let denied = MockProbe {
+                snapshot: Some(SqlServerDatabaseStatus {
+                    metadata_access: access,
+                    ..probe.snapshot.unwrap()
+                }),
+                error_message: None,
+                heartbeat_calls: Arc::new(AtomicUsize::new(0)),
+            };
+            let connection = SqlServerConnection::with_probe(config(), Arc::new(denied));
+            assert!(connection.connect().await.is_err());
+        }
     }
 
     #[tokio::test]
     async fn connect_fails_for_unsupported_version() {
         let probe = Arc::new(MockProbe {
-            snapshot: Some(SqlServerPrereqSnapshot {
-                cdc_enabled: true,
-                has_cdc_admin_role: true,
+            snapshot: Some(SqlServerDatabaseStatus {
+                writable: Some(true),
+                metadata_access: Some(true),
+                is_cdc_enabled: true,
                 major_version: 12,
             }),
             error_message: None,
@@ -2668,8 +2570,6 @@ mod tests {
 
     #[test]
     fn lsn_hex_is_lowercase_to_match_server_rendering() {
-        // `sys.fn_varbintohexstr` emits lowercase. Mixing cases breaks the truncate
-        // comparison under a binary collation and the window-buffer sort by offset.
         let hex = lsn_bytes_to_hex(&[0x0A, 0xBC, 0xDE, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(hex, hex.to_lowercase(), "LSN hex must be lowercase");
         assert!(hex.starts_with("0x0abcde"), "{hex}");

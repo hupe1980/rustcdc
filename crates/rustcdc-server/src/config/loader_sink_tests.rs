@@ -68,6 +68,53 @@ dir = "{}"
 }
 
 #[test]
+fn kafka_batches_default_to_256_kib_and_respect_an_explicit_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    for (setting, expected) in [("", 256 * 1024), ("batch_size = 16384", 16384)] {
+        let path = topic_fixture(
+            dir.path(),
+            &format!(
+                r#"
+[sink]
+type = "kafka"
+brokers = "localhost:9092"
+topic = "cdc.events"
+{setting}
+"#
+            ),
+        );
+        let cfg = load(&path).unwrap();
+        let crate::config::schema::SinkConfig::Kafka(kafka) = cfg.sink else {
+            panic!("expected Kafka");
+        };
+        assert_eq!(kafka.batch_size, expected);
+        assert_eq!(kafka.linger_ms, 0);
+        assert_eq!(kafka.max_pipelined_sends, 128);
+    }
+}
+
+#[test]
+fn kafka_batch_target_must_fit_the_producer_buffer_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = 32 * 1024 * 1024;
+    for size in [0, limit, limit + 1] {
+        let path = topic_fixture(
+            dir.path(),
+            &format!(
+                r#"
+[sink]
+type = "kafka"
+brokers = "localhost:9092"
+topic = "cdc.events"
+batch_size = {size}
+"#
+            ),
+        );
+        assert_eq!(load(&path).is_ok(), size == limit, "batch_size = {size}");
+    }
+}
+
+#[test]
 fn a_topic_template_loads_and_survives_the_round_trip() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = topic_fixture(

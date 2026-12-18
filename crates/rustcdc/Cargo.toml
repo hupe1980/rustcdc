@@ -22,6 +22,8 @@ categories   = ["database", "asynchronous"]
 workspace = true
 
 [features]
+# Derive connector input schemas for the server editor tooling.
+config-schema = ["dep:schemars"]
 # Default production profile: PostgreSQL source with TLS. Lean by design — no JIT runtime in the
 # default binary. Add --features wasm explicitly if WASM transforms are needed.
 default = ["postgres", "tls"]
@@ -105,6 +107,7 @@ apicurio = ["schemreg", "schemreg/apicurio"]
 glue = ["schemreg", "schemreg/glue"]
 
 [dependencies]
+schemars = { version = "1.2", optional = true }
 # Spill files for streamed PostgreSQL transactions, deleted by the OS on close, so a crash leaves none.
 tempfile = { version = "3.23.0", optional = true }
 # 0.1.92 minimum: 0.1.91 and earlier push `#[must_use]` onto every generated method, which

@@ -87,8 +87,32 @@ async fn run_mysql_connection_lifecycle(version: &str, server_id: u32) -> rustcd
         ..Default::default()
     };
 
-    let connection = MysqlConnection::new(config);
+    let connection = MysqlConnection::new(config.clone());
     connect_with_retry(&connection).await?;
+
+    use rustcdc::source::mysql::MysqlTableSelection;
+    let mut probe = config;
+    probe.table_include_list = vec!["mysql.*".into()];
+    let (observed, selection) = probe
+        .prerequisites_with_tables(Duration::from_secs(5), 1)
+        .await;
+    assert_eq!(observed.binlog_enabled, Some(true));
+    assert_eq!(selection, MysqlTableSelection::TooLarge);
+    probe.table_include_list = vec!["mysql.user".into()];
+    let (_, selection) = probe
+        .prerequisites_with_tables(Duration::from_secs(5), 1)
+        .await;
+    assert_eq!(
+        selection,
+        MysqlTableSelection::Visible(vec![("mysql".into(), "user".into())])
+    );
+    probe.table_include_list.clear();
+    probe.table_exclude_list = vec!["*.*".into()];
+    let (_, selection) = probe
+        .prerequisites_with_tables(Duration::from_secs(5), 1)
+        .await;
+    assert_eq!(selection, MysqlTableSelection::Empty);
+
     assert_eq!(connection.source_type(), "mysql");
     assert!(connection.is_connected().await);
     connection.close().await;

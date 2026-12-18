@@ -26,12 +26,10 @@ impl fmt::Debug for SqlServerSourceConfig {
             .field("instance_name", &self.instance_name)
             .field("conn_timeout_secs", &self.conn_timeout_secs)
             .field("cdc_enabled", &self.cdc_enabled)
-            .field("cdc_schema", &self.cdc_schema)
             .field("prereq_pool_size", &self.prereq_pool_size)
             .field("stream_poll_interval_ms", &self.stream_poll_interval_ms)
             .field("max_events_per_poll", &self.max_events_per_poll);
         debug.field("transport", &self.transport);
-        debug.field("capture_truncate_events", &self.capture_truncate_events);
         debug.finish()
     }
 }
@@ -48,13 +46,11 @@ impl Default for SqlServerSourceConfig {
             transport: TransportConfig::default(),
             conn_timeout_secs: Self::default_conn_timeout_secs(),
             cdc_enabled: Self::default_cdc_enabled(),
-            cdc_schema: Self::default_cdc_schema(),
             prereq_pool_size: Self::default_prereq_pool_size(),
             stream_poll_interval_ms: Self::default_stream_poll_interval_ms(),
             max_events_per_poll: Self::default_max_events_per_poll(),
             table_include_list: Vec::new(),
             table_exclude_list: Vec::new(),
-            capture_truncate_events: false,
         }
     }
 }
@@ -80,11 +76,6 @@ impl SqlServerSourceConfig {
     /// Default for `cdc_enabled`: require CDC on the database.
     pub const fn default_cdc_enabled() -> bool {
         true
-    }
-
-    /// Default schema holding the CDC capture tables.
-    pub fn default_cdc_schema() -> String {
-        "cdc".into()
     }
 
     /// Default size of the prerequisite-check connection pool.
@@ -157,11 +148,6 @@ impl SqlServerSourceConfig {
             return Err(Error::ConfigError(format!(
                 "sqlserver conn_timeout_secs must be less than or equal to {MAX_CONN_TIMEOUT_SECS}"
             )));
-        }
-        if self.cdc_schema.trim().is_empty() {
-            return Err(Error::ConfigError(
-                "sqlserver cdc_schema must not be empty".into(),
-            ));
         }
         if self.prereq_pool_size == 0 {
             return Err(Error::ConfigError(
@@ -308,22 +294,12 @@ impl SqlServerSourceConfig {
         Ok(config)
     }
 
-    /// Verify that the target SQL Server instance is currently acting as a primary
-    /// (i.e. is not a read-only AG secondary or log-shipping replica).
-    ///
-    /// Issues a single query against `sys.dm_hadr_database_replica_states` and
-    /// `sys.databases` to determine whether the current database is in a writable
-    /// primary role. Falls back to checking `DATABASEPROPERTYEX(DB_NAME(), 'Updateability')`.
-    ///
-    /// Returns `Ok(true)` if the instance is a writable primary, `Ok(false)` if it
-    /// is a read-only replica.
-    ///
-    /// CDC requires a writable primary. Call this before creating or resuming a
-    /// capture session whenever topology changes are possible (e.g. AG failover).
+    /// Return whether the current database reports READ_WRITE via DATABASEPROPERTYEX.
+    /// This checks writability only. Verify availability group leadership separately.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::SourceError`] if the connection or query fails.
+    /// Returns [`Error::SourceError`] if the connection or query fails or updateability is unknown.
     pub async fn check_is_primary(&self) -> Result<bool> {
         use super::query::connect_client;
 
@@ -331,22 +307,11 @@ impl SqlServerSourceConfig {
             .await
             .map_err(|e| Error::SourceError(format!("check_is_primary: {e}")))?;
 
-        // DATABASEPROPERTYEX returns 'READ_WRITE' for primaries and 'READ_ONLY' for secondaries.
-        let row = client
-            .query("SELECT DATABASEPROPERTYEX(DB_NAME(), 'Updateability')", &[])
-            .await
-            .map_err(|e| Error::SourceError(format!("check_is_primary: query failed: {e}")))?
-            .into_row()
-            .await
-            .map_err(|e| Error::SourceError(format!("check_is_primary: reading row failed: {e}")))?
+        super::prereq::database_status(&mut client)
+            .await?
+            .writable
             .ok_or_else(|| {
-                Error::SourceError("check_is_primary: DATABASEPROPERTYEX returned no rows".into())
-            })?;
-
-        let updateability: &str = row.get(0).ok_or_else(|| {
-            Error::SourceError("check_is_primary: could not read Updateability column".into())
-        })?;
-
-        Ok(updateability.eq_ignore_ascii_case("READ_WRITE"))
+                Error::SourceError("check_is_primary: unknown database updateability".into())
+            })
     }
 }

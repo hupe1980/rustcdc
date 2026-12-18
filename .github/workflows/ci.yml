@@ -21,27 +21,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Warnings fail the build. Clippy is already run with `-D warnings` on Linux and macOS,
-  # but `cargo check` on Windows is the only lane that compiles the `#[cfg(windows)]` code
-  # at all — so without this, a warning (or an edition change that only that code trips
-  # over) reaches a pull request as green.
+  # OpenDAL 0.58.2 fails with E0477 in simulate.rs on nightly-2026-12-18.
+  # Library-only checks still exercise the latest nightly.
+  SERVER_NIGHTLY: nightly-2026-12-16
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  # `rust-version` in Cargo.toml is a promise to downstream consumers. Without a job
-  # pinned to it, the promise is only ever tested against whatever `stable` happens to be,
-  # and a newer-than-MSRV feature ships unnoticed.
-  #
-  # The toolchain is **read from the manifest** rather than written here. This job used to
-  # hardcode `1.94.0` while the manifest said `1.94`: two sources of truth for one number,
-  # and exactly how they drift. A dependency raised its own requirement, the pinned job
-  # started failing, and nothing said which of the two values was wrong.
-  # `crates/rustcdc-server/tests/architecture.rs` asserts this job derives rather than restates.
-  # Every cache is written by `main` only (`save-if`) and read by everything. A pull
-  # request's cache is scoped to that PR and readable by nothing else, and ~1.5 GB of them
-  # per job evicted main's from the repository's 10 GB, so each run built cold.
-  # A tag's cache is the same: release.yml reads main's and writes none.
-  # `every_workflow_writes_caches_on_main_only` (architecture.rs) holds every workflow to it.
+  # Derive the MSRV from Cargo.toml. Only main writes shared caches.
   msrv:
     name: "workspace: MSRV"
     runs-on: ubuntu-latest
@@ -79,11 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # windows-latest is required, not optional: the Win32 PID-liveness probe in
-        # checkpoint::owner_lease is the crate's only `unsafe` block, and a
-        # `#![forbid(unsafe_code)]` at the crate root made it impossible to compile for
-        # any *-pc-windows-* target. That break was invisible for as long as the matrix
-        # was Linux + macOS only. Keep Windows here so it cannot regress silently.
+        # Windows exercises the platform-specific checkpoint owner probe.
         os: [ubuntu-latest, macos-latest, windows-latest]
         rust: [stable, nightly]
         profile:
@@ -125,7 +107,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ matrix.rust }}
+          toolchain: ${{ matrix.rust == 'nightly' && env.SERVER_NIGHTLY || matrix.rust }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -281,6 +263,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check config schema changes against the last release
+        run: |
+          python3 scripts/test_config_schema.py
+          python3 scripts/check-config-schema.py
       - name: install policy gate dependencies
         run: |
           sudo apt-get update
@@ -294,6 +282,8 @@ jobs:
           zola --version
         env:
           ZOLA_VERSION: 0.23.4
+      - name: Check sustained load verdicts against planted faults
+        run: python3 -B -m unittest discover -s scripts/load
       - name: policy gates (schema + deprecated + workflow drift)
         run: bash scripts/ci-policy-gate.sh
       - uses: dtolnay/rust-toolchain@master
@@ -1059,10 +1049,10 @@ jobs:
           # testing Kafka.
           - suite: integration_kafka
             broker: redpanda
-            container: rustcdc-integration-kafka
+            container: rustcdc-integration-kafka-19092
           - suite: integration_kafka
             broker: kafka
-            container: rustcdc-integration-kafka
+            container: rustcdc-integration-kafka-19092
           # A REST catalog with authentication on, and its warehouse in an S3-compatible store.
           - suite: integration_iceberg
             container: rustcdc-integration-iceberg-catalog rustcdc-integration-iceberg-s3
@@ -1079,6 +1069,18 @@ jobs:
           RUSTCDC_INTEGRATION: "1"
           RUSTCDC_TEST_BROKER: ${{ matrix.broker }}
         run: cargo test -p rustcdc-server --all-features --locked --test ${{ matrix.suite }} -- --test-threads=1
+      - name: Exercise remote checkpoint takeover and inspection
+        if: matrix.suite == 'integration_postgres'
+        run: scripts/test-remote-state.sh
+      - name: Verify primary and standby failover diagnostics
+        if: matrix.suite == 'integration_postgres'
+        run: scripts/test-postgres-failover.sh
+      - name: Verify MySQL and MariaDB capture prerequisites
+        if: matrix.suite == 'integration_mysql'
+        run: scripts/test-binlog-preflight.sh
+      - name: Verify SQL Server CDC diagnostics
+        if: matrix.suite == 'integration_mysql'
+        run: scripts/test-sqlserver-preflight.sh
       # Removes the containers **this** job started, not fixed names: otherwise one broker's
       # job removes a container it never started and leaves its own running.
       - name: Clean up the containers
@@ -1131,7 +1133,9 @@ jobs:
         working-directory: crates/rustcdc-server
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.SERVER_NIGHTLY }}
       - uses: ./.github/actions/build-deps
         with:
           packages: protobuf-compiler cmake clang perl pkg-config
@@ -1144,9 +1148,9 @@ jobs:
       # No AddressSanitizer: every crate here forbids `unsafe`, so what the smoke run catches is a
       # panic, and an instrumented build of wasmtime's compiler exhausts a 16 GB runner (SIGKILL,
       # reproduced at 4 CPUs / 16 GB). `run` takes the same flag, or it rebuilds.
-      - run: cargo +nightly fuzz build --sanitizer none
-      - run: cargo +nightly fuzz run --sanitizer none redact_secrets -- -max_total_time=60
-      - run: cargo +nightly fuzz run --sanitizer none config_loader -- -max_total_time=60
+      - run: cargo fuzz build --sanitizer none
+      - run: cargo fuzz run --sanitizer none redact_secrets -- -max_total_time=60
+      - run: cargo fuzz run --sanitizer none config_loader -- -max_total_time=60
 
   # ── The one required status check ───────────────────────────────────────────
   #

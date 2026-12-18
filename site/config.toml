@@ -15,7 +15,7 @@
 base_url = "https://hupe1980.github.io/rustcdc"
 
 title = "rustcdc"
-description = "Change data capture in Rust: stream PostgreSQL, MySQL, MariaDB and SQL Server changes to Kafka, Iceberg, Snowflake and more, as a server or an embedded crate."
+description = "Stream PostgreSQL, MySQL, MariaDB and SQL Server changes to Kafka, Iceberg and more with rustcdc, a Rust CDC server and embeddable library."
 
 default_language = "en"
 
@@ -69,40 +69,32 @@ docs_rs_url = "https://docs.rs/rustcdc"
 license = "MIT OR Apache-2.0"
 # Shown in the header and in the structured data. Checked against the workspace
 # manifest by `crates/rustcdc-server/tests/architecture.rs`, so it cannot drift.
-version = "0.27.0"
+version = "0.28.0"
 rust_version = "1.97.0"
 # Used for the Open Graph and Twitter card images.
 og_image = "/og.png"
 author = "hupe1980"
 
-# The landing page's FAQ. Rendered both as visible text and as `FAQPage` structured data from
-# this one list, so the two cannot disagree. Plain text only: it is JSON-encoded verbatim.
+# Visible FAQ and JSON-LD share these plain-text answers.
 [[extra.faq]]
-q = "Which databases does rustcdc capture from?"
-a = "PostgreSQL through logical replication, MySQL and MariaDB through the binary log with GTID positioning, and SQL Server through CDC change tables. The library also reads Snowflake through the CHANGES clause."
+q = "Which databases can rustcdc read?"
+a = "rustcdc reads PostgreSQL logical replication, MySQL and MariaDB binlogs, and SQL Server CDC tables. MySQL can resume by GTID. MariaDB resumes by file and position. The Rust library also reads Snowflake through CHANGES."
 
 [[extra.faq]]
-q = "Where can rustcdc deliver change events?"
-a = "Apache Kafka, Apache Iceberg (one typed table per captured table), Snowflake (Snowpipe Streaming), Databricks (Zerobus Ingest), any HTTP endpoint, rotating JSON Lines files, or stdout. Events are encoded as JSON, CloudEvents, Avro or Protobuf, with Confluent, Apicurio or AWS Glue schema registries."
+q = "Where can rustcdc send change events?"
+a = "The server writes to Apache Kafka, Apache Iceberg, Snowflake, Databricks, HTTP endpoints, rotating JSON Lines files or stdout. Embed the library to supply your own sink."
 
 [[extra.faq]]
-q = "Is delivery exactly once?"
-a = "Only under effectively_once, and only with a sink that commits the checkpoint with the data: a transactional Kafka sink with its checkpoint topic on the same cluster, Snowflake (the channel's offset token) or Iceberg (a marker in each snapshot). Any other combination is rejected at load. On SQL Server, a transaction delivered in several batches replays from its start after a crash. The default, at_least_once, loses nothing and replays at most about one second of delivered events after a crash."
+q = "Can rustcdc replay events after a crash?"
+a = "Yes. With the default at_least_once contract, all events since the durable checkpoint can replay. The checkpoint interval is a scheduling target. For effectively_once, use transactional Kafka with same-cluster checkpoint storage, Snowflake or Iceberg. SQL Server can replay a split transaction from its start."
 
 [[extra.faq]]
-q = "Is rustcdc a server or a library?"
-a = "Both, from one repository at one version. rustcdc-server is a configured binary and container image. rustcdc is a Rust crate you embed, where you own the poll loop and the sink. The server is the library plus configuration, sinks, state backends and an operational surface."
+q = "How do I check a CDC pipeline before starting capture?"
+a = "Run rustcdc validate-config -c cdc.toml for local validation. Run rustcdc doctor pipeline -c cdc.toml --json to check live prerequisites. Review unknown results before starting capture."
 
 [[extra.faq]]
-q = "How does rustcdc compare to Debezium?"
-a = "Both capture row changes from database logs. Debezium runs on the JVM, usually inside Kafka Connect; rustcdc is a single Rust binary or an embeddable crate with no JVM and no Connect cluster, and it writes to Iceberg, Snowflake, Databricks and HTTP as well as Kafka. Debezium covers more databases. rustcdc can emit Debezium's change-event JSON for PostgreSQL (experimental) and registers Debezium-compatible key schemas."
-
-[[extra.faq]]
-q = "Does rustcdc need Kafka Connect or a JVM?"
-a = "No. It is a single binary with neither, and ships as a distroless multi-architecture container image."
-
-# Left-hand documentation navigation. Declared here rather than derived from the
-# filesystem so the order is editorial — what a reader needs first, not alphabetical.
+q = "Does rustcdc require Kafka Connect or a JVM?"
+a = "No. Run rustcdc-server as a standalone binary or container, or embed the rustcdc crate in a Rust application using Tokio."
 
 [[extra.nav]]
 title = "Start"

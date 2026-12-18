@@ -13,7 +13,7 @@
 #
 # Services
 # ─────────
-#   postgres  — PostgreSQL 18 with wal_level=logical
+#   postgres  — PostgreSQL 19 with wal_level=logical
 #   rustcdc   — the CDC pipeline; creates its own state dirs on first start
 #   seeder    — generates ongoing changes every 2 s
 #
@@ -51,7 +51,7 @@ services:
     volumes:
       # init.sql runs once on first container start (skipped if pg-data exists).
       - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
-      # PostgreSQL 18 images keep their data under /var/lib/postgresql/<major>/docker.
+      # PostgreSQL 18+ images keep their data under /var/lib/postgresql/<major>/docker.
       - pg-data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d demo"]

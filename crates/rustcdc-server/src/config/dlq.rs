@@ -10,6 +10,7 @@ use super::schema::KafkaSecurityConfig;
 /// something that was never delivered — data loss, recorded rather than silent, but
 /// loss all the same. That is a trade an operator must choose; the default is to stop
 /// and page someone.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct DlqConfig {
     /// Turn quarantining on. With this `false` (the default) a non-recoverable
@@ -30,6 +31,7 @@ impl Default for DlqConfig {
     }
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DlqTarget {
@@ -65,6 +67,7 @@ pub enum DlqTarget {
 /// Credentials come from the standard AWS chain — environment, profile, IMDS, EKS web
 /// identity — the same chain the `glue` codec, the S3 Tables catalog and MSK IAM use. There
 /// is deliberately nowhere to write an access key.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct SqsDlqConfig {
@@ -98,6 +101,7 @@ fn default_sqs_message_group_id() -> String {
 /// rather than the write being refused. See `dlq/sqs.rs` for why that is the right trade.
 pub const SQS_MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct FileDlqConfig {
     /// Destination JSONL path. The parent directory is created if missing.
@@ -122,6 +126,7 @@ impl Default for FileDlqConfig {
     }
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct KafkaDlqConfig {
     pub brokers: String,

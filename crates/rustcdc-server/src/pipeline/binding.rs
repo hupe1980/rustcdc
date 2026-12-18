@@ -1,5 +1,6 @@
 //! Pipeline assembly: build a [`rustcdc::TableRouter`] from configuration.
 
+use crate::config::pipeline::resolve_routes;
 use crate::config::schema::AppConfig;
 use crate::error::AppError;
 use crate::pipeline::router::{self, TableRouter};
@@ -53,11 +54,7 @@ pub struct BuiltRouter {
 /// * A `[[sinks]]` entry is declared that no route references.
 /// * A glob pattern in a route is syntactically invalid.
 pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
-    // Reference errors are decided before anything is built. Building first and checking
-    // after would open a Kafka producer, an HTTP client and a TLS handshake per named sink
-    // only to drop them, and would report a typo'd route name after the connection
-    // attempts rather than before.
-    validate_route_references(&config.pipeline.routes, &config.sinks)?;
+    let named = resolve_routes(&config.pipeline.routes, &config.sinks)?;
 
     // Each sink preflights the topics *it* will be asked for, not the pipeline's whole
     // table list. A named sink behind `table_pattern = "public.orders"` that demanded a
@@ -112,44 +109,9 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
         });
     }
 
-    // Named sinks are built inside the route loop rather than up front, because a sink's
-    // build context depends on which route claims it — a sink preflights the tables its
-    // own route sends it. `validate_route_references` has already established both
-    // invariants this loop relies on; they are re-checked here because violating either
-    // would mean building a producer twice or not at all, and a `?` is cheaper than
-    // trusting a caller two hundred lines away.
-    let declared: std::collections::HashMap<&str, &crate::config::sink::SinkConfig> = config
-        .sinks
-        .iter()
-        .map(|named| (named.name.as_str(), &named.sink))
-        .collect();
-    let mut claimed: std::collections::HashSet<&str> =
-        std::collections::HashSet::with_capacity(config.sinks.len());
-
-    let mut routes: Vec<(String, crate::sink::SinkBinding)> =
-        Vec::with_capacity(config.pipeline.routes.len());
-
-    for (index, route) in config.pipeline.routes.iter().enumerate() {
-        let sink_config = declared.get(route.sink.as_str()).ok_or_else(|| {
-            AppError::Config(Box::new(crate::error::ConfigError::Invalid(format!(
-                "pipeline route references unknown sink {:?}; \
-                 add a [[sinks]] entry with that name",
-                route.sink
-            ))))
-        })?;
-        if !claimed.insert(route.sink.as_str()) {
-            // The old loop consumed bindings out of a map, so the second route to name a
-            // sink reported "unknown sink" for one that was plainly declared. Whatever
-            // this says, it should not say that.
-            return Err(AppError::Config(Box::new(
-                crate::error::ConfigError::Invalid(format!(
-                    "sink {:?} is referenced by more than one [[pipeline.routes]] entry; \
-                     one binding cannot serve two routes",
-                    route.sink
-                )),
-            )));
-        }
-        let probes = route_probes.get(index).cloned().unwrap_or_default();
+    let mut routes = Vec::with_capacity(named.len());
+    for ((route, sink_config), probes) in config.pipeline.routes.iter().zip(named).zip(route_probes)
+    {
         let binding = sink::build_binding(
             sink_config,
             &context_for(format!("sinks.{}", route.sink), probes),
@@ -176,72 +138,6 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
         sink_metrics,
         child_chains: take_chains(),
     })
-}
-
-/// Check that `[[pipeline.routes]]` and `[[sinks]]` name each other consistently.
-///
-/// Runs before any sink is constructed, so a naming mistake costs no connection attempt.
-/// Three distinct errors, because they have three distinct fixes:
-///
-/// * a route naming a sink that does not exist — a typo, or a missing `[[sinks]]` entry;
-/// * a `[[sinks]]` entry no route names — inert configuration, and the shape a mistyped
-///   route leaves behind, which would otherwise be built, connected and dropped unused;
-/// * two routes naming the same sink — one binding cannot serve two routes, and the
-///   second route would otherwise silently lose its sink.
-fn validate_route_references(
-    routes: &[crate::config::pipeline::RouteConfig],
-    sinks: &[crate::config::sink::NamedSinkConfig],
-) -> Result<(), AppError> {
-    fn invalid(message: String) -> AppError {
-        AppError::Config(Box::new(crate::error::ConfigError::Invalid(message)))
-    }
-
-    if routes.is_empty() {
-        if !sinks.is_empty() {
-            let mut declared: Vec<&str> = sinks.iter().map(|s| s.name.as_str()).collect();
-            declared.sort_unstable();
-            return Err(invalid(format!(
-                "[[sinks]] entries {declared:?} are declared but [[pipeline.routes]] is empty, \
-                 so none of them can ever receive an event. Add routes that reference them, \
-                 or remove the entries."
-            )));
-        }
-        return Ok(());
-    }
-
-    let declared: std::collections::HashSet<&str> = sinks.iter().map(|s| s.name.as_str()).collect();
-    let mut claimed: std::collections::HashSet<&str> = std::collections::HashSet::new();
-
-    for route in routes {
-        if !declared.contains(route.sink.as_str()) {
-            return Err(invalid(format!(
-                "pipeline route {:?} references unknown sink {:?}; \
-                 add a [[sinks]] entry with that name",
-                route.table_pattern, route.sink
-            )));
-        }
-        if !claimed.insert(route.sink.as_str()) {
-            return Err(invalid(format!(
-                "two [[pipeline.routes]] entries both reference sink {:?}. A named sink is \
-                 owned by exactly one route; give the second route its own [[sinks]] entry, \
-                 or merge the two patterns into one route.",
-                route.sink
-            )));
-        }
-    }
-
-    let mut unused: Vec<&str> = declared.difference(&claimed).copied().collect();
-    if !unused.is_empty() {
-        unused.sort_unstable();
-        return Err(invalid(format!(
-            "[[sinks]] entries {unused:?} are declared but no [[pipeline.routes]] entry \
-             references them. A named sink with no route never receives an event, and \
-             building it opens a client and a connection for nothing; either add a route \
-             with `sink = \"<name>\"` or remove the entry."
-        )));
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -298,7 +194,7 @@ mod tests {
         let sinks = vec![stdout_sink("archive"), stdout_sink("forgotten")];
         let routes = vec![route("public.*", "archive")];
 
-        let err = super::validate_route_references(&routes, &sinks)
+        let err = super::resolve_routes(&routes, &sinks)
             .expect_err("an unreferenced named sink must be refused");
         let message = err.to_string();
         assert!(message.contains("forgotten"), "{message}");
@@ -310,8 +206,7 @@ mod tests {
         let sinks = vec![stdout_sink("archive")];
         let routes = vec![route("public.*", "arcive")];
 
-        let err =
-            super::validate_route_references(&routes, &sinks).expect_err("typo must be refused");
+        let err = super::resolve_routes(&routes, &sinks).expect_err("typo must be refused");
         assert!(err.to_string().contains("arcive"), "{err}");
     }
 
@@ -323,8 +218,7 @@ mod tests {
         let sinks = vec![stdout_sink("archive")];
         let routes = vec![route("public.*", "archive"), route("audit.*", "archive")];
 
-        let err =
-            super::validate_route_references(&routes, &sinks).expect_err("sharing must be refused");
+        let err = super::resolve_routes(&routes, &sinks).expect_err("sharing must be refused");
         let message = err.to_string();
         assert!(message.contains("exactly one route"), "{message}");
     }
@@ -378,7 +272,7 @@ mod tests {
 
     #[test]
     fn a_routeless_pipeline_with_no_named_sinks_is_accepted() {
-        super::validate_route_references(&[], &[]).expect("the single-sink shape stays valid");
+        super::resolve_routes(&[], &[]).expect("the single-sink shape stays valid");
     }
 
     /// The regression this whole side channel exists for.

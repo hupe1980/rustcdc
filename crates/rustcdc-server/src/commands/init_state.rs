@@ -8,9 +8,24 @@ pub async fn execute(args: InitStateArgs, config_path: Option<&Path>) -> Result<
     let config_path = config_path.ok_or(ConfigError::NoConfigFile)?;
     let config = config::load(config_path)?;
 
+    let backend = &config.state.offset.backend;
+    if matches!(
+        backend,
+        StateBackend::Redis(_) | StateBackend::Postgresql(_)
+    ) {
+        if args.force {
+            return Err(AppError::Other("init-state never resets a remote checkpoint. Use a new namespace for a new pipeline.".into()));
+        }
+        crate::state::offset::remote::initialize(backend).await?;
+        println!(
+            "Initialized empty checkpoint state. Run the pipeline with the same configuration."
+        );
+        return Ok(());
+    }
+
     let StateBackend::KafkaTopic(kafka_state) = &config.state.offset.backend else {
         return Err(AppError::Other(
-            "init-state requires state.backend.type = \"kafka_topic\" in config".to_string(),
+            "init-state requires a kafka_topic, postgresql or redis checkpoint backend".to_string(),
         ));
     };
 

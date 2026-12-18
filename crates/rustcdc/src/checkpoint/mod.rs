@@ -465,6 +465,12 @@ impl std::fmt::Debug for StoredCheckpoint {
 /// Checkpoint abstraction for durable source progress.
 #[async_trait]
 pub trait Checkpoint: Send + Sync {
+    /// Refuse new work when a shared store loses ownership. Keep this check
+    /// local and nonblocking. The store must also fence the durable write itself.
+    fn ensure_active(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Durably persist `offset` and the running committed-event count.
     ///
     /// **Must be durable on return**, not merely buffered: the runtime treats a
@@ -1179,6 +1185,24 @@ pub struct StoredCheckpointRecord {
 }
 
 impl StoredCheckpointRecord {
+    /// Decode a stored position with the same connector checks as a file checkpoint.
+    pub fn decode_offset(&self) -> Result<Box<dyn Offset>> {
+        let encoded = serde_json::to_vec(&self.offset)?;
+        let offset: Box<dyn Offset> = match self.source_type.as_str() {
+            "postgres" => Box::new(PostgresOffset::from_bytes(&encoded)?),
+            "mysql" => Box::new(MysqlOffset::from_bytes(&encoded)?),
+            "mariadb" => {
+                // Validate MariaDB checkpoints with the MySQL offset schema but
+                // preserve the source namespace for strict resume checks.
+                let _validated = MysqlOffset::from_bytes(&encoded)?;
+                Box::new(GenericOffset::new("mariadb", encoded))
+            }
+            "sqlserver" => Box::new(SqlServerOffset::from_bytes(&encoded)?),
+            other => Box::new(GenericOffset::new(other, encoded)),
+        };
+        Ok(offset)
+    }
+
     /// Assemble a record from its three fields.
     pub fn new(
         source_type: impl Into<String>,
@@ -1441,20 +1465,13 @@ impl FileCheckpointInner {
             return Ok(None);
         };
 
-        let encoded = serde_json::to_vec(&record.offset)?;
-        let offset: Box<dyn Offset> = match record.source_type.as_str() {
-            "postgres" => Box::new(PostgresOffset::from_bytes(&encoded)?),
-            "mysql" => Box::new(MysqlOffset::from_bytes(&encoded)?),
-            "mariadb" => {
-                // Validate MariaDB checkpoints with the MySQL offset schema but
-                // preserve the source namespace for strict resume checks.
-                let _validated = MysqlOffset::from_bytes(&encoded)?;
-                Box::new(GenericOffset::new("mariadb", encoded))
-            }
-            "sqlserver" => Box::new(SqlServerOffset::from_bytes(&encoded)?),
-            other => Box::new(GenericOffset::new(other, encoded)),
-        };
-        Ok(Some(offset))
+        StoredCheckpointRecord::new(
+            record.source_type,
+            record.committed_event_count,
+            record.offset,
+        )
+        .decode_offset()
+        .map(Some)
     }
 
     fn committed_count_blocking(&self) -> Result<u64> {

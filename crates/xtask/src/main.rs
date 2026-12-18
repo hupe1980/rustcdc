@@ -338,13 +338,22 @@ fn bench(args: &[String]) -> Result<(), String> {
 /// settings below are the Dockerfile's. Its own target directory keeps those settings from
 /// invalidating the ordinary release cache.
 fn pipeline_bench(args: &[String]) -> Result<(), String> {
-    if args.iter().any(|arg| arg == "--smoke") {
-        let rest: Vec<String> = args
-            .iter()
-            .filter(|arg| *arg != "--smoke")
-            .cloned()
-            .collect();
-        return pipeline_smoke(&rest);
+    const USAGE: &str = "cargo xtask pipeline-bench [--smoke]
+\
+        Use Docker to measure both delivery contracts. --smoke checks correctness only.
+\
+        Example: PIPELINE_BENCH_PARTITIONS=4 PIPELINE_BENCH_BATCH_BYTES=262144 cargo xtask pipeline-bench
+\
+        See site/content/docs/performance.md for controls. Save target/pipeline-bench.json before the next run.";
+    // Passing arbitrary arguments to libtest allows a filter to skip the only benchmark.
+    match args {
+        [] => {}
+        [flag] if flag == "--smoke" => return pipeline_smoke(),
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        _ => return Err(USAGE.to_owned()),
     }
     let root = workspace_root()?;
     let target = root.join("target").join("pipeline-bench");
@@ -380,7 +389,7 @@ fn pipeline_bench(args: &[String]) -> Result<(), String> {
             "pipeline_bench",
         ])
         .args(["--", "--ignored", "--nocapture"])
-        .args(args)
+        .args(["--exact", "pipeline_bench"])
         .env("RUSTFLAGS", rustflags)
         .env(
             "PIPELINE_BENCH_BINARY",
@@ -391,7 +400,7 @@ fn pipeline_bench(args: &[String]) -> Result<(), String> {
 
 /// The bench's harness as a correctness check: both contracts end to end, a small load, no long
 /// transaction, a debug binary. What CI runs on every pull request; the card is not a measurement.
-fn pipeline_smoke(args: &[String]) -> Result<(), String> {
+fn pipeline_smoke() -> Result<(), String> {
     let root = workspace_root()?;
     run(Command::new("cargo")
         .args([
@@ -407,7 +416,7 @@ fn pipeline_smoke(args: &[String]) -> Result<(), String> {
     run(Command::new("cargo")
         .args(["test", "-p", "rustcdc-server", "--all-features", "--locked"])
         .args(["--test", "pipeline_bench", "--", "--ignored", "--nocapture"])
-        .args(args)
+        .args(["--exact", "pipeline_bench"])
         .env(
             "PIPELINE_BENCH_BINARY",
             root.join("target").join("debug").join("rustcdc"),
@@ -488,4 +497,10 @@ fn npm(args: &[&str]) -> Result<(), String> {
     } else {
         Err(format!("npm {} failed with {status}", args.join(" ")))
     }
+}
+
+#[test]
+fn pipeline_filters_cannot_turn_a_skipped_run_green() {
+    assert!(pipeline_bench(&["bad-filter".to_owned()]).is_err());
+    assert!(pipeline_bench(&["--smoke".to_owned(), "bad-filter".to_owned()]).is_err());
 }

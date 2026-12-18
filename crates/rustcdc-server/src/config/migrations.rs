@@ -27,13 +27,22 @@ pub fn load_and_migrate_value(
 ///
 /// 1. **Source**: flatten `source.<kind>.*` sub-tables into `source.*` with `type = "<kind>"`.
 /// 2. **Sink**: reject removed sink types (`avro`, `otel`).
-/// 3. **Pipeline**: hoist top-level `transforms`/`transform_runtime` into `[pipeline]`.
-/// 4. **Format**: remove deprecated global `[format]` section.
-/// 5. **State**: split flat `[state]` (dir/backend) into `[state.offset]` + `[state.schema_history]`.
+/// 3. **State**: split flat `[state]` (dir/backend) into `[state.offset]` + `[state.schema_history]`.
 fn normalize(mut raw: serde_json::Value) -> Result<serde_json::Value, ConfigError> {
     raw = normalize_source(raw)?;
     normalize_sink(&raw)?;
-    raw = normalize_pipeline(raw);
+    // Hoisting a root array could overwrite an entire masking policy.
+    for (key, replacement) in [
+        ("transforms", "[[pipeline.transforms]]"),
+        ("transform_runtime", "[pipeline.transform_runtime]"),
+        ("format", "the codec for each sink"),
+    ] {
+        if raw.get(key).is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "top-level {key} was removed. Use {replacement}"
+            )));
+        }
+    }
     raw = normalize_state(raw)?;
     Ok(raw)
 }
@@ -69,27 +78,38 @@ fn normalize_source(mut raw: serde_json::Value) -> Result<serde_json::Value, Con
             sub_key
         };
 
-        let sub_value = source
-            .get(sub_key)
+        if source.contains_key("kind") {
+            return Err(ConfigError::Invalid(format!(
+                "remove source.kind. The [source.{sub_key}] table already selects the driver"
+            )));
+        }
+        // A stray table filter would disappear when flattening, broadening capture.
+        if let Some(key) = source
+            .keys()
+            .find(|k| *k != sub_key && *k != "require_primary")
+        {
+            return Err(ConfigError::Invalid(format!(
+                "unrecognised key source.{key}. Put driver settings under [source.{sub_key}]"
+            )));
+        }
+        let mut new_source = source[sub_key]
+            .as_object()
             .cloned()
-            .unwrap_or(serde_json::Value::Object(Default::default()));
-
-        let mut new_source = serde_json::Map::new();
-        new_source.insert(
-            "type".to_string(),
-            serde_json::Value::String(canonical_type.to_string()),
-        );
-
+            .ok_or_else(|| ConfigError::Invalid(format!("source.{sub_key} must be a table")))?;
+        if new_source.contains_key("type") {
+            return Err(ConfigError::Invalid(format!(
+                "source.{sub_key}.type conflicts with the driver selected by [source.{sub_key}]"
+            )));
+        }
+        new_source.insert("type".into(), canonical_type.into());
         if let Some(rp) = source.get("require_primary") {
-            new_source.insert("require_primary".to_string(), rp.clone());
-        }
-
-        if let Some(sub_obj) = sub_value.as_object() {
-            for (k, v) in sub_obj {
-                new_source.insert(k.clone(), v.clone());
+            if new_source.contains_key("require_primary") {
+                return Err(ConfigError::Invalid(format!(
+                    "set require_primary only once, under [source] or [source.{sub_key}]"
+                )));
             }
+            new_source.insert("require_primary".into(), rp.clone());
         }
-
         raw["source"] = serde_json::Value::Object(new_source);
     }
     Ok(raw)
@@ -121,38 +141,6 @@ fn normalize_sink(raw: &serde_json::Value) -> Result<(), ConfigError> {
     }
 
     Ok(())
-}
-
-fn normalize_pipeline(mut raw: serde_json::Value) -> serde_json::Value {
-    // Total rather than `.expect("config is a JSON object")`: figment can hand us a
-    // non-object document (an empty file, or a TOML array at the root), and a panic in
-    // the config loader is the worst possible way to report a malformed file. A
-    // non-object simply has nothing to hoist; the typed deserialise reports it properly.
-    let Some(obj) = raw.as_object_mut() else {
-        return raw;
-    };
-    let transforms = obj.remove("transforms");
-    let transform_runtime = obj.remove("transform_runtime");
-
-    if transforms.is_some() || transform_runtime.is_some() {
-        let existing_pipeline = obj
-            .get("pipeline")
-            .and_then(|v| v.as_object())
-            .cloned()
-            .unwrap_or_default();
-        let mut pipeline = existing_pipeline;
-        if let Some(t) = transforms {
-            pipeline.insert("transforms".to_string(), t);
-        }
-        if let Some(tr) = transform_runtime {
-            pipeline.insert("transform_runtime".to_string(), tr);
-        }
-        obj.insert("pipeline".to_string(), serde_json::Value::Object(pipeline));
-    }
-
-    // Remove deprecated global [format] section.
-    obj.remove("format");
-    raw
 }
 
 /// Split the legacy flat `[state]` table into `state.offset` / `state.schema_history`.

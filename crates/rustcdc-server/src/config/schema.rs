@@ -13,6 +13,7 @@ use std::path::PathBuf;
 // Top-level versioned config document
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct AppConfig {
     /// Must be `"v1"`.  Legacy configs with `api_version = "v1alpha1"` are
@@ -82,6 +83,7 @@ pub struct AppConfig {
 }
 
 /// Non-blocking backfill (DBLog watermark).
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct IncrementalSnapshotConfig {
     /// Tables to backfill, `"schema.table"` format, processed in order.
@@ -143,9 +145,7 @@ impl IncrementalSnapshotConfig {
     ///
     /// Distinct from "is the machinery active": a declared section with no tables still
     /// installs the incremental-snapshot driver, which is what makes `execute_snapshot`
-    /// available. This answers only the narrower question, and is what the mutual
-    /// exclusion with `snapshot_tables` turns on — an empty list bootstraps nothing and
-    /// so cannot conflict with anything.
+    /// available. Both configurations exclude blocking snapshots.
     pub fn backfills_at_startup(&self) -> bool {
         !self.tables.is_empty()
     }
@@ -212,6 +212,7 @@ impl AppConfig {
 /// *arbitrary suffix* of that batch on failure, not one event. A contract whose loss
 /// boundary an operator cannot predict is not a contract. Use
 /// `at_least_once` and deduplicate in the sink on a key you control.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryContract {
@@ -280,6 +281,7 @@ impl DeliveryContract {
 // Admin API
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct AdminConfig {
     /// Whether the admin HTTP server is enabled (default: true).
@@ -406,6 +408,7 @@ pub struct AdminConfig {
 }
 
 /// The operator console: the admin API's own client, served at `/ui`.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AdminUiConfig {
     /// Serve it (default: true). It grants nothing: every request it makes is authorised by
@@ -498,6 +501,7 @@ fn decode_hex_secret<const N: usize>(
         .ok_or_else(refused)
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct AdminTlsConfig {
     /// PEM-encoded server certificate chain file.
@@ -515,6 +519,7 @@ pub struct AdminTlsConfig {
     pub require_client_cert: bool,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AdminProbeAuthMode {
@@ -563,6 +568,7 @@ fn default_admin_token_manifest_refresh_ms() -> u64 {
 // Observability
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ObservabilityConfig {
     /// OTLP traces endpoint.  `None` disables trace export.
@@ -652,6 +658,7 @@ fn default_service_name() -> String {
 // Runtime tuning
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct RuntimeTuningConfig {
     #[serde(default = "default_max_buffer")]
@@ -775,6 +782,7 @@ pub struct RuntimeTuningConfig {
 }
 
 /// How a row's table shape (`Event::shape`) is delivered.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RowShapeDelivery {
@@ -788,6 +796,7 @@ pub enum RowShapeDelivery {
 }
 
 /// Where a delivered batch is allowed to end.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeTransactionBoundaryPolicy {
@@ -815,6 +824,7 @@ pub enum RuntimeTransactionBoundaryPolicy {
 /// metadata, or a primary key whose columns are present in the row image. Anything
 /// else passes through and is counted, because at-least-once is the documented
 /// contract while dropping a distinct row is unrecoverable.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct RuntimeIdempotencyConfig {
     /// Enable the sliding-window duplicate guard (default: `true`).
@@ -845,6 +855,7 @@ impl Default for RuntimeIdempotencyConfig {
     }
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeTransformErrorPolicy {
@@ -855,6 +866,7 @@ pub enum RuntimeTransformErrorPolicy {
     DeadLetter,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimePostCommitSourceConfirmPolicy {
@@ -863,6 +875,7 @@ pub enum RuntimePostCommitSourceConfirmPolicy {
     FailFast,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct RuntimeConnectionRetryConfig {
     #[serde(default = "bool_true")]

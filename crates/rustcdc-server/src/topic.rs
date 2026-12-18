@@ -107,6 +107,7 @@ impl Placeholder {
 /// accepted — it simply reads as a four-segment name. Rewriting it would be a change
 /// nobody asked for, and `.` is refused as a [`TopicNamingConfig::replacement`] for the
 /// mirror-image reason.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InvalidCharacterPolicy {
@@ -130,6 +131,7 @@ pub enum InvalidCharacterPolicy {
 }
 
 /// How rendered topic names are made legal.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct TopicNamingConfig {
     /// Policy for characters outside `[a-zA-Z0-9._-]`. Default: `reject`.

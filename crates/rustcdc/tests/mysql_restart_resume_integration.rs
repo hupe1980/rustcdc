@@ -13,6 +13,7 @@
 mod matrix;
 
 use rustcdc::source::Source;
+use rustcdc::source::mysql::ServerFlavor;
 use rustcdc::{MysqlConnection, MysqlSourceConfig, TransportConfig, checkpoint::MysqlOffset};
 use testcontainers::{
     GenericImage, ImageExt,
@@ -43,9 +44,9 @@ async fn connect_admin_pool(dsn: &str) -> rustcdc::Result<sqlx::MySqlPool> {
 }
 
 /// Returns how many events a second session receives after a clean shutdown with no DML.
-async fn replayed_after_clean_restart(image: &str, tag: &str) -> rustcdc::Result<usize> {
+async fn replayed_after_clean_restart(flavor: ServerFlavor, tag: &str) -> rustcdc::Result<usize> {
     install_rustls_provider();
-    let container = GenericImage::new(image, tag)
+    let container = GenericImage::new(flavor.source_name(), tag)
         .with_exposed_port(3306.tcp())
         .with_wait_for(WaitFor::message_on_stderr("ready for connections"))
         .with_env_var("MYSQL_ROOT_PASSWORD", "rootpass")
@@ -77,6 +78,7 @@ async fn replayed_after_clean_restart(image: &str, tag: &str) -> rustcdc::Result
         .map_err(|error| rustcdc::Error::SourceError(error.to_string()))?;
 
     let config = MysqlSourceConfig {
+        server_flavor: flavor,
         host: host.to_string(),
         port,
         user: "root".into(),
@@ -151,7 +153,7 @@ async fn replayed_after_clean_restart(image: &str, tag: &str) -> rustcdc::Result
     // ── Session 2: resume from that checkpoint, no new DML ───────────────────
     let mut connection = MysqlConnection::new(config);
     connection.connect().await?;
-    let offset = MysqlOffset::new("mysql", file, pos, String::new());
+    let offset = MysqlOffset::new(flavor.source_name(), file, pos, String::new());
     let mut stream = connection.start_stream(Some(&offset)).await?;
 
     let mut replayed = Vec::new();
@@ -181,7 +183,8 @@ async fn mysql_restart_delivers_nothing_new() -> rustcdc::Result<()> {
         return Ok(());
     }
     let replayed =
-        replayed_after_clean_restart("mysql", matrix::full(matrix::Engine::Mysql)).await?;
+        replayed_after_clean_restart(ServerFlavor::Mysql, matrix::full(matrix::Engine::Mysql))
+            .await?;
     assert_eq!(
         replayed, 0,
         "a clean restart with no new writes must deliver nothing; the binlog coordinate \
@@ -198,7 +201,8 @@ async fn mariadb_restart_delivers_nothing_new() -> rustcdc::Result<()> {
         return Ok(());
     }
     let replayed =
-        replayed_after_clean_restart("mariadb", matrix::full(matrix::Engine::Mariadb)).await?;
+        replayed_after_clean_restart(ServerFlavor::MariaDb, matrix::full(matrix::Engine::Mariadb))
+            .await?;
     assert_eq!(
         replayed, 0,
         "a clean restart with no new writes must deliver nothing on MariaDB either"

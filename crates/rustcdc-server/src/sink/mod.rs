@@ -28,8 +28,8 @@ pub(crate) fn dead_letter_reasons() -> impl Iterator<Item = &'static str> {
     iceberg::Reason::ALL.iter().map(|reason| reason.as_str())
 }
 pub(crate) use kafka::enforce_durable_confirmation;
-pub(crate) use kafka::kafka_builder;
 pub use kafka::{KafkaSink, KafkaTransactionHandle};
+pub(crate) use kafka::{TopicWrite, kafka_builder};
 pub use rustcdc::sink::{FanOutChild, FanOutSinkAdapter as FanOutSink, FileJsonlSink, StdoutSink};
 pub use snowflake::SnowflakeSink;
 pub use zerobus::ZerobusSink;

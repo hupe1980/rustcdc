@@ -30,6 +30,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 mod config;
+mod validation;
+pub use validation::{MysqlPrerequisites, MysqlTableSelection};
 mod connections;
 /// GTID sets, which the incremental snapshot brackets chunk reads with.
 ///
@@ -77,8 +79,9 @@ const MAX_EVENTS_PER_POLL: usize = 1_000;
 ///
 /// Both MySQL and MariaDB use the same binlog wire protocol and `mysql_async`
 /// driver. The flavor affects `source_type()` (and therefore checkpoint file
-/// names) and structured log labels, but not connection or decoding logic.
+/// names), log labels, positioning and binary log status queries.
 #[non_exhaustive]
+#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerFlavor {
@@ -109,6 +112,7 @@ impl ServerFlavor {
 }
 
 /// Configuration for a MySQL CDC connection.
+#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MysqlSourceConfig {
     /// Server hostname or IP.
@@ -135,7 +139,7 @@ pub struct MysqlSourceConfig {
     /// Defaults to `0`, which the server rejects — deliberately, as a tripwire. Two
     /// connectors sharing an id silently steal each other's binlog stream.
     pub server_id: u32,
-    /// Position by GTID set rather than by binlog file and position.
+    /// Position by MySQL GTID set. Leave false for MariaDB.
     ///
     /// Binlog coordinates are server-local, so a file+position resume after a failover
     /// reads an unrelated point in an unrelated file. Enable this wherever failover is
@@ -1177,8 +1181,7 @@ impl MysqlConnection {
             let connections = MysqlConnections::for_config(&self.config, MySqlPool::new(opts));
             log_connection_mode(&self.config, &connections);
 
-            // Verify the connection works before storing.
-            tokio::time::timeout(
+            let mut conn = tokio::time::timeout(
                 Duration::from_secs(self.config.conn_timeout_secs),
                 connections.get_conn(),
             )
@@ -1191,8 +1194,10 @@ impl MysqlConnection {
                 ))
             })?;
 
-            let backend = LiveValidationBackend { pool: &connections };
-            Self::validate_with_backend(&self.config, &backend).await?;
+            let mut observed = MysqlPrerequisites::default();
+            observed.observe(&mut conn, self.config.server_flavor).await;
+            observed.validate(&self.config)?;
+            drop(conn);
 
             let heartbeat_task = self.start_heartbeat(connections.clone());
 
@@ -1293,106 +1298,6 @@ impl MysqlConnection {
         resume_from: Option<&dyn Offset>,
     ) -> Result<Box<dyn SnapshotHandle>> {
         self.start_snapshot_internal(tables, resume_from).await
-    }
-
-    async fn validate_with_backend(
-        config: &MysqlSourceConfig,
-        backend: &dyn ValidationBackend,
-    ) -> Result<()> {
-        if config.gtid_mode_enabled && !backend.gtid_mode_enabled().await? {
-            return Err(Error::SourceError(
-                "mysql GTID mode is required but not enabled".into(),
-            ));
-        }
-
-        if config.binlog_format_check && !backend.binlog_format_row().await? {
-            return Err(Error::SourceError(
-                "mysql binlog_format must be ROW for CDC".into(),
-            ));
-        }
-
-        if !backend.has_replication_privilege().await? {
-            return Err(Error::SourceError(
-                "mysql user lacks REPLICATION privilege".into(),
-            ));
-        }
-
-        if !backend.binlog_enabled().await? {
-            return Err(Error::SourceError(
-                "mysql binary logging is disabled (log_bin=OFF)".into(),
-            ));
-        }
-
-        // ── Row-image fidelity checks ─────────────────────────────────────────
-        //
-        // These three server variables determine whether the binlog carries enough
-        // information to produce a correct event. Each unsuitable value causes
-        // *silent* corruption rather than an error at decode time, so they must be
-        // rejected at connect() — before a single event is emitted.
-
-        // binlog_row_metadata: MySQL 8.0/8.4 default to MINIMAL, which omits column
-        // names and PK flags from TABLE_MAP. Without FULL, every streamed event gets
-        // synthetic `@N` column keys and `primary_key: None` — which also silently
-        // disables handoff dedup and incremental-snapshot override suppression, both
-        // of which key on the primary key.
-        // A `None` result means the server does not expose the variable at all (older
-        // MariaDB); skip rather than fail, since we cannot distinguish "unsupported"
-        // from "misconfigured" on such a server.
-        if let Some(row_metadata) = backend.binlog_row_metadata().await?
-            && !row_metadata.eq_ignore_ascii_case("FULL")
-        {
-            return Err(Error::SourceError(format!(
-                "binlog_row_metadata is '{row_metadata}' but rustcdc requires 'FULL'. \
-                     Anything less omits column names and primary-key flags from the \
-                     binlog, so streamed events would carry positional placeholder keys \
-                     ('@0', '@1', …) instead of real column names, and no primary key — \
-                     which additionally disables snapshot/stream duplicate suppression and \
-                     incremental-snapshot override suppression. \
-                     Neither default is suitable: MySQL 8 defaults to MINIMAL, MariaDB to \
-                     NO_LOG. Fix: SET GLOBAL binlog_row_metadata = FULL (and add \
-                     binlog_row_metadata=FULL to my.cnf / server config so it survives a \
-                     restart). Note this only affects binlog events written after the \
-                     change, so existing binlog content keeps the old encoding."
-            )));
-        }
-
-        // binlog_row_image: MINIMAL emits only changed columns in the after-image and
-        // only key columns in the before-image; NOBLOB omits unchanged BLOB/TEXT.
-        // A consumer upserting from a partial after-image erases every column absent
-        // from it, and nothing in the envelope marks the row as partial.
-        if let Some(row_image) = backend.binlog_row_image().await?
-            && !row_image.eq_ignore_ascii_case("FULL")
-        {
-            return Err(Error::SourceError(format!(
-                "mysql binlog_row_image is '{row_image}' but rustcdc requires 'FULL'. \
-                     With MINIMAL or NOBLOB the binlog records only a subset of columns, so \
-                     UPDATE after-images would be emitted as if complete while silently \
-                     missing columns — a consumer performing an upsert would erase them. \
-                     Fix: SET GLOBAL binlog_row_image = FULL (and persist it in my.cnf)."
-            )));
-        }
-
-        // binlog_row_value_options=PARTIAL_JSON makes the server emit JSON diffs
-        // (BinlogValue::JsonDiff) that the row decoder cannot convert to a value. The
-        // resulting error is raised before any checkpoint advance, so the connector
-        // re-reads the same event on restart and fails identically — a permanent stall
-        // that only an operator changing this variable can clear.
-        if let Some(row_value_options) = backend.binlog_row_value_options().await?
-            && !row_value_options.trim().is_empty()
-        {
-            return Err(Error::SourceError(format!(
-                "mysql binlog_row_value_options is '{row_value_options}' but rustcdc \
-                     requires it to be empty. PARTIAL_JSON makes the server write JSON diffs \
-                     instead of complete JSON values; rustcdc cannot apply those diffs, and \
-                     the resulting decode failure recurs on every restart because it happens \
-                     before the checkpoint advances — stalling the pipeline permanently. \
-                     Fix: SET GLOBAL binlog_row_value_options = '' (and persist it in \
-                     my.cnf)."
-            )));
-        }
-
-        let _ = backend.master_position().await?;
-        Ok(())
     }
 
     fn start_heartbeat(&self, pool: MysqlConnections) -> JoinHandle<()> {
@@ -1820,164 +1725,6 @@ impl Drop for MysqlStreamHandle {
     }
 }
 
-#[async_trait]
-trait ValidationBackend: Send + Sync {
-    async fn gtid_mode_enabled(&self) -> Result<bool>;
-    async fn binlog_format_row(&self) -> Result<bool>;
-    async fn has_replication_privilege(&self) -> Result<bool>;
-    async fn binlog_enabled(&self) -> Result<bool>;
-    async fn master_position(&self) -> Result<(String, u64)>;
-    /// `@@GLOBAL.binlog_row_metadata` — `FULL` or `MINIMAL`.
-    ///
-    /// MySQL 8.0/8.4 default to `MINIMAL`, under which `TABLE_MAP` events carry no
-    /// column names and no primary-key flags. The binlog decoder then synthesizes
-    /// positional placeholders (`@0`, `@1`, …) and reports `primary_key: None`.
-    ///
-    /// Returns `None` when the server does not expose the variable (older MariaDB),
-    /// in which case the check is skipped rather than failing the connection.
-    async fn binlog_row_metadata(&self) -> Result<Option<String>>;
-    /// `@@GLOBAL.binlog_row_image` — `FULL`, `MINIMAL`, or `NOBLOB`.
-    ///
-    /// Anything other than `FULL` yields partial before/after images that this
-    /// connector cannot distinguish from complete ones. `None` when unsupported.
-    async fn binlog_row_image(&self) -> Result<Option<String>>;
-    /// `@@GLOBAL.binlog_row_value_options` — empty, or `PARTIAL_JSON`.
-    ///
-    /// `PARTIAL_JSON` emits JSON diffs the row decoder cannot convert. `None` when
-    /// the server does not expose the variable (MariaDB).
-    async fn binlog_row_value_options(&self) -> Result<Option<String>>;
-}
-
-/// Read a global server variable, returning `None` when the server does not define it.
-///
-/// MySQL raises `ERROR 1193 (Unknown system variable)` for variables it does not
-/// support — notably `binlog_row_metadata` and `binlog_row_value_options`, which do
-/// not exist on MariaDB. Treating that as "not applicable" lets the same validation
-/// run against both flavors without failing MariaDB outright.
-async fn query_optional_global_var(pool: &MysqlConnections, expr: &str) -> Result<Option<String>> {
-    let mut conn = pool
-        .get_conn()
-        .await
-        .map_err(|error| error.context("failed to open connection for {expr}"))?;
-    match conn
-        .query_first::<Option<String>, _>(format!("SELECT {expr}"))
-        .await
-    {
-        Ok(value) => Ok(value.flatten()),
-        // Unknown system variable — the server does not support this setting.
-        Err(error) if error.to_string().contains("1193") => Ok(None),
-        Err(error) => Err(Error::SourceError(format!(
-            "failed to query {expr}: {error}"
-        ))),
-    }
-}
-
-struct LiveValidationBackend<'a> {
-    pool: &'a MysqlConnections,
-}
-
-#[async_trait]
-impl ValidationBackend for LiveValidationBackend<'_> {
-    async fn gtid_mode_enabled(&self) -> Result<bool> {
-        let mut conn = self
-            .pool
-            .get_conn()
-            .await
-            .map_err(|error| error.context("failed to query GTID mode"))?;
-        let mode: Option<String> = conn
-            .query_first("SELECT @@GLOBAL.GTID_MODE")
-            .await
-            .map_err(|error| Error::SourceError(format!("failed to query GTID mode: {error}")))?;
-        Ok(mode
-            .map(|value| value.eq_ignore_ascii_case("ON"))
-            .unwrap_or(false))
-    }
-
-    async fn binlog_format_row(&self) -> Result<bool> {
-        let mut conn = self
-            .pool
-            .get_conn()
-            .await
-            .map_err(|error| error.context("failed to query binlog format"))?;
-        let value: Option<String> = conn
-            .query_first("SELECT @@GLOBAL.BINLOG_FORMAT")
-            .await
-            .map_err(|error| {
-                Error::SourceError(format!("failed to query binlog format: {error}"))
-            })?;
-        Ok(value
-            .map(|item| item.eq_ignore_ascii_case("ROW"))
-            .unwrap_or(false))
-    }
-
-    async fn has_replication_privilege(&self) -> Result<bool> {
-        let mut conn = self
-            .pool
-            .get_conn()
-            .await
-            .map_err(|error| Error::SourceError(format!("failed to query grants: {error}")))?;
-        let grants: Vec<String> = conn
-            .query("SHOW GRANTS FOR CURRENT_USER()")
-            .await
-            .map_err(|error| Error::SourceError(format!("failed to query grants: {error}")))?;
-        Ok(grants.into_iter().any(|grant| {
-            let upper = grant.to_ascii_uppercase();
-            upper.contains("REPLICATION") || upper.contains("ALL PRIVILEGES")
-        }))
-    }
-
-    async fn binlog_enabled(&self) -> Result<bool> {
-        let mut conn = self
-            .pool
-            .get_conn()
-            .await
-            .map_err(|error| Error::SourceError(format!("failed to query log_bin: {error}")))?;
-        let value: Option<u8> = conn
-            .query_first("SELECT @@GLOBAL.LOG_BIN")
-            .await
-            .map_err(|error| Error::SourceError(format!("failed to query log_bin: {error}")))?;
-        Ok(value.unwrap_or_default() != 0)
-    }
-
-    async fn binlog_row_metadata(&self) -> Result<Option<String>> {
-        query_optional_global_var(self.pool, "@@GLOBAL.BINLOG_ROW_METADATA").await
-    }
-
-    async fn binlog_row_image(&self) -> Result<Option<String>> {
-        query_optional_global_var(self.pool, "@@GLOBAL.BINLOG_ROW_IMAGE").await
-    }
-
-    async fn binlog_row_value_options(&self) -> Result<Option<String>> {
-        query_optional_global_var(self.pool, "@@GLOBAL.BINLOG_ROW_VALUE_OPTIONS").await
-    }
-
-    async fn master_position(&self) -> Result<(String, u64)> {
-        let mut conn = self
-            .pool
-            .get_conn()
-            .await
-            .map_err(|error| error.context("failed to query master status"))?;
-        let mut row: mysql_async::Row = match conn.query_first("SHOW MASTER STATUS").await {
-            Ok(Some(row)) => row,
-            Ok(None) => {
-                return Err(Error::SourceError("mysql master status unavailable".into()));
-            }
-            Err(primary_error) => conn
-                .query_first("SHOW BINARY LOG STATUS")
-                .await
-                .map_err(|fallback_error| {
-                    Error::SourceError(format!(
-                        "failed to query mysql binary log status (SHOW MASTER STATUS error: {primary_error}; SHOW BINARY LOG STATUS error: {fallback_error})"
-                    ))
-                })?
-                .ok_or_else(|| Error::SourceError("mysql binary log status unavailable".into()))?,
-        };
-        let file: String = row.take(0).unwrap_or_default();
-        let pos: u64 = row.take(1).unwrap_or(4);
-        Ok((file, pos))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::row_shape;
@@ -1986,7 +1733,7 @@ mod tests {
         collections::VecDeque,
         sync::{
             Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicUsize, Ordering},
         },
     };
 
@@ -2007,76 +1754,12 @@ mod tests {
     use super::parse_mariadb_gtid_event;
     use super::{
         ConnectionState, MAX_EVENTS_PER_POLL, MysqlBinlogMessage, MysqlBinlogProvider,
-        MysqlConnection, MysqlRowChange, MysqlSnapshot, MysqlSnapshotHandle, MysqlStream,
-        MysqlStreamHandle, STREAM_POLL_INTERVAL_MS, StreamState, TableSnapshot, TableSnapshotState,
-        ValidationBackend,
+        MysqlConnection, MysqlPrerequisites, MysqlRowChange, MysqlSnapshot, MysqlSnapshotHandle,
+        MysqlStream, MysqlStreamHandle, STREAM_POLL_INTERVAL_MS, ServerFlavor, StreamState,
+        TableSnapshot, TableSnapshotState,
     };
     use crate::SecretString;
     use crate::ddl_capture::{DdlDialect, extract_captured_ddl};
-
-    struct MockValidationBackend {
-        gtid_mode_enabled: bool,
-        binlog_format_row: bool,
-        has_replication_privilege: bool,
-        binlog_enabled: bool,
-        master_position_called: Arc<AtomicBool>,
-        binlog_row_metadata: Option<String>,
-        binlog_row_image: Option<String>,
-        binlog_row_value_options: Option<String>,
-    }
-
-    impl Default for MockValidationBackend {
-        fn default() -> Self {
-            // Default to a correctly configured server so existing tests exercise the
-            // checks they were written for, not the row-image guards.
-            Self {
-                gtid_mode_enabled: false,
-                binlog_format_row: false,
-                has_replication_privilege: false,
-                binlog_enabled: false,
-                master_position_called: Arc::new(AtomicBool::new(false)),
-                binlog_row_metadata: Some("FULL".into()),
-                binlog_row_image: Some("FULL".into()),
-                binlog_row_value_options: Some(String::new()),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl ValidationBackend for MockValidationBackend {
-        async fn binlog_row_metadata(&self) -> crate::core::Result<Option<String>> {
-            Ok(self.binlog_row_metadata.clone())
-        }
-
-        async fn binlog_row_image(&self) -> crate::core::Result<Option<String>> {
-            Ok(self.binlog_row_image.clone())
-        }
-
-        async fn binlog_row_value_options(&self) -> crate::core::Result<Option<String>> {
-            Ok(self.binlog_row_value_options.clone())
-        }
-
-        async fn gtid_mode_enabled(&self) -> crate::core::Result<bool> {
-            Ok(self.gtid_mode_enabled)
-        }
-
-        async fn binlog_format_row(&self) -> crate::core::Result<bool> {
-            Ok(self.binlog_format_row)
-        }
-
-        async fn has_replication_privilege(&self) -> crate::core::Result<bool> {
-            Ok(self.has_replication_privilege)
-        }
-
-        async fn binlog_enabled(&self) -> crate::core::Result<bool> {
-            Ok(self.binlog_enabled)
-        }
-
-        async fn master_position(&self) -> crate::core::Result<(String, u64)> {
-            self.master_position_called.store(true, Ordering::Relaxed);
-            Ok(("mysql-bin.000001".into(), 4))
-        }
-    }
 
     #[test]
     fn config_validation_rejects_empty_fields() {
@@ -2307,98 +1990,103 @@ mod tests {
         assert!(capabilities.ddl_capture);
     }
 
-    #[tokio::test]
-    async fn validation_passes_when_prerequisites_are_satisfied() {
+    fn ready() -> MysqlPrerequisites {
+        MysqlPrerequisites {
+            writable: Some(true),
+            gtid_mode_enabled: Some(true),
+            binlog_format_row: Some(true),
+            full_metadata: Some(true),
+            full_image: Some(true),
+            complete_json: Some(true),
+            replication: Some(true),
+            binlog_enabled: Some(true),
+            position: Some(true),
+        }
+    }
+
+    #[test]
+    fn validation_requires_positive_evidence_for_each_guard() {
         let config = MysqlSourceConfig {
-            host: "localhost".into(),
-            port: 3306,
-            user: "cdc".into(),
-            password: "secret".into(),
-            database: "app".into(),
-            server_id: 10,
             gtid_mode_enabled: true,
-            binlog_format_check: true,
-            transport: TransportConfig::tls(),
-            conn_timeout_secs: 30,
-            stream_poll_interval_ms: STREAM_POLL_INTERVAL_MS,
-            max_events_per_poll: MAX_EVENTS_PER_POLL,
             ..Default::default()
         };
-        let backend = MockValidationBackend {
-            gtid_mode_enabled: true,
-            binlog_format_row: true,
-            has_replication_privilege: true,
-            binlog_enabled: true,
+        ready().validate(&config).unwrap();
+        for value in [Some(false), None] {
+            for (observed, field) in [
+                (
+                    MysqlPrerequisites {
+                        full_metadata: value,
+                        ..ready()
+                    },
+                    "binlog_row_metadata",
+                ),
+                (
+                    MysqlPrerequisites {
+                        full_image: value,
+                        ..ready()
+                    },
+                    "binlog_row_image",
+                ),
+                (
+                    MysqlPrerequisites {
+                        complete_json: value,
+                        ..ready()
+                    },
+                    "binlog_row_value_options",
+                ),
+                (
+                    MysqlPrerequisites {
+                        binlog_format_row: value,
+                        ..ready()
+                    },
+                    "binlog_format",
+                ),
+                (
+                    MysqlPrerequisites {
+                        gtid_mode_enabled: value,
+                        ..ready()
+                    },
+                    "GTID",
+                ),
+                (
+                    MysqlPrerequisites {
+                        replication: value,
+                        ..ready()
+                    },
+                    "REPLICATION SLAVE",
+                ),
+                (
+                    MysqlPrerequisites {
+                        binlog_enabled: value,
+                        ..ready()
+                    },
+                    "log_bin",
+                ),
+                (
+                    MysqlPrerequisites {
+                        position: value,
+                        ..ready()
+                    },
+                    "binary log status",
+                ),
+            ] {
+                let error = observed.validate(&config).unwrap_err();
+                assert!(error.to_string().contains(field), "{error}");
+            }
+        }
+        let maria = MysqlSourceConfig {
+            server_flavor: ServerFlavor::MariaDb,
+            binlog_format_check: false,
             ..Default::default()
         };
-
-        MysqlConnection::validate_with_backend(&config, &backend)
-            .await
-            .unwrap();
-        assert!(backend.master_position_called.load(Ordering::Relaxed));
-    }
-
-    /// Base config for the row-image fidelity guards below.
-    fn row_image_guard_config() -> MysqlSourceConfig {
-        MysqlSourceConfig {
-            host: "localhost".into(),
-            port: 3306,
-            user: "cdc".into(),
-            password: "secret".into(),
-            database: "app".into(),
-            server_id: 10,
-            gtid_mode_enabled: false,
-            binlog_format_check: true,
-            transport: TransportConfig::tls(),
-            conn_timeout_secs: 30,
-            stream_poll_interval_ms: STREAM_POLL_INTERVAL_MS,
-            max_events_per_poll: MAX_EVENTS_PER_POLL,
-            ..Default::default()
+        MysqlPrerequisites {
+            complete_json: None,
+            gtid_mode_enabled: None,
+            binlog_format_row: None,
+            ..ready()
         }
-    }
-
-    fn row_image_guard_backend() -> MockValidationBackend {
-        MockValidationBackend {
-            gtid_mode_enabled: false,
-            binlog_format_row: true,
-            has_replication_privilege: true,
-            binlog_enabled: true,
-            ..Default::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn validation_rejects_minimal_binlog_row_metadata() {
-        // MySQL 8's default. Without FULL the binlog carries no column names and no
-        // PK flags, so events would be emitted with `@0`/`@1` keys and no primary key.
-        let backend = MockValidationBackend {
-            binlog_row_metadata: Some("MINIMAL".into()),
-            ..row_image_guard_backend()
-        };
-
-        let error = MysqlConnection::validate_with_backend(&row_image_guard_config(), &backend)
-            .await
-            .expect_err("MINIMAL binlog_row_metadata must be rejected");
-        let message = error.to_string();
-        assert!(message.contains("binlog_row_metadata"), "{message}");
-        assert!(message.contains("FULL"), "{message}");
-    }
-
-    #[tokio::test]
-    async fn validation_rejects_non_full_binlog_row_image() {
-        for value in ["MINIMAL", "NOBLOB"] {
-            let backend = MockValidationBackend {
-                binlog_row_image: Some(value.into()),
-                ..row_image_guard_backend()
-            };
-
-            let error = MysqlConnection::validate_with_backend(&row_image_guard_config(), &backend)
-                .await
-                .expect_err("non-FULL binlog_row_image must be rejected");
-            let message = error.to_string();
-            assert!(message.contains("binlog_row_image"), "{message}");
-            assert!(message.contains(value), "{message}");
-        }
+        .validate(&maria)
+        .unwrap();
     }
 
     #[test]
@@ -2444,114 +2132,6 @@ mod tests {
         assert_eq!(advance_binlog_pos(9_999, 0), 9_999);
         // And it must not invent a position before the first real event either.
         assert_eq!(advance_binlog_pos(0, 0), 0);
-    }
-
-    #[tokio::test]
-    async fn validation_rejects_partial_json_row_value_options() {
-        // PARTIAL_JSON emits JSON diffs the row decoder cannot convert, and the failure
-        // recurs on every restart because it precedes any checkpoint advance.
-        let backend = MockValidationBackend {
-            binlog_row_value_options: Some("PARTIAL_JSON".into()),
-            ..row_image_guard_backend()
-        };
-
-        let error = MysqlConnection::validate_with_backend(&row_image_guard_config(), &backend)
-            .await
-            .expect_err("PARTIAL_JSON binlog_row_value_options must be rejected");
-        assert!(
-            error.to_string().contains("binlog_row_value_options"),
-            "{error}"
-        );
-    }
-
-    #[tokio::test]
-    async fn validation_skips_row_image_guards_when_server_lacks_the_variables() {
-        // MariaDB does not define binlog_row_metadata / binlog_row_value_options.
-        // `None` means "unsupported", which must not fail the connection.
-        let backend = MockValidationBackend {
-            binlog_row_metadata: None,
-            binlog_row_image: None,
-            binlog_row_value_options: None,
-            ..row_image_guard_backend()
-        };
-
-        MysqlConnection::validate_with_backend(&row_image_guard_config(), &backend)
-            .await
-            .expect("absent variables must be treated as not-applicable, not as a failure");
-    }
-
-    #[tokio::test]
-    async fn validation_rejects_missing_gtid_mode_when_required() {
-        let config = MysqlSourceConfig {
-            host: "localhost".into(),
-            port: 3306,
-            user: "cdc".into(),
-            password: "secret".into(),
-            database: "app".into(),
-            server_id: 10,
-            gtid_mode_enabled: true,
-            binlog_format_check: true,
-            transport: TransportConfig::tls(),
-            conn_timeout_secs: 30,
-            stream_poll_interval_ms: STREAM_POLL_INTERVAL_MS,
-            max_events_per_poll: MAX_EVENTS_PER_POLL,
-            ..Default::default()
-        };
-        let backend = MockValidationBackend {
-            gtid_mode_enabled: false,
-            binlog_format_row: true,
-            has_replication_privilege: true,
-            binlog_enabled: true,
-            ..Default::default()
-        };
-
-        let error = MysqlConnection::validate_with_backend(&config, &backend)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, crate::core::Error::SourceError(_)));
-    }
-
-    #[tokio::test]
-    async fn validation_rejects_missing_binlog_or_privilege() {
-        let config = MysqlSourceConfig {
-            host: "localhost".into(),
-            port: 3306,
-            user: "cdc".into(),
-            password: "secret".into(),
-            database: "app".into(),
-            server_id: 10,
-            gtid_mode_enabled: false,
-            binlog_format_check: true,
-            transport: TransportConfig::tls(),
-            conn_timeout_secs: 30,
-            stream_poll_interval_ms: STREAM_POLL_INTERVAL_MS,
-            max_events_per_poll: MAX_EVENTS_PER_POLL,
-            ..Default::default()
-        };
-
-        let missing_priv = MockValidationBackend {
-            gtid_mode_enabled: true,
-            binlog_format_row: true,
-            has_replication_privilege: false,
-            binlog_enabled: true,
-            ..Default::default()
-        };
-        let error = MysqlConnection::validate_with_backend(&config, &missing_priv)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, crate::core::Error::SourceError(_)));
-
-        let missing_binlog = MockValidationBackend {
-            gtid_mode_enabled: true,
-            binlog_format_row: true,
-            has_replication_privilege: true,
-            binlog_enabled: false,
-            ..Default::default()
-        };
-        let error = MysqlConnection::validate_with_backend(&config, &missing_binlog)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, crate::core::Error::SourceError(_)));
     }
 
     struct MockBinlogProvider {

@@ -37,22 +37,20 @@ name two structs share.
 
 ## 2. Panicking constructs in production code
 
-`tests/architecture.rs::production_code_panics_only_where_the_allowlist_says_it_may`
+`tests/architecture.rs::production_code_has_no_explicit_panics`
 
 **Defect class.** `unwrap`, `expect` and `panic!` outside tests. In a server holding a
 replication slot, a panic is an unreleased slot, a WAL volume filling up, and a checkpoint
 that stops advancing.
 
-**How it works.** Scans `src/` outside `#[cfg(test)]` blocks and `*_tests.rs` files and
-compares every panicking construct against an allowlist, each entry carrying the argument
-for why it cannot fire. The list is checked in both directions: an entry whose construct is
-gone also fails.
+**How it works.** The test scans server source lines for explicit panics, including
+`unreachable!`, `unwrap` and `expect`. It skips test modules and test files. No production
+call site has an exemption.
 
 **Caught:** three `Mutex::lock().expect(..)` in the signal ledger, and a
 `serde_json::to_vec(..).expect(..)` on the `migrate-state` recovery path.
 
-**Does not catch:** arithmetic overflow, slice indexing or `RefCell` borrow panics. It cannot
-judge whether an allowlist argument is *true*.
+**Does not catch:** arithmetic overflow, slice indexing or `RefCell` borrow panics.
 
 
 ## 2b. No `unsafe`, and every crate root says so

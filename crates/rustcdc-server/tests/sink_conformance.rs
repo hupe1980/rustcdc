@@ -209,45 +209,36 @@ async fn file_jsonl_sink_rotation_produces_unique_filenames() {
     let dir = tempdir().expect("tempdir");
     let path = dir.path().join("events.jsonl");
 
-    // Set rotate_size_bytes=1 so every flush triggers a rotation.
-    let mut sink = FileJsonlSink::open_with(
-        path,
-        rustcdc::sink::FileJsonlSinkConfig {
-            rotate_size_bytes: 1,
-            fsync_every: 1,
-        },
-    )
-    .expect("open sink");
-    for i in 1i64..=4 {
-        sink.send(&make_event("rotate_test", i))
+    for id in 1..=4 {
+        // Reopening resets the in-memory rotation counter.
+        let mut sink = FileJsonlSink::open_with(
+            &path,
+            rustcdc::sink::FileJsonlSinkConfig {
+                rotate_size_bytes: 1,
+                fsync_every: 1,
+            },
+        )
+        .expect("open sink");
+        sink.send(&make_event("rotate_test", id))
             .await
             .expect("send");
-        sink.flush().await.expect("flush");
+        sink.close().await.expect("close");
     }
-    sink.close().await.expect("close");
 
-    let rotated: Vec<String> = std::fs::read_dir(dir.path())
-        .expect("read dir")
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("events.") && n.ends_with(".jsonl"))
-        .collect();
-
-    // All rotated filenames must be unique (the instance_id UUID ensures this
-    // even when multiple rotations happen within the same millisecond).
-    let unique_count = rotated
-        .iter()
-        .collect::<std::collections::HashSet<_>>()
-        .len();
-    assert_eq!(
-        unique_count,
-        rotated.len(),
-        "rotated filenames must all be unique"
-    );
-    assert!(
-        !rotated.is_empty(),
-        "at least one rotation must have occurred"
-    );
+    let mut ids = Vec::new();
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        let file = file.unwrap().path();
+        let event: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let id = event["after"]["id"].as_i64().unwrap();
+        if file == path {
+            assert_eq!(id, 4);
+        }
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 2, 3, 4]);
+    assert!(path.is_file());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

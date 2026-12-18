@@ -23,7 +23,7 @@ const OWNER_LOCK_FILE: &str = "owner_lease.lock";
 /// # Why a filesystem backend needs a lease at all
 ///
 /// Every other backend is fenced: `redis` and `postgresql` take an owner+epoch lease
-/// through OpenDAL, and `kafka_topic` is fenced at the broker by its transactional id.
+/// through conditional store writes, and `kafka_topic` is fenced at the broker by its transactional id.
 /// `local_fs` — the **default** backend, and the one used outside Kubernetes — once had
 /// only a PID file. A PID from another host is indistinguishable from a stale one, so such
 /// a lock is simply overwritten. Two `rustcdc run` invocations
@@ -480,17 +480,6 @@ pub(super) async fn build_checkpoint(
     };
 
     Ok((checkpoint, age_source, owner))
-}
-
-/// Fallback age source for OpenDAL backends: reports LocalFs age against the
-/// same directory (will typically return `None` since no files are written).
-pub(super) fn fallback_age_source(state_dir: &Path) -> CheckpointAgeSource {
-    let checkpoint_dir = state_dir.join("checkpoint");
-    let schema_history_path = state_dir.join("schema_history");
-    CheckpointAgeSource::LocalFs {
-        checkpoint_dir,
-        schema_history_path,
-    }
 }
 
 /// Returns the age in seconds of the most recently modified checkpoint or

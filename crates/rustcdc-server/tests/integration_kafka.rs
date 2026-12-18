@@ -43,9 +43,23 @@ use std::time::{Duration, Instant};
 use rustcdc::core::{Event, Operation, SourceMetadata};
 use rustcdc::sink::SinkAdapter as _;
 
-/// Fixed rather than random so a killed run leaves exactly one thing to clean up.
-const CONTAINER: &str = "rustcdc-integration-kafka";
-const HOST_PORT: u16 = 19092;
+// Kafka advertises the host port back to clients. Use it to distinguish concurrent fixtures too.
+fn host_port() -> u16 {
+    std::env::var("RUSTCDC_TEST_KAFKA_PORT").map_or(19092, |s| {
+        let port = s
+            .parse()
+            .expect("RUSTCDC_TEST_KAFKA_PORT must be a port number");
+        assert!(
+            !matches!(port, 0 | 9093),
+            "choose a nonzero port distinct from the controller"
+        );
+        port
+    })
+}
+
+fn container() -> String {
+    format!("rustcdc-integration-kafka-{}", host_port())
+}
 
 // Pinned, not `:latest`: the suite asserts broker semantics, so a broker release must be a
 // reviewed change rather than whatever the registry served on the day the suite ran.
@@ -103,9 +117,8 @@ fn docker(args: &[&str]) -> std::process::Output {
 /// only resolves inside the container network. That misconfiguration presents as a
 /// successful bootstrap followed by a produce timeout, which is a confusing hour.
 fn start_broker(broker: Broker) {
-    let _ = docker(&["rm", "-f", CONTAINER]);
-    let port = HOST_PORT.to_string();
-    let ports = format!("{port}:{port}");
+    let port = host_port().to_string();
+    let ports = format!("127.0.0.1:{port}:{port}");
 
     let output = match broker {
         Broker::Redpanda => {
@@ -115,7 +128,7 @@ fn start_broker(broker: Broker) {
                 "run",
                 "-d",
                 "--name",
-                CONTAINER,
+                &container(),
                 "-p",
                 &ports,
                 &format!(
@@ -143,11 +156,15 @@ fn start_broker(broker: Broker) {
                 "run",
                 "-d",
                 "--name",
-                CONTAINER,
+                &container(),
                 "-p",
                 &ports,
                 "-e",
                 "KAFKA_NODE_ID=1",
+                "-e",
+                "KAFKA_AUTHORIZER_CLASS_NAME=org.apache.kafka.metadata.authorizer.StandardAuthorizer",
+                "-e",
+                "KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND=true",
                 "-e",
                 "KAFKA_PROCESS_ROLES=broker,controller",
                 "-e",
@@ -175,8 +192,9 @@ fn start_broker(broker: Broker) {
 
     assert!(
         output.status.success(),
-        "failed to start {}: {}",
+        "failed to start {} ({}). Check for a fixture using this port: {}",
         broker.label(),
+        container(),
         String::from_utf8_lossy(&output.stderr)
     );
 
@@ -227,7 +245,7 @@ fn wait_for_broker(broker: Broker) {
         std::thread::sleep(Duration::from_millis(500));
     }
 
-    let logs = docker(&["logs", "--tail", "40", CONTAINER]);
+    let logs = docker(&["logs", "--tail", "40", &container()]);
     panic!(
         "{} did not become ready within 120s (last error: {last_error})\n--- container logs ---\n{}{}",
         broker.label(),
@@ -310,7 +328,7 @@ fn create_topic(topic: &str) {
 }
 
 fn bootstrap() -> String {
-    format!("127.0.0.1:{HOST_PORT}")
+    format!("127.0.0.1:{}", host_port())
 }
 
 fn sample_event(id: u64) -> Event {
@@ -327,7 +345,7 @@ fn sample_event(id: u64) -> Event {
         .build()
 }
 
-/// Read every record currently on `topic`, in partition order.
+/// Read committed data in partition order.
 fn read_back(topic: &str, expected: usize) -> Vec<bytes::Bytes> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -340,6 +358,7 @@ fn read_back(topic: &str, expected: usize) -> Vec<bytes::Bytes> {
             .await
             .expect("kafka should connect")
             .consumer(format!("rustcdc-readback-{topic}"))
+            .isolation_level(krafka::consumer::IsolationLevel::ReadCommitted)
             .auto_offset_reset(krafka::consumer::AutoOffsetReset::Earliest)
             .build()
             .await
@@ -403,7 +422,7 @@ fn kafka_sink_config(topic: &str) -> rustcdc_server::config::schema::SinkConfig 
 /// they are independent without being isolated by a fresh broker each time.
 ///
 /// Teardown is the caller's: CI removes the container in an `if: always()` step, and a
-/// local run leaves it for `docker rm -f rustcdc-integration-kafka`. A `Drop` here would
+/// local run leaves it for `docker rm -f rustcdc-integration-kafka-<port>`. A `Drop` here would
 /// fire on whichever test happened to finish last and tear the broker out from under the
 /// others when they run in parallel.
 fn with_broker(test: impl FnOnce(Broker)) {
@@ -423,9 +442,8 @@ fn with_broker(test: impl FnOnce(Broker)) {
 
 /// Events reach the broker in submission order, through the router the pipeline uses.
 ///
-/// Ordering is the property the Kafka sink's pipelining rests on: sends are submitted
-/// without awaiting each acknowledgement, and per-partition order is preserved by polling
-/// the in-flight window in submission order. Nothing verified that against a real broker.
+/// The stream crosses the window boundary, so this also exercises a blocked
+/// admission followed by further ordered appends to the same partition.
 #[test]
 fn the_kafka_sink_delivers_events_in_order_through_the_router() {
     with_broker(|broker| {
@@ -478,6 +496,47 @@ fn the_kafka_sink_delivers_events_in_order_through_the_router() {
             "single-partition delivery must preserve submission order on {}",
             broker.label()
         );
+    });
+}
+
+/// Force a window wait, abort with outstanding responses, then commit a marker
+/// on the same partition. The marker proves the reader crossed the aborted range.
+#[test]
+fn an_aborted_window_cannot_leak_into_the_next_commit() {
+    with_broker(|broker| {
+        let topic = format!("cdc-aborted-window-{}", broker.label());
+        create_topic(&topic);
+        let config = serde_json::from_value(serde_json::json!({
+            "type": "kafka",
+            "brokers": bootstrap(),
+            "topic": topic,
+            "delivery_mode": "transactional",
+            "transactional_id": topic,
+            "max_pipelined_sends": 2
+        }))
+        .unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let binding = rustcdc_server::sink::build_binding(
+                &config,
+                &rustcdc_server::sink::SinkBuildContext::new(1 << 20),
+            )
+            .await
+            .unwrap();
+            let mut router = rustcdc_server::pipeline::router::single(binding);
+            router.begin_checkpoint_barrier().await.unwrap();
+            for id in 1..=4 {
+                router.send(&sample_event(id)).await.unwrap();
+            }
+            router.abort_checkpoint_barrier().await.unwrap();
+            router.begin_checkpoint_barrier().await.unwrap();
+            router.send(&sample_event(5)).await.unwrap();
+            router.commit_checkpoint_barrier().await.unwrap();
+            router.close().await.unwrap();
+        });
+        let values = read_back(&topic, 1);
+        assert_eq!(values.len(), 1);
+        let marker: serde_json::Value = serde_json::from_slice(&values[0]).unwrap();
+        assert_eq!(marker["after"]["id"], 5);
     });
 }
 
@@ -566,5 +625,279 @@ fn delivery_counters_survive_a_real_broker_round_trip() {
             "a plaintext broker fetches no tokens on {}",
             broker.label()
         );
+    });
+}
+
+#[test]
+fn doctor_describes_without_creating_topics() {
+    with_broker(|broker| {
+        let dir = tempfile::tempdir().unwrap();
+        let topic = "doctor_visibility";
+        let path = dir.path().join("pipeline.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"api_version = "v1"
+[source.postgres]
+host = "127.0.0.1"
+port = 1
+user = "cdc"
+password = {{ env = "DOCTOR_PASSWORD" }}
+database = "cdc"
+replication_slot_name = "cdc_slot"
+publication_name = "cdc_pub"
+[source.postgres.transport]
+mode = "plaintext"
+[sink]
+type = "kafka"
+brokers = "{}"
+topic = "{topic}"
+[state]
+dir = "state"
+"#,
+                bootstrap()
+            ),
+        )
+        .unwrap();
+        let probe = || {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+                .current_dir(dir.path())
+                .args(["doctor", "pipeline", "--json", "-c"])
+                .arg(&path)
+                .env("DOCTOR_PASSWORD", "sentinel")
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stderr.is_empty());
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(rows[0]["status"], "unknown", "{rows:?}");
+            rows.into_iter().last().unwrap()
+        };
+        assert_eq!(probe()["code"], "kafka_topic_not_visible");
+        let topics = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                krafka::Kafka::builder(bootstrap())
+                    .connect()
+                    .await
+                    .unwrap()
+                    .admin()
+                    .list_topics(Default::default())
+                    .await
+                    .unwrap()
+            });
+        assert!(!topics.iter().any(|name| name == topic));
+        create_topic(topic);
+        let visible = probe();
+        assert_eq!(visible["code"], "kafka_topic_visible", "{visible}");
+        assert_eq!(visible["topics"]["write"], "allowed", "{visible}");
+        if matches!(broker, Broker::Kafka) {
+            // Restrict only this topic. DESCRIBE still succeeds after WRITE is lost.
+            let result = docker(&[
+                "exec",
+                &container(),
+                "/opt/kafka/bin/kafka-acls.sh",
+                "--bootstrap-server",
+                &bootstrap(),
+                "--add",
+                "--allow-principal",
+                "User:ANONYMOUS",
+                "--operation",
+                "Describe",
+                "--topic",
+                topic,
+            ]);
+            assert!(result.status.success(), "{result:?}");
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let row = probe();
+                if row["code"] == "kafka_write_denied" {
+                    assert_eq!(row["status"], "fail");
+                    assert_eq!(row["topics"]["write"], "denied");
+                    assert_eq!(row["topics"]["missing"], 0);
+                    break;
+                }
+                assert!(Instant::now() < until, "{row}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace(topic, "cdc.${table}")).unwrap();
+        assert_eq!(probe()["code"], "kafka_selection_unknown");
+        std::fs::write(&path, format!("{text}\n[sink.security]\nprotocol=\"tls\"")).unwrap();
+        assert_eq!(probe()["code"], "kafka_topic_unknown");
+    });
+}
+
+#[test]
+fn doctor_checks_rendered_routes_against_live_catalogs() {
+    with_broker(|_| {
+        struct Database(String);
+        impl Drop for Database {
+            fn drop(&mut self) {
+                let _ = docker(&["rm", "-f", &self.0]);
+            }
+        }
+        let image = format!("postgres:{}", matrix::full(matrix::Engine::Postgres));
+        let started = docker(&[
+            "run",
+            "--rm",
+            "-d",
+            "-p",
+            "127.0.0.1::5432",
+            "-e",
+            "POSTGRES_PASSWORD=fixture",
+            &image,
+            "-c",
+            "wal_level=logical",
+        ]);
+        assert!(started.status.success(), "{started:?}");
+        let db = Database(String::from_utf8(started.stdout).unwrap().trim().to_owned());
+        let port = String::from_utf8(docker(&["port", &db.0, "5432/tcp"]).stdout).unwrap();
+        let port = port.trim().rsplit(':').next().unwrap();
+        let sql = |query: &str| {
+            docker(&[
+                "exec",
+                &db.0,
+                "psql",
+                "-h",
+                "127.0.0.1",
+                "-U",
+                "postgres",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                query,
+            ])
+        };
+        let start = Instant::now();
+        while !sql("SELECT 1").status.success() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        assert!(sql("CREATE TABLE sentinel_a(id int primary key); CREATE TABLE sentinel_b(id int primary key); CREATE TABLE excluded(id int primary key); CREATE PUBLICATION cdc_pub FOR ALL TABLES").status.success());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipeline.toml");
+        let probe = |config: &str| {
+            std::fs::write(&path, config).unwrap();
+            let out = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+                .current_dir(dir.path())
+                .args(["doctor", "pipeline", "--json", "-c"])
+                .arg(&path)
+                .env("DOCTOR_PASSWORD", "fixture")
+                .output()
+                .unwrap();
+            assert!(
+                out.stderr.is_empty() && !String::from_utf8_lossy(&out.stdout).contains("sentinel")
+            );
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                rows[4]["coverage"]["published"].as_u64().unwrap()
+                    - rows[4]["coverage"]["selected"].as_u64().unwrap(),
+                1
+            );
+            rows.into_iter()
+                .filter(|row| row["scope"] == "sink.topic")
+                .collect::<Vec<_>>()
+        };
+        let brokers = bootstrap();
+        let base = format!(
+            r#"api_version="v1"
+[source.postgres]
+host="127.0.0.1"
+port={port}
+user="postgres"
+password={{env="DOCTOR_PASSWORD"}}
+database="postgres"
+replication_slot_name="doctor_slot"
+publication_name="cdc_pub"
+table_include_list=["public.sentinel*"]
+[source.postgres.transport]
+mode="plaintext"
+[sink]
+type="kafka"
+brokers="{brokers}"
+topic="fallback.${{table}}"
+[[sinks]]
+name="sentinel_route"
+type="kafka"
+brokers="{brokers}"
+topic="events.${{table}}"
+[[pipeline.routes]]
+table_pattern="public.sentinel_a"
+sink="sentinel_route"
+[state]
+dir="state"
+"#
+        );
+        create_topic("fallback.sentinel_b");
+        let rows = probe(&base);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["code"], "kafka_topic_visible");
+        assert_eq!(rows[1]["code"], "kafka_topic_not_visible");
+        assert!(
+            matches!(
+                rows[0]["topics"]["write"].as_str(),
+                Some("allowed" | "unknown")
+            ),
+            "{rows:?}"
+        );
+        assert_eq!(rows[1]["topics"]["write"], "unknown");
+        assert_eq!(rows[1]["route_index"], 0);
+        assert_eq!(rows[1]["topics"]["missing"], 1);
+        assert_eq!(probe(&base)[1]["code"], "kafka_topic_not_visible");
+        create_topic("events.sentinel_a");
+        assert_eq!(probe(&base)[1]["code"], "kafka_topic_visible");
+        let renamed = format!(
+            r#"{base}
+[[pipeline.transforms]]
+name="reroute"
+[pipeline.transforms.when]
+tables=["sentinel_a"]
+[[pipeline.transforms.actions]]
+type="route"
+table="sentinel_b"
+"#
+        );
+        let rows = probe(&renamed);
+        assert_eq!(rows[0]["code"], "kafka_topic_visible");
+        assert_eq!(rows[1]["code"], "route_unmatched");
+        let dependent = renamed.replace(
+            r#"type="route""#,
+            r#"type="unwrap"
+field="payload"
+[[pipeline.transforms.actions]]
+type="route""#,
+        );
+        assert_eq!(probe(&dependent)[1]["code"], "kafka_selection_unknown");
+        let all = base.replace("public.sentinel_a", "public.*");
+        let rows = probe(&all);
+        assert_eq!(rows[0]["code"], "kafka_fallback_unused");
+        assert_eq!(rows[1]["topics"]["expected"], 2);
+        assert_eq!(rows[1]["topics"]["missing"], 1);
+        let shadow = format!(
+            r#"{all}
+[[sinks]]
+name="shadow"
+type="kafka"
+brokers="{brokers}"
+topic="unused"
+[[pipeline.routes]]
+table_pattern="public.sentinel_a"
+sink="shadow"
+"#
+        );
+        assert_eq!(probe(&shadow)[2]["code"], "route_unmatched");
+        assert!(
+            sql("CREATE TABLE \"sentinel bad\"(id int primary key)")
+                .status
+                .success()
+        );
+        let row = &probe(&all)[1];
+        assert_eq!(row["code"], "kafka_topic_render_failed");
+        assert_eq!(row["topics"]["render_errors"], 1);
+        assert_eq!(row["topics"]["missing"], 1);
     });
 }

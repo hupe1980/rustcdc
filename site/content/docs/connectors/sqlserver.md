@@ -26,16 +26,16 @@ rustcdc event envelope.
 | `DELETE` | yes | Full `before` |
 | DDL changes | partial | Column additions captured; column drops may require re-enabling CDC on the table |
 | Column types | yes | Every row carries its table's declared columns in `shape` — see [Declared column types](#declared-column-types) |
-| `TRUNCATE` | opt-in | SQL Server CDC alone cannot log TRUNCATE. With `capture_truncate_events = true` the connector installs a database-level DDL trigger + shadow table and emits a `truncate` event positioned after all DML at the captured LSN |
+| `TRUNCATE` | Unsupported | SQL Server rejects TRUNCATE TABLE on CDC-enabled tables |
 
 ### Minimum requirements
 
 | Requirement | Value |
 |---|---|
 | SQL Server version | 2016 (13.x) or later is accepted; 2017–2025 are tested. Earlier versions are refused at startup |
-| Edition | Enterprise, Developer, Standard, Web (not Express) |
+| Edition | Use a CDC-capable edition such as Enterprise, Developer or Standard |
 | SQL Server Agent | must be running (drives the CDC cleanup and capture jobs) |
-| User privilege | `db_datareader` on CDC change tables + `EXECUTE` on CDC system procedures |
+| User privilege | SELECT on CDC metadata, source tables and change functions, plus any configured gating role |
 
 
 ## 2. How the connector works
@@ -68,7 +68,7 @@ and scale survive: `decimal(12,4)`, `nvarchar(255)`, `datetime2(3)`. An alias ty
 reports its own name. `cdc.captured_columns` alone carries only the base type name, which is
 why it is not the source.
 
-No extra privilege beyond the `db_datareader` the connector already needs.
+Ensure the reader can see the source table metadata.
 
 ### How values are written
 
@@ -183,29 +183,30 @@ WHERE t.is_tracked_by_cdc = 1;
 
 ```sql
 -- Create login and user
-CREATE LOGIN cdc_user WITH PASSWORD = 'changeme';
+CREATE LOGIN cdc_user WITH PASSWORD = '<provision-from-secret-manager>';
 CREATE USER  cdc_user FOR LOGIN cdc_user;
 
--- Grant minimum required privileges:
-
--- Read CDC change tables
-ALTER ROLE db_datareader ADD MEMBER cdc_user;
-
--- Execute CDC table-valued functions
-GRANT EXECUTE ON SCHEMA::cdc TO cdc_user;
-
--- Read system LSN functions
-GRANT VIEW DATABASE STATE TO cdc_user;
-
--- If the connector needs to query sys.columns for schema introspection:
-GRANT VIEW DEFINITION ON SCHEMA::dbo TO cdc_user;
+GRANT SELECT ON cdc.change_tables TO cdc_user;
+GRANT SELECT ON cdc.captured_columns TO cdc_user;
+GRANT SELECT ON cdc.index_columns TO cdc_user;
+-- Repeat for each selected table and each active capture instance.
+GRANT SELECT ON dbo.orders TO cdc_user;
+GRANT SELECT ON cdc.fn_cdc_get_all_changes_dbo_orders TO cdc_user;
+GRANT SELECT ON dbo.customers TO cdc_user;
+GRANT SELECT ON cdc.fn_cdc_get_all_changes_dbo_customers TO cdc_user;
+-- If the capture instance uses a gating role, add the reader to it.
+-- ALTER ROLE cdc_role ADD MEMBER cdc_user;
 ```
+
+The reader must also see source table metadata for the active capture catalog.
+If a source name is hidden, the connector cannot decide whether a filter excludes it.
+Review metadata visibility with the database administrator before starting.
 
 ### Step 5 — configure `cdc.toml`
 
 ```toml
-[source]
-type     = "sqlserver"      # alias: "mssql"
+api_version = "v1"
+[source.sqlserver]
 host     = "localhost"
 port     = 1433
 user     = "cdc_user"
@@ -213,7 +214,6 @@ password = { env = "MSSQL_PASSWORD" }
 database = "mydb"
 
 cdc_enabled             = true
-cdc_schema              = "cdc"
 conn_timeout_secs       = 15
 stream_poll_interval_ms = 500
 max_events_per_poll     = 1000
@@ -223,17 +223,24 @@ prereq_pool_size        = 4
 table_include_list = ["dbo.orders", "dbo.customers"]
 table_exclude_list = []
 
-[source.transport]
+[source.sqlserver.transport]
 mode = "tls"                          # SQL Server negotiates TLS by default
-allow_invalid_certificates = true     # dev/test only — self-signed server certs
+# For a private CA, set ca_cert_path to its PEM file.
+
+[sink]
+type = "stdout"
+
+[state]
+dir = "./state"
 ```
 
 ### Step 6 — run
 
 ```bash
-export MSSQL_PASSWORD="changeme"
+# Supply MSSQL_PASSWORD through your secret manager.
+rustcdc validate-config -c cdc.toml
 rustcdc run --config-file cdc.toml
-# (only the kafka_topic state backend needs a one-time `rustcdc init-state` first)
+# (Kafka, PostgreSQL and Redis checkpoints need a one-time `rustcdc init-state` first)
 ```
 
 
@@ -241,8 +248,9 @@ rustcdc run --config-file cdc.toml
 
 ### Azure SQL Database
 
-Azure SQL Database has CDC available in the General Purpose and Business Critical
-tiers. It is not available in the Basic/Standard tiers.
+[Azure SQL Database CDC](https://learn.microsoft.com/en-us/azure/azure-sql/database/change-data-capture-overview)
+uses a scheduler on vCore or DTU S3 and higher. CDC availability alone does not establish
+connector support. Engines reporting major version 12 fail the connector version check.
 
 Enable CDC the same way as on-premises:
 
@@ -251,8 +259,6 @@ EXEC sys.sp_cdc_enable_db;
 EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'orders', @role_name = NULL;
 ```
 
-> **Note:** SQL Server Agent is managed by Azure and is always running. You do
-> not need to start it manually.
 
 **Connection string:** use the Azure SQL fully qualified domain name as `host`:
 ```toml
@@ -286,15 +292,10 @@ Standard setup. One connector per database.
 
 ### Always On Availability Groups
 
-SQL Server CDC change tables exist on the primary replica only. The connector
-must connect to the primary listener endpoint.
-
-After a failover:
-1. The new primary already has the CDC change tables (they are replicated as part
-   of the AG database).
-2. Update `source.host` to the AG listener DNS name (this usually stays constant
-   across failovers).
-3. Restart the connector. It resumes from the last confirmed LSN.
+Use the availability group listener and route to the writable primary.
+CDC tables travel with the database. SQL Server Agent jobs are local to the instance.
+After failover, [check the capture and cleanup jobs](https://learn.microsoft.com/en-us/sql/database-engine/availability-groups/windows/replicate-track-change-data-capture-always-on-availability)
+on the new primary. Verify progress and retention against the last durable LSN before resuming.
 
 ### Multiple pipelines against the same database
 
@@ -306,8 +307,7 @@ will produce duplicate events.
 ## 6. Configuration reference
 
 ```toml
-[source]
-type     = "sqlserver"   # or "mssql"
+[source.sqlserver]
 
 # Connection
 host     = "localhost"
@@ -315,32 +315,28 @@ port     = 1433
 user     = "cdc_user"
 password = { env = "MSSQL_PASSWORD" }
 database = "mydb"
-instance_name = "SQLEXPRESS"       # optional — named instances (host\instance)
+# instance_name = "REPORTING"       # optional — named instances (host\instance)
 conn_timeout_secs = 15
 
 # CDC objects
 cdc_enabled = true                 # verify CDC is enabled on the database at connect time
-cdc_schema  = "cdc"                # schema where CDC change tables and functions live
 
 # Polling
 stream_poll_interval_ms = 500
 max_events_per_poll     = 1000
 prereq_pool_size        = 4        # metadata connection pool size
 
-# TRUNCATE capture (opt-in): installs a database-level DDL trigger + shadow
-# table, because SQL Server CDC alone cannot log TRUNCATE
-capture_truncate_events = false
 
 # Table filtering ("schema.table" names or globs; include takes precedence)
 table_include_list = ["dbo.orders", "dbo.customers"]
 table_exclude_list = []
 
 # Transport — SQL Server negotiates TLS by default
-[source.transport]
+[source.sqlserver.transport]
 mode = "tls"
 # ca_cert_path               = "/etc/ssl/ca.pem"   # custom CA; system store if absent
 # allow_invalid_certificates = false               # dev/test only (self-signed certs)
-# allow_invalid_hostnames    = false               # dev/test only
+
 ```
 
 ### Field details
@@ -352,11 +348,9 @@ mode = "tls"
 | `instance_name` | none | Named SQL Server instance (`host\instance`) |
 | `conn_timeout_secs` | `30` | TCP connection timeout in seconds |
 | `cdc_enabled` | `true` | Verify database-level CDC is enabled at connect time |
-| `cdc_schema` | `"cdc"` | Schema where CDC change tables and functions live |
 | `stream_poll_interval_ms` | `5000` | Milliseconds between change table polls |
-| `max_events_per_poll` | `10000` | Maximum rows fetched per poll per table |
+| `max_events_per_poll` | `10000` | Maximum rows fetched per poll per capture instance |
 | `prereq_pool_size` | `4` | Number of concurrent metadata connections |
-| `capture_truncate_events` | `false` | Opt-in TRUNCATE capture via DDL trigger + shadow table; the connector reports the `truncate` capability only when enabled |
 | `table_include_list` | empty (= all CDC-enabled) | `schema.table` names or [globs](@/docs/config-reference.md#table-filter-patterns); takes precedence over the exclude list |
 | `table_exclude_list` | empty | `schema.table` names or [globs](@/docs/config-reference.md#table-filter-patterns) to suppress; ignored when the include list is non-empty |
 
@@ -435,7 +429,7 @@ containerised environment (self-signed server certificate).
 
 **Resolution:** for development only:
 ```toml
-[source.transport]
+[source.sqlserver.transport]
 mode = "tls"
 allow_invalid_certificates = true
 ```

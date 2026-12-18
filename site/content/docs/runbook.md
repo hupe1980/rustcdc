@@ -128,10 +128,8 @@ instead: `password = { env = "POSTGRES_PASSWORD" }`, or a mounted secret file,
 
 ### `… was removed: write …`
 
-A key that used to take a variable's *name* (`read_token_env`, `password_env`, …). Write the
-key without `_env` as a secret reference to the same variable: `read_token_env = "X"` becomes
-`read_token = { env = "X" }`. `username_env` is the exception: `username` is not a secret,
-so write the name itself, `username = "svc-cdc"`.
+Use `read_token = { env = "X" }` for a token stored in variable `X`.
+Supply the username directly, for example `username = "svc-cdc"`.
 
 ### `registry.oidc: no token: …` or `schema registry token renewal failed`
 
@@ -430,10 +428,10 @@ skips everything since the last durable position**. That is almost never what yo
 
 Deliberate choice, in order of preference:
 
-1. **Restore the state directory from backup.** Fastest and loses nothing after the
-   backup point. Take state backups.
-2. **Re-snapshot.** Correct and complete; costs a full table read and duplicates
-   everything the sink already has. Consumers must be idempotent.
+1. **Restore a compatible backup.** Verify that the source retains the log from
+   that checkpoint and that the sink can handle replay.
+2. **Re-snapshot.** Reconcile existing rows and deletes first. A snapshot recovers
+   current rows but cannot reconstruct intermediate changes.
    ```bash
    # Remove state, then start with snapshot_tables configured.
    rustcdc run --config-file /etc/rustcdc/config.toml --snapshot-table public.orders

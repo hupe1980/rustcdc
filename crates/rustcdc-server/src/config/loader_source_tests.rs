@@ -183,11 +183,9 @@ database = "mydb"
 instance_name = "REPORTING"
 conn_timeout_secs = 45
 cdc_enabled = false
-cdc_schema = "capture"
 prereq_pool_size = 8
 stream_poll_interval_ms = 250
 max_events_per_poll = 500
-capture_truncate_events = true
 table_include_list = ["dbo.orders"]
 table_exclude_list = ["dbo.audit"]
 "#,
@@ -203,11 +201,9 @@ table_exclude_list = ["dbo.audit"]
         transport: rustcdc::TransportConfig::default(),
         conn_timeout_secs: 45,
         cdc_enabled: false,
-        cdc_schema: "capture".into(),
         prereq_pool_size: 8,
         stream_poll_interval_ms: 250,
         max_events_per_poll: 500,
-        capture_truncate_events: true,
         table_include_list: vec!["dbo.orders".into()],
         table_exclude_list: vec!["dbo.audit".into()],
     };
@@ -249,4 +245,64 @@ transaction_buffer_bytes = 1048576
         ..Default::default()
     };
     assert_eq!(pg, &expected);
+}
+
+#[test]
+#[cfg(feature = "sqlserver")]
+fn sqlserver_rejects_retired_trigger_settings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = r#"[source.sqlserver]
+host = "db.internal"
+user = "reader"
+password = { env = "CDC_TEST_SOURCE_PASSWORD" }
+database = "mydb"
+"#;
+    load_sqlserver(source);
+    for setting in [r#"cdc_schema = "cdc""#, "capture_truncate_events = false"] {
+        let path = write_config(dir.path(), &format!("{source}{setting}"));
+        assert!(load(&path).is_err(), "accepted {setting}");
+    }
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn nested_source_does_not_discard_misplaced_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(
+        dir.path(),
+        r#"[source]
+table_include_list = ["public.orders"]
+[source.postgres]
+host = "db.internal"
+user = "cdc_user"
+password = { env = "CDC_TEST_SOURCE_PASSWORD" }
+database = "mydb"
+replication_slot_name = "cdc_slot"
+publication_name = "cdc_pub"
+"#,
+    );
+    let error =
+        load(&config).expect_err("a misplaced filter must not silently capture every table");
+    assert!(error.to_string().contains("table_include_list"), "{error}");
+}
+
+#[test]
+#[cfg(feature = "postgres")]
+fn nested_source_rejects_conflicting_driver_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    for (source, reason) in [
+        ("[source.postgres]\ntype = 'mysql'", "source.postgres.type"),
+        (
+            "[source]\npostgres = false",
+            "source.postgres must be a table",
+        ),
+        (
+            "[source]\nrequire_primary = true\n[source.postgres]\nrequire_primary = false",
+            "set require_primary only once",
+        ),
+    ] {
+        let path = write_config(dir.path(), source);
+        let error = load(&path).expect_err("invalid source");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
 }

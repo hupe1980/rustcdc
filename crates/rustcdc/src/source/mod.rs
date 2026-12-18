@@ -34,6 +34,7 @@ pub use snapshot_tracker::{SnapshotProgressTracker, SnapshotTrackerConfig, Snaps
 pub use snapshot_validator::{SnapshotValidationResult, SnapshotValidator};
 
 /// Authentication mode for database source connectors.
+#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -156,6 +157,18 @@ pub(crate) fn table_is_allowed(
     include_list: &[String],
     exclude_list: &[String],
 ) -> bool {
+    select_table(schema, table, include_list, exclude_list, None)
+}
+
+// Diagnosis records every matching selector, even overlapping globs. Capture
+// can stop at the first match and never allocates a selector bitmap.
+fn select_table(
+    schema: Option<&str>,
+    table: &str,
+    include_list: &[String],
+    exclude_list: &[String],
+    matched: Option<&mut [bool]>,
+) -> bool {
     // Fast path: no filtering configured — avoids all allocations on the hot path.
     if include_list.is_empty() && exclude_list.is_empty() {
         return true;
@@ -169,17 +182,24 @@ pub(crate) fn table_is_allowed(
         _ => table.to_string(),
     };
 
-    let matches = |list: &[String]| {
-        list.iter().any(|entry| {
-            let pattern = entry.trim();
-            !pattern.is_empty() && crate::core::glob::table_matches(pattern, &key)
-        })
+    let matches = |entry: &String| {
+        let pattern = entry.trim();
+        !pattern.is_empty() && crate::core::glob::table_matches(pattern, &key)
     };
-
-    if !include_list.is_empty() {
-        return matches(include_list);
+    if include_list.is_empty() {
+        return !exclude_list.iter().any(matches);
     }
-    !matches(exclude_list)
+    let Some(matched) = matched else {
+        return include_list.iter().any(matches);
+    };
+    let mut selected = false;
+    for (entry, seen) in include_list.iter().zip(matched) {
+        if matches(entry) {
+            *seen = true;
+            selected = true;
+        }
+    }
+    selected
 }
 
 /// Log a warning for every allowlist entry that names no schema.
@@ -352,14 +372,7 @@ pub struct ConnectorCapabilities {
     ///   binlog (logged as a DDL statement, not a rows event). Respects
     ///   `table_include_list` / `table_exclude_list` filters.
     ///
-    /// **SQL Server CDC** (`cdc.fn_cdc_get_all_changes_*`) does **not** record
-    /// `TRUNCATE TABLE` in the change tables because TRUNCATE bypasses row-level
-    /// logging.  When `SqlServerSourceConfig::capture_truncate_events` is
-    /// `true`, rustcdc installs a database-level DDL trigger that records each
-    /// `TRUNCATE TABLE` in a shadow table and emits an `Operation::Truncate`
-    /// event positioned after all DML changes at the LSN captured by the trigger.
-    /// The SQL Server connector reports `truncate: true` only when this option is
-    /// enabled.
+    /// SQL Server rejects TRUNCATE TABLE on a CDC-enabled table.
     pub truncate: bool,
     /// Whether the connector supports non-blocking incremental snapshot via the
     /// DBLog watermark pattern (`PostgresConnection::start_incremental_snapshot`).
@@ -1034,6 +1047,24 @@ mod tests {
         snapshot.checkpoint(&mut checkpoint, 1).await.unwrap();
         let end = snapshot.finish().await.unwrap();
         assert_eq!(end.snapshot_end_ts, 42);
+    }
+
+    #[test]
+    fn diagnostic_selection_matches_capture_and_records_overlapping_patterns() {
+        let include = vec!["public.*".into(), " ORD?RS ".into(), "other".into()];
+        let exclude = vec!["*".into()];
+        let mut matched = vec![false; include.len()];
+        for (schema, table) in [
+            ("public", "orders"),
+            ("private", "orders"),
+            ("private", "ignored"),
+        ] {
+            assert_eq!(
+                super::select_table(Some(schema), table, &include, &exclude, Some(&mut matched)),
+                table_is_allowed(Some(schema), table, &include, &exclude)
+            );
+        }
+        assert_eq!(matched, [true, true, false]);
     }
 
     #[test]

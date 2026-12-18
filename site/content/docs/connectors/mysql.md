@@ -1,13 +1,13 @@
 +++
 title = "MySQL / MariaDB connector"
-description = "Capture MySQL and MariaDB changes with rustcdc from the binlog: my.cnf settings, grants, GTID positioning, value formats, RDS, Aurora and Cloud SQL."
+description = "Configure binlog capture, grants and recovery for MySQL and MariaDB. Use MySQL GTID sets or resume by binlog file and position."
 weight = 52
 +++
 
 rustcdc captures MySQL and MariaDB changes by connecting as a **replica** and reading the
 binary log (binlog): every committed `INSERT`, `UPDATE` and `DELETE` becomes an event for your
 sink, with no triggers or schema changes. It needs `binlog_format = ROW`,
-`binlog_row_image = FULL`, a unique `server_id` and a user with replication grants.
+`binlog_row_image = FULL`, `binlog_row_metadata = FULL`, a unique `server_id` and a user with replication grants.
 
 The configuration is identical for both except `type = "mysql"` vs `type = "mariadb"`. Tested
 releases: MySQL 8.4 and 9.7, MariaDB 10.11, 11.4, 11.8 and 12.3
@@ -39,29 +39,18 @@ replica with a unique `server_id`.
 | Version | 8.4, 9.7 tested; older not refused, not tested | 10.11–12.3 tested; older not refused, not tested |
 | `binlog_format` | `ROW` | `ROW` |
 | `binlog_row_image` | `FULL` | `FULL` |
-| User privilege | `REPLICATION SLAVE`, `REPLICATION CLIENT`, `SELECT` | same |
+| `binlog_row_metadata` | `FULL` | `FULL` |
+| Global grants | Direct `REPLICATION SLAVE`, `REPLICATION CLIENT` | Direct `REPLICATION SLAVE`, `BINLOG MONITOR` |
+| Snapshot access | `SELECT` on captured tables | Same |
+
+Run [pipeline diagnostics](@/docs/operations.md#doctor-binlog) with the capture account before starting. The default `source.require_primary = true` rejects read-only endpoints.
 
 
 ## 2. How the connector works
 
 ### Schema history
 
-The binlog carries column positions, not column names. The connector maintains a **schema history** in the state backend, which it uses to
-decode binlog events correctly.
-
-On the first run, the connector:
-
-1. Connects to MySQL and reads the current schema for all tables in scope.
-2. Records the schema and the current binlog position as the checkpoint.
-3. Starts streaming the binlog from that position.
-
-Whenever the connector encounters a DDL event (e.g., `ALTER TABLE`), it updates
-the schema history so subsequent events can be decoded correctly.
-
-> **Important:** if you delete the schema history (e.g., by clearing the state
-> backend), the connector cannot decode previously captured binlog events
-> reliably. Always include the schema history in any backup/migration of the
-> state backend.
+Full row metadata supplies column names and primary-key flags in the binlog table map. Keep schema history and checkpoints together when backing up or migrating a pipeline. Changing server defaults cannot add metadata to retained events.
 
 ### Declared column types
 
@@ -150,6 +139,7 @@ failover onto another server's binlog, a replayed transaction has another id.
 log_bin               = mysql-bin
 binlog_format         = ROW
 binlog_row_image      = FULL
+binlog_row_metadata   = FULL
 binlog_expire_logs_seconds = 604800   # 7 days; at least the longest connector downtime
 
 # Server identity (must be unique across all servers in the topology)
@@ -174,7 +164,8 @@ Verify:
 
 ```sql
 SHOW VARIABLES LIKE 'binlog_format';      -- must be ROW
-SHOW VARIABLES LIKE 'binlog_row_image';   -- must be FULL
+SHOW GLOBAL VARIABLES LIKE 'binlog_row_metadata'; -- must be FULL
+SHOW GLOBAL VARIABLES LIKE 'binlog_row_image';   -- must be FULL
 SHOW VARIABLES LIKE 'gtid_mode';          -- ON if using GTIDs
 SHOW BINARY LOG STATUS;                   -- current binlog position (SHOW MASTER STATUS on MariaDB)
 ```
@@ -188,11 +179,6 @@ CREATE USER 'cdc_user'@'%' IDENTIFIED BY 'changeme';
 GRANT REPLICATION SLAVE    ON *.* TO 'cdc_user'@'%';
 GRANT REPLICATION CLIENT   ON *.* TO 'cdc_user'@'%';
 GRANT SELECT               ON mydb.* TO 'cdc_user'@'%';
-
--- If you want schema history to survive DDL changes on all databases:
-GRANT SELECT               ON *.* TO 'cdc_user'@'%';
-
-FLUSH PRIVILEGES;
 ```
 
 ### Step 3 — configure `cdc.toml`
@@ -229,19 +215,18 @@ mode = "plaintext"   # plaintext | tls
 ```bash
 export MYSQL_PASSWORD="changeme"
 rustcdc run --config-file cdc.toml
-# (only the kafka_topic state backend needs a one-time `rustcdc init-state` first)
+# (Kafka, PostgreSQL and Redis checkpoints need a one-time `rustcdc init-state` first)
 ```
 
 
 ## 4. Setting up MariaDB
 
-MariaDB is configured identically to MySQL. Use `type = "mariadb"` in `cdc.toml`.
+Use `type = "mariadb"` in `cdc.toml`.
 
 ### MariaDB-specific notes
 
 - **GTID:** MariaDB uses a different GTID format (`domain_id-server_id-sequence_nr`).
-  rustcdc handles both MySQL and MariaDB GTID formats transparently for **offsets and
-  positioning**.
+  Leave `gtid_mode_enabled = false`. MariaDB transaction IDs can appear in events. Resume uses server-local file and position. Verify continuity before switching servers.
 - **Incremental snapshots use the ordinal bracket on every MariaDB release.** On MySQL the
   snapshot bracket is sharpened by `Executed_Gtid_Set`, which the server updates *after* the
   engine commit. MariaDB has no such value: the `Gtid_Binlog_Pos` column 12.3 adds to
@@ -260,6 +245,7 @@ MariaDB is configured identically to MySQL. Use `type = "mariadb"` in `cdc.toml`
 log_bin                    = mariadb-bin
 binlog_format              = ROW
 binlog_row_image           = FULL
+binlog_row_metadata        = FULL
 server_id                  = 1
 gtid_strict_mode           = ON
 ```
@@ -274,7 +260,7 @@ user      = "cdc_user"
 password  = { env = "MARIADB_PASSWORD" }
 database  = "mydb"
 server_id = 1002
-gtid_mode_enabled   = true    # MariaDB GTID (domain_id-server_id-sequence_nr)
+gtid_mode_enabled   = false   # MariaDB resumes by file and position
 binlog_format_check = true
 conn_timeout_secs       = 10
 stream_poll_interval_ms = 100
@@ -292,12 +278,8 @@ mode = "plaintext"
 ### Amazon RDS for MySQL
 
 1. Enable automated backups (required for binary logging on RDS).
-2. Set `binlog_format = ROW` in a custom parameter group.
-3. Grant `AmazonRDSReplicationRole` or manually:
-   ```sql
-   CALL mysql.rds_set_configuration('binlog retention hours', 24);
-   GRANT REPLICATION SLAVE, REPLICATION CLIENT, SELECT ON *.* TO 'cdc_user'@'%';
-   ```
+2. Configure ROW logging, FULL metadata and FULL row images in the parameter group. Check retention against the expected recovery window.
+3. Grant the capture account the replication privileges above and SELECT on the captured tables. Verify access with `rustcdc doctor pipeline` before starting.
 4. In `cdc.toml`, use the RDS endpoint as `source.host`.
 
 > Enable GTID on RDS MySQL via the parameter
@@ -307,7 +289,7 @@ mode = "plaintext"
 
 Aurora MySQL uses a different binlog implementation. Set:
 - `binlog_format = ROW` in the cluster parameter group
-- `binlog_row_image = full` (Aurora uses lowercase)
+- `binlog_row_image = FULL` and `binlog_row_metadata = FULL`
 
 Aurora requires a cluster-level parameter group change, not an instance-level one.
 
@@ -325,12 +307,9 @@ Single MySQL instance. The connector uses one `server_id` and connects directly.
 
 ### Primary + replicas
 
-The connector must connect to the **primary**. Physical replicas share the same
-binlog stream but binlog positions may differ. Use GTID mode to simplify failover:
+Use the writable primary. The default `source.require_primary` checks global `read_only` at startup. A writable replica can pass this check. Confirm leadership separately.
 
-1. Update `source.host` to the new primary's endpoint.
-2. Restart the connector. The GTID set in the checkpoint is resolved on the new
-   primary automatically.
+Before switching endpoints, stop the old reader and verify the replacement has the required transactions and retained logs. MySQL GTID positioning can resume across a change of primary only if the new source can serve the missing transactions. File-and-position offsets belong to one server. Never reuse them on an unrelated binlog.
 
 ### Multiple pipelines against the same server
 
@@ -404,7 +383,7 @@ process default. If none is installed at the first TLS connection, the connector
 | `port` | `3306` | Server port |
 | `conn_timeout_secs` | `30` | Connection timeout in seconds |
 | `server_id` | — | **Required.** Unique replica server ID. Must not collide with any other replica. |
-| `gtid_mode_enabled` | `false` | Use GTID offsets (`true`) or binlog file/position (`false`). Enable wherever failover is possible |
+| `gtid_mode_enabled` | `false` | Use MySQL GTID positioning (`true`) or binlog file/position (`false`). MariaDB requires `false` |
 | `binlog_format_check` | `true` | Verify `binlog_format = ROW` at connect time |
 | `stream_poll_interval_ms` | `50` | Binlog poll interval |
 | `max_events_per_poll` | `1000` | Maximum events yielded per poll cycle |
