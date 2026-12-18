@@ -21,27 +21,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Warnings fail the build. Clippy is already run with `-D warnings` on Linux and macOS,
-  # but `cargo check` on Windows is the only lane that compiles the `#[cfg(windows)]` code
-  # at all — so without this, a warning (or an edition change that only that code trips
-  # over) reaches a pull request as green.
+  # OpenDAL 0.58.2 fails with E0477 in simulate.rs on nightly-2026-12-18.
+  # Library-only checks still exercise the latest nightly.
+  SERVER_NIGHTLY: nightly-2026-12-16
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  # `rust-version` in Cargo.toml is a promise to downstream consumers. Without a job
-  # pinned to it, the promise is only ever tested against whatever `stable` happens to be,
-  # and a newer-than-MSRV feature ships unnoticed.
-  #
-  # The toolchain is **read from the manifest** rather than written here. This job used to
-  # hardcode `1.94.0` while the manifest said `1.94`: two sources of truth for one number,
-  # and exactly how they drift. A dependency raised its own requirement, the pinned job
-  # started failing, and nothing said which of the two values was wrong.
-  # `crates/rustcdc-server/tests/architecture.rs` asserts this job derives rather than restates.
-  # Every cache is written by `main` only (`save-if`) and read by everything. A pull
-  # request's cache is scoped to that PR and readable by nothing else, and ~1.5 GB of them
-  # per job evicted main's from the repository's 10 GB, so each run built cold.
-  # A tag's cache is the same: release.yml reads main's and writes none.
-  # `every_workflow_writes_caches_on_main_only` (architecture.rs) holds every workflow to it.
+  # Derive the MSRV from Cargo.toml. Only main writes shared caches.
   msrv:
     name: "workspace: MSRV"
     runs-on: ubuntu-latest
@@ -79,11 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # windows-latest is required, not optional: the Win32 PID-liveness probe in
-        # checkpoint::owner_lease is the crate's only `unsafe` block, and a
-        # `#![forbid(unsafe_code)]` at the crate root made it impossible to compile for
-        # any *-pc-windows-* target. That break was invisible for as long as the matrix
-        # was Linux + macOS only. Keep Windows here so it cannot regress silently.
+        # Windows exercises the platform-specific checkpoint owner probe.
         os: [ubuntu-latest, macos-latest, windows-latest]
         rust: [stable, nightly]
         profile:
@@ -125,7 +107,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ matrix.rust }}
+          toolchain: ${{ matrix.rust == 'nightly' && env.SERVER_NIGHTLY || matrix.rust }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -1151,10 +1133,9 @@ jobs:
         working-directory: crates/rustcdc-server
     steps:
       - uses: actions/checkout@v4
-      # OpenDAL 0.58.2 fails with E0477 in simulate.rs on nightly-2026-12-18.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-12-16
+          toolchain: ${{ env.SERVER_NIGHTLY }}
       - uses: ./.github/actions/build-deps
         with:
           packages: protobuf-compiler cmake clang perl pkg-config
