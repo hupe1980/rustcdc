@@ -1,126 +1,73 @@
 +++
 title = "Security model"
-description = "rustcdc security: TLS by default on every connection, SCRAM authentication, secrets from env or files, the WASM sandbox, and suppressed advisories."
+description = "How rustcdc protects credentials and data: TLS by default, SCRAM, signed webhooks, secret references, the WASM sandbox and dependency policy."
 weight = 120
 +++
 
-rustcdc encrypts every connection with TLS by default, refuses credentials written into its
-config file, runs transforms in a WebAssembly sandbox, contains no `unsafe` code, and gates
-every pull request on `cargo deny`. This page lists those defaults and the dependency
-advisories that are still suppressed, with the reason for each.
+rustcdc encrypts source connections with TLS by default, refuses secrets written into its config file, runs WebAssembly transforms in a
+sandbox and contains no `unsafe` code. This page lists what is enforced and where the limits are.
 
 ## Is every connection encrypted? {#transport-defaults}
 
-- **All connectors default to TLS.** Plaintext requires the explicit escape hatch
-  `TransportConfig::plaintext()`, which is documented as unsuitable for production.
-- Private-CA and mutual-TLS deployments are supported directly through
-  `TransportConfig::tls_with_ca_cert_path(...)` and `TransportConfig::mtls(...)`. Neither
-  requires a Cargo feature, so the secure path is never the one behind a flag.
-- `allow_invalid_hostnames` is deliberately **not** wired to tiberius' `trust_cert()` for
-  SQL Server. `trust_cert()` disables the entire chain check, which is a strictly larger
-  concession than relaxing hostname verification; conflating the two would silently
-  discard the operator's configured CA.
-- **PostgreSQL sets `sslmode=require` whenever the transport is TLS**, rather than
-  `tokio-postgres`'s default `prefer`, which falls back to plaintext when the server refuses
-  SSL. Both connections a PostgreSQL stream opens (SQL and replication) build their rustls
-  configuration from the same `TransportConfig`. A server that refuses TLS fails the connection.
+Source connections use TLS unless you configure `mode = "plaintext"` (`TransportConfig::plaintext()`). There is
+no silent fallback: against a server without TLS the connection fails.
+
+| Need | Setting |
+|---|---|
+| Private CA | `ca_cert_path`, or `TransportConfig::tls_with_ca_cert_path(...)` |
+| Mutual TLS | `client_cert_path` and `client_key_path`, or `TransportConfig::mtls(...)` |
+| Skip verification (test only) | `allow_invalid_certificates`. PostgreSQL refuses it and always verifies |
+| Skip only the host name check | `allow_invalid_hostnames`. MySQL only. SQL Server refuses it without `allow_invalid_certificates` |
 
 ## How does rustcdc authenticate to PostgreSQL? {#authentication-code-this-crate-owns}
 
-The PostgreSQL replication transport authenticates itself (`source::postgres::wire::auth`),
-because `tokio-postgres` cannot open a replication connection. That puts a **SCRAM-SHA-256
-implementation inside this crate**:
+| Method | Behaviour |
+|---|---|
+| SCRAM-SHA-256 | Preferred. The server is verified too. Iteration counts above 1,000,000 are refused, because the server could otherwise make the client burn CPU |
+| SCRAM-SHA-256-PLUS (channel binding) | Not implemented for the replication connection. A server that offers both gets SCRAM-SHA-256 and a log entry; one that offers only `-PLUS` is refused. `wal_transport = "sql_peek"` works with it |
+| MD5 | Works and logs a warning: the stored hash is equivalent to a password |
+| Cleartext | Refused without TLS |
 
-- **SCRAM-SHA-256** (RFC 5802 / RFC 7677) is the primary method. `Hi`, the client proof and
-  the server signature are each asserted against the published RFC 7677 test vectors, not
-  against themselves.
-- **The server signature is verified**, in constant time, so the server is authenticated to
-  the client as well as the reverse.
-- **The server nonce is checked to extend the client nonce**, which is what makes a
-  replayed or substituted server-first message fail. The client nonce is 24 bytes from
-  rustls's CSPRNG, so there is one secure random source to audit rather than two.
-- **`SCRAM-SHA-256-PLUS` (TLS channel binding) is not implemented.** The residual risk is a
-  downgrade: an attacker positioned to intercept could advertise only `SCRAM-SHA-256`. That
-  position already requires a certificate chaining to a trusted root for the right hostname,
-  since verification is on by default and cannot be disabled on this connector. When a
-  server advertises `-PLUS` the connector logs that a stronger mechanism was available, so
-  the downgrade is not silent. A server that offers *only* `-PLUS` is refused with an error
-  naming `WalTransport::SqlPeek`, which authenticates through `tokio-postgres`.
-- **The iteration count is capped, and the derivation runs off the caller's executor.** The
-  server chooses the count, and the client pays for it: `i=4294967295` would cost minutes to
-  hours of CPU per connection attempt. Counts above **1,000,000** (about 250× PostgreSQL's
-  default of 4096) are refused with an error naming the setting to change. The derivation runs
-  on a blocking worker so it cannot stall the embedder's Tokio runtime.
-- **MD5** is supported because servers still run it, and logs a warning each time: the
-  stored digest is a password equivalent, and PostgreSQL has deprecated the method.
-- **Cleartext** is refused unless the transport is TLS.
+rustcdc contains its own SCRAM implementation for the replication connection, tested against the RFC 7677
+vectors.
 
 ### How are outbound webhooks signed? {#outbound-webhook-signing}
 
-The HTTP sink signs every request to
-[Standard Webhooks](https://www.standardwebhooks.com/): HMAC-SHA256 (`v1`) or ed25519
-(`v1a`) over `{id}.{timestamp}.{payload}`. Correctness is pinned against the
-specification's published test vector, so the check is interoperability with receiver
-libraries rather than self-consistency.
+With a signing key configured, the HTTP sink signs requests according to
+[Standard Webhooks](https://www.standardwebhooks.com/), with HMAC-SHA256 (`v1`) or Ed25519 (`v1a`). Every attempt
+gets a fresh timestamp and signature. A key whose prefix belongs to the other scheme is refused.
 
-- **The signed bytes are the sent bytes** — one `Bytes` buffer reaches both the signer and
-  the HTTP client, so no re-serialisation can slip between them.
-- **Each attempt is signed afresh**, because the timestamp is inside the signature and
-  receivers reject one outside their tolerance.
-- **Signing keys must be secret references.** A literal `key` is refused at load; a leaked
-  one lets anyone forge events as this pipeline.
-- **A key with the wrong scheme's prefix is refused** — an ed25519 private key is a valid
-  HMAC secret and would otherwise sign requests nothing could verify.
-
-Prefer ed25519 whenever the receiver is not you: it holds only the public half, so a
-compromised receiver cannot forge events back.
+Prefer Ed25519 when someone else runs the receiver: it holds only the public key, so it cannot forge events.
+Generate a key with `rustcdc webhook-keygen`.
 
 ## How are secrets handled? {#secrets}
 
-- The server's config file holds every secret as a reference, `{ env = "VAR" }` or
-  `{ file = "path" }` (a mounted Kubernetes or Docker secret). The rule follows the field's
-  type, not a list, so a secret field added later is covered: a literal in any of them is
-  refused at load, naming the key and not the value.
-- A schema registry with an `[oidc]` block obtains and renews its own bearer tokens over
-  `https://` only; a token endpoint's error is reported by its OAuth `error` fields, never its
-  response body. Redirects are not followed, so the client secret goes to the configured
-  endpoint and nowhere else.
-- Passwords and connection secrets are held in `SecretString`, which zeroizes on drop and
-  redacts in `Debug` output.
-- The webhook signer's `Debug` prints its scheme and key *count*, never key material.
-- Structured log events redact credential-bearing fields. `tests/logging_structured.rs`
-  asserts that a connection error carrying a JWT does not reproduce it in the log line.
+- Every secret in the config is a reference, `{ env = "VAR" }` or `{ file = "path" }`. A literal value is refused
+  at load, and the error names the key but not the value.
+- Secrets are redacted in logs, in debug output and on
+  [`/config`](@/docs/operations.md#what-status-redaction-actually-covers), and wiped from memory when dropped.
+- Schema registry OIDC tokens are fetched over `https://` only, without following redirects.
 
 ## How is a WASM transform sandboxed? {#wasm-sandbox}
 
-A transform runs in wasmtime 51 as a core WebAssembly module, with a per-call timeout and a
-memory limit ([WASM transform SDK](@/docs/wasm-transform-sdk.md)). wasmtime is built without the
-component model, GC, threads and stack switching: a transform needs none of them, and they
-carried most of wasmtime's 2026 advisories.
-
-## Which dependency policy does CI enforce? {#dependency-policy}
-
-`cargo deny check` runs in the `policy-gate` CI job and gates every pull request across
-advisories, licenses, bans and sources. The graph is resolved with `all-features = true`, so
-every optional dependency (wasmtime, the crypto stack, mysql_async, tiberius) is scanned.
-Every advisory suppression in `deny.toml` carries the RUSTSEC ID, the package chain, and the
-reason it cannot be fixed.
+A transform is a core WebAssembly module in wasmtime with a time limit per call and a memory limit. The component
+model, GC, threads and stack switching are not compiled in. See the
+[WASM transform SDK](@/docs/wasm-transform-sdk.md).
 
 ## Which TLS stack does rustcdc use? {#one-tls-stack-in-every-build}
 
-Every TLS connection rustcdc makes — every source including SQL Server, every sink, the schema
-registries and the admin listener — goes through one `rustls` 0.23 and one `rustls-webpki`. A
-test asserts it against the resolved dependency graph of both the default build and the
-`--all-features` build the container image is made from, so a dependency that adds a second
-stack fails the build rather than shipping.
+One: `rustls` 0.23 with `aws-lc-rs`, for every source, sink, registry and the admin listener. It negotiates
+post-quantum key exchange. A test fails the build if a dependency adds a second `rustls`. An application that
+embeds the library can install another crypto provider.
 
-The crypto backend under it is `aws-lc-rs`, which negotiates post-quantum key exchange. The
-server installs it as the process default at startup; the library uses it unless you install
-another default.
+## Which dependency policy does CI enforce? {#dependency-policy}
+
+`cargo deny check` runs on every pull request with all features enabled and covers advisories, licences, bans and
+sources.
 
 ## Which advisories does `deny.toml` suppress? {#what-deny-toml-still-suppresses}
 
-Four, none in a path that handles untrusted TLS or decrypts anything:
+Four:
 
 | Advisory | Crate | Where | Why it stays |
 |---|---|---|---|
@@ -131,14 +78,10 @@ Four, none in a path that handles untrusted TLS or decrypts anything:
 
 ## How do I report a vulnerability? {#reporting}
 
-Report suspected vulnerabilities in rustcdc itself through the repository's private
-security advisory channel rather than a public issue. The repository's
-[`SECURITY.md`](https://github.com/hupe1980/rustcdc/blob/main/SECURITY.md) says what to include
-and what happens next.
+Use the repository's private security advisory channel, not a public issue.
+[`SECURITY.md`](https://github.com/hupe1980/rustcdc/blob/main/SECURITY.md) says what to include.
 
 ## Does rustcdc contain `unsafe` code? {#no-unsafe-code}
 
-No. Every library and binary in the repository declares `#![forbid(unsafe_code)]`, and a test
-fails the build if one drops it or if `unsafe` appears anywhere in the repository's Rust, tests
-included. Dependencies can still contain memory-safety bugs; the dependency policy above is
-what bounds those.
+No. Every library and binary declares `#![forbid(unsafe_code)]`, and a test fails the build if one does not.
+Dependencies can still contain `unsafe`.

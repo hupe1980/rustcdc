@@ -1,12 +1,4 @@
-//! Prometheus text rendering for the admin surface.
-//!
-//! Split out of `admin/mod.rs` when the file-size architecture guard fired at 4 000 lines.
-//! The guard exists precisely because a file this large hides the kind of defect that was
-//! found in it — worker lifecycle sitting three thousand lines from the state it mutates —
-//! so the response was to split rather than to raise the threshold.
-//!
-//! Rendering is a leaf concern: it reads `AdminStateData` and produces text, and nothing
-//! here mutates anything. That is what makes it the cleanest first extraction.
+//! Prometheus text rendering for the admin surface: reads `AdminStateData` and produces text.
 
 use super::*;
 
@@ -45,12 +37,6 @@ pub(crate) fn slo_prometheus(data: &AdminStateData, signal_worker_alive: bool) -
             "# HELP rustcdc_slo_readiness_rate Readiness success ratio\n",
             "# TYPE rustcdc_slo_readiness_rate gauge\n",
             "rustcdc_slo_readiness_rate {}\n",
-            "# HELP rustcdc_slo_checkpoint_age_seconds Age of the checkpoint file in seconds\n",
-            "# TYPE rustcdc_slo_checkpoint_age_seconds gauge\n",
-            "rustcdc_slo_checkpoint_age_seconds {}\n",
-            "# HELP rustcdc_source_lag_seconds Source lag proxy derived from checkpoint age in seconds\n",
-            "# TYPE rustcdc_source_lag_seconds gauge\n",
-            "rustcdc_source_lag_seconds {}\n",
             "# HELP rustcdc_slo_admin_api_latency_seconds Last admin API latency in seconds\n",
             "# TYPE rustcdc_slo_admin_api_latency_seconds gauge\n",
             "rustcdc_slo_admin_api_latency_seconds {}\n",
@@ -201,8 +187,6 @@ pub(crate) fn slo_prometheus(data: &AdminStateData, signal_worker_alive: bool) -
         data.readiness_checks_total,
         data.readiness_ready_total,
         readiness_rate(data),
-        data.checkpoint_age_seconds.unwrap_or(0.0),
-        data.checkpoint_age_seconds.unwrap_or(0.0),
         data.last_admin_api_latency_us.unwrap_or(0) as f64 / 1_000_000.0,
         data.restart_recovery_seconds.unwrap_or(0.0),
         cold_start_to_ready_ms,
@@ -268,6 +252,18 @@ pub(crate) fn slo_prometheus(data: &AdminStateData, signal_worker_alive: bool) -
             .unwrap_or(-1),
         terminal_reason_code,
     );
+
+    // Absent while no checkpoint exists: a `0` would read as "just checkpointed".
+    if let Some(age) = data.checkpoint_age_seconds {
+        metrics.push_str(&format!(
+            "# HELP rustcdc_slo_checkpoint_age_seconds Seconds since the last durable checkpoint write\n\
+             # TYPE rustcdc_slo_checkpoint_age_seconds gauge\n\
+             rustcdc_slo_checkpoint_age_seconds {age}\n\
+             # HELP rustcdc_source_lag_seconds Source lag proxy derived from checkpoint age in seconds\n\
+             # TYPE rustcdc_source_lag_seconds gauge\n\
+             rustcdc_source_lag_seconds {age}\n"
+        ));
+    }
 
     metrics.push_str(&notification_channel_metric_lines(
         "rustcdc_signal_notification_channel_emitted_total",

@@ -14,10 +14,11 @@
 //! snapshot. A snapshot that outruns retention fails loudly; see `classify_window_error`.
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    checkpoint::{Checkpoint, SnowflakeOffset},
-    core::{Error, Result},
+    checkpoint::{Checkpoint, GenericOffset, SnowflakeOffset},
+    core::{Error, Offset, Result},
     source::{SnapshotEnd, SnapshotHandle, helpers::now_millis},
 };
 
@@ -27,22 +28,36 @@ use super::{
     sql,
 };
 
+/// How far a snapshot has read: its checkpoint, and all a resumed handle needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SnapshotProgress {
+    database: String,
+    schema: String,
+    /// The instant every chunk is read at, and the instant the stream starts from.
+    at_nanos: u64,
+    /// Every table of the snapshot, in reading order.
+    tables: Vec<String>,
+    /// Index into `tables` of the table being read; their number once all are.
+    current_table: usize,
+    /// Keyset cursor within that table.
+    cursor: Option<Vec<String>>,
+    /// Rows read of that table.
+    rows_read: u64,
+    chunk_index: u32,
+}
+
 /// Keyset-paginated read of every selected table, pinned to one instant.
 #[derive(Debug)]
 pub struct SnowflakeSnapshotHandle {
     config: SnowflakeSourceConfig,
     executor: std::sync::Arc<dyn SnowflakeQueryExecutor>,
-    /// The instant every chunk is read at, and the instant the stream will start from.
-    at_nanos: u64,
-    snapshot_id: String,
-    /// Remaining tables, most recent last so `pop` walks them in configured order.
-    remaining: Vec<String>,
-    /// Keyset cursor within the table currently being read.
-    cursor: Option<Vec<String>>,
-    chunk_index: u32,
+    progress: SnapshotProgress,
 }
 
 impl SnowflakeSnapshotHandle {
+    /// The checkpoint namespace a runtime recognises an unfinished snapshot by.
+    pub(super) const CHECKPOINT_TYPE: &str = "snowflake_snapshot";
+
     pub(super) fn new(
         config: SnowflakeSourceConfig,
         executor: std::sync::Arc<dyn SnowflakeQueryExecutor>,
@@ -67,22 +82,55 @@ impl SnowflakeSnapshotHandle {
             }
         }
 
-        let mut remaining = tables;
-        remaining.reverse();
         Ok(Self {
+            progress: SnapshotProgress {
+                database: config.database.clone(),
+                schema: config.schema.clone(),
+                at_nanos,
+                tables,
+                current_table: 0,
+                cursor: None,
+                rows_read: 0,
+                chunk_index: 0,
+            },
             config,
             executor,
-            at_nanos,
-            snapshot_id: format!("snowflake-{at_nanos}"),
-            remaining,
-            cursor: None,
-            chunk_index: 0,
         })
+    }
+
+    /// Continue where `checkpoint` stopped, at the instant it was pinned to.
+    pub(super) fn resume(mut self, checkpoint: &dyn Offset) -> Result<Self> {
+        if checkpoint.source_type() != Self::CHECKPOINT_TYPE {
+            return Err(Error::CheckpointError(format!(
+                "cannot resume a snowflake snapshot from a '{}' checkpoint",
+                checkpoint.source_type()
+            )));
+        }
+        let saved: SnapshotProgress = serde_json::from_slice(&checkpoint.encode()?)?;
+        let own = &self.progress;
+        if (&saved.database, &saved.schema, &saved.tables)
+            != (&own.database, &own.schema, &own.tables)
+        {
+            return Err(Error::CheckpointError(format!(
+                "the snapshot checkpoint covers {}.{} {:?}, but this source is configured for \
+                 {}.{} {:?}. Restore that configuration to finish the snapshot, or remove the \
+                 checkpoint to start over.",
+                saved.database, saved.schema, saved.tables, own.database, own.schema, own.tables
+            )));
+        }
+        self.progress = saved;
+        Ok(self)
     }
 
     /// The instant the snapshot is pinned to — where the stream must start.
     pub(super) fn at_nanos(&self) -> u64 {
-        self.at_nanos
+        self.progress.at_nanos
+    }
+
+    fn next_table(&mut self) {
+        self.progress.current_table += 1;
+        self.progress.cursor = None;
+        self.progress.rows_read = 0;
     }
 
     fn key_of(&self, table: &str) -> &[String] {
@@ -98,27 +146,29 @@ impl SnapshotHandle for SnowflakeSnapshotHandle {
     async fn next_chunk(&mut self, chunk_size: usize) -> Result<Vec<crate::core::Event>> {
         let chunk_size = chunk_size.max(1);
 
-        while let Some(table) = self.remaining.last().cloned() {
+        while let Some(table) = self
+            .progress
+            .tables
+            .get(self.progress.current_table)
+            .cloned()
+        {
             let key = self.key_of(&table).to_vec();
             let statement = sql::snapshot_chunk_statement(
                 &self.config.database,
                 &self.config.schema,
                 &table,
-                self.at_nanos,
+                self.at_nanos(),
                 &key,
-                self.cursor.as_deref(),
+                self.progress.cursor.as_deref(),
                 chunk_size,
             );
-            let result = self
-                .executor
-                .query(&statement)
-                .await
-                .map_err(|error| super::classify_window_error(&table, self.at_nanos, error))?;
+            let result =
+                self.executor.query(&statement).await.map_err(|error| {
+                    super::classify_window_error(&table, self.at_nanos(), error)
+                })?;
 
             if result.rows.is_empty() {
-                // Table exhausted; move on with a fresh cursor.
-                self.remaining.pop();
-                self.cursor = None;
+                self.next_table();
                 continue;
             }
 
@@ -126,7 +176,8 @@ impl SnapshotHandle for SnowflakeSnapshotHandle {
             // chunk of the snapshot. Decided *before* the events are built, because the flag
             // rides on every event in the chunk.
             let table_exhausted = result.rows.len() < chunk_size;
-            let is_last_chunk = table_exhausted && self.remaining.len() == 1;
+            let is_last_chunk =
+                table_exhausted && self.progress.current_table + 1 == self.progress.tables.len();
 
             let events = events_from_snapshot_rows(
                 &result,
@@ -135,14 +186,13 @@ impl SnapshotHandle for SnowflakeSnapshotHandle {
                     schema: &self.config.schema,
                     table: &table,
                     primary_key: &key,
-                    at_nanos: self.at_nanos,
-                    snapshot_id: &self.snapshot_id,
-                    chunk_index: self.chunk_index,
+                    at_nanos: self.at_nanos(),
+                    snapshot_id: &format!("snowflake-{}", self.at_nanos()),
+                    chunk_index: self.progress.chunk_index,
+                    rows_before: self.progress.rows_read,
                     is_last_chunk,
                 },
             )?;
-            self.chunk_index = self.chunk_index.saturating_add(1);
-
             // Advance the cursor from the **last row of this chunk**, read out of the event
             // payload rather than tracked separately, so the cursor cannot disagree with
             // what was actually emitted. A key column missing from the payload would make
@@ -181,12 +231,13 @@ impl SnapshotHandle for SnowflakeSnapshotHandle {
                     other => other.to_string(),
                 });
             }
-            self.cursor = Some(next_cursor);
+            self.progress.chunk_index = self.progress.chunk_index.saturating_add(1);
+            self.progress.cursor = Some(next_cursor);
+            self.progress.rows_read += events.len() as u64;
 
             if table_exhausted {
                 // Skip the extra round trip that would return zero rows.
-                self.remaining.pop();
-                self.cursor = None;
+                self.next_table();
             }
 
             return Ok(events);
@@ -196,20 +247,20 @@ impl SnapshotHandle for SnowflakeSnapshotHandle {
     }
 
     async fn checkpoint(&self, checkpoint: &mut dyn Checkpoint, committed: u64) -> Result<()> {
-        // The snapshot's durable position is the instant it is pinned to. Recording it
-        // means a restart mid-snapshot resumes the *stream* from the same instant, so no
-        // change between the pin and the crash is lost — the snapshot itself restarts,
-        // which costs a re-read and produces duplicates the sink's idempotency handles.
         checkpoint
             .save(
-                &SnowflakeOffset::new(
-                    self.at_nanos,
-                    self.config.database.clone(),
-                    self.config.schema.clone(),
-                ),
+                &GenericOffset::new(Self::CHECKPOINT_TYPE, serde_json::to_vec(&self.progress)?),
                 committed,
             )
             .await
+    }
+
+    fn stream_start(&self) -> Option<Box<dyn Offset>> {
+        Some(Box::new(SnowflakeOffset::new(
+            self.at_nanos(),
+            self.progress.database.clone(),
+            self.progress.schema.clone(),
+        )))
     }
 
     async fn finish(&mut self) -> Result<SnapshotEnd> {

@@ -5,25 +5,12 @@
 pub fn redact_secrets(json: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(json) {
         Ok(mut v) => {
-            let mut path = Vec::new();
-            redact_value(&mut v, &mut path);
+            redact_value(&mut v);
             serde_json::to_string_pretty(&v).unwrap_or_else(|_| json.to_string())
         }
         Err(_) => json.to_string(),
     }
 }
-
-const SENSITIVE_HEADER_MAP_PATHS: &[&str] = &["sink.headers"];
-
-const SENSITIVE_HEADER_KEYS: &[&str] = &[
-    "authorization",
-    "proxy-authorization",
-    "x-api-key",
-    "api-key",
-    "apikey",
-    "x-auth-token",
-    "x-access-token",
-];
 
 /// Substrings that make a field name a secret.
 ///
@@ -71,30 +58,10 @@ const NON_SECRET_KEY_NAME_EXCEPTIONS: &[&str] = &[
     "token_endpoint",
 ];
 
-fn is_sensitive_header_entry(path: &[String], key: &str) -> bool {
-    let parent = path.join(".");
-    if !SENSITIVE_HEADER_MAP_PATHS
-        .iter()
-        .any(|candidate| parent == *candidate)
-    {
-        return false;
-    }
-
-    let lower = key.to_ascii_lowercase();
-    SENSITIVE_HEADER_KEYS
-        .iter()
-        .any(|candidate| lower == *candidate)
-}
-
 /// Does this name look like it holds a secret?
 ///
 /// Separators are normalised to `_` before matching, so the underscore-spelled tokens
-/// above also catch the hyphenated and dotted spellings. Without it `X-Api-Key` — the
-/// ordinary spelling for a header, and a perfectly ordinary query parameter — matched
-/// nothing, because `"x-api-key"` does not contain `"api_key"`. The header rule covered
-/// that one case by exact-matching a separate list; every other surface (query strings,
-/// arbitrary config keys) was uncovered. Found by the property test in
-/// `tests/fuzz_properties.rs`, which generates parameter names rather than listing them.
+/// above also catch the hyphenated and dotted spellings: `X-Api-Key` holds `api_key`.
 pub fn is_sensitive_key_name(key: &str) -> bool {
     let normalised = key.to_ascii_lowercase().replace(['-', '.', ' '], "_");
 
@@ -108,17 +75,6 @@ pub fn is_sensitive_key_name(key: &str) -> bool {
     SENSITIVE_KEY_NAME_TOKENS
         .iter()
         .any(|token| normalised.contains(token))
-}
-
-fn should_redact_key(path: &[String], key: &str) -> bool {
-    if SENSITIVE_HEADER_MAP_PATHS
-        .iter()
-        .any(|candidate| path.join(".") == *candidate)
-    {
-        return is_sensitive_header_entry(path, key);
-    }
-
-    is_sensitive_key_name(key)
 }
 
 /// Strip credentials out of a URL-shaped string, or return `None` if there are none.
@@ -245,22 +201,20 @@ fn redact_token(word: &str) -> std::borrow::Cow<'_, str> {
     Cow::Borrowed(word)
 }
 
-fn redact_value(v: &mut serde_json::Value, path: &mut Vec<String>) {
+fn redact_value(v: &mut serde_json::Value) {
     match v {
         serde_json::Value::Object(map) => {
-            for (k, val) in map.iter_mut() {
-                if should_redact_key(path, k) {
-                    // Redact any non-null secret value fail-closed, including
-                    // objects/arrays, to avoid schema-shape leak regressions.
-                    if !val.is_null() {
-                        *val = serde_json::Value::String("[REDACTED]".to_string());
-                        continue;
-                    }
+            for (key, value) in map.iter_mut() {
+                if is_sensitive_key_name(key) {
+                    redact_whole(value);
+                } else if key == "headers"
+                    && let serde_json::Value::Object(headers) = value
+                {
+                    // Any header can be a credential, and no list of names knows which.
+                    headers.values_mut().for_each(redact_whole);
+                } else {
+                    redact_value(value);
                 }
-
-                path.push(k.clone());
-                redact_value(val, path);
-                path.pop();
             }
         }
         serde_json::Value::String(text) => {
@@ -268,14 +222,15 @@ fn redact_value(v: &mut serde_json::Value, path: &mut Vec<String>) {
                 *text = stripped;
             }
         }
-        serde_json::Value::Array(arr) => {
-            for (index, item) in arr.iter_mut().enumerate() {
-                path.push(index.to_string());
-                redact_value(item, path);
-                path.pop();
-            }
-        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_value),
         _ => {}
+    }
+}
+
+/// Fail closed: an object or array is replaced as a whole.
+fn redact_whole(value: &mut serde_json::Value) {
+    if !value.is_null() {
+        *value = serde_json::Value::String("[REDACTED]".to_string());
     }
 }
 
@@ -329,6 +284,29 @@ mod tests {
             "but the host must stay, or the snapshot is unreadable: {out}"
         );
     }
+
+    /// Any header can carry a credential, so no header value is shown, on any sink.
+    #[test]
+    fn every_header_value_is_redacted_on_every_sink() {
+        let headers = serde_json::json!({
+            "X-Vault-Token": "sentinel-1", "Cookie": "sentinel-2",
+            "X-Functions-Key": "sentinel-3", "X-Tenant": "sentinel-4",
+        });
+        let out = super::redact_secrets(
+            &serde_json::json!({
+                "sink": {"headers": headers, "sinks": [{"headers": headers}]},
+                "sinks": [{"name": "a", "headers": headers}],
+            })
+            .to_string(),
+        );
+        assert!(!out.contains("sentinel"), "{out}");
+        assert_eq!(
+            out.matches("X-Functions-Key").count(),
+            3,
+            "names stay: {out}"
+        );
+    }
+
     use serde_json::Value;
 
     use super::{NON_SECRET_KEY_NAME_EXCEPTIONS, SENSITIVE_KEY_NAME_TOKENS, redact_secrets};
@@ -482,29 +460,11 @@ mod tests {
         );
     }
 
-    /// Hyphenated and dotted spellings are the same secret.
+    /// Every redaction exception must correspond to a field that still exists: a stale one is
+    /// inherited by the next field to take the name.
     ///
-    /// The token list is written with underscores, so `x-api-key` matched nothing until
-    /// separators were normalised — and the exact-match header list was the only thing
-    /// covering that spelling, leaving every other surface open. A property test that
-    /// *generates* parameter names caught it; the enumerated tests here never would have,
-    /// Every redaction exception must correspond to a field that still exists.
-    ///
-    /// This replaces a scan that walked `schema.rs` looking for "secret-like" field names
-    /// and asserted each was redacted — using its **own inline copy** of
-    /// `SENSITIVE_KEY_NAME_TOKENS`. Two problems with that. The copy drifted (it never
-    /// gained `passphrase` or `access_key`), and once corrected to use the real constant the
-    /// assertion is a tautology: "a name containing a token is matched by the rule that
-    /// matches names containing tokens."
-    ///
-    /// The property worth keeping is the one about **exceptions**, because those are the
-    /// entries that decide *not* to redact. A stale one is a standing licence inherited by
-    /// the next field to take the name — the same failure mode as every other allowlist in
-    /// this repository.
-    ///
-    /// The type-level invariant — a secret-named setting must be a `SecretString` — lives in
-    /// `tests/architecture.rs::a_secret_named_setting_is_typed_as_a_secret`, where it can
-    /// see the field's type.
+    /// `tests/architecture.rs::a_secret_named_setting_is_typed_as_a_secret` holds the other half,
+    /// that a secret-named setting is a `SecretString`.
     #[test]
     fn every_redaction_exception_names_a_field_that_exists() {
         let sources = [

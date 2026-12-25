@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::core::{Error, Event, Result, ValidationError};
+use crate::core::{Error, Result};
 use crate::ddl_capture::{SchemaDiff, SchemaDiffOperation};
 
 /// A single column definition captured from schema history.
@@ -373,18 +373,19 @@ impl FileSchemaHistory {
                 fs::create_dir_all(parent)?;
             }
 
-            let schemas = if path.exists() {
-                Self::load_store(&path)?
-            } else {
-                HashMap::new()
-            };
-
             let lease_path = path.with_extension(
                 path.extension()
                     .map(|ext| format!("{}.owner", ext.to_string_lossy()))
                     .unwrap_or_else(|| "owner".into()),
             );
+            // Before the read: the store rewrites the whole file from what it read here, so a
+            // read that raced the previous owner's last write would erase it.
             let lease = owner_lease::acquire(&lease_path, "schema_history")?;
+            let schemas = if path.exists() {
+                Self::load_store(&path)?
+            } else {
+                HashMap::new()
+            };
             Ok((schemas, (path, lease)))
         })
         .await?;
@@ -689,144 +690,14 @@ fn apply_schema_diff(schema: &mut TableSchema, diff: &SchemaDiff) -> Result<()> 
     Ok(())
 }
 
-/// Checks events against the recorded schema history.
-///
-/// Catches the case where a consumer would observe a row shape the history has no entry
-/// for — which means either the DDL was missed or the history was written after the event
-/// it describes, and either way a downstream schema-aware consumer will fail on it.
-pub struct SchemaValidator<H> {
-    history: Arc<H>,
-}
-
-impl<H> SchemaValidator<H>
-where
-    H: SchemaHistory + 'static,
-{
-    /// Build a validator over a shared schema history.
-    pub fn new(history: Arc<H>) -> Self {
-        Self { history }
-    }
-
-    /// Check an event against the recorded history for its table.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::SchemaError`] when the event's
-    /// shape has no corresponding history entry — meaning either the DDL was never
-    /// captured or the history was written after the event that describes it. A
-    /// schema-aware downstream consumer would fail on such an event later and further
-    /// from the cause.
-    pub async fn validate_event(
-        &self,
-        event: &Event,
-    ) -> std::result::Result<(), Vec<ValidationError>> {
-        let schema_name = event.schema.clone().unwrap_or_else(|| "public".into());
-        let key = table_key(&schema_name, &event.table);
-        let Some(table_schema) = self.history.latest_schema(&key).await.map_err(|error| {
-            vec![ValidationError {
-                field: "schema".into(),
-                message: error.to_string(),
-            }]
-        })?
-        else {
-            return Err(vec![ValidationError {
-                field: "schema".into(),
-                message: format!("no schema registered for {key}"),
-            }]);
-        };
-
-        let mut errors = Vec::new();
-        for (field_name, payload) in [
-            ("before", event.before.row()),
-            ("after", event.after.as_ref()),
-        ] {
-            if let Some(serde_json::Value::Object(object)) = payload {
-                for column in &table_schema.columns {
-                    match object.get(&column.name) {
-                        Some(value) => {
-                            if value.is_null() && !column.nullable {
-                                errors.push(ValidationError {
-                                    field: format!("{field_name}.{}", column.name),
-                                    message: "non-nullable column contains null".into(),
-                                });
-                            } else if !value.is_null() && !matches_type(value, &column.data_type) {
-                                errors.push(ValidationError {
-                                    field: format!("{field_name}.{}", column.name),
-                                    message: format!(
-                                        "value does not match declared type {}",
-                                        column.data_type
-                                    ),
-                                });
-                            }
-                        }
-                        None if !column.nullable => errors.push(ValidationError {
-                            field: format!("{field_name}.{}", column.name),
-                            message: "required column missing from payload".into(),
-                        }),
-                        None => {}
-                    }
-                }
-
-                for unknown in object.keys().filter(|key| {
-                    !table_schema
-                        .columns
-                        .iter()
-                        .any(|column| column.name == **key)
-                }) {
-                    errors.push(ValidationError {
-                        field: format!("{field_name}.{unknown}"),
-                        message: "column not present in schema".into(),
-                    });
-                }
-            }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
-    }
-}
-
-fn matches_type(value: &serde_json::Value, data_type: &str) -> bool {
-    let normalized = data_type.to_ascii_lowercase();
-    if normalized.contains("json") {
-        return true;
-    }
-    if normalized.contains("bool") {
-        return value.is_boolean();
-    }
-    if normalized.contains("int")
-        || normalized.contains("numeric")
-        || normalized.contains("decimal")
-        || normalized.contains("float")
-    {
-        return value.is_number();
-    }
-    if normalized.contains("char")
-        || normalized.contains("text")
-        || normalized.contains("string")
-        || normalized.contains("uuid")
-    {
-        return value.is_string();
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::core::BeforeImage;
-    use std::sync::Arc;
-
-    use serde_json::json;
-
-    use crate::core::{EVENT_ENVELOPE_VERSION, Error, Event, Operation, SourceMetadata};
+    use crate::core::Error;
     use crate::ddl_capture::{SchemaDiff, SchemaDiffOperation};
 
     use super::{
         ColumnDef, DDLEvent, FileSchemaHistory, InMemorySchemaHistory, SchemaHistory,
-        SchemaHistoryRetention, SchemaValidator, TableSchema,
+        SchemaHistoryRetention, TableSchema,
     };
     use tempfile::tempdir;
 
@@ -859,28 +730,6 @@ mod tests {
         }
     }
 
-    fn event(after: serde_json::Value) -> Event {
-        Event {
-            before: BeforeImage::Unavailable,
-            after: Some(after),
-            op: Operation::Insert,
-            source: SourceMetadata {
-                source_name: "test".into(),
-                offset: "1".into(),
-                timestamp: 1,
-            },
-            ts: 1,
-            schema: Some("public".into()),
-            table: "users".into(),
-            primary_key: Some(vec!["id".into()]),
-            snapshot: None,
-            transaction: None,
-            envelope_version: EVENT_ENVELOPE_VERSION,
-            shape: None,
-            unavailable_columns: Vec::new(),
-        }
-    }
-
     #[tokio::test]
     async fn schema_history_round_trip() {
         let mut history = InMemorySchemaHistory::default();
@@ -895,39 +744,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.table, "users");
-    }
-
-    #[tokio::test]
-    async fn validator_detects_unknown_and_missing_columns() {
-        let mut history = InMemorySchemaHistory::default();
-        history
-            .record_ddl("", DDLEvent::CreateTable(schema()))
-            .await
-            .unwrap();
-        let validator = SchemaValidator::new(Arc::new(history));
-
-        let errors = validator
-            .validate_event(&event(json!({"id": 1, "extra": true})))
-            .await
-            .unwrap_err();
-        assert!(errors.iter().any(|error| error.field.ends_with("name")));
-        assert!(errors.iter().any(|error| error.field.ends_with("extra")));
-    }
-
-    #[tokio::test]
-    async fn validator_accepts_nullable_missing_column() {
-        let mut history = InMemorySchemaHistory::default();
-        history
-            .record_ddl("", DDLEvent::CreateTable(schema()))
-            .await
-            .unwrap();
-        let validator = SchemaValidator::new(Arc::new(history));
-        assert!(
-            validator
-                .validate_event(&event(json!({"id": 1, "name": "alice"})))
-                .await
-                .is_ok()
-        );
     }
 
     #[tokio::test]
@@ -1333,6 +1149,22 @@ mod tests {
 
         assert_eq!(latest.version, 2);
         assert!(latest.columns.iter().any(|column| column.name == "email"));
+    }
+
+    /// What a running owner is still writing must not be read: an opener that read first would
+    /// later write its older copy back.
+    #[tokio::test]
+    async fn a_store_in_use_is_refused_before_it_is_read() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("schema-history.json");
+        let _owner = FileSchemaHistory::new(&path).await.unwrap();
+        std::fs::write(&path, b"{half-writ").unwrap();
+
+        let error = FileSchemaHistory::new(&path).await.unwrap_err().to_string();
+        assert!(
+            !error.contains("parse"),
+            "read before it was owned: {error}"
+        );
     }
 
     #[tokio::test]

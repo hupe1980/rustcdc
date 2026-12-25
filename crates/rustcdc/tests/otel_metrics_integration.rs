@@ -83,14 +83,10 @@ async fn otel_metrics_exports_over_otlp_to_queryable_prometheus_backend() -> rus
     for _ in 0..500 {
         collector.record_event_processed(Operation::Insert, 4);
         collector.record_event_processed(Operation::Update, 7);
-        collector.record_events_filtered(1);
     }
 
     collector.record_replication_lag_ms(9_999, 42);
-    collector.record_checkpoint_offset("0/16B6A70");
     collector.record_checkpoint_committed(1000, 88);
-    collector.record_buffer_size(128);
-    collector.record_snapshot_progress(100);
     collector.record_error(
         &rustcdc::Error::StateError("boom".to_string()),
         "integration",
@@ -126,9 +122,7 @@ async fn otel_metrics_exports_over_otlp_to_queryable_prometheus_backend() -> rus
             .await
             .map_err(|error| rustcdc::Error::SourceError(error.to_string()))?;
 
-        if body.contains("rustcdc_runtime_events_polled_total")
-            && body.contains("rustcdc_runtime_events_filtered_total")
-        {
+        if body.contains("rustcdc_runtime_events_polled_total") {
             metrics_text = body;
             break;
         }
@@ -153,8 +147,6 @@ async fn otel_metrics_exports_over_otlp_to_queryable_prometheus_backend() -> rus
         &["operation=\"update\""],
     )
     .unwrap_or(0.0);
-    let filtered_total =
-        metric_value(&metrics_text, "rustcdc_runtime_events_filtered_total", &[]).unwrap_or(0.0);
 
     assert!(
         insert_total >= 500.0,
@@ -165,10 +157,6 @@ async fn otel_metrics_exports_over_otlp_to_queryable_prometheus_backend() -> rus
         "expected update counter >= 500, got {update_total}"
     );
     assert!(
-        filtered_total >= 500.0,
-        "expected filtered counter >= 500, got {filtered_total}"
-    );
-    assert!(
         metric_value(&metrics_text, "rustcdc_runtime_replication_lag_ms", &[]).is_some(),
         "expected rustcdc_runtime_replication_lag_ms gauge in exported metrics"
     );
@@ -177,7 +165,6 @@ async fn otel_metrics_exports_over_otlp_to_queryable_prometheus_backend() -> rus
     // series for one quantity is how an operator ends up alerting on the wrong one.
     for retired in [
         "rustcdc_events_processed_total",
-        "rustcdc_events_filtered_total",
         "rustcdc_replication_lag_ms",
     ] {
         assert!(

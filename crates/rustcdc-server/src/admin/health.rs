@@ -33,6 +33,18 @@ impl AdminStateData {
 }
 
 impl AdminState {
+    pub(crate) fn attach_checkpoint_age_source(&self, source: crate::state::CheckpointAgeSource) {
+        // One runtime per process: a second call could only name the same store.
+        let _ = self.checkpoint_age_source.set(source);
+    }
+
+    pub(super) async fn refresh_checkpoint_age(&self) {
+        if let Some(source) = self.checkpoint_age_source.get() {
+            let age = source.checkpoint_age_seconds().await;
+            self.data.write().await.checkpoint_age_seconds = age;
+        }
+    }
+
     /// Publish the runtime's verdict and metrics while a batch is being retried.
     ///
     /// `record_batch` runs only after a batch commits, so during a delivery retry the

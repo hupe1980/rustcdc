@@ -1,75 +1,58 @@
 +++
 title = "Sink adapter SDK"
-description = "Write a custom rustcdc sink: the SinkAdapter trait's required and optional methods, the conformance suite, fan-out, routing and the barrier hooks."
+description = "Write a custom rustcdc sink in Rust: the four SinkAdapter methods, retries, the conformance suite, fan-out, table routing and effectively-once delivery."
 weight = 60
 +++
 
-A custom rustcdc sink is a type that implements `SinkAdapter`: four required methods — `send`,
-`flush`, `close`, `name` — plus optional capability hooks, checked with the conformance suite in
-`rustcdc::testkit`. The runtime owns ordering and acknowledgement; the sink owns delivery.
+A custom rustcdc sink is a type that implements `SinkAdapter`: four required methods, plus optional
+ones for what your destination can do. Register it with `CdcRuntime::register_sink`, or call it from
+[your own loop](@/docs/embedding.md#4-poll-apply-acknowledge). The library ships `StdoutSink`,
+`FileJsonlSink`, `FanOutSinkAdapter` and `MemorySinkAdapter` (for tests).
 
 ## What does the `SinkAdapter` trait require?
 
-`SinkAdapter` uses native `async fn` in traits; implementations write plain `async fn` methods,
-no `#[async_trait]`.
+Write plain `async fn` methods; the trait needs no `#[async_trait]`.
 
-Required methods:
-- `send(&mut self, event: &Event) -> Result<()>`: accept one canonical event.
-- `flush(&mut self) -> Result<()>`: durably flush buffered sends.
-- `close(&mut self) -> Result<()>`: graceful shutdown.
-- `name(&self) -> &str`: stable adapter identifier.
+| Required method | Contract |
+|---|---|
+| `send(&mut self, event: &Event) -> Result<()>` | Accept one event, in order. May buffer |
+| `flush(&mut self) -> Result<()>` | Return only once everything sent is durable. The checkpoint moves after it |
+| `close(&mut self) -> Result<()>` | Release resources. May be called twice; a later `send` must fail |
+| `name(&self) -> &str` | A stable name |
 
-Optional capability methods (all default to no-op / `false`):
-- `delivery_guarantee() -> SinkDeliveryGuarantee`: advertise `AtLeastOnce`, `AtLeastOnceIdempotent`, or `EffectivelyOnce`.
-- `idempotent_delivery_capable() -> bool`: whether retrying the same event is idempotent.
-- `transactional_checkpoint_barrier_capable() -> bool`: whether the adapter implements the full barrier protocol.
-- `queue_depth() -> Option<usize>`: current in-memory buffer depth for back-pressure observation.
-- `flush_tick_interval() -> Option<Duration>`: hint for periodic time-based flushing.
-- `begin_checkpoint_barrier / commit_checkpoint_barrier / abort_checkpoint_barrier`: two-phase-commit-style barrier protocol for effectively-once delivery.
-- `preflight_check()`: connectivity validation called once at startup.
-- `close_with_timeout(ms)`: pre-built graceful close with timeout (no override needed).
-- `exported_events() -> Option<&[Event]>`: for in-memory/test adapters; enables conformance assertions.
-- `delivery_metrics() -> Option<SinkDeliveryMetrics>`: snapshot of delivery counters (`events_sent`, `events_errored`, `events_retried`, `last_delivered_offset`) for admin endpoints and Prometheus scrapers. `SinkDeliveryMetrics::merge()` is provided for composed sinks.
-- `is_closed() -> bool`: closed-state hook used by conformance suite; defaults to `false`.
+Return an error, never panic. Use an error whose `kind()` is `Transient` for what a retry can fix.
 
-Behavioral expectations:
-- Preserve event ordering per `send` call sequence.
-- Return structured errors instead of panicking.
-- Treat `flush` as a durability boundary.
-- Reject sends after `close` with a state error.
+| Optional method | Called by | Purpose |
+|---|---|---|
+| `begin_batch`, `end_batch` | Runtime and server | Bounds of a delivery attempt; see [retries](#how-does-a-sink-hear-about-a-retry) |
+| `delivery_guarantee`, `idempotent_delivery_capable`, `transactional_checkpoint_barrier_capable` | You | What the sink promises. Default: at least once |
+| `delivery_metrics` | You | Counters for your metrics endpoint |
+| `begin_checkpoint_barrier`, `commit_…`, `abort_…` | Your loop | [Effectively-once](#how-does-the-effectivelyonce-barrier-protocol-work) |
+| `preflight_check`, `flush_tick_interval`, `queue_depth` | The server only | Connectivity check at startup, timed flushes, buffer depth |
+| `is_closed`, `exported_events` | Conformance suite | Lets the suite check close and order |
 
-## How do I implement a sink?
+`CdcRuntime` does not call `preflight_check`: call it yourself before `register_sink`.
+`close_with_timeout(ms)` is provided.
 
-1. Implement a concrete sink type that stores connection/client state.
-2. Implement `SinkAdapter` on that type (only `send`, `flush`, `close`, `name` are required).
-3. Ensure idempotent `close` behavior.
-4. Redact credentials from logs and debug output.
-5. Surface recoverable versus unrecoverable errors using `rustcdc::Error` variants.
-6. Override `delivery_guarantee` if your sink can offer stronger-than-default guarantees.
-7. Override `delivery_metrics` to expose per-sink counters to admin/observability endpoints.
-8. Use `your_sink.boxed()` (or `BoxedSink::new(your_sink)`) when you need type-erased storage or `FanOutSinkAdapter` / `TableRouter<BoxedSink>` composition.
+## How does a sink hear about a retry?
 
-Recommended pattern:
-- `send`: enqueue and optionally batch.
-- `flush`: commit batch to external sink.
-- `close`: call `flush`, then release resources.
+By a second `begin_batch` without an `end_batch` in between: the same events are sent again from the
+first one. An attempt is `begin_batch`, then `send` and `flush`, then `end_batch` once everything is
+flushed. A healthy sink gets the repeat too when another sink of the pipeline failed.
+
+A sink that keeps state between calls must then:
+
+- discard what it still buffers;
+- treat a commit whose answer it did not see as unknown, and ask the destination;
+- restart any count it keeps per batch.
+
+A sink that wraps others forwards both calls. `CdcRuntime::run_to_completion` makes them; if you poll
+yourself and retry a batch in place, make them too.
 
 ## How do I verify a sink against the conformance suite?
 
-Use `AdapterGoldenFixture`, `BasicAdapterConformance`, and `AdapterConformanceSuite` from `testkit`:
-
-- `single_event`: validates basic acceptance path.
-- `batch_send`: validates batch handling and flush behavior.
-- `ordering`: validates stable send order.
-- `crash_recovery`: validates close semantics after sends.
-
-Minimum validation loop:
-1. Build fixture sequences with `AdapterGoldenFixture::{single_event,batch,ordering,crash_recovery}`.
-2. Run `AdapterConformanceSuite::run_all()` against your adapter and fixture.
-3. Assert all returned `TestResult` values are `passed = true`.
-4. Add adapter-specific fault tests (network loss, sink timeout, partial flush failure).
-
-Quick smoke harness:
+Run `AdapterConformanceSuite::run_all` from `rustcdc::testkit`. It needs the `test-harnesses` feature,
+which belongs in `[dev-dependencies]`:
 
 ```rust
 use rustcdc::testkit::{AdapterConformanceSuite, AdapterGoldenFixture};
@@ -77,161 +60,112 @@ use rustcdc::{Event, MemorySinkAdapter, Operation, SourceMetadata};
 use serde_json::json;
 
 async fn validate_adapter() -> rustcdc::Result<()> {
-    // The builder, not a struct literal: a literal breaks whenever the envelope gains a field.
     let fixture = AdapterGoldenFixture::single_event(
         Event::builder("items", Operation::Insert)
-            .after(json!({"id": 1}))
+            .after(json!({"id": "1"}))
             .source(SourceMetadata::new("test", "1", 1))
             .ts(1)
             .schema("public")
             .primary_key(["id"])
             .build(),
     );
-    let suite = AdapterConformanceSuite::new();
-    let mut adapter = MemorySinkAdapter::default();
+    let mut adapter = MemorySinkAdapter::default();   // your sink here
 
-    let results = suite.run_all(&mut adapter, &fixture).await?;
-    assert!(results.iter().all(|result| result.passed));
+    AdapterConformanceSuite::new().run_all(&mut adapter, &fixture).await?;
     Ok(())
 }
 ```
 
+It runs four scenarios (one event, a batch, ordering, and close) and returns an error at the first
+failure. To pass, override `is_closed` and refuse `send` after `close`. The suite leaves the sink closed.
+
+*Limit:* it does not test network loss, timeouts or a flush that fails half-way. Test those against your
+destination.
+
 ## How do I fan out to or route between several sinks?
 
-Type-erase a sink with `boxed()`, then compose:
+Type-erase each sink with `boxed()`, then compose:
 
 ```rust,no_run
-use rustcdc::sink::{BoxedSink, FanOutSinkAdapter, MemorySinkAdapter, SinkAdapter};
+use rustcdc::outbox::OutboxTransform;
 use rustcdc::pipeline::HeterogeneousTableRouter;
+use rustcdc::sink::{FanOutChild, FanOutSinkAdapter, MemorySinkAdapter, SinkAdapter};
 
-// Type-erase any SinkAdapter (two equivalent spellings):
-let boxed: BoxedSink = MemorySinkAdapter::new("mem").boxed();
-let boxed2: BoxedSink = BoxedSink::new(MemorySinkAdapter::new("mem2"));
+# fn example() -> rustcdc::Result<()> {
+// Every child gets every event, concurrently.
+let fan = FanOutSinkAdapter::from_children(vec![
+    FanOutChild::new(MemorySinkAdapter::new("lake").boxed()),
+    // This child's copy goes through a transform first.
+    FanOutChild::new(MemorySinkAdapter::new("bus").boxed())
+        .with_transform(OutboxTransform::new("outbox_events")),
+])?;
 
-// Fan out to multiple sinks concurrently:
-// An empty child list is refused: a fan-out with no children accepts every event,
-// delivers none, and reports success.
-let fan = FanOutSinkAdapter::new(vec![
-    MemorySinkAdapter::new("a").boxed(),
-    MemorySinkAdapter::new("b").boxed(),
-])
-.expect("at least one child");
-// fan.send(event) drives all children concurrently; latency = max(children)
-
-// Route events by table name to heterogeneous sinks:
+// The first matching `schema.table` pattern gets the event.
 let router = HeterogeneousTableRouter::builder("demo")
     .route("public.orders", MemorySinkAdapter::new("orders").boxed())
-    .route("public.audit", MemorySinkAdapter::new("audit").boxed())
+    .route("public.audit_*", MemorySinkAdapter::new("audit").boxed())
     .default(MemorySinkAdapter::new("fallback").boxed())
-    .build()
-    .expect("valid patterns");
+    .build()?;
+# let _ = (fan, router);
+# Ok(())
+# }
 ```
 
-## Notes
-
-- The four required methods (`send`, `flush`, `close`, `name`) are the minimum viable implementation.
-- All optional capability methods have no-op defaults; override only what your sink actually supports.
-- Retry policies and delivery semantics are the responsibility of the embedding application.
-- `MemorySinkAdapter` is exported from the crate root for convenience in tests.
+A fan-out without children is refused. Without a default sink, an event that matches no route is an
+error, or is discarded with `drop_unrouted(true)`.
 
 ## How does the `EffectivelyOnce` barrier protocol work?
 
-`SinkDeliveryGuarantee::EffectivelyOnce` is the strongest guarantee a sink can advertise. It
-requires the sink to take part in a **two-phase checkpoint barrier**, so the checkpoint and the
-sink's transactional target (a database, a Kafka topic with transactions) advance together.
+The sink commits its transaction first, with the source position in it; then the checkpoint moves. After a
+crash between the two, the batch is replayed and the sink skips what its stored position already covers.
 
-The sink commits first, then the checkpoint: the checkpoint never passes an event the sink has
-not committed.
+> **Limit.** The two commits are not atomic. Without the stored position, delivery is at least once,
+> whatever `delivery_guarantee` returns.
 
-> **Limit.** The two commits are not atomic. A crash after `commit_checkpoint_barrier` and before
-> `commit_ack` replays the batch on restart. Effectively-once holds only if the sink records the
-> source position in its own transaction and skips what it already committed, as the Kafka and
-> Iceberg sinks do. Without that, the guarantee is at-least-once.
+**The runtime never calls the barrier methods**, and `run_to_completion` does not use them. Your loop does:
 
-### Responsibility split
-
-> **Important:** The runtime never calls `begin_checkpoint_barrier`, `commit_checkpoint_barrier`
-> or `abort_checkpoint_barrier`. They are hooks the **embedder** drives around `commit_ack`.
-
-The **embedder** is responsible for:
-- Calling `sink.begin_checkpoint_barrier()` before the batch's first `send()`.
-- Calling `sink.commit_checkpoint_barrier()` after the last `send()`, and `runtime.commit_ack(...)`
-  only after it succeeds.
-- Calling `sink.abort_checkpoint_barrier()` on any error before the sink commits.
-
-The **sink** is responsible for:
-- Opening a transaction (or writing to a transactional staging area) on `begin_checkpoint_barrier`.
-- Making all `send()` calls part of that transaction during the window.
-- Committing the transaction, with the batch's source position in it, on `commit_checkpoint_barrier`.
-- Rolling back on `abort_checkpoint_barrier`.
+| Call | When | The sink |
+|---|---|---|
+| `begin_checkpoint_barrier` | Before the first `send` | Opens a transaction |
+| `commit_checkpoint_barrier` | After the last `send` | Commits rows and source position together |
+| `abort_checkpoint_barrier` | On any error before the commit | Rolls back |
+| `CdcRuntime::commit_ack` | Only after the sink's commit succeeded | |
 
 ### Minimal implementation skeleton
 
 ```rust,no_run
 use rustcdc::sink::{SinkAdapter, SinkDeliveryGuarantee};
-use rustcdc::{Event, Result};
+use rustcdc::{Error, Event, Result};
 
-/// A sink that writes to a transactional target and participates in the
-/// checkpoint barrier protocol to provide EffectivelyOnce delivery.
+#[derive(Default)]
 pub struct TransactionalSink {
-    name: String,
     pending: Vec<Event>,
-    in_barrier: bool,
     closed: bool,
-}
-
-impl TransactionalSink {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            pending: Vec::new(),
-            in_barrier: false,
-            closed: false,
-        }
-    }
-
-    async fn begin_transaction(&mut self) -> Result<()> {
-        // Open a database transaction, Kafka transaction, etc.
-        self.in_barrier = true;
-        Ok(())
-    }
-
-    async fn commit_transaction(&mut self) -> Result<()> {
-        // Commit all pending events atomically with the checkpoint.
-        self.pending.clear();
-        self.in_barrier = false;
-        Ok(())
-    }
-
-    async fn rollback_transaction(&mut self) -> Result<()> {
-        self.pending.clear();
-        self.in_barrier = false;
-        Ok(())
-    }
 }
 
 impl SinkAdapter for TransactionalSink {
     async fn send(&mut self, event: &Event) -> Result<()> {
-        // Buffer into the open transaction.
+        if self.closed {
+            return Err(Error::StateError("sink is closed".into()));
+        }
+        // Skip an event at or before the position the destination has stored.
         self.pending.push(event.clone());
         Ok(())
     }
 
     async fn flush(&mut self) -> Result<()> {
-        // Flush pending events within the current transaction (no commit yet).
+        // Write `pending` inside the open transaction; do not commit.
         Ok(())
     }
 
     async fn close(&mut self) -> Result<()> {
-        if self.in_barrier {
-            self.rollback_transaction().await?;
-        }
+        self.abort_checkpoint_barrier().await?;
         self.closed = true;
         Ok(())
     }
 
     fn name(&self) -> &str {
-        &self.name
+        "transactional"
     }
 
     fn delivery_guarantee(&self) -> SinkDeliveryGuarantee {
@@ -247,15 +181,20 @@ impl SinkAdapter for TransactionalSink {
     }
 
     async fn begin_checkpoint_barrier(&mut self) -> Result<()> {
-        self.begin_transaction().await
+        // BEGIN
+        Ok(())
     }
 
     async fn commit_checkpoint_barrier(&mut self) -> Result<()> {
-        self.commit_transaction().await
+        // Write the rows and the last event's source position, then COMMIT.
+        self.pending.clear();
+        Ok(())
     }
 
     async fn abort_checkpoint_barrier(&mut self) -> Result<()> {
-        self.rollback_transaction().await
+        // ROLLBACK
+        self.pending.clear();
+        Ok(())
     }
 }
 ```
@@ -263,12 +202,16 @@ impl SinkAdapter for TransactionalSink {
 ### Embedder-side barrier orchestration
 
 ```rust,no_run
-# use rustcdc::{CdcRuntime, sink::SinkAdapter};
-async fn run(mut runtime: CdcRuntime, mut sink: impl SinkAdapter) -> rustcdc::Result<()> {
-    loop {
+# use rustcdc::{CancellationToken, CdcRuntime, sink::SinkAdapter};
+async fn run(
+    mut runtime: CdcRuntime,
+    mut sink: impl SinkAdapter,
+    shutdown: CancellationToken,
+) -> rustcdc::Result<()> {
+    while !shutdown.is_cancelled() {
         let batch = runtime.poll_event_batch().await?;
         if batch.is_empty() {
-            break;
+            continue;
         }
         sink.begin_checkpoint_barrier().await?;
         let sent = async {
@@ -282,7 +225,6 @@ async fn run(mut runtime: CdcRuntime, mut sink: impl SinkAdapter) -> rustcdc::Re
             sink.abort_checkpoint_barrier().await?;
             return Err(error);
         }
-        // Only now may the checkpoint pass these events.
         runtime.commit_ack(batch.ack_mode()).await?;
     }
     sink.close().await?;

@@ -15,29 +15,36 @@ groups:
             has dropped below 99.9%.  Check source connectivity and circuit
             breaker state.
 
+      # An idle source has nothing to checkpoint, so its age grows without a fault.
       - alert: RUSTCDCCheckpointAgeHigh
-        expr: rustcdc_slo_checkpoint_age_seconds > 300
+        expr: >
+          rustcdc_slo_checkpoint_age_seconds > 300
+          unless on (job, instance) rustcdc_runtime_health{verdict="idle"} == 1
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: CDC checkpoint age is too high
+          summary: CDC checkpoint age is too high while the source has events
 
       - alert: RUSTCDCAdminAPILatencyHigh
-        expr: histogram_quantile(0.99, rustcdc_slo_admin_api_latency_seconds_histogram_bucket) > 1.0
+        expr: histogram_quantile(0.99, rate(rustcdc_slo_admin_api_latency_seconds_histogram_bucket[5m])) > 1.0
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: CDC admin API latency is high
 
+      # The gauge keeps its value until the next restart, so the rule reports a slow
+      # recovery for an hour and then clears.
       - alert: RUSTCDCRestartRecoverySlow
-        expr: rustcdc_slo_restart_recovery_seconds > 60
+        expr: >
+          rustcdc_slo_restart_recovery_seconds > 60
+          unless rustcdc_slo_restart_recovery_seconds offset 1h > 60
         for: 1m
         labels:
           severity: warning
         annotations:
-          summary: CDC restart recovery is taking too long
+          summary: CDC restart recovery took too long
 
       - alert: RUSTCDCAdminManifestReloadFailed
         expr: rustcdc_admin_auth_manifest_reload_ok == 0
@@ -47,13 +54,17 @@ groups:
         annotations:
           summary: CDC admin manifest reload failed
 
+      # The process cannot report its own absence: `up` is Prometheus' own view of the
+      # scrape. The join limits it to targets that were rustcdc, whatever the job is called.
       - alert: RUSTCDCAdminControlPlaneDown
-        expr: rustcdc_admin_control_plane_up == 0
-        for: 1m
+        expr: >
+          up == 0
+          and on (job, instance) max_over_time(rustcdc_admin_control_plane_up[1d])
+        for: 2m
         labels:
           severity: critical
         annotations:
-          summary: CDC admin control plane is down
+          summary: "rustcdc at {{ $labels.instance }} no longer answers scrapes"
 
       - alert: RUSTCDCAdminManifestStaleBlocked
         expr: rustcdc_admin_auth_manifest_stale_blocked == 1
@@ -71,21 +82,14 @@ groups:
         annotations:
           summary: Revoked token use detected on CDC admin API
 
-      - alert: RUSTCDCAdminShutdownCompletionErrors
-        expr: rustcdc_admin_shutdown_completions_error_total > 0
-        for: 1m
-        labels:
-          severity: warning
-        annotations:
-          summary: CDC admin shutdown completed with errors
-
+      # Recovery happens once, at startup, before the first scrape: `increase()` on its
+      # counter sees no change. The timestamp is -1 when there was none.
       - alert: RUSTCDCReconciliationRecoveryDetected
-        expr: rustcdc_admin_reconciliation_recoveries_total > 0
-        for: 1m
+        expr: time() - rustcdc_admin_reconciliation_recovery_last_unix_seconds < 3600
         labels:
           severity: warning
         annotations:
-          summary: CDC reconciliation recovery was triggered
+          summary: CDC reconciliation recovery was triggered at startup in the last hour
 
       - alert: RUSTCDCReconciliationRecoveryProofFailed
         expr: rustcdc_admin_reconciliation_recovery_proof_last_ok == 0
@@ -95,31 +99,30 @@ groups:
         annotations:
           summary: CDC reconciliation recovery proof failed
 
-      - alert: RUSTCDCAdminAuthAbuse
+      - alert: RUSTCDCAdminRateLimited
         expr: increase(rustcdc_admin_rate_limited_metrics_total[5m])
           + increase(rustcdc_admin_rate_limited_status_total[5m])
           + increase(rustcdc_admin_rate_limited_readyz_total[5m]) > 0
         for: 1m
         labels:
-          severity: critical
+          severity: warning
         annotations:
-          summary: CDC admin auth abuse detected
+          summary: >
+            The admin API is refusing requests over its rate limit. Look for a scraper
+            that polls too often, or a client guessing tokens in the audit log.
 
-      - alert: RUSTCDCAdminRateLimiterContentionHigh
-        expr: rustcdc_admin_rate_limiter_metrics_decision_latency_seconds_max > 0.005
+      # `stream=""` is the per-sink total; the per-stream series would add one alert each.
+      - alert: RUSTCDCDataCorrectnessDegradation
+        expr: >
+          increase(rustcdc_data_duplicates_total{stream=""}[10m]) > 0
+          or increase(rustcdc_data_reorders_total{stream=""}[10m]) > 0
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: CDC admin rate limiter contention is high
-
-      - alert: RUSTCDCDataCorrectnessDegradation
-        expr: rustcdc_data_duplicate_rate > 0 or rustcdc_data_reorder_rate > 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: CDC data correctness degradation detected
+          summary: >
+            The source is redelivering or reordering events. A short burst after a restart
+            is the at-least-once replay; one that persists is not.
 
       - alert: RUSTCDCHttpBatchOldestEventAgeHigh
         expr: rustcdc_sink_http_batch_oldest_event_age_ms > 300000
@@ -146,8 +149,7 @@ groups:
           summary: CDC runtime recoverable breaker escalation risk detected
 
       - alert: CDCIcebergOrphanedFiles
-        expr: rustcdc_iceberg_orphaned_data_files_total > 0
-        for: 1m
+        expr: increase(rustcdc_iceberg_orphaned_data_files_total[1h]) > 0
         labels:
           severity: critical
         annotations:
@@ -322,20 +324,17 @@ groups:
         annotations:
           summary: >
             The sink keeps refusing the batch the pipeline is holding — a
-            missing topic, a revoked ACL, a destination that is down.  Nothing
+            missing topic, a destination that is down.  Nothing
             behind that batch is delivered until it goes through.  /livez stays
-            green on purpose: a restart creates no topic and grants no ACL, and
+            green on purpose: a restart creates no topic and
             replays the batch from the checkpoint.  The stall reason and the
             server's "recoverable sink delivery error" WARN lines carry the
             destination's last error.
 
       # Deliberately absent: an alert on rustcdc_runtime_delivery_age_ms.
       #
-      # A high delivery age on its own means the source is quiet, which is the
-      # single most common cause of "no events" and is not an incident.  It is
-      # here as a *diagnostic* to pair with poll age, not as a condition:
-      # paging on a quiet database is how an alert gets muted, and a muted
-      # stall alert is worse than no stall alert.
+      # A high delivery age on its own means the source is quiet, which is not
+      # an incident. Read it beside poll age when a stall alert fires.
 
       - alert: RUSTCDCReplicationSlotLagHigh
         expr: rustcdc_replication_slot_lag_bytes > 1073741824

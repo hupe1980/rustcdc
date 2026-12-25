@@ -638,7 +638,9 @@ check_bench_budgets() {
 
 # "<bench>|<median in whole ns>" for every benchmark in a Criterion output.
 bench_medians_ns() {
-  awk '
+  # The C locale, because macOS awk compares strings by collation order, and in a UTF-8
+  # locale that finds "µs" equal to "s": every ceiling was then exceeded a millionfold.
+  LC_ALL=C awk '
     /^[^[:space:]]/ { bench = $1 }
     /time:[[:space:]]+\[/ {
       line = $0
@@ -654,6 +656,17 @@ bench_medians_ns() {
     }
   ' "$1"
 }
+
+check_unit_parsing() {
+  local got want="ns|2 us|2000 ms|2000000 s|2000000000 "
+  got="$(printf '%s\n        time:   [1.0 %s 2.0 %s 3.0 %s]\n' \
+    ns ns ns ns us µs µs µs ms ms ms ms s s s s | bench_medians_ns /dev/stdin | tr '\n' ' ')"
+  if [[ "$got" != "$want" ]]; then
+    echo "Benchmark gate cannot read Criterion's units: expected '$want', got '$got'." >&2
+    exit 1
+  fi
+}
+check_unit_parsing
 
 budget_failures=0
 echo "Running benchmark regression gate..."

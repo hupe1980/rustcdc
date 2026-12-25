@@ -122,66 +122,167 @@ fn editor_rejects_mistakes_at_the_correct_layer() {
     assert!(validator.is_valid(&config));
 }
 
+/// The schema for part of a configuration: the same keys and values, nothing required.
+fn fragment_editor() -> jsonschema::Validator {
+    fn relax(node: &mut serde_json::Value) {
+        match node {
+            serde_json::Value::Object(map) => {
+                if map.get("required").is_some_and(serde_json::Value::is_array) {
+                    map.remove("required");
+                }
+                map.remove("not"); // Only rules out key combinations.
+                // Without a required discriminator several variants can match.
+                if let Some(variants) = map.remove("oneOf") {
+                    map.insert("anyOf".into(), variants);
+                }
+                map.values_mut().for_each(relax);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(relax),
+            _ => {}
+        }
+    }
+    let mut schema = serde_json::from_str(include_str!("../schema/config.json")).unwrap();
+    relax(&mut schema);
+    jsonschema::validator_for(&schema).unwrap()
+}
+
+/// The TOML examples of a document, with the line each starts on.
+fn toml_examples(markdown: &str) -> Vec<(usize, String)> {
+    let mut examples = Vec::new();
+    let mut open: Option<(&str, usize, String)> = None;
+    for (index, line) in markdown.lines().enumerate() {
+        let text = line.trim_start();
+        match &mut open {
+            Some((close, start, body)) => {
+                if text.starts_with(*close) {
+                    examples.push((*start, std::mem::take(body)));
+                    open = None;
+                } else {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+            }
+            None if text.starts_with("```toml") => {
+                open = Some(("```", index + 1, String::new()));
+            }
+            None if text == "config.toml: |" => {
+                let body: Vec<_> = markdown
+                    .lines()
+                    .skip(index + 1)
+                    .take_while(|line| line.is_empty() || line.starts_with("    "))
+                    .collect();
+                examples.push((index + 1, body.join("\n")));
+            }
+            None => {}
+        }
+    }
+    examples
+}
+
+/// What is wrong with an example, if anything. Every example is checked, a fragment against
+/// the schema without its required keys: a key under the wrong table is a mistake a reader
+/// copies, whatever the example leaves out.
+fn example_error(body: &str) -> Option<String> {
+    use std::sync::LazyLock;
+    static WHOLE: LazyLock<jsonschema::Validator> = LazyLock::new(editor);
+    static FRAGMENT: LazyLock<jsonschema::Validator> = LazyLock::new(fragment_editor);
+
+    let value: serde_json::Value = match toml::from_str(body) {
+        Ok(value) => value,
+        Err(error) => return Some(error.to_string()),
+    };
+    let has = |key: &str| value.get(key).is_some();
+    if [
+        "package",
+        "dependencies",
+        "dev-dependencies",
+        "features",
+        "profile",
+    ]
+    .into_iter()
+    .any(has)
+    {
+        return None; // A Cargo manifest.
+    }
+    if has("tests") {
+        return None; // A test file; `the_published_examples_pass` runs those.
+    }
+    let whole = (has("api_version") && (has("source") || has("sink")))
+        || (has("source") && has("sink") && has("state"));
+    let validator = if whole && !body.contains("# ...") {
+        &WHOLE
+    } else {
+        &FRAGMENT
+    };
+    validator
+        .validate(&value)
+        .err()
+        .map(|error| format!("{}: {error}", error.instance_path()))
+}
+
 #[test]
 fn published_configurations_match_the_schema() {
     use std::path::Path;
-    fn check(path: &Path, validator: &jsonschema::Validator) -> usize {
+    fn check(path: &Path, errors: &mut Vec<String>) -> usize {
         if path.is_dir() {
             return path
                 .read_dir()
                 .unwrap()
-                .map(|file| check(&file.unwrap().path(), validator))
+                .map(|file| check(&file.unwrap().path(), errors))
                 .sum();
         }
-        let text = match path.extension().and_then(|e| e.to_str()) {
-            Some("toml" | "md") => std::fs::read_to_string(path).unwrap(),
+        let examples = match path.extension().and_then(|e| e.to_str()) {
+            Some("toml") => vec![(1, std::fs::read_to_string(path).unwrap())],
+            Some("md") => toml_examples(&std::fs::read_to_string(path).unwrap()),
             _ => return 0,
         };
-        let mut examples = Vec::new();
-        if path.extension().unwrap() == "toml" {
-            examples.push(text);
-        } else {
-            for block in text.split("```toml").skip(1) {
-                let body = block.split("```").next().unwrap();
-                // Section snippets are common. A full config still counts if one
-                // required section disappears or api_version is misspelled.
-                if !body.contains("# ...")
-                    && ((body.contains("api_version")
-                        && (body.contains("[source") || body.contains("[sink")))
-                        || (body.contains("[source")
-                            && body.contains("[sink")
-                            && body.contains("[state")))
-                {
-                    examples.push(body.to_owned());
-                }
-            }
-            for block in text.split("  config.toml: |\n").skip(1) {
-                examples.push(
-                    block
-                        .lines()
-                        .take_while(|line| line.is_empty() || line.starts_with("    "))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
-            }
-        }
-        for body in &examples {
-            let value: serde_json::Value =
-                toml::from_str(body).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            if let Err(error) = validator.validate(&value) {
-                panic!("{} at {}: {error}", path.display(), error.instance_path());
+        for (line, body) in &examples {
+            if let Some(error) = example_error(body) {
+                let error: String = error.chars().take(300).collect();
+                errors.push(format!("{}:{line}: {error}", path.display()));
             }
         }
         examples.len()
     }
-    let schema = editor();
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    assert!(check(&repo.join("demo"), &schema) > 0);
-    assert!(check(&repo.join("site/content"), &schema) > 0);
-    check(&repo.join("docker"), &schema);
-    check(&repo.join("README.md"), &schema);
-    assert!(check(&repo.join("crates/rustcdc-server/README.md"), &schema) > 0);
-    assert!(check(&repo.join("site/content/docs/operations.md"), &schema) > 0);
+    let mut errors = Vec::new();
+    check(&repo.join("docker"), &mut errors);
+    check(&repo.join("README.md"), &mut errors);
+    // The floors catch an extractor that stopped finding examples, not a shorter guide.
+    for (path, at_least) in [
+        ("demo", 1),
+        ("site/content", 75),
+        ("crates/rustcdc-server/README.md", 1),
+    ] {
+        assert!(check(&repo.join(path), &mut errors) >= at_least, "{path}");
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+fn a_misplaced_or_misspelt_key_in_a_fragment_is_an_error() {
+    for (body, ok) in [
+        (
+            "[sink]\ntype = \"http\"\nurl = \"https://x\"\nmax_retries = 5",
+            true,
+        ),
+        ("[sink]\nrecord_headers = \"none\"", true),
+        // A key after a sub-table header belongs to that table.
+        (
+            "[sink]\ntype = \"http\"\n[sink.signing]\nscheme = \"ed25519\"\nmax_retries = 5",
+            false,
+        ),
+        ("record_headers = \"none\"", false),
+        ("[sink.security.sasl]\nmechanism = \"scram_sha512\"", false),
+        ("[sink]\ntype = \"stdout\"\nurl = \"https://x\"", false),
+        ("[admin]\nread_token = \"literal\"", false),
+        ("[sink]\n[sink]", false),
+    ] {
+        assert_eq!(example_error(body).is_none(), ok, "{body}");
+    }
+    let markdown = "text\n```toml\n[sink]\n```\n  ```toml\n  a = 1\n  ```\n";
+    let lines: Vec<_> = toml_examples(markdown).into_iter().map(|e| e.0).collect();
+    assert_eq!(lines, [2, 5]);
 }
 
 #[test]

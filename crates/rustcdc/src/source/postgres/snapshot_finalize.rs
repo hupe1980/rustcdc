@@ -16,6 +16,7 @@ pub(super) async fn checkpoint_postgres_snapshot(
         snapshot_start_ts: handle.snapshot.snapshot_start_ts,
         snapshot_end_ts: handle.snapshot.snapshot_end_ts,
         snapshot_watermark: handle.snapshot_watermark,
+        offset_key: handle.offset_key.clone(),
         current_table: handle.current_table,
         next_chunk_index: handle.next_chunk_index,
         tables: handle.snapshot.tables.clone(),

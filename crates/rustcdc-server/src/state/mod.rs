@@ -44,6 +44,14 @@ impl Checkpoint for CheckpointBox {
     async fn get_committed_count(&self) -> RtResult<u64> {
         self.inner.get_committed_count().await
     }
+
+    fn awaits_external_commit(&self) -> bool {
+        self.inner.awaits_external_commit()
+    }
+
+    async fn external_commit_succeeded(&mut self) -> RtResult<()> {
+        self.inner.external_commit_succeeded().await
+    }
 }
 
 /// The committed event count of the checkpoint the state backend last made durable.
@@ -270,5 +278,46 @@ mod tests {
             .await
             .expect("state");
         assert_eq!(restarted.get(), 7, "a restart seeds it from the store");
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_box_tests {
+    use super::*;
+
+    /// A store whose write joined a transaction that has not committed.
+    struct Joined(bool);
+
+    #[async_trait]
+    impl Checkpoint for Joined {
+        async fn save(&mut self, _: &dyn Offset, _: u64) -> RtResult<()> {
+            Ok(())
+        }
+        async fn load(&self) -> RtResult<Option<Box<dyn Offset>>> {
+            Ok(None)
+        }
+        async fn get_committed_count(&self) -> RtResult<u64> {
+            Ok(0)
+        }
+        fn awaits_external_commit(&self) -> bool {
+            self.0
+        }
+        async fn external_commit_succeeded(&mut self) -> RtResult<()> {
+            self.0 = false;
+            Ok(())
+        }
+    }
+
+    /// The trait's default says "durable already". A wrapper that forgets to forward it
+    /// releases the source's log before the transaction commits, and nothing fails.
+    #[tokio::test]
+    async fn the_box_forwards_that_a_save_awaits_the_sinks_commit() {
+        let mut checkpoint = CheckpointBox {
+            inner: Box::new(Joined(true)),
+            durable: DurableCheckpoint::default(),
+        };
+        assert!(checkpoint.awaits_external_commit());
+        checkpoint.external_commit_succeeded().await.unwrap();
+        assert!(!checkpoint.awaits_external_commit());
     }
 }

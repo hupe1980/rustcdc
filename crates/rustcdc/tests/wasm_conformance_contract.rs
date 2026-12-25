@@ -30,16 +30,12 @@ async fn pass_through_fixture_is_conformant() {
     let wasm_path = wasm_file.path().with_extension("wasm");
     std::fs::copy(wasm_file.path(), &wasm_path).expect("copy with .wasm extension");
 
-    let mut runtime = WasmRuntime::new_with_config(WasmConfig {
+    let runtime = WasmRuntime::new_with_config(WasmConfig {
         module_path: wasm_path,
         timeout_ms: 10,
-        memory_limit_mb: 16,
-        instance_pool_size: 1,
-        fuel_async_yield_interval: None,
+        ..WasmConfig::default()
     })
     .expect("create runtime");
-
-    runtime.init().await.expect("init runtime");
 
     let input = build_event("users");
     let result = runtime.transform(&input).await.expect("transform event");
@@ -67,18 +63,14 @@ async fn data_segment_fixture_is_conformant() {
     let wasm_path = wasm_file.path().with_extension("wasm");
     std::fs::copy(wasm_file.path(), &wasm_path).expect("copy with .wasm extension");
 
-    let mut runtime = WasmRuntime::new_with_config(WasmConfig {
+    let runtime = WasmRuntime::new_with_config(WasmConfig {
         module_path: wasm_path,
         timeout_ms: 10,
-        memory_limit_mb: 16,
-        // More than one slot: each is instantiated separately, so a slot-level
-        // ordering bug survives a pool of one.
+        // More than one instance: each is built separately.
         instance_pool_size: 2,
-        fuel_async_yield_interval: None,
+        ..WasmConfig::default()
     })
     .expect("module with a data segment must load");
-
-    runtime.init().await.expect("init runtime");
 
     let input = build_event("users");
     let result = runtime.transform(&input).await.expect("transform event");
@@ -99,9 +91,7 @@ async fn filter_fixture_is_conformant() {
     let wasm_path = wasm_file.path().with_extension("wasm");
     std::fs::copy(wasm_file.path(), &wasm_path).expect("copy with .wasm extension");
 
-    let mut runtime = WasmRuntime::new(wasm_path.to_str().expect("utf8 path")).expect("runtime");
-    runtime.init().await.expect("init runtime");
-
+    let runtime = WasmRuntime::new(wasm_path).expect("runtime");
     let input = build_event("orders");
     let result = runtime.transform(&input).await.expect("transform event");
     assert!(matches!(result, WasmTransformResult::Filtered));

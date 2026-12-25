@@ -4,7 +4,7 @@ use crate::core::{
 use crate::source::helpers::now_millis;
 use crate::source::schema_catalog::row_shape_from_catalog;
 
-use super::{SqlServerSnapshotHandle, lsn_bytes_to_hex};
+use super::SqlServerSnapshotHandle;
 
 pub(super) async fn next_sqlserver_snapshot_chunk(
     handle: &mut SqlServerSnapshotHandle,
@@ -47,25 +47,29 @@ pub(super) async fn next_sqlserver_snapshot_chunk(
         }
 
         let remaining = requested - events.len();
-        let rows = handle
+        // One more than wanted tells whether the table goes on. The count taken at the start
+        // does not: rows come and go under a resumed snapshot, or one without a view.
+        let mut rows = handle
             .row_fetcher
-            .fetch_keyset_rows(&handle.tables[table_index], cursor.as_deref(), remaining)
+            .fetch_keyset_rows(
+                &handle.tables[table_index],
+                cursor.as_deref(),
+                remaining + 1,
+            )
             .await?;
+        let table_ends = rows.len() <= remaining;
+        rows.truncate(remaining);
 
-        if rows.is_empty() {
-            let state = &mut handle.tables[table_index];
-            state.snapshot.is_complete = true;
-            handle.current_table += 1;
-            continue;
-        }
-
+        let offset_key = handle.offset_key.clone();
+        let snapshot_id = handle.snapshot.snapshot_id.clone();
+        let row_offset =
+            |key: &str| offset_key.row_offset(&snapshot_id, &schema_name, &table_name_only, key);
         for (cursor_json, row_json) in rows {
             {
                 let state = &mut handle.tables[table_index];
                 state.snapshot.rows_processed = state.snapshot.rows_processed.saturating_add(1);
                 state.snapshot.cursor_position = Some(cursor_json.clone());
             }
-            handle.emitted_rows = handle.emitted_rows.saturating_add(1);
             let ts = now_millis();
 
             events.push(Event {
@@ -74,11 +78,7 @@ pub(super) async fn next_sqlserver_snapshot_chunk(
                 op: Operation::Read,
                 source: SourceMetadata {
                     source_name: "sqlserver".into(),
-                    offset: format!(
-                        "{}:{}",
-                        lsn_bytes_to_hex(&handle.snapshot.lsn_start),
-                        cursor_json
-                    ),
+                    offset: row_offset(&cursor_json),
                     timestamp: ts,
                 },
                 ts,
@@ -101,9 +101,8 @@ pub(super) async fn next_sqlserver_snapshot_chunk(
             });
         }
 
-        let state = &mut handle.tables[table_index];
-        if state.snapshot.rows_processed >= state.snapshot.total_rows {
-            state.snapshot.is_complete = true;
+        if table_ends {
+            handle.tables[table_index].snapshot.is_complete = true;
             handle.current_table += 1;
         }
     }

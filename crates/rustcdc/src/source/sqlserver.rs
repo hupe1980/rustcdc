@@ -15,17 +15,15 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::{net::TcpStream, sync::Mutex};
 
-#[cfg(test)]
-use crate::core::{EVENT_ENVELOPE_VERSION, Operation, SourceMetadata};
 use crate::source::helpers::now_millis;
 use crate::source::schema_catalog::CatalogColumn;
 use crate::{
-    checkpoint::GenericOffset,
+    checkpoint::SqlServerOffset,
     core::Event,
     core::{Error, Offset, Result, SecretString, StructuredLogger, TransportConfig},
     source::{
-        ConnectorCapabilities, HandoffResult, IncrementalSnapshotConfig, SnapshotHandle, Source,
-        StreamHandle,
+        ConnectorCapabilities, HandoffResult, IncrementalSnapshotConfig, SnapshotHandle,
+        SnapshotOffsetKey, Source, StreamHandle,
     },
 };
 
@@ -45,13 +43,19 @@ mod stream_start;
 mod stream_window;
 
 use self::connection_lifecycle::connect_sqlserver_with_probe;
-use self::parser::SqlServerCdcCursor;
+use self::parser::{
+    KeyColumn, LargeColumn, SqlServerCdcCursor, increment_lsn, lsn_bytes_to_hex, lsn_hex_to_bytes,
+    parse_schema_table, qualified_table_name, validate_capture_instance_name,
+};
 use self::snapshot_chunk::next_sqlserver_snapshot_chunk;
 use self::snapshot_finalize::{checkpoint_sqlserver_snapshot, finish_sqlserver_snapshot};
 use self::snapshot_start::{
     start_sqlserver_snapshot_from_checkpoint, start_sqlserver_snapshot_internal,
 };
 use self::stream_start::start_sqlserver_stream;
+use self::stream_window::WindowPage;
+#[cfg(test)]
+use self::stream_window::{PageEnd, assemble_page};
 
 use self::prereq::{LiveSqlServerPrereqProbe, SqlServerPrereqProbe};
 pub use self::prereq::{SqlServerCaptureStatus, SqlServerDatabaseStatus, SqlServerPrerequisites};
@@ -69,7 +73,6 @@ const DEFAULT_STREAM_POLL_INTERVAL_MS: u64 = 5000;
 // Keep this high enough to avoid dropping or starving busy CDC windows when
 // a poll covers a large LSN span (for example, bursty insert workloads).
 const MAX_EVENTS_PER_POLL: usize = 10_000;
-const ZERO_LSN_HEX: &str = "0x00000000000000000000";
 
 type SqlClient = tiberius::Client<tokio_util::compat::Compat<TcpStream>>;
 
@@ -134,7 +137,11 @@ struct CaptureInstanceMeta {
     primary_key: Vec<String>,
     /// The captured columns with their declared types, read from `sys.columns` through
     /// the capture instance. See [`load_captured_columns_for_instance`].
+    ///
+    /// Computed columns are left out: change tables hold NULL for them.
     captured_columns: Vec<CatalogColumn>,
+    /// Those of them whose NULL may only mean that SQL Server did not record the value.
+    large_columns: Vec<LargeColumn>,
     /// Oldest LSN this capture instance can serve — `sys.fn_cdc_get_min_lsn`, read when
     /// the instance was first observed by this stream.
     ///
@@ -210,7 +217,7 @@ pub struct SqlServerSnapshot {
     /// CDC LSN at which the snapshot read is consistent.
     ///
     /// Streaming resumes from this position so that changes committed during the
-    /// snapshot are not lost; the overlap is deduplicated at handoff.
+    /// snapshot are not lost.
     pub lsn_start: [u8; 10],
     /// Identifier for this snapshot run, carried in event metadata.
     pub snapshot_id: String,
@@ -238,46 +245,37 @@ pub struct SqlServerStream {
     /// While this is `Some`, the window is re-queried from the cursor rather than
     /// advanced — advancing would skip the unread remainder permanently.
     pub(crate) cursor: Option<parser::SqlServerCdcCursor>,
-    /// A truncation cursor discovered by a fill that produced **more events than one
-    /// poll can return**, parked until the buffer drains.
+    /// The cursor the window continues from once `window_buffer` drains.
     ///
-    /// It cannot be written straight to [`Self::cursor`]: `save_position` persists
-    /// `cursor` when it is set, and doing so while events from this window are still
-    /// sitting in `window_buffer` would make a position durable ahead of rows the
-    /// consumer has not seen. It also cannot be dropped: a multi-page window would
-    /// forget that some capture instance has unread rows and the deferred
-    /// `advance_window()` would skip them permanently and silently. Parking it here and
-    /// applying it at the drain
-    /// point satisfies both constraints.
+    /// Not yet [`Self::cursor`], which positions report: they must not pass rows the consumer
+    /// has not been handed. Not dropped either, or the unread rest of the window would be.
     pub(crate) pending_cursor: Option<parser::SqlServerCdcCursor>,
-}
-
-/// Total order over a CDC row position, matching the server-side
-/// `ORDER BY __$start_lsn, __$seqval, __$operation`.
-fn cursor_ordering(left: &SqlServerCdcCursor, right: &SqlServerCdcCursor) -> std::cmp::Ordering {
-    match (
-        parser::lsn_hex_to_bytes_opt(&left.lsn_hex),
-        parser::lsn_hex_to_bytes_opt(&right.lsn_hex),
-    ) {
-        (Some(a), Some(b)) => compare_lsn(&a, &b),
-        _ => left.lsn_hex.cmp(&right.lsn_hex),
-    }
-    .then_with(|| left.seqval_hex.cmp(&right.seqval_hex))
-    .then_with(|| left.operation.cmp(&right.operation))
+    /// The last change a checkpoint says was delivered. The stream reads again from the start
+    /// of that change's transaction, to number its events as before, and drops what precedes.
+    pub(crate) delivered_through: Option<parser::SqlServerCdcCursor>,
 }
 
 #[derive(Debug, Clone)]
 struct SqlServerRawChange {
-    start_lsn_hex: String,
-    seqval_hex: String,
-    operation: i32,
+    position: SqlServerCdcCursor,
     ts_ms: u64,
     row: serde_json::Value,
+    /// For each of the instance's [`LargeColumn`]s, whether the update changed it.
+    changed_large: Vec<bool>,
+}
+
+/// The transaction whose changes are being numbered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpenTransaction {
+    lsn: [u8; 10],
+    events: u32,
 }
 
 impl SqlServerHandoff {
     fn has_no_gap(&self) -> bool {
-        compare_lsn(&self.stream_lsn_start, &self.snapshot_lsn_start).is_le()
+        // Zero: nothing had been harvested, so the stream starts at the oldest change.
+        self.snapshot_lsn_start == [0; 10]
+            || self.stream_lsn_start <= increment_lsn(&self.snapshot_lsn_start)
     }
 }
 
@@ -287,16 +285,10 @@ pub struct SqlServerStreamHandle {
     stream: SqlServerStream,
     metas: Vec<CaptureInstanceMeta>,
     events_polled: u64,
-    requeued_events: Vec<Event>,
     max_events_per_poll: usize,
-    /// Buffered UPDATE after-images (op=3) awaiting their op=4 before-image partner.
-    ///
-    /// SQL Server CDC with `'all update old'` emits op=3 (after) before op=4 (before)
-    /// for the same `(start_lsn, seqval)` key.  We buffer the after-image until the
-    /// matching before-image arrives, then merge them into a single `Event` with both
-    /// `before` and `after` populated.  This buffer persists across poll boundaries so
-    /// a pair split by `max_events_per_poll` is handled correctly.
-    pending_update_befores: AHashMap<(String, String), (serde_json::Value, u64)>,
+    /// Before-images (op 3) whose after-image (op 4) is on the next page.
+    pending_update_befores: AHashMap<SqlServerCdcCursor, SqlServerRawChange>,
+    open_transaction: Option<OpenTransaction>,
     /// Events collected from all capture instances in the current LSN window, sorted by
     /// LSN and waiting to be delivered in pages.
     ///
@@ -304,12 +296,8 @@ pub struct SqlServerStreamHandle {
     /// Without a merge-sort step the relative order of events across tables is
     /// determined by the poll loop iteration order — not by the commit LSN.
     ///
-    /// This buffer fills once per LSN window (all capture instances are queried before
-    /// any events are returned), then is drained in `max_events_per_poll`-sized pages.
-    /// The LSN window is **not** advanced until the buffer is fully drained, preserving
-    /// at-least-once restart safety: `save_position` always records the window-start LSN
-    /// of the events that have been delivered, so a crash mid-buffer causes at most one
-    /// window of duplicate delivery (handled by the idempotency guard).
+    /// It drains in `max_events_per_poll`-sized pages, and neither the window nor the cursor
+    /// moves before it is empty, so a position never passes an event still in it.
     window_buffer: Vec<Event>,
 }
 
@@ -320,9 +308,9 @@ pub struct SqlServerSnapshotHandle {
     client: Option<Arc<Mutex<SqlClient>>>,
     row_fetcher: Arc<dyn SqlServerSnapshotRowFetcher>,
     transaction_open: bool,
+    offset_key: SnapshotOffsetKey,
     current_table: usize,
     next_chunk_index: u32,
-    emitted_rows: u64,
 }
 
 impl SqlServerSnapshotHandle {
@@ -331,7 +319,7 @@ impl SqlServerSnapshotHandle {
         tables: Vec<TableSnapshotState>,
         client: Option<SqlClient>,
         transaction_open: bool,
-    ) -> Self {
+    ) -> Result<Self> {
         let client = client.map(|value| Arc::new(Mutex::new(value)));
         let row_fetcher: Arc<dyn SqlServerSnapshotRowFetcher> = if let Some(client_ref) = &client {
             Arc::new(LiveSqlServerSnapshotRowFetcher {
@@ -341,16 +329,16 @@ impl SqlServerSnapshotHandle {
             Arc::new(DisconnectedSqlServerSnapshotRowFetcher)
         };
 
-        Self {
+        Ok(Self {
             snapshot,
             tables,
             client,
             row_fetcher,
             transaction_open,
+            offset_key: SnapshotOffsetKey::generate()?,
             current_table: 0,
             next_chunk_index: 0,
-            emitted_rows: 0,
-        }
+        })
     }
 
     #[cfg(test)]
@@ -358,37 +346,42 @@ impl SqlServerSnapshotHandle {
         snapshot: SqlServerSnapshot,
         tables: Vec<TableSnapshotState>,
         row_fetcher: Arc<dyn SqlServerSnapshotRowFetcher>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             snapshot,
             tables,
             client: None,
             row_fetcher,
             transaction_open: false,
+            offset_key: SnapshotOffsetKey::generate()?,
             current_table: 0,
             next_chunk_index: 0,
-            emitted_rows: 0,
-        }
+        })
     }
 
     fn resume_from_checkpoint_payload(mut self, payload: &[u8]) -> Result<Self> {
-        let state: SqlServerSnapshotCheckpointState = serde_json::from_slice(payload)?;
-        if state.tables.len() != self.tables.len() {
-            return Err(Error::CheckpointError(
-                "sqlserver snapshot checkpoint table count does not match snapshot handle".into(),
-            ));
+        let state: SqlServerSnapshotCheckpointState =
+            crate::source::snapshot_offset::decode_snapshot_checkpoint(payload, "sqlserver")?;
+        let names = |tables: &mut dyn Iterator<Item = &TableSnapshot>| -> Vec<String> {
+            tables.map(|table| table.table.clone()).collect()
+        };
+        let saved = names(&mut state.tables.iter());
+        let requested = names(&mut self.tables.iter().map(|table| &table.snapshot));
+        if saved != requested {
+            return Err(Error::CheckpointError(format!(
+                "the sqlserver snapshot checkpoint covers {saved:?}, but {requested:?} was \
+                 requested. Restore that table list to finish the snapshot, or remove the \
+                 checkpoint to start over"
+            )));
         }
 
         self.snapshot.snapshot_id = state.snapshot_id;
         self.snapshot.lsn_start = state.lsn_start;
+        self.offset_key = state.offset_key;
         self.current_table = state.current_table;
         self.next_chunk_index = state.next_chunk_index;
-        self.emitted_rows = 0;
-
-        for (index, table_state) in self.tables.iter_mut().enumerate() {
-            let saved = &state.tables[index];
-            table_state.snapshot = saved.clone();
-            self.emitted_rows = self.emitted_rows.saturating_add(saved.rows_processed);
+        for (table, saved) in self.tables.iter_mut().zip(state.tables) {
+            table.snapshot = saved;
         }
 
         self.sync_snapshot_tables();
@@ -406,25 +399,16 @@ impl SqlServerSnapshotHandle {
     fn is_complete(&self) -> bool {
         self.tables.iter().all(|table| table.snapshot.is_complete)
     }
+}
 
-    fn total_expected_rows(&self) -> u64 {
-        self.tables
-            .iter()
-            .map(|table| table.snapshot.total_rows)
-            .sum()
+/// Where the stream takes over from a snapshot whose view was opened after everything through
+/// `lsn` had been harvested, and so committed. Zero stays zero: nothing had been harvested.
+fn stream_start_after_snapshot(lsn: &[u8; 10]) -> [u8; 10] {
+    if *lsn == [0; 10] {
+        *lsn
+    } else {
+        increment_lsn(lsn)
     }
-}
-
-fn lsn_hex_to_bytes(lsn_hex: &str) -> Result<[u8; 10]> {
-    parser::lsn_hex_to_bytes(lsn_hex)
-}
-
-fn lsn_bytes_to_hex(lsn: &[u8; 10]) -> String {
-    parser::lsn_bytes_to_hex(lsn)
-}
-
-fn compare_lsn(left: &[u8; 10], right: &[u8; 10]) -> std::cmp::Ordering {
-    parser::compare_lsn(left, right)
 }
 
 /// Returns a monotonic u64 proxy for LSN ordering / distance calculations.
@@ -434,141 +418,6 @@ fn compare_lsn(left: &[u8; 10], right: &[u8; 10]) -> std::cmp::Ordering {
 /// monotonically as the log advances and can be used for gap estimation.
 fn lsn_bytes_to_u64_distance(lsn: &[u8; 10]) -> u64 {
     u64::from_be_bytes(lsn[..8].try_into().expect("slice is exactly 8 bytes"))
-}
-
-fn tx_id_from_seqval(seqval_hex: &str) -> u64 {
-    parser::tx_id_from_seqval(seqval_hex)
-}
-
-fn lsn_from_source_offset(offset: &str) -> Option<[u8; 10]> {
-    parser::lsn_from_source_offset(offset)
-}
-
-fn sqlserver_cursor_from_offset_bytes(encoded: &[u8]) -> Result<String> {
-    parser::sqlserver_cursor_from_offset_bytes(encoded)
-}
-
-fn sqlserver_resume_lsn_from_offset_bytes(encoded: &[u8]) -> Result<[u8; 10]> {
-    parser::sqlserver_resume_lsn_from_offset_bytes(encoded)
-}
-
-fn dedup_overlap_events_by_pk(events: Vec<Event>) -> (Vec<Event>, u64) {
-    parser::dedup_overlap_events_by_pk(events)
-}
-
-fn validate_capture_instance_name(name: &str) -> Result<()> {
-    parser::validate_capture_instance_name(name)
-}
-
-fn parse_schema_table(name: &str) -> Result<(String, String)> {
-    parser::parse_schema_table(name)
-}
-
-fn qualified_table_name(schema: &str, table: &str) -> String {
-    parser::qualified_table_name(schema, table)
-}
-
-fn build_snapshot_fetch_sql(
-    table_ref: &str,
-    primary_key_columns: &[String],
-    column_names: &[String],
-    limit_param_index: usize,
-    include_seek_where_clause: bool,
-) -> String {
-    parser::build_snapshot_fetch_sql(
-        table_ref,
-        primary_key_columns,
-        column_names,
-        limit_param_index,
-        include_seek_where_clause,
-        // The bulk snapshot has no per-table filter; that is an incremental-snapshot
-        // configuration and reaches `parser::build_snapshot_fetch_sql` from there.
-        None,
-    )
-}
-
-fn build_cdc_poll_sql(
-    capture_instance: &str,
-    columns: &[String],
-    max_events_per_poll: usize,
-    start_lsn_hex: &str,
-    end_lsn_hex: &str,
-    cursor: Option<&SqlServerCdcCursor>,
-    before_lsn_hex: Option<&str>,
-) -> String {
-    parser::build_cdc_poll_sql(
-        capture_instance,
-        columns,
-        max_events_per_poll,
-        start_lsn_hex,
-        end_lsn_hex,
-        cursor,
-        before_lsn_hex,
-    )
-}
-
-fn build_snapshot_row_count_sql(schema: &str, table: &str) -> String {
-    parser::build_snapshot_row_count_sql(schema, table)
-}
-
-#[derive(Debug, Clone)]
-enum SqlServerCursorParam {
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    Text(String),
-}
-
-impl SqlServerCursorParam {
-    fn bind(&self, query: &mut tiberius::Query) {
-        match self {
-            Self::Bool(value) => {
-                query.bind(*value);
-            }
-            Self::Int(value) => {
-                query.bind(*value);
-            }
-            Self::Float(value) => {
-                query.bind(*value);
-            }
-            Self::Text(value) => {
-                query.bind(value.clone());
-            }
-        }
-    }
-}
-
-fn sqlserver_json_value_to_param(value: &serde_json::Value) -> Result<SqlServerCursorParam> {
-    match value {
-        serde_json::Value::Null => Err(Error::CheckpointError(
-            "sqlserver snapshot cursor does not support NULL primary key values".into(),
-        )),
-        serde_json::Value::Bool(boolean) => Ok(SqlServerCursorParam::Bool(*boolean)),
-        serde_json::Value::Number(number) => {
-            if let Some(value) = number.as_i64() {
-                Ok(SqlServerCursorParam::Int(value))
-            } else if let Some(value) = number.as_u64() {
-                let value = i64::try_from(value).map_err(|_| {
-                    Error::CheckpointError("sqlserver snapshot cursor integer exceeds i64".into())
-                })?;
-                Ok(SqlServerCursorParam::Int(value))
-            } else if let Some(value) = number.as_f64() {
-                Ok(SqlServerCursorParam::Float(value))
-            } else {
-                Err(Error::CheckpointError(
-                    "sqlserver snapshot cursor contains unsupported numeric value".into(),
-                ))
-            }
-        }
-        serde_json::Value::String(text) => Ok(SqlServerCursorParam::Text(text.clone())),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => Err(Error::CheckpointError(
-            "sqlserver snapshot cursor only supports scalar PK values".into(),
-        )),
-    }
-}
-
-fn is_sqlserver_cdc_window_error(message: &str) -> bool {
-    parser::is_sqlserver_cdc_window_error(message)
 }
 
 /// Whether a capture instance's source table is inside the configured filters.
@@ -648,7 +497,7 @@ async fn load_capture_metas_for_config(
         }
 
         validate_capture_instance_name(capture_instance)?;
-        let captured_columns =
+        let (captured_columns, large_columns) =
             load_captured_columns_for_instance(&mut client, capture_instance, error_prefix).await?;
         if require_non_empty_columns && captured_columns.is_empty() {
             return Err(Error::SourceError(format!(
@@ -659,9 +508,8 @@ async fn load_capture_metas_for_config(
             load_primary_key_columns_for_instance(&mut client, capture_instance, error_prefix)
                 .await?;
 
-        // `fn_cdc_get_min_lsn` returns NULL for an instance the capture job has not
-        // initialised yet. A zero floor is the right reading of that: it clamps nothing,
-        // so the poll behaves exactly as it did before the floor existed.
+        // `fn_cdc_get_min_lsn` returns NULL for an instance the capture job has not initialised
+        // yet. A zero floor clamps nothing.
         let capture_floor = row
             .get::<&str, _>(3)
             .filter(|value| !value.is_empty())
@@ -675,6 +523,7 @@ async fn load_capture_metas_for_config(
                 table,
                 primary_key,
                 captured_columns,
+                large_columns,
                 capture_floor,
                 created_at,
                 shape: None,
@@ -761,16 +610,17 @@ async fn load_captured_columns_for_instance(
     client: &mut SqlClient,
     capture_instance: &str,
     error_prefix: &str,
-) -> Result<Vec<CatalogColumn>> {
+) -> Result<(Vec<CatalogColumn>, Vec<LargeColumn>)> {
     let rows = client
         .query(
-            "SELECT cc.column_name, t.name, c.max_length, c.precision, c.scale, c.is_nullable \
+            "SELECT cc.column_name, t.name, c.max_length, c.precision, c.scale, c.is_nullable, \
+                    cc.column_ordinal, c.system_type_id \
              FROM cdc.captured_columns cc \
              JOIN cdc.change_tables ct ON cc.object_id = ct.object_id \
              LEFT JOIN sys.columns c \
                ON c.object_id = ct.source_object_id AND c.column_id = cc.column_id \
              LEFT JOIN sys.types t ON t.user_type_id = c.user_type_id \
-             WHERE ct.capture_instance = @P1 \
+             WHERE ct.capture_instance = @P1 AND ISNULL(c.is_computed, 0) = 0 \
              ORDER BY cc.column_id",
             &[&capture_instance],
         )
@@ -788,33 +638,49 @@ async fn load_captured_columns_for_instance(
             ))
         })?;
 
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| {
-            let name = row.get::<&str, _>(0)?.to_string();
-            // The joins are `LEFT` on purpose: a captured column whose source column has
-            // been dropped still has a row in `cdc.captured_columns`, and losing the
-            // column from the schema entirely would describe a table the change rows do
-            // not match. It is reported with an unknown type instead.
-            let data_type = match row.get::<&str, _>(1) {
-                Some(base) => format_sqlserver_type(
-                    base,
-                    row.get::<i16, _>(2).unwrap_or(0),
-                    row.get::<u8, _>(3).unwrap_or(0),
-                    row.get::<u8, _>(4).unwrap_or(0),
-                ),
-                None => CatalogColumn::UNKNOWN_TYPE.to_string(),
-            };
-            Some(CatalogColumn {
-                name,
-                data_type,
-                // A column the catalog cannot describe is reported nullable: the weaker
-                // claim. A consumer that relaxes a column can be corrected; one that
-                // tightens it rejects rows the source accepted.
-                nullable: row.get::<bool, _>(5).unwrap_or(true),
-            })
-        })
-        .collect())
+    let mut columns = Vec::with_capacity(rows.len());
+    let mut large = Vec::new();
+    for row in rows {
+        let Some(name) = row.get::<&str, _>(0).map(ToString::to_string) else {
+            continue;
+        };
+        let max_length = row.get::<i16, _>(2).unwrap_or(0);
+        // image, text, ntext. The id, because an alias type hides the name.
+        let legacy = matches!(row.get::<u8, _>(7), Some(34 | 35 | 99));
+        if legacy || max_length == -1 {
+            large.push(LargeColumn {
+                name: name.clone(),
+                ordinal: row.get::<i32, _>(6).ok_or_else(|| {
+                    Error::SourceError(format!(
+                        "{error_prefix} column '{name}' of '{capture_instance}' has no ordinal"
+                    ))
+                })?,
+                legacy,
+            });
+        }
+        // The joins are `LEFT` on purpose: a captured column whose source column has
+        // been dropped still has a row in `cdc.captured_columns`, and losing the
+        // column from the schema entirely would describe a table the change rows do
+        // not match. It is reported with an unknown type instead.
+        let data_type = match row.get::<&str, _>(1) {
+            Some(base) => format_sqlserver_type(
+                base,
+                max_length,
+                row.get::<u8, _>(3).unwrap_or(0),
+                row.get::<u8, _>(4).unwrap_or(0),
+            ),
+            None => CatalogColumn::UNKNOWN_TYPE.to_string(),
+        };
+        columns.push(CatalogColumn {
+            name,
+            data_type,
+            // A column the catalog cannot describe is reported nullable: the weaker
+            // claim. A consumer that relaxes a column can be corrected; one that
+            // tightens it rejects rows the source accepted.
+            nullable: row.get::<bool, _>(5).unwrap_or(true),
+        });
+    }
+    Ok((columns, large))
 }
 
 async fn load_primary_key_columns_for_instance(
@@ -851,176 +717,46 @@ async fn load_primary_key_columns_for_instance(
         .collect())
 }
 
-impl SqlServerStreamHandle {}
-
 #[async_trait]
 impl StreamHandle for SqlServerStreamHandle {
     async fn next_events(&mut self, timeout_ms: u64) -> Result<Vec<Event>> {
-        // ── Priority 1: flush snapshot-handoff requeued events ─────────────────
-        if !self.requeued_events.is_empty() {
-            return Ok(std::mem::take(&mut self.requeued_events));
-        }
-
-        // ── Priority 2: flush schema-change events ──────────────────────────────
-        let mut schema_events = self.refresh_metas_and_collect_schema_events().await?;
+        let schema_events = self.refresh_metas_and_collect_schema_events().await?;
         if !schema_events.is_empty() {
             self.events_polled = self
                 .events_polled
                 .saturating_add(schema_events.len() as u64);
-            if schema_events.len() > self.max_events_per_poll {
-                schema_events.truncate(self.max_events_per_poll);
-            }
             return Ok(schema_events);
         }
-
-        // ── Priority 3: drain the window buffer if it already has events ────────
-        //
-        // The window is settled only once the buffer is fully drained, so
-        // `save_position` always records a position that is ≤ every event delivered
-        // since the last checkpoint. A crash mid-buffer therefore costs at most one
-        // window of duplicate delivery — the at-least-once guarantee — and never a gap.
-        //
-        // `settle_drained_window` decides between advancing and resuming mid-window from
-        // the parked truncation cursor; this path must not call `advance_window`
-        // directly, because it cannot see whether the fill that produced this buffer left
-        // rows unread.
         if !self.window_buffer.is_empty() {
-            let count = self.max_events_per_poll.min(self.window_buffer.len());
-            let batch: Vec<Event> = self.window_buffer.drain(..count).collect();
-            if self.window_buffer.is_empty() {
-                self.settle_drained_window().await?;
-            }
-            return Ok(batch);
+            return self.drain_page().await;
         }
 
-        // ── Priority 4: fill the window buffer ─────────────────────────────────
-        //
-        // Collect changes from *all* capture instances for the current LSN
-        // window, sort them by commit LSN for global cross-table ordering, then
-        // store in `window_buffer`.  When all events fit in a single page the
-        // window is advanced immediately after the drain (see below).  For
-        // multi-page windows the advance is deferred to priority 3 once the
-        // buffer fully drains, keeping the at-least-once guarantee intact.
         let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
-
         loop {
-            // Clone meta list to avoid holding an immutable borrow while the
-            // mutable `map_changes_to_events` methods run.
-            let metas_snapshot = self.metas.clone();
-            let mut all_changes: Vec<(CaptureInstanceMeta, Vec<SqlServerRawChange>)> = Vec::new();
-
-            // Resume point for a window that could not be read in one poll.
-            //
-            // Each capture instance is queried with its own `TOP (max_events_per_poll)`,
-            // so instances truncate at different positions. The only globally safe
-            // resume point is the **minimum** last-row position across all instances
-            // that returned a full page: past that point, some truncated instance has
-            // rows we have not read. Rows beyond the cursor are dropped from this batch
-            // and re-read next poll, so the cut costs neither a gap nor a duplicate.
-            let mut truncation_cursor: Option<SqlServerCdcCursor> = None;
-
-            for meta in &metas_snapshot {
-                let changes = self
-                    .fetch_changes_for_capture_instance(meta, self.max_events_per_poll)
-                    .await?;
-
-                // A full page means `TOP` cut the result set — unread rows remain in
-                // this window. Advancing past them would lose them permanently, and
-                // silently: `events_polled` would report a plausible count.
-                if changes.len() >= self.max_events_per_poll
-                    && let Some(last) = changes.last()
-                {
-                    let candidate = SqlServerCdcCursor {
-                        lsn_hex: last.start_lsn_hex.clone(),
-                        seqval_hex: last.seqval_hex.clone(),
-                        operation: last.operation,
-                    };
-                    truncation_cursor = Some(match truncation_cursor {
-                        Some(existing) if cursor_ordering(&existing, &candidate).is_le() => {
-                            existing
-                        }
-                        _ => candidate,
-                    });
+            match self.read_window_page().await? {
+                WindowPage::Changes(changes, end) => {
+                    self.window_buffer = self.number_changes(changes, end.as_ref())?;
+                    self.events_polled = self
+                        .events_polled
+                        .saturating_add(self.window_buffer.len() as u64);
+                    self.stream.pending_cursor = end.map(|end| end.cursor);
+                    let page = self.drain_page().await?;
+                    // Empty when a checkpoint covered it all, or it held before-images only.
+                    if !page.is_empty() {
+                        return Ok(page);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(page);
+                    }
+                    continue;
                 }
-                if !changes.is_empty() {
-                    all_changes.push((meta.clone(), changes));
-                }
+                WindowPage::Empty => self.advance_window(true).await?,
+                WindowPage::Unanswered => self.advance_window(false).await?,
             }
-
-            if !all_changes.is_empty() {
-                // Flatten all (meta, changes) pairs with their LSN for sorting.
-                // Each SqlServerRawChange already carries `start_lsn_hex` and
-                // `seqval_hex`; we use those to establish a total global order.
-                let mut flat: Vec<(CaptureInstanceMeta, SqlServerRawChange)> = all_changes
-                    .into_iter()
-                    .flat_map(|(meta, changes)| changes.into_iter().map(move |c| (meta.clone(), c)))
-                    .collect();
-
-                flat.sort_by(|(_, a), (_, b)| {
-                    // Parse hex LSN bytes for comparison.  Fall back to equal on
-                    // parse error (keeps stable relative order within each table).
-                    let ord = match (
-                        parser::lsn_hex_to_bytes_opt(&a.start_lsn_hex),
-                        parser::lsn_hex_to_bytes_opt(&b.start_lsn_hex),
-                    ) {
-                        (Some(la), Some(lb)) => compare_lsn(&la, &lb),
-                        _ => std::cmp::Ordering::Equal,
-                    };
-                    ord.then_with(|| a.seqval_hex.cmp(&b.seqval_hex))
-                        .then_with(|| a.operation.cmp(&b.operation))
-                });
-
-                // Drop everything past the truncation cursor. Those rows belong to a
-                // later poll; keeping them would deliver rows that sort *after* unread
-                // rows from a truncated instance, so a crash between the two would
-                // leave a permanent hole.
-                if let Some(cursor) = truncation_cursor.as_ref() {
-                    flat.retain(|(_, change)| {
-                        let position = SqlServerCdcCursor {
-                            lsn_hex: change.start_lsn_hex.clone(),
-                            seqval_hex: change.seqval_hex.clone(),
-                            operation: change.operation,
-                        };
-                        cursor_ordering(&position, cursor).is_le()
-                    });
-                }
-
-                // Map sorted raw changes to Events.  UPDATE op=3/op=4 pairs share
-                // the same (start_lsn, seqval) key, so the after-image (op=3)
-                // will always precede the before-image (op=4) in our sort order
-                // (since 3 < 4), preserving the expected merge behaviour.
-                for (meta, change) in flat {
-                    let mut events = self.map_changes_to_events(&meta, vec![change])?;
-                    self.window_buffer.append(&mut events);
-                }
-
-                self.events_polled = self
-                    .events_polled
-                    .saturating_add(self.window_buffer.len() as u64);
-
-                // Park the truncation cursor — possibly `None`, which is equally
-                // load-bearing — so the drain point can settle the window whether that
-                // happens now or several polls from now. As a local variable it would be
-                // read only on the single-page path, so a multi-page window would forget
-                // that a capture instance still has unread rows, and the deferred
-                // `advance_window()` would step over them permanently and without a signal.
-                self.stream.pending_cursor = truncation_cursor;
-
-                let count = self.max_events_per_poll.min(self.window_buffer.len());
-                let batch: Vec<Event> = self.window_buffer.drain(..count).collect();
-                if self.window_buffer.is_empty() {
-                    self.settle_drained_window().await?;
-                }
-                return Ok(batch);
-            }
-
-            // No changes in this window — advance past it and wait.
-            self.advance_window().await?;
 
             if std::time::Instant::now() >= deadline {
                 return Ok(vec![]);
             }
-
             let sleep_for = self
                 .stream
                 .poll_interval_ms
@@ -1034,32 +770,25 @@ impl StreamHandle for SqlServerStreamHandle {
         &self,
         checkpoint: &mut dyn crate::checkpoint::Checkpoint,
     ) -> Result<()> {
-        // When a window was only partially read, the checkpoint must carry the
-        // within-window cursor as well. Persisting only the LSN would make a
-        // mid-window position unrepresentable, so a restart would either re-read the
-        // whole window (duplicates) or, with the window advanced, skip the remainder.
-        let encoded = match self.stream.cursor.as_ref() {
-            Some(cursor) => cursor.encode(),
-            None => lsn_bytes_to_hex(&self.stream.lsn_start),
-        };
-        let offset = GenericOffset::new(
-            "sqlserver",
-            serde_json::to_vec(&encoded)
-                .map_err(|error| Error::SerializationError(error.to_string()))?,
-        );
-        checkpoint.save(&offset, self.events_polled).await
+        checkpoint.save(&self.offset(), self.events_polled).await
+    }
+
+    fn position_offset(&self) -> Option<Box<dyn Offset>> {
+        Some(Box::new(self.offset()))
+    }
+
+    fn resume_offset_for(&self, event: &Event) -> Option<String> {
+        // A schema event names its instance after the position; see `schema_event_offset`.
+        let offset = &event.source.offset;
+        Some(
+            offset
+                .split_once('#')
+                .map_or(offset.as_str(), |(position, _)| position)
+                .to_string(),
+        )
     }
 
     async fn confirm_lsn(&mut self, _lsn: u64) -> Result<()> {
-        Ok(())
-    }
-
-    async fn requeue_events(&mut self, mut events: Vec<Event>) -> Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        events.append(&mut self.requeued_events);
-        self.requeued_events = events;
         Ok(())
     }
 }
@@ -1080,6 +809,12 @@ impl SnapshotHandle for SqlServerSnapshotHandle {
 
     async fn finish(&mut self) -> Result<crate::source::SnapshotEnd> {
         finish_sqlserver_snapshot(self).await
+    }
+
+    fn stream_start(&self) -> Option<Box<dyn Offset>> {
+        Some(Box::new(SqlServerOffset::new(lsn_bytes_to_hex(
+            &stream_start_after_snapshot(&self.snapshot.lsn_start),
+        ))))
     }
 }
 
@@ -1178,33 +913,6 @@ impl SqlServerConnection {
         load_capture_metas_for_config(&self.config, "sqlserver change table", true, true).await
     }
 
-    async fn query_max_lsn_hex(&self) -> Result<String> {
-        let mut client = query::connect_client(&self.config).await?;
-        let rows = client
-            .query(
-                "SELECT sys.fn_varbintohexstr(sys.fn_cdc_get_max_lsn())",
-                &[],
-            )
-            .await
-            .map_err(|error| {
-                Error::SourceError(format!("sqlserver max LSN query failed: {error}"))
-            })?
-            .into_first_result()
-            .await
-            .map_err(|error| {
-                Error::SourceError(format!("sqlserver max LSN decode failed: {error}"))
-            })?;
-
-        let value = rows
-            .into_iter()
-            .next()
-            .and_then(|row| row.get::<&str, _>(0).map(ToOwned::to_owned))
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| ZERO_LSN_HEX.to_string());
-
-        Ok(value)
-    }
-
     async fn load_snapshot_tables(
         &self,
         client: &mut SqlClient,
@@ -1233,9 +941,13 @@ impl SqlServerConnection {
                 )));
             }
 
-            let primary_key_columns = self
-                .load_table_primary_key_columns(client, schema.as_str(), table.as_str())
-                .await?;
+            let keys = query::load_key_columns(client, &schema, &table).await?;
+            let primary_key_columns: Vec<String> =
+                keys.iter().map(|(name, _)| name.clone()).collect();
+            let keys = keys
+                .iter()
+                .map(|(name, spec)| KeyColumn::new(name, spec))
+                .collect::<Result<Vec<_>>>()?;
             if primary_key_columns.is_empty() {
                 return Err(Error::SourceError(format!(
                     "sqlserver snapshot requires a PRIMARY KEY: {}.{}",
@@ -1258,6 +970,7 @@ impl SqlServerConnection {
                 schema,
                 table,
                 primary_key_columns,
+                keys,
                 column_names,
                 catalog_columns,
                 shape: None,
@@ -1267,40 +980,58 @@ impl SqlServerConnection {
         Ok(states)
     }
 
+    /// Open the snapshot's view, where the database allows one. `false` without: each page then
+    /// reads what is committed at that moment, and the stream carries what changed around it.
     async fn begin_snapshot_transaction(client: &mut SqlClient) -> Result<bool> {
-        // Prefer SNAPSHOT isolation for non-blocking consistent reads when enabled.
-        let snapshot_isolation_ok = client
-            .execute("SET TRANSACTION ISOLATION LEVEL SNAPSHOT", &[])
+        let state = client
+            .query(
+                "SELECT snapshot_isolation_state FROM sys.databases WHERE database_id = DB_ID()",
+                &[],
+            )
             .await
-            .is_ok();
-
-        // Fallback to SERIALIZABLE for deterministic consistency when SNAPSHOT is unavailable.
-        if !snapshot_isolation_ok {
-            client
-                .execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[])
-                .await
-                .map_err(|error| {
-                    Error::SourceError(format!(
-                        "sqlserver failed to configure snapshot isolation level: {error}"
-                    ))
-                })?;
+            .map_err(|error| {
+                Error::SourceError(format!(
+                    "sqlserver snapshot isolation query failed: {error}"
+                ))
+            })?
+            .into_row()
+            .await
+            .map_err(|error| {
+                Error::SourceError(format!(
+                    "sqlserver snapshot isolation decode failed: {error}"
+                ))
+            })?
+            .and_then(|row| row.get::<u8, _>(0));
+        if state != Some(1) {
+            tracing::warn!(
+                target: "rustcdc::source::sqlserver",
+                "ALLOW_SNAPSHOT_ISOLATION is OFF, so the snapshot is not one point in time: rows \
+                 read later may be newer. The stream that follows brings every row to its \
+                 current state. For a consistent snapshot, run ALTER DATABASE ... SET \
+                 ALLOW_SNAPSHOT_ISOLATION ON",
+            );
+            return Ok(false);
         }
 
-        match client.execute("BEGIN TRANSACTION", &[]).await {
-            Ok(_) => Ok(true),
-            Err(error) => {
-                let text = error.to_string();
-                if text.contains("code: 266") {
-                    // Some SQL Server/TDS paths reject explicit BEGIN in this execution mode.
-                    // Degrade gracefully: continue snapshot without an explicit transaction.
-                    return Ok(false);
-                }
-
-                Err(Error::SourceError(format!(
-                    "sqlserver failed to start consistent snapshot transaction: {error}"
-                )))
-            }
+        query::run_batch(
+            client,
+            "SET TRANSACTION ISOLATION LEVEL SNAPSHOT; BEGIN TRANSACTION",
+        )
+        .await?;
+        // A view that is not there reads as one that is, so ask.
+        let open = query::query_i32(
+            client,
+            "snapshot transaction",
+            "SELECT CASE WHEN @@TRANCOUNT = 1 AND transaction_isolation_level = 5 THEN 1 ELSE 0 \
+             END FROM sys.dm_exec_sessions WHERE session_id = @@SPID",
+        )
+        .await?;
+        if open != 1 {
+            return Err(Error::SourceError(
+                "sqlserver did not open a SNAPSHOT transaction for the snapshot".into(),
+            ));
         }
+        Ok(true)
     }
 
     async fn start_snapshot_internal(
@@ -1344,54 +1075,13 @@ impl SqlServerConnection {
         Ok(Box::new(handle))
     }
 
-    async fn load_table_primary_key_columns(
-        &self,
-        client: &mut SqlClient,
-        schema: &str,
-        table: &str,
-    ) -> Result<Vec<String>> {
-        let rows = client
-            .query(
-                "SELECT k.COLUMN_NAME \
-				 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
-				 JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE k \
-				   ON tc.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
-				  AND tc.TABLE_SCHEMA = k.TABLE_SCHEMA \
-				 WHERE tc.TABLE_SCHEMA = @P1 \
-				   AND tc.TABLE_NAME = @P2 \
-				   AND tc.CONSTRAINT_TYPE = 'PRIMARY KEY' \
-				 ORDER BY k.ORDINAL_POSITION",
-                &[&schema, &table],
-            )
-            .await
-            .map_err(|error| {
-                Error::SourceError(format!(
-                    "sqlserver snapshot PK query failed for '{}.{}': {error}",
-                    schema, table
-                ))
-            })?
-            .into_first_result()
-            .await
-            .map_err(|error| {
-                Error::SourceError(format!(
-                    "sqlserver snapshot PK decode failed for '{}.{}': {error}",
-                    schema, table
-                ))
-            })?;
-
-        Ok(rows
-            .into_iter()
-            .filter_map(|row| row.get::<&str, _>(0).map(ToOwned::to_owned))
-            .collect())
-    }
-
     async fn query_table_row_count(
         &self,
         client: &mut SqlClient,
         schema: &str,
         table: &str,
     ) -> Result<u64> {
-        let sql = build_snapshot_row_count_sql(schema, table);
+        let sql = parser::build_snapshot_row_count_sql(schema, table);
         let rows = client
             .query(&sql, &[])
             .await
@@ -1466,9 +1156,9 @@ impl Source for SqlServerConnection {
     async fn perform_handoff(
         &mut self,
         snapshot: &mut dyn SnapshotHandle,
-        stream: &mut dyn StreamHandle,
+        _stream: &mut dyn StreamHandle,
     ) -> Result<HandoffResult> {
-        let (mut snapshot_lsn_start, stream_lsn_start) = {
+        let (snapshot_lsn_start, stream_lsn_start) = {
             let state = self.state.lock().await;
             let snapshot_lsn_start = state.snapshot_lsn_start.ok_or_else(|| {
                 Error::StateError(
@@ -1485,10 +1175,6 @@ impl Source for SqlServerConnection {
             (snapshot_lsn_start, stream_lsn_start)
         };
 
-        if snapshot_lsn_start == [0_u8; 10] {
-            snapshot_lsn_start = stream_lsn_start;
-        }
-
         let handoff = SqlServerHandoff {
             snapshot_lsn_start,
             stream_lsn_start,
@@ -1503,46 +1189,13 @@ impl Source for SqlServerConnection {
         }
 
         let snapshot_end = snapshot.finish().await?.snapshot_end_ts;
-        let mut overlap_events_dropped = 0_u64;
-        let mut reached_post_snapshot_lsn = false;
-
-        for _ in 0..256 {
-            let batch = stream.next_events(25).await?;
-            if batch.is_empty() {
-                break;
-            }
-
-            let mut forward = Vec::with_capacity(batch.len());
-            for event in batch {
-                match lsn_from_source_offset(&event.source.offset) {
-                    Some(lsn) if compare_lsn(&lsn, &handoff.snapshot_lsn_start).is_le() => {
-                        overlap_events_dropped = overlap_events_dropped.saturating_add(1);
-                    }
-                    Some(_) | None => {
-                        reached_post_snapshot_lsn = true;
-                        forward.push(event);
-                    }
-                }
-            }
-
-            if !forward.is_empty() {
-                let (deduped, duplicates) = dedup_overlap_events_by_pk(forward);
-                overlap_events_dropped = overlap_events_dropped.saturating_add(duplicates);
-                stream.requeue_events(deduped).await?;
-                break;
-            }
-        }
-
-        if !reached_post_snapshot_lsn {
-            stream.requeue_events(Vec::new()).await?;
-        }
-
-        stream.confirm_lsn(0).await?;
+        // Later streams of this connection start from a checkpoint or the oldest change.
+        self.state.lock().await.snapshot_lsn_start = None;
 
         // Compute the LSN distance between the CDC maximum log position and the
         // stream start position as a proxy for capture-job backlog at handoff time.
-        let stream_watermark_gap = match self.query_max_lsn_hex().await {
-            Ok(max_lsn_hex) => lsn_hex_to_bytes(&max_lsn_hex).ok().map(|max_lsn| {
+        let stream_watermark_gap = match query::connect_client(&self.config).await {
+            Ok(mut client) => query::max_lsn(&mut client).await.ok().map(|max_lsn| {
                 lsn_bytes_to_u64_distance(&max_lsn)
                     .saturating_sub(lsn_bytes_to_u64_distance(&handoff.stream_lsn_start))
             }),
@@ -1552,7 +1205,7 @@ impl Source for SqlServerConnection {
         Ok(HandoffResult {
             snapshot_end_ts: Some(snapshot_end),
             stream_start_ts: Some(now_millis()),
-            overlap_events_dropped: Some(overlap_events_dropped),
+            overlap_events_dropped: Some(0),
             stream_watermark_gap,
         })
     }
@@ -1576,16 +1229,12 @@ impl Source for SqlServerConnection {
     }
 }
 
-/// Read a snapshot table's columns with their declared types and nullability.
-///
-/// The projection selected `COLUMN_NAME` alone, which is all the snapshot query needed
-/// — and left the snapshot with nothing to describe the table with. Snapshot rows
-/// carry text values, so a consumer joining at the initial load had no types at all.
+/// Read a snapshot table's columns with their declared types and nullability, except the computed
+/// ones: the stream cannot supply those, so neither does the snapshot.
 ///
 /// `DATA_TYPE` plus the three length columns rather than a single field, because
-/// `INFORMATION_SCHEMA.COLUMNS` has no assembled type string the way MySQL's does.
-/// `-1` is not used here: a `(max)` column reports `NULL` for
-/// `CHARACTER_MAXIMUM_LENGTH`, which is why the field is read as an `Option`.
+/// `INFORMATION_SCHEMA.COLUMNS` has no assembled type string the way MySQL's does. A `(max)` column
+/// reports `NULL` for `CHARACTER_MAXIMUM_LENGTH`, which is why the field is read as an `Option`.
 pub(super) async fn load_table_catalog_columns(
     client: &mut SqlClient,
     schema: &str,
@@ -1598,6 +1247,8 @@ pub(super) async fn load_table_catalog_columns(
                     NUMERIC_SCALE, IS_NULLABLE \
              FROM INFORMATION_SCHEMA.COLUMNS \
              WHERE TABLE_SCHEMA = @P1 AND TABLE_NAME = @P2 \
+               AND ISNULL(COLUMNPROPERTY(OBJECT_ID(QUOTENAME(TABLE_SCHEMA) + '.' + \
+                       QUOTENAME(TABLE_NAME)), COLUMN_NAME, 'IsComputed'), 0) = 0 \
              ORDER BY ORDINAL_POSITION",
             &[&schema, &table],
         )
@@ -1729,8 +1380,7 @@ mod tests {
         );
     }
 
-    use crate::core::BeforeImage;
-    use std::collections::{HashMap, VecDeque};
+    use crate::core::Operation;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -1742,7 +1392,6 @@ mod tests {
     use super::*;
 
     type MockSnapshotRow = (String, serde_json::Value);
-    type MockSnapshotPages = HashMap<String, VecDeque<Vec<MockSnapshotRow>>>;
 
     struct MockProbe {
         snapshot: Option<SqlServerDatabaseStatus>,
@@ -1767,18 +1416,12 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct MockSnapshotRowFetcher {
-        pages: std::sync::Mutex<MockSnapshotPages>,
-    }
+    /// Serves one table's rows from behind the cursor, as the seek does.
+    struct MockSnapshotRowFetcher(Vec<MockSnapshotRow>);
 
     impl MockSnapshotRowFetcher {
-        fn with_table_pages(table: &str, pages: Vec<Vec<MockSnapshotRow>>) -> Self {
-            let mut all = HashMap::new();
-            all.insert(table.to_string(), pages.into_iter().collect());
-            Self {
-                pages: std::sync::Mutex::new(all),
-            }
+        fn with_pages(pages: Vec<Vec<MockSnapshotRow>>) -> Self {
+            Self(pages.concat())
         }
     }
 
@@ -1786,23 +1429,14 @@ mod tests {
     impl SqlServerSnapshotRowFetcher for MockSnapshotRowFetcher {
         async fn fetch_keyset_rows(
             &self,
-            table: &TableSnapshotState,
-            _cursor: Option<&str>,
+            _table: &TableSnapshotState,
+            cursor: Option<&str>,
             limit: usize,
         ) -> Result<Vec<MockSnapshotRow>> {
-            let mut lock = self
-                .pages
-                .lock()
-                .map_err(|_| Error::StateError("mock snapshot fetcher mutex poisoned".into()))?;
-            let queue = lock
-                .get_mut(&table.snapshot.table)
-                .ok_or_else(|| Error::StateError("mock snapshot fetcher table not found".into()))?;
-            let mut next = queue.pop_front().unwrap_or_default();
-            if next.len() > limit {
-                let remainder = next.split_off(limit);
-                queue.push_front(remainder);
-            }
-            Ok(next)
+            let next = cursor
+                .and_then(|cursor| self.0.iter().position(|(key, _)| key == cursor))
+                .map_or(0, |index| index + 1);
+            Ok(self.0.iter().skip(next).take(limit).cloned().collect())
         }
     }
 
@@ -2088,242 +1722,399 @@ mod tests {
                 poll_interval_ms: 5000,
                 cursor: None,
                 pending_cursor: None,
+                delivered_through: None,
             },
             metas: vec![],
             events_polled: 0,
-            requeued_events: Vec::new(),
             max_events_per_poll: MAX_EVENTS_PER_POLL,
             pending_update_befores: AHashMap::new(),
+            open_transaction: None,
             window_buffer: Vec::new(),
         }
     }
 
-    #[tokio::test]
-    async fn a_truncated_window_survives_a_multi_page_drain_instead_of_being_advanced_past() {
-        // With two or more capture instances a window routinely yields more events than
-        // one poll returns, so the buffer does *not* drain in the poll that filled it. A
-        // truncation cursor held only in the fill path would be dropped, and the deferred
-        // `advance_window()` at the drain point would move past the unread remainder of
-        // the truncated instance — permanently, with `events_polled` still plausible.
-        //
-        // Parking it on the stream is what makes the two poll paths agree. This asserts
-        // the drain-point decision directly; `tests/sqlserver_stream_integration.rs`
-        // covers it against a live server.
-        let start = lsn_hex_to_bytes("0x000000230000015a0002").expect("start lsn");
-        let end = lsn_hex_to_bytes("0x000000230000015a00ff").expect("end lsn");
-        let mut handle = window_handle(start, end);
-
-        let parked = SqlServerCdcCursor {
-            lsn_hex: "0x000000230000015a0010".into(),
-            seqval_hex: "0x000000230000015a0011".into(),
-            operation: 2,
-        };
-        handle.stream.pending_cursor = Some(parked.clone());
-
-        // No client is created: settling a truncated window is pure bookkeeping. If this
-        // ever tries to advance it will fail to connect, which is itself the assertion.
-        handle
-            .settle_drained_window()
-            .await
-            .expect("settling a truncated window must not touch the server");
-
-        assert_eq!(
-            handle.stream.cursor,
-            Some(parked),
-            "the parked cursor must become the active within-window resume point"
-        );
-        assert_eq!(
-            handle.stream.pending_cursor, None,
-            "the parked cursor must be consumed, not applied twice"
-        );
-        assert_eq!(
-            (handle.stream.lsn_start, handle.stream.lsn_end),
-            (start, end),
-            "the window must not move while it still holds unread rows"
-        );
+    fn users_meta(large: Vec<LargeColumn>) -> CaptureInstanceMeta {
+        CaptureInstanceMeta {
+            capture_instance: "dbo_users".into(),
+            schema: "dbo".into(),
+            table: "users".into(),
+            primary_key: vec!["id".into()],
+            captured_columns: vec!["id".into(), "name".into()],
+            large_columns: large,
+            capture_floor: [0u8; 10],
+            created_at: String::new(),
+            shape: None,
+        }
     }
 
+    /// A handle over `dbo.users` and, second, `dbo.orders`.
+    fn two_table_handle() -> SqlServerStreamHandle {
+        let mut handle = window_handle([1; 10], [9; 10]);
+        let orders = CaptureInstanceMeta {
+            capture_instance: "dbo_orders".into(),
+            table: "orders".into(),
+            ..users_meta(Vec::new())
+        };
+        handle.metas = vec![users_meta(Vec::new()), orders];
+        handle
+    }
+
+    fn position(lsn: u8, seqval: u8, operation: i32) -> SqlServerCdcCursor {
+        SqlServerCdcCursor {
+            lsn: [lsn; 10],
+            seqval: [seqval; 10],
+            operation,
+        }
+    }
+
+    fn change(lsn: u8, seqval: u8, operation: i32, name: &str) -> SqlServerRawChange {
+        SqlServerRawChange {
+            position: position(lsn, seqval, operation),
+            ts_ms: 1,
+            row: serde_json::json!({"id": "1", "name": name}),
+            changed_large: Vec::new(),
+        }
+    }
+
+    fn numbers(events: &[Event]) -> Vec<(u32, Option<u32>)> {
+        events
+            .iter()
+            .map(|event| event.transaction.as_ref().unwrap())
+            .map(|tx| (tx.event_index, tx.total_events))
+            .collect()
+    }
+
+    /// The change-table operations: insert, update as two rows (before, then after), delete.
     #[test]
     fn operation_mapping_produces_expected_events() {
-        let mut handle = SqlServerStreamHandle {
-            config: config(),
-            stream: SqlServerStream {
-                lsn_start: [0; 10],
-                lsn_end: [0; 10],
-                change_tables: vec!["dbo_users".into()],
-                poll_interval_ms: 5000,
-                cursor: None,
-                pending_cursor: None,
-            },
-            metas: vec![],
-            events_polled: 0,
-            requeued_events: Vec::new(),
-            max_events_per_poll: MAX_EVENTS_PER_POLL,
-            pending_update_befores: AHashMap::new(),
-            window_buffer: Vec::new(),
-        };
-
-        let meta = CaptureInstanceMeta {
-            capture_instance: "dbo_users".into(),
-            schema: "dbo".into(),
-            table: "users".into(),
-            primary_key: vec!["id".into()],
-            captured_columns: vec!["id".into(), "name".into()],
-            capture_floor: [0u8; 10],
-            created_at: String::new(),
-            shape: None,
-        };
-
-        // A realistic CDC window: INSERT, UPDATE (op=3 before-image then op=4 after-image), DELETE.
-        //
-        // Per `cdc.fn_cdc_get_all_changes_<capture_instance>`: op=3 carries the captured
-        // column values BEFORE the update, op=4 carries the values AFTER the update.
+        let mut handle = two_table_handle();
         let changes = vec![
-            // INSERT — op=2: full row is the after-image.
-            SqlServerRawChange {
-                start_lsn_hex: "0x000000230000015A0002".into(),
-                seqval_hex: "0x000000230000015A0003".into(),
-                operation: 2,
-                ts_ms: 1,
-                row: serde_json::json!({"id": "1", "name": "alice"}),
-            },
-            // UPDATE before-image (op=3) — OLD values, arrives first in ASC ORDER BY.
-            SqlServerRawChange {
-                start_lsn_hex: "0x000000230000015A0004".into(),
-                seqval_hex: "0x000000230000015A0005".into(),
-                operation: 3,
-                ts_ms: 2,
-                row: serde_json::json!({"id": "1", "name": "alice"}),
-            },
-            // UPDATE after-image (op=4) — NEW values, arrives second; same (lsn, seqval).
-            SqlServerRawChange {
-                start_lsn_hex: "0x000000230000015A0004".into(),
-                seqval_hex: "0x000000230000015A0005".into(),
-                operation: 4,
-                ts_ms: 2,
-                row: serde_json::json!({"id": "1", "name": "alice-v2"}),
-            },
-            // DELETE — op=1: full row is the before-image.
-            SqlServerRawChange {
-                start_lsn_hex: "0x000000230000015A0008".into(),
-                seqval_hex: "0x000000230000015A0009".into(),
-                operation: 1,
-                ts_ms: 3,
-                row: serde_json::json!({"id": "1", "name": "alice-v2"}),
-            },
+            (0, change(2, 1, 2, "alice")),
+            (0, change(3, 1, 3, "alice")),
+            (0, change(3, 1, 4, "alice-v2")),
+            (0, change(4, 1, 1, "alice-v2")),
         ];
-
-        // op=3+op=4 merge into a single Event → total 3 events (not 4).
-        let events = handle.map_changes_to_events(&meta, changes).unwrap();
-        assert_eq!(events.len(), 3);
-
-        // INSERT
-        assert_eq!(events[0].op, Operation::Insert);
-        assert!(
-            events[0].before.is_unavailable(),
-            "INSERT before should be None"
-        );
+        let events = handle.number_changes(changes, None).unwrap();
+        let name = |row: Option<&serde_json::Value>| row.map(|row| row["name"].clone());
+        let seen: Vec<_> = events
+            .iter()
+            .map(|e| (e.op, name(e.before.row()), name(e.after.as_ref())))
+            .collect();
+        let (v1, v2) = (serde_json::json!("alice"), serde_json::json!("alice-v2"));
         assert_eq!(
-            events[0].after,
-            Some(serde_json::json!({"id": "1", "name": "alice"}))
+            seen,
+            [
+                (Operation::Insert, None, Some(v1.clone())),
+                (Operation::Update, Some(v1), Some(v2.clone())),
+                (Operation::Delete, Some(v2), None),
+            ]
         );
-
-        // UPDATE — before=old values (op=3), after=new values (op=4)
-        assert_eq!(events[1].op, Operation::Update);
-        assert_eq!(
-            events[1].before.row(),
-            Some(&serde_json::json!({"id": "1", "name": "alice"})),
-            "UPDATE before should hold the OLD row (op=3)"
-        );
-        assert_eq!(
-            events[1].after,
-            Some(serde_json::json!({"id": "1", "name": "alice-v2"})),
-            "UPDATE after should hold the NEW row (op=4)"
-        );
-
-        // DELETE
-        assert_eq!(events[2].op, Operation::Delete);
-        assert_eq!(
-            events[2].before.row(),
-            Some(&serde_json::json!({"id": "1", "name": "alice-v2"}))
-        );
-        assert!(events[2].after.is_none(), "DELETE after should be None");
-
-        // tx_id is derived from seqval and must be non-zero for non-trivial seqval.
-        assert!(events[0].transaction.as_ref().unwrap().tx_id > 0);
     }
 
+    /// Changes of one commit share its LSN, whatever their table, and are one transaction.
     #[test]
-    fn update_pair_split_across_polls_merges_correctly() {
-        // Verifies that an op=3 before-image buffered at the end of one poll window is
-        // correctly merged when the matching op=4 after-image arrives in the next poll.
-        let mut handle = SqlServerStreamHandle {
-            config: config(),
-            stream: SqlServerStream {
-                lsn_start: [0; 10],
-                lsn_end: [0; 10],
-                change_tables: vec!["dbo_users".into()],
-                poll_interval_ms: 5000,
-                cursor: None,
-                pending_cursor: None,
-            },
-            metas: vec![],
-            events_polled: 0,
-            requeued_events: Vec::new(),
-            max_events_per_poll: MAX_EVENTS_PER_POLL,
-            pending_update_befores: AHashMap::new(),
-            window_buffer: Vec::new(),
+    fn changes_of_one_commit_are_one_transaction() {
+        let mut handle = two_table_handle();
+        let events = handle
+            .number_changes(
+                vec![
+                    (0, change(2, 1, 2, "a")),
+                    (1, change(2, 2, 3, "a")),
+                    (1, change(2, 2, 4, "b")),
+                    (0, change(2, 3, 1, "c")),
+                    (0, change(5, 1, 2, "d")),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            numbers(&events),
+            [(0, Some(3)), (1, Some(3)), (2, Some(3)), (0, Some(1))]
+        );
+        let ids: Vec<u64> = events
+            .iter()
+            .map(|event| event.transaction.as_ref().unwrap().tx_id)
+            .collect();
+        assert_eq!((ids[0], ids[1]), (ids[1], ids[2]));
+        assert_ne!(ids[2], ids[3]);
+        let offsets: std::collections::HashSet<&str> = events
+            .iter()
+            .map(|event| event.source.offset.as_str())
+            .collect();
+        assert_eq!(
+            offsets.len(),
+            events.len(),
+            "every event has its own offset"
+        );
+    }
+
+    /// A transaction larger than a page: its rows go out in parts, numbered on, and the last
+    /// one carries the total.
+    #[test]
+    fn a_transaction_split_across_pages_is_numbered_through() {
+        let mut handle = two_table_handle();
+        let end = |cursor, inside_transaction| {
+            Some(PageEnd {
+                cursor,
+                inside_transaction,
+            })
+        };
+        let first = handle
+            .number_changes(
+                vec![(0, change(2, 1, 2, "a")), (0, change(2, 2, 3, "old"))],
+                end(position(2, 2, 3), true).as_ref(),
+            )
+            .unwrap();
+        assert_eq!(numbers(&first), [(0, None)]);
+        let second = handle
+            .number_changes(
+                vec![(0, change(2, 2, 4, "new"))],
+                end(position(2, 2, 4), false).as_ref(),
+            )
+            .unwrap();
+        assert_eq!(numbers(&second), [(1, Some(2))]);
+        assert_eq!(second[0].before.row().unwrap()["name"], "old");
+        assert!(handle.pending_update_befores.is_empty());
+    }
+
+    /// A restart reads the last transaction again to number it alike, and delivers its rest.
+    #[test]
+    fn a_resume_inside_a_transaction_delivers_its_rest_numbered_as_before() {
+        let changes = || {
+            vec![
+                (0, change(2, 1, 2, "a")),
+                (0, change(2, 2, 3, "old")),
+                (0, change(2, 2, 4, "new")),
+                (0, change(2, 3, 2, "c")),
+            ]
+        };
+        let all = two_table_handle().number_changes(changes(), None).unwrap();
+        for delivered in 1..=all.len() {
+            let mut handle = two_table_handle();
+            handle.stream.lsn_start = [2; 10];
+            let offset = handle.resume_offset_for(&all[delivered - 1]).unwrap();
+            handle.stream.delivered_through = SqlServerCdcCursor::decode(&offset);
+            assert_eq!(handle.position(), offset, "no progress yet");
+            let rest = handle.number_changes(changes(), None).unwrap();
+            assert_eq!(rest, all[delivered..]);
+        }
+    }
+
+    /// Each instance is read for one change more than a page holds. The page ends where the
+    /// first of them has changes nobody read, and rows of others beyond it wait.
+    #[test]
+    fn a_page_ends_where_the_first_instance_has_unread_changes() {
+        let ends = |pages: Vec<Vec<SqlServerRawChange>>| {
+            let (changes, end) = assemble_page(pages, 2);
+            let read: Vec<(usize, u8, u8)> = changes
+                .iter()
+                .map(|(table, c)| (*table, c.position.lsn[0], c.position.seqval[0]))
+                .collect();
+            (read, end.map(|end| (end.cursor, end.inside_transaction)))
+        };
+        let insert = |lsn, seqval| change(lsn, seqval, 2, "x");
+        assert_eq!(
+            ends(vec![
+                vec![insert(3, 1), insert(9, 1)],
+                vec![insert(1, 1), insert(5, 1), insert(5, 2)],
+            ]),
+            (
+                vec![(1, 1, 1), (0, 3, 1), (1, 5, 1)],
+                Some((position(5, 1, 2), true))
+            ),
+        );
+        // The transaction goes on in the other table only.
+        assert_eq!(
+            ends(vec![
+                vec![insert(1, 1), insert(2, 1), insert(4, 1)],
+                vec![insert(2, 2)],
+            ]),
+            (vec![(0, 1, 1), (0, 2, 1)], Some((position(2, 1, 2), true))),
+        );
+        assert_eq!(
+            ends(vec![vec![insert(1, 1), insert(2, 1)], vec![]]),
+            (vec![(0, 1, 1), (0, 2, 1)], None),
+            "a full page with nothing behind it is the end of the window"
+        );
+    }
+
+    /// While events wait in the buffer, a position names what was handed out before them.
+    #[tokio::test]
+    async fn a_position_does_not_pass_events_still_buffered() {
+        let mut handle = two_table_handle();
+        handle.max_events_per_poll = 2;
+        handle.window_buffer = handle
+            .number_changes(
+                vec![
+                    (0, change(2, 1, 2, "a")),
+                    (0, change(3, 1, 2, "b")),
+                    (1, change(4, 1, 2, "c")),
+                ],
+                None,
+            )
+            .unwrap();
+        let last = position(4, 1, 2);
+        handle.stream.pending_cursor = Some(last);
+        let saved = |handle: &SqlServerStreamHandle| {
+            let encoded = handle.position_offset().unwrap().encode().unwrap();
+            SqlServerOffset::from_bytes(&encoded).unwrap().cursor
         };
 
+        assert_eq!(handle.drain_page().await.unwrap().len(), 2);
+        assert_eq!(saved(&handle), lsn_bytes_to_hex(&[1; 10]));
+        // Needs no server: the window goes on from the cursor instead of moving.
+        assert_eq!(handle.drain_page().await.unwrap().len(), 1);
+        assert_eq!(saved(&handle), last.to_string());
+        assert_eq!(handle.stream.lsn_start, [1; 10]);
+    }
+
+    /// SQL Server leaves large values out of before-images. An unchanged one is what the
+    /// after-image says; the rest is unknown, which is not NULL.
+    #[test]
+    fn a_value_the_server_did_not_record_is_not_reported_as_null() {
+        let large = |name: &str, ordinal, legacy| LargeColumn {
+            name: name.into(),
+            ordinal,
+            legacy,
+        };
+        let mut handle = two_table_handle();
+        handle.metas[0] = users_meta(vec![
+            large("same_max", 2, false),
+            large("was_null", 3, false),
+            large("same_text", 4, true),
+            large("new_text", 5, true),
+        ]);
+        let row = |same: Option<&str>, was: Option<&str>, text: Option<&str>, new: Option<&str>| {
+            serde_json::json!({
+                "id": "1", "same_max": same, "was_null": was, "same_text": text, "new_text": new,
+            })
+        };
+        let with = |operation, row, changed: Vec<bool>| SqlServerRawChange {
+            row,
+            changed_large: changed,
+            ..change(2, 1, operation, "")
+        };
+        let after = row(Some("m"), Some("set"), Some("t"), Some("n"));
+        let events = handle
+            .number_changes(
+                vec![
+                    (
+                        0,
+                        with(
+                            3,
+                            row(None, None, None, None),
+                            vec![false, true, false, true],
+                        ),
+                    ),
+                    (0, with(4, after.clone(), vec![false, true, false, true])),
+                    (
+                        0,
+                        SqlServerRawChange {
+                            position: position(3, 1, 1),
+                            ..with(
+                                1,
+                                row(Some("m"), None, None, None),
+                                vec![true, true, true, true],
+                            )
+                        },
+                    ),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(events[0].after, Some(after));
+        assert_eq!(
+            events[0].before,
+            crate::core::BeforeImage::full_with_holes(
+                serde_json::json!({
+                    "id": "1", "same_max": "m", "was_null": null, "same_text": "t",
+                }),
+                ["new_text"],
+            )
+        );
+        assert_eq!(
+            events[1].before,
+            crate::core::BeforeImage::full_with_holes(
+                serde_json::json!({"id": "1", "same_max": "m", "was_null": null}),
+                ["same_text", "new_text"],
+            )
+        );
+    }
+
+    /// A stream row carries the capture instance's columns, declared types, nullability and
+    /// key, and shares the instance's one `Arc` rather than building its own.
+    #[test]
+    fn sqlserver_rows_carry_the_capture_shape() {
+        use crate::source::schema_catalog::CatalogColumn;
+
         let meta = CaptureInstanceMeta {
-            capture_instance: "dbo_users".into(),
+            capture_instance: "dbo_orders".into(),
             schema: "dbo".into(),
-            table: "users".into(),
+            table: "orders".into(),
             primary_key: vec!["id".into()],
-            captured_columns: vec!["id".into(), "name".into()],
+            captured_columns: vec![
+                CatalogColumn {
+                    name: "id".into(),
+                    data_type: "bigint".into(),
+                    nullable: false,
+                },
+                CatalogColumn {
+                    name: "note".into(),
+                    data_type: "nvarchar(255)".into(),
+                    nullable: true,
+                },
+            ],
+            large_columns: Vec::new(),
             capture_floor: [0u8; 10],
             created_at: String::new(),
             shape: None,
-        };
+        }
+        .with_shape();
 
-        // Poll 1: only the op=3 before-image (OLD values) arrives.
-        let poll1 = vec![SqlServerRawChange {
-            start_lsn_hex: "0x000000230000015A0004".into(),
-            seqval_hex: "0x000000230000015A0005".into(),
-            operation: 3,
-            ts_ms: 10,
-            row: serde_json::json!({"id": "1", "name": "alice"}),
-        }];
-        let events1 = handle.map_changes_to_events(&meta, poll1).unwrap();
-        assert!(
-            events1.is_empty(),
-            "op=3 alone should be buffered, not emitted"
+        let mut handle = two_table_handle();
+        handle.metas = vec![meta.clone()];
+        let row = handle
+            .number_changes(vec![(0, change(2, 1, 2, "a"))], None)
+            .unwrap()
+            .remove(0);
+        let shape = row
+            .shape
+            .as_ref()
+            .expect("a captured row carries its shape");
+        assert!(std::sync::Arc::ptr_eq(shape, meta.shape.as_ref().unwrap()));
+        assert_eq!((shape.schema(), shape.table()), ("dbo", "orders"));
+        let columns: Vec<_> = shape
+            .columns()
+            .unwrap()
+            .iter()
+            .map(|column| {
+                (
+                    column.name.as_str(),
+                    column.data_type.as_str(),
+                    column.nullable,
+                )
+            })
+            .collect();
+        assert_eq!(
+            columns,
+            [("id", "bigint", false), ("note", "nvarchar(255)", true)]
         );
-        assert_eq!(handle.pending_update_befores.len(), 1);
+        assert_eq!(shape.primary_key().unwrap(), ["id".to_string()]);
+    }
 
-        // Poll 2: the op=4 after-image (NEW values) arrives; merges with the buffered op=3.
-        let poll2 = vec![SqlServerRawChange {
-            start_lsn_hex: "0x000000230000015A0004".into(),
-            seqval_hex: "0x000000230000015A0005".into(),
-            operation: 4,
-            ts_ms: 10,
-            row: serde_json::json!({"id": "1", "name": "alice-v2"}),
-        }];
-        let events2 = handle.map_changes_to_events(&meta, poll2).unwrap();
-        assert_eq!(events2.len(), 1);
-        assert_eq!(events2[0].op, Operation::Update);
-        assert_eq!(
-            events2[0].before.row(),
-            Some(&serde_json::json!({"id": "1", "name": "alice"}))
-        );
-        assert_eq!(
-            events2[0].after,
-            Some(serde_json::json!({"id": "1", "name": "alice-v2"}))
-        );
-        assert!(
-            handle.pending_update_befores.is_empty(),
-            "buffer should be drained after merge"
-        );
+    /// A schema event comes before the changes still unread, and so does its position.
+    #[test]
+    fn a_schema_event_resumes_before_the_unread_window() {
+        let handle = two_table_handle();
+        let events = handle.compute_schema_events_for_meta_refresh(&[]);
+        assert_eq!(events.len(), 2);
+        assert_ne!(events[0].source.offset, events[1].source.offset);
+        for event in &events {
+            assert_eq!(
+                handle.resume_offset_for(event),
+                Some(lsn_bytes_to_hex(&handle.stream.lsn_start))
+            );
+        }
     }
 
     #[test]
@@ -2337,6 +2128,7 @@ mod tests {
                 poll_interval_ms: 5000,
                 cursor: None,
                 pending_cursor: None,
+                delivered_through: None,
             },
             metas: vec![CaptureInstanceMeta {
                 capture_instance: "dbo_users".into(),
@@ -2344,14 +2136,15 @@ mod tests {
                 table: "users".into(),
                 primary_key: vec!["id".into()],
                 captured_columns: vec!["id".into(), "name".into()],
+                large_columns: Vec::new(),
                 capture_floor: [0u8; 10],
                 created_at: String::new(),
                 shape: None,
             }],
             events_polled: 0,
-            requeued_events: Vec::new(),
             max_events_per_poll: MAX_EVENTS_PER_POLL,
             pending_update_befores: AHashMap::new(),
+            open_transaction: None,
             window_buffer: Vec::new(),
         };
 
@@ -2362,6 +2155,7 @@ mod tests {
                 table: "users".into(),
                 primary_key: vec!["id".into()],
                 captured_columns: vec!["id".into(), "name".into(), "email".into()],
+                large_columns: Vec::new(),
                 capture_floor: [0u8; 10],
                 created_at: String::new(),
                 shape: None,
@@ -2372,6 +2166,7 @@ mod tests {
                 table: "orders".into(),
                 primary_key: vec!["order_id".into()],
                 captured_columns: vec!["order_id".into(), "total".into()],
+                large_columns: Vec::new(),
                 capture_floor: [0u8; 10],
                 created_at: String::new(),
                 shape: None,
@@ -2418,6 +2213,7 @@ mod tests {
                 poll_interval_ms: 5000,
                 cursor: None,
                 pending_cursor: None,
+                delivered_through: None,
             },
             metas: vec![CaptureInstanceMeta {
                 capture_instance: "dbo_users".into(),
@@ -2425,14 +2221,15 @@ mod tests {
                 table: "users".into(),
                 primary_key: vec!["id".into()],
                 captured_columns: vec!["id".into(), "name".into()],
+                large_columns: Vec::new(),
                 capture_floor: [0u8; 10],
                 created_at: String::new(),
                 shape: None,
             }],
             events_polled: 0,
-            requeued_events: Vec::new(),
             max_events_per_poll: MAX_EVENTS_PER_POLL,
             pending_update_befores: AHashMap::new(),
+            open_transaction: None,
             window_buffer: Vec::new(),
         };
 
@@ -2445,13 +2242,6 @@ mod tests {
             .and_then(|value| value.get("ddl_type"))
             .and_then(|value| value.as_str());
         assert_eq!(ddl_type, Some("DROP_TABLE"));
-    }
-
-    #[test]
-    fn resume_lsn_older_than_minimum_is_rejected() {
-        let min = lsn_hex_to_bytes("0x000000230000015A0008").unwrap();
-        let resume = lsn_hex_to_bytes("0x000000230000015A0004").unwrap();
-        assert!(compare_lsn(&resume, &min).is_lt());
     }
 
     #[test]
@@ -2475,39 +2265,24 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_fetch_sql_builder_includes_seek_clause_when_cursor_present() {
-        let sql = build_snapshot_fetch_sql(
-            "[dbo].[users]",
-            &["id".to_string(), "tenant_id".to_string()],
-            &[
-                "id".to_string(),
-                "tenant_id".to_string(),
-                "name".to_string(),
-            ],
-            3,
-            true,
-        );
-
-        assert!(sql.contains("SELECT TOP (@P3)"));
-        assert!(sql.contains("WHERE (t.[id] > @P1) OR (t.[id] = @P1 AND t.[tenant_id] > @P2)"));
-        assert!(sql.contains("ORDER BY [id], [tenant_id]"));
-    }
-
-    #[test]
     fn cdc_poll_sql_builder_quotes_columns_and_orders_consistently() {
-        let sql = build_cdc_poll_sql(
+        let sql = parser::build_cdc_poll_sql(
             "dbo_users",
             &["id".to_string(), "name".to_string()],
+            &[LargeColumn {
+                name: "name".into(),
+                ordinal: 2,
+                legacy: false,
+            }],
             128,
-            "0x01",
-            "0x02",
+            ("0x01", "0x02"),
             None,
             None,
         );
 
         assert!(sql.contains("SELECT TOP (128)"));
-        assert!(sql.contains("c.[id] AS [id]"), "{sql}");
-        assert!(sql.contains("c.[name] AS [name]"), "{sql}");
+        assert!(sql.contains("c.[id] AS [0]"), "{sql}");
+        assert!(sql.contains("c.[name] AS [1]"), "{sql}");
         assert!(sql.contains("fn_cdc_get_all_changes_dbo_users"));
         assert!(
             sql.contains("ORDER BY c.__$start_lsn, c.__$seqval, c.__$operation"),
@@ -2521,6 +2296,10 @@ mod tests {
         );
         // Commit time must come from the LSN→time mapping, not the poll wall-clock.
         assert!(sql.contains("fn_cdc_map_lsn_to_time"), "{sql}");
+        assert!(
+            sql.contains("sys.fn_cdc_is_bit_set(2, c.__$update_mask)"),
+            "{sql}"
+        );
         // With no cursor there must be no WHERE clause narrowing the window.
         assert!(!sql.contains("WHERE"), "{sql}");
     }
@@ -2528,16 +2307,16 @@ mod tests {
     #[test]
     fn cdc_poll_sql_builder_resumes_from_a_within_window_cursor() {
         let cursor = SqlServerCdcCursor {
-            lsn_hex: "0x0000002a".into(),
-            seqval_hex: "0x0000002b".into(),
+            lsn: [1; 10],
+            seqval: [2; 10],
             operation: 3,
         };
-        let sql = build_cdc_poll_sql(
+        let sql = parser::build_cdc_poll_sql(
             "dbo_users",
             &["id".to_string()],
+            &[],
             128,
-            "0x01",
-            "0x02",
+            ("0x01", "0x02"),
             Some(&cursor),
             None,
         );
@@ -2553,11 +2332,11 @@ mod tests {
     #[test]
     fn cdc_cursor_round_trips_through_the_checkpoint_offset() {
         let cursor = SqlServerCdcCursor {
-            lsn_hex: "0x0000002a0000015a0002".into(),
-            seqval_hex: "0x0000002a0000015a0003".into(),
+            lsn: lsn_hex_to_bytes("0x0000002a0000015a0002").unwrap(),
+            seqval: lsn_hex_to_bytes("0x0000002a0000015a0003").unwrap(),
             operation: 4,
         };
-        let encoded = cursor.encode();
+        let encoded = cursor.to_string();
         assert_eq!(
             SqlServerCdcCursor::decode(&encoded),
             Some(cursor),
@@ -2573,23 +2352,6 @@ mod tests {
         let hex = lsn_bytes_to_hex(&[0x0A, 0xBC, 0xDE, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(hex, hex.to_lowercase(), "LSN hex must be lowercase");
         assert!(hex.starts_with("0x0abcde"), "{hex}");
-    }
-
-    #[test]
-    fn sqlserver_json_value_to_param_handles_scalars() {
-        assert!(matches!(
-            sqlserver_json_value_to_param(&serde_json::json!(true)).unwrap(),
-            SqlServerCursorParam::Bool(true)
-        ));
-        assert!(matches!(
-            sqlserver_json_value_to_param(&serde_json::json!(42)).unwrap(),
-            SqlServerCursorParam::Int(42)
-        ));
-        assert!(matches!(
-            sqlserver_json_value_to_param(&serde_json::json!("O'Hara")).unwrap(),
-            SqlServerCursorParam::Text(value) if value == "O'Hara"
-        ));
-        assert!(sqlserver_json_value_to_param(&serde_json::json!({"id": 1})).is_err());
     }
 
     #[tokio::test]
@@ -2610,16 +2372,17 @@ mod tests {
             schema: "dbo".into(),
             table: "users".into(),
             primary_key_columns: vec!["id".into()],
+            keys: vec![KeyColumn::new("id", "bigint").unwrap()],
             column_names: vec!["id".into(), "name".into()],
             catalog_columns: Vec::new(),
             shape: None,
         };
 
-        let mut handle = SqlServerSnapshotHandle::new(snapshot, vec![table_state], None, false);
+        let mut handle =
+            SqlServerSnapshotHandle::new(snapshot, vec![table_state], None, false).unwrap();
         handle.sync_snapshot_tables();
         handle.current_table = 0;
         handle.next_chunk_index = 3;
-        handle.emitted_rows = 5;
 
         let mut checkpoint = InMemoryCheckpoint::default();
         handle.checkpoint(&mut checkpoint, 11).await.unwrap();
@@ -2642,6 +2405,7 @@ mod tests {
                 schema: "dbo".into(),
                 table: "users".into(),
                 primary_key_columns: vec!["id".into()],
+                keys: vec![KeyColumn::new("id", "bigint").unwrap()],
                 column_names: vec!["id".into(), "name".into()],
                 catalog_columns: Vec::new(),
                 shape: None,
@@ -2649,9 +2413,20 @@ mod tests {
             None,
             false,
         )
+        .unwrap()
         .resume_from_checkpoint_payload(&payload)
         .unwrap();
 
+        let mut other_table = resumed.tables[0].clone();
+        other_table.snapshot.table = "dbo.orders".into();
+        let refused =
+            SqlServerSnapshotHandle::new(resumed.snapshot.clone(), vec![other_table], None, false)
+                .unwrap()
+                .resume_from_checkpoint_payload(&payload);
+        assert!(
+            refused.is_err(),
+            "a cursor of users says nothing about orders"
+        );
         assert_eq!(resumed.snapshot.snapshot_id, "snap-1");
         assert_eq!(resumed.snapshot.lsn_start, [1; 10]);
         assert_eq!(resumed.next_chunk_index, 3);
@@ -2660,6 +2435,62 @@ mod tests {
             resumed.tables[0].snapshot.cursor_position.as_deref(),
             Some("[5]")
         );
+    }
+
+    /// Rows come and go while a snapshot is stopped, or runs without a view: the table ends
+    /// where its rows do, and not where the first count said.
+    #[tokio::test]
+    async fn a_table_ends_with_its_last_row_not_with_its_first_count() {
+        for (counted, rows) in [(1, 3), (9, 3)] {
+            let state = TableSnapshotState {
+                snapshot: TableSnapshot {
+                    table: "dbo.users".into(),
+                    total_rows: counted,
+                    rows_processed: 0,
+                    cursor_position: None,
+                    is_complete: false,
+                },
+                schema: "dbo".into(),
+                table: "users".into(),
+                primary_key_columns: vec!["id".into()],
+                keys: vec![KeyColumn::new("id", "bigint").unwrap()],
+                column_names: vec!["id".into()],
+                catalog_columns: Vec::new(),
+                shape: None,
+            };
+            let page = (0..rows)
+                .map(|id| (format!("[{id}]"), serde_json::json!({ "id": id })))
+                .collect();
+            let mut handle = SqlServerSnapshotHandle::new_with_fetcher(
+                SqlServerSnapshot {
+                    lsn_start: [2; 10],
+                    snapshot_id: "s".into(),
+                    tables: vec![],
+                },
+                vec![state],
+                Arc::new(MockSnapshotRowFetcher::with_pages(vec![page])),
+            )
+            .unwrap();
+            let mut read = 0;
+            assert!(handle.finish().await.is_err(), "nothing was read yet");
+            loop {
+                let chunk = handle.next_chunk(2).await.unwrap();
+                read += chunk.len();
+                if chunk.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(read, rows, "counted {counted}");
+            handle.finish().await.unwrap();
+            let start = handle.stream_start().unwrap();
+            assert_eq!(start.source_type(), "sqlserver");
+            assert_eq!(
+                start.encode().unwrap(),
+                SqlServerOffset::new("0x02020202020202020203")
+                    .encode()
+                    .unwrap()
+            );
+        }
     }
 
     #[tokio::test]
@@ -2680,28 +2511,27 @@ mod tests {
             schema: "dbo".into(),
             table: "users".into(),
             primary_key_columns: vec!["id".into()],
+            keys: vec![KeyColumn::new("id", "bigint").unwrap()],
             column_names: vec!["id".into(), "name".into()],
             catalog_columns: Vec::new(),
             shape: None,
         };
 
-        let fetcher = Arc::new(MockSnapshotRowFetcher::with_table_pages(
-            "dbo.users",
+        let fetcher = Arc::new(MockSnapshotRowFetcher::with_pages(vec![
             vec![
-                vec![
-                    ("[1]".into(), serde_json::json!({"id": 1, "name": "u1"})),
-                    ("[2]".into(), serde_json::json!({"id": 2, "name": "u2"})),
-                ],
-                vec![
-                    ("[3]".into(), serde_json::json!({"id": 3, "name": "u3"})),
-                    ("[4]".into(), serde_json::json!({"id": 4, "name": "u4"})),
-                ],
-                vec![("[5]".into(), serde_json::json!({"id": 5, "name": "u5"}))],
+                ("[1]".into(), serde_json::json!({"id": 1, "name": "u1"})),
+                ("[2]".into(), serde_json::json!({"id": 2, "name": "u2"})),
             ],
-        ));
+            vec![
+                ("[3]".into(), serde_json::json!({"id": 3, "name": "u3"})),
+                ("[4]".into(), serde_json::json!({"id": 4, "name": "u4"})),
+            ],
+            vec![("[5]".into(), serde_json::json!({"id": 5, "name": "u5"}))],
+        ]));
 
         let mut handle =
-            SqlServerSnapshotHandle::new_with_fetcher(snapshot, vec![table_state], fetcher);
+            SqlServerSnapshotHandle::new_with_fetcher(snapshot, vec![table_state], fetcher)
+                .unwrap();
 
         let c1 = handle.next_chunk(2).await.unwrap();
         let c2 = handle.next_chunk(2).await.unwrap();
@@ -2752,41 +2582,30 @@ mod tests {
             schema: "dbo".into(),
             table: "users".into(),
             primary_key_columns: vec!["id".into()],
+            keys: vec![KeyColumn::new("id", "bigint").unwrap()],
             column_names: vec!["id".into(), "name".into()],
             catalog_columns: Vec::new(),
             shape: None,
         };
 
-        let first_fetcher = Arc::new(MockSnapshotRowFetcher::with_table_pages(
-            "dbo.users",
-            vec![vec![
-                ("[1]".into(), serde_json::json!({"id": 1, "name": "u1"})),
-                ("[2]".into(), serde_json::json!({"id": 2, "name": "u2"})),
-            ]],
-        ));
+        let fetcher = Arc::new(MockSnapshotRowFetcher::with_pages(vec![
+            (1..=5)
+                .map(|id| (format!("[{id}]"), serde_json::json!({"id": id})))
+                .collect(),
+        ]));
 
         let mut first = SqlServerSnapshotHandle::new_with_fetcher(
             initial_snapshot,
             vec![table_state.clone()],
-            first_fetcher,
-        );
+            fetcher.clone(),
+        )
+        .unwrap();
         let first_chunk = first.next_chunk(2).await.unwrap();
         assert_eq!(first_chunk.len(), 2);
 
         let mut checkpoint = InMemoryCheckpoint::default();
         first.checkpoint(&mut checkpoint, 13).await.unwrap();
         let payload = checkpoint.load().await.unwrap().unwrap().encode().unwrap();
-
-        let second_fetcher = Arc::new(MockSnapshotRowFetcher::with_table_pages(
-            "dbo.users",
-            vec![
-                vec![
-                    ("[3]".into(), serde_json::json!({"id": 3, "name": "u3"})),
-                    ("[4]".into(), serde_json::json!({"id": 4, "name": "u4"})),
-                ],
-                vec![("[5]".into(), serde_json::json!({"id": 5, "name": "u5"}))],
-            ],
-        ));
 
         let mut resumed = SqlServerSnapshotHandle::new_with_fetcher(
             SqlServerSnapshot {
@@ -2795,8 +2614,9 @@ mod tests {
                 tables: vec![],
             },
             vec![table_state],
-            second_fetcher,
+            fetcher,
         )
+        .unwrap()
         .resume_from_checkpoint_payload(&payload)
         .unwrap();
 
@@ -2828,180 +2648,110 @@ mod tests {
         assert_eq!(unique.len(), 5);
     }
 
+    /// The row count was taken when the snapshot began. Rows inserted ahead of the cursor since
+    /// then must not use up the count and leave the table's last rows unread.
+    #[tokio::test]
+    async fn a_table_that_grew_before_a_resume_is_read_to_its_end() {
+        let table_state = |total_rows| TableSnapshotState {
+            snapshot: TableSnapshot {
+                table: "dbo.users".into(),
+                total_rows,
+                rows_processed: 0,
+                cursor_position: None,
+                is_complete: false,
+            },
+            schema: "dbo".into(),
+            table: "users".into(),
+            primary_key_columns: vec!["id".into()],
+            keys: vec![KeyColumn::new("id", "bigint").unwrap()],
+            column_names: vec!["id".into()],
+            catalog_columns: Vec::new(),
+            shape: None,
+        };
+        let snapshot = || SqlServerSnapshot {
+            lsn_start: [3; 10],
+            snapshot_id: "snap".into(),
+            tables: vec![],
+        };
+        let page = |ids: &[i64]| -> Vec<MockSnapshotRow> {
+            ids.iter()
+                .map(|id| (format!("[{id}]"), serde_json::json!({"id": id})))
+                .collect()
+        };
+        let mut first = SqlServerSnapshotHandle::new_with_fetcher(
+            snapshot(),
+            vec![table_state(3)],
+            Arc::new(MockSnapshotRowFetcher::with_pages(vec![page(&[
+                10, 20, 30,
+            ])])),
+        )
+        .unwrap();
+        let first_rows = first.next_chunk(1).await.unwrap();
+        let mut checkpoint = InMemoryCheckpoint::default();
+        first.checkpoint(&mut checkpoint, 1).await.unwrap();
+        let payload = checkpoint.load().await.unwrap().unwrap().encode().unwrap();
+
+        // 11 was inserted while the snapshot was down; 20 and 30 were there all along.
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let mut resumed = SqlServerSnapshotHandle::new_with_fetcher(
+                snapshot(),
+                vec![table_state(4)],
+                Arc::new(MockSnapshotRowFetcher::with_pages(vec![page(&[
+                    10, 11, 20, 30,
+                ])])),
+            )
+            .unwrap()
+            .resume_from_checkpoint_payload(&payload)
+            .unwrap();
+            let mut rows = Vec::new();
+            loop {
+                let chunk = resumed.next_chunk(2).await.unwrap();
+                if chunk.is_empty() {
+                    break;
+                }
+                rows.extend(chunk);
+            }
+            resumed
+                .finish()
+                .await
+                .expect("a changed row count is not an inconsistency");
+            runs.push(rows);
+        }
+        let ids: Vec<i64> = runs[0]
+            .iter()
+            .map(|event| event.after.as_ref().unwrap()["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![11, 20, 30]);
+
+        // A row read again after a second restart is recognised by its offset, which does not
+        // spell the key out.
+        assert_eq!(runs[0][0].source.offset, runs[1][0].source.offset);
+        assert_ne!(first_rows[0].source.offset, runs[0][0].source.offset);
+        assert!(!runs[0][2].source.offset.contains("[30]"));
+    }
+
+    /// The stream starts one LSN past what had been harvested before the view opened; later is
+    /// a gap.
     #[test]
     fn handoff_no_gap_validation() {
-        let handoff = SqlServerHandoff {
-            snapshot_lsn_start: lsn_hex_to_bytes("0x000000230000015A0008").unwrap(),
-            stream_lsn_start: lsn_hex_to_bytes("0x000000230000015A0008").unwrap(),
+        let harvested = lsn_hex_to_bytes("0x000000230000015A0008").unwrap();
+        let start = stream_start_after_snapshot(&harvested);
+        let handoff = |stream_lsn_start| SqlServerHandoff {
+            snapshot_lsn_start: harvested,
+            stream_lsn_start,
         };
-        assert!(handoff.has_no_gap());
-
-        let gap = SqlServerHandoff {
-            snapshot_lsn_start: lsn_hex_to_bytes("0x000000230000015A0008").unwrap(),
-            stream_lsn_start: lsn_hex_to_bytes("0x000000230000015A0010").unwrap(),
-        };
-        assert!(!gap.has_no_gap());
-    }
-
-    #[test]
-    fn dedup_overlap_events_by_pk_keeps_last_event_per_pk() {
-        let base = Event {
-            before: BeforeImage::Unavailable,
-            after: Some(serde_json::json!({"id": 1, "v": 1})),
-            op: Operation::Insert,
-            source: SourceMetadata {
-                source_name: "sqlserver".into(),
-                offset: "0x000000230000015A0001".into(),
-                timestamp: 1,
-            },
-            ts: 1,
-            schema: Some("dbo".into()),
-            table: "users".into(),
-            primary_key: Some(vec!["id".into()]),
-            snapshot: None,
-            transaction: None,
-            envelope_version: EVENT_ENVELOPE_VERSION,
-            shape: None,
-            unavailable_columns: Vec::new(),
-        };
-
-        let mut updated = base.clone();
-        updated.op = Operation::Update;
-        updated.before = BeforeImage::full(serde_json::json!({"id": 1, "v": 1}));
-        updated.after = Some(serde_json::json!({"id": 1, "v": 2}));
-        updated.source.offset = "0x000000230000015A0002".into();
-
-        let mut second_pk = base.clone();
-        second_pk.after = Some(serde_json::json!({"id": 2, "v": 1}));
-        second_pk.source.offset = "0x000000230000015A0003".into();
-
-        let (deduped, duplicates) =
-            dedup_overlap_events_by_pk(vec![base, updated.clone(), second_pk]);
-        assert_eq!(duplicates, 1);
-        assert_eq!(deduped.len(), 2);
-        assert!(deduped.iter().any(|event| {
-            event
-                .after
-                .as_ref()
-                .and_then(|row| row.get("id"))
-                .and_then(|value| value.as_i64())
-                == Some(1)
-                && event.op == Operation::Update
-        }));
-    }
-
-    /// Verifies that `map_changes_to_events` followed by the LSN sort used in
-    /// `next_events` produces strictly ordered output across two capture
-    /// instances (tables) whose events arrive out-of-LSN-order from the DB.
-    ///
-    /// Before the window-buffer fix, changes were appended per capture-instance
-    /// in poll-loop order — `table_a` events always preceded `table_b` events
-    /// regardless of commit LSN.  After the fix, the combined batch is sorted by
-    /// `(start_lsn, seqval, operation)` before delivery.
-    #[test]
-    fn cross_table_events_are_sorted_by_lsn() {
-        // table_a has a single INSERT at LSN 0003 (later).
-        let meta_a = CaptureInstanceMeta {
-            capture_instance: "dbo_table_a".into(),
-            schema: "dbo".into(),
-            table: "table_a".into(),
-            primary_key: vec!["id".into()],
-            captured_columns: vec!["id".into()],
-            capture_floor: [0u8; 10],
-            created_at: String::new(),
-            shape: None,
-        };
-        let changes_a = vec![SqlServerRawChange {
-            start_lsn_hex: "0x000000230000000A0003".into(), // later LSN
-            seqval_hex: "0x00000000000000000001".into(),
-            operation: 2, // INSERT
-            ts_ms: 10,
-            row: serde_json::json!({"id": "10"}),
-        }];
-
-        // table_b has a single INSERT at LSN 0001 (earlier).
-        let meta_b = CaptureInstanceMeta {
-            capture_instance: "dbo_table_b".into(),
-            schema: "dbo".into(),
-            table: "table_b".into(),
-            primary_key: vec!["id".into()],
-            captured_columns: vec!["id".into()],
-            capture_floor: [0u8; 10],
-            created_at: String::new(),
-            shape: None,
-        };
-        let changes_b = vec![SqlServerRawChange {
-            start_lsn_hex: "0x000000230000000A0001".into(), // earlier LSN
-            seqval_hex: "0x00000000000000000001".into(),
-            operation: 2, // INSERT
-            ts_ms: 5,
-            row: serde_json::json!({"id": "20"}),
-        }];
-
-        // Simulate the per-capture-instance raw changes exactly as `next_events` collects them:
-        // table_a polled first (returns LSN 0003), then table_b (LSN 0001).
-        let mut handle = SqlServerStreamHandle {
-            config: config(),
-            stream: SqlServerStream {
-                lsn_start: [0; 10],
-                lsn_end: [0xff; 10],
-                change_tables: vec!["dbo_table_a".into(), "dbo_table_b".into()],
-                poll_interval_ms: 5000,
-                cursor: None,
-                pending_cursor: None,
-            },
-            metas: vec![meta_a.clone(), meta_b.clone()],
-            events_polled: 0,
-            requeued_events: Vec::new(),
-            max_events_per_poll: MAX_EVENTS_PER_POLL,
-            pending_update_befores: AHashMap::new(),
-            window_buffer: Vec::new(),
-        };
-
-        // Collect all changes (as next_events does) and flatten with meta.
-        let all_changes: Vec<(CaptureInstanceMeta, Vec<SqlServerRawChange>)> =
-            vec![(meta_a, changes_a), (meta_b, changes_b)];
-        let mut flat: Vec<(CaptureInstanceMeta, SqlServerRawChange)> = all_changes
-            .into_iter()
-            .flat_map(|(meta, changes)| changes.into_iter().map(move |c| (meta.clone(), c)))
-            .collect();
-
-        // Apply the same sort as next_events.
-        flat.sort_by(|(_, a), (_, b)| {
-            let ord = match (
-                parser::lsn_hex_to_bytes_opt(&a.start_lsn_hex),
-                parser::lsn_hex_to_bytes_opt(&b.start_lsn_hex),
-            ) {
-                (Some(la), Some(lb)) => compare_lsn(&la, &lb),
-                _ => std::cmp::Ordering::Equal,
-            };
-            ord.then_with(|| a.seqval_hex.cmp(&b.seqval_hex))
-                .then_with(|| a.operation.cmp(&b.operation))
-        });
-
-        // Map to events.
-        let mut events = Vec::new();
-        for (meta, change) in flat {
-            let mut batch = handle.map_changes_to_events(&meta, vec![change]).unwrap();
-            events.append(&mut batch);
-        }
-
-        // table_b's event (LSN 0001) must come before table_a's event (LSN 0003)
-        // regardless of poll order.
-        assert_eq!(events.len(), 2, "expected 2 events");
-        let offsets: Vec<&str> = events.iter().map(|e| e.source.offset.as_str()).collect();
+        assert!(handoff(harvested).has_no_gap());
+        assert!(handoff(start).has_no_gap());
+        assert!(!handoff(increment_lsn(&start)).has_no_gap());
         assert!(
-            offsets[0] < offsets[1],
-            "events must be in ascending LSN order; got {offsets:?}"
+            SqlServerHandoff {
+                snapshot_lsn_start: [0; 10],
+                stream_lsn_start: harvested,
+            }
+            .has_no_gap(),
+            "nothing had been harvested, so nothing precedes the stream"
         );
-        // Confirm which table came first.
-        assert_eq!(
-            events[0].table, "table_b",
-            "table_b (earlier LSN) must be first"
-        );
-        assert_eq!(
-            events[1].table, "table_a",
-            "table_a (later LSN) must be second"
-        );
+        assert_eq!(stream_start_after_snapshot(&[0; 10]), [0; 10]);
     }
 }

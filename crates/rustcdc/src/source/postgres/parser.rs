@@ -123,6 +123,27 @@ pub(super) fn quote_pg_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
+/// How a snapshot names a table in its checkpoint and progress: as an operator would write it,
+/// quoting only an identifier that [`parse_table_reference`] would not read back unquoted.
+pub(super) fn table_reference(schema: &str, table: &str) -> String {
+    let part = |name: &str| {
+        let plain = !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$');
+        if plain {
+            name.to_string()
+        } else {
+            quote_pg_identifier(name)
+        }
+    };
+    if schema == "public" {
+        part(table)
+    } else {
+        format!("{}.{}", part(schema), part(table))
+    }
+}
+
 pub(super) fn qualified_table_name(schema: &str, table: &str) -> String {
     format!(
         "{}.{}",
@@ -185,25 +206,6 @@ pub(super) fn decode_stream_resume_lsn(
     }
 
     Ok((saved.lsn, saved.transaction))
-}
-
-/// Test helper: verifies the divergence-detection logic in isolation.
-/// Production code self-heals via `query::reconcile_stream_resume_lsn_with_retry`.
-#[cfg(test)]
-pub(super) fn reconcile_stream_resume_lsn(
-    checkpoint_lsn: u64,
-    slot_confirmed_lsn: u64,
-    slot_name: &str,
-) -> Result<u64> {
-    if checkpoint_lsn <= slot_confirmed_lsn {
-        return Ok(checkpoint_lsn);
-    }
-
-    Err(Error::CheckpointError(format!(
-        "postgres checkpoint/slot divergence for slot '{slot_name}': checkpoint_lsn={} is ahead of slot_confirmed_lsn={}. operator intervention required",
-        format_pg_lsn(checkpoint_lsn),
-        format_pg_lsn(slot_confirmed_lsn),
-    )))
 }
 
 /// What `pg_replication_slots` says about one slot, read once per sample.

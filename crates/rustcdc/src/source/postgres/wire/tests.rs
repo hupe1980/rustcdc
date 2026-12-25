@@ -833,3 +833,45 @@ async fn connecting_to_a_closed_port_fails_with_an_actionable_message() {
         "the error must name the endpoint it could not reach: {rendered}"
     );
 }
+
+/// A server that says the exchange succeeded without its signature has not shown it knows the
+/// password: it may be anyone, holding a certificate the client accepts.
+#[tokio::test]
+async fn a_scram_exchange_that_skips_the_server_signature_is_refused() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("binds");
+    let port = listener.local_addr().expect("local address").port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accepts");
+        let len = stream.read_i32().await.expect("startup length");
+        let mut startup = vec![0u8; (len - 4) as usize];
+        stream.read_exact(&mut startup).await.expect("startup");
+
+        let mut sasl = 10i32.to_be_bytes().to_vec();
+        sasl.extend_from_slice(b"SCRAM-SHA-256\0\0");
+        write_tagged(&mut stream, b'R', &sasl).await;
+        let (_, initial) = read_tagged(&mut stream).await;
+        let initial = String::from_utf8_lossy(&initial).into_owned();
+        let nonce = initial.rsplit("r=").next().expect("client nonce");
+
+        let mut server_first = 11i32.to_be_bytes().to_vec();
+        server_first.extend_from_slice(format!("r={nonce}server,s=c2FsdHNhbHQ=,i=4096").as_bytes());
+        write_tagged(&mut stream, b'R', &server_first).await;
+        let _ = read_tagged(&mut stream).await;
+
+        // AuthenticationOk, with no SASLFinal before it.
+        write_tagged(&mut stream, b'R', &0i32.to_be_bytes()).await;
+        write_tagged(&mut stream, b'Z', b"I").await;
+        let mut scratch = [0u8; 256];
+        while stream.read(&mut scratch).await.is_ok_and(|read| read > 0) {}
+    });
+
+    let transport = TransportConfig::plaintext();
+    let mut replication_params = params(port, &transport, 0);
+    replication_params.connect_timeout = Duration::from_secs(3);
+    let error = match ReplicationStream::connect(replication_params).await {
+        Ok(_) => panic!("connected to a server that never proved itself"),
+        Err(error) => error.into_error().to_string(),
+    };
+    assert!(error.contains("without proving"), "{error}");
+    server.abort();
+}

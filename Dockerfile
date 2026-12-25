@@ -143,7 +143,7 @@ COPY LICENSE-MIT LICENSE-APACHE /usr/share/licenses/rustcdc-server/
 # Copy the statically-complete release binary from the builder stage.
 COPY --from=builder /build/target/release/rustcdc /usr/local/bin/rustcdc
 
-# Admin API default port. Override via config or --admin-bind flag.
+# Admin API default port. Override it with `admin.bind`.
 EXPOSE 8080
 
 # The binary is the sole entrypoint — no shell wrapper, no tini required

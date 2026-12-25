@@ -68,6 +68,23 @@ impl TransactionBuffer {
         self.skipped = 0;
     }
 
+    /// Drop the open transaction's events: it was rolled back.
+    ///
+    /// Fails when some were already released, because a delivered event cannot be taken back.
+    #[cfg(any(feature = "mysql", test))]
+    pub(crate) fn roll_back(&mut self, tx_label: &str) -> Result<()> {
+        let released = (self.next_index - self.skipped) as usize > self.events.len();
+        if released || self.skipped > 0 {
+            return Err(Error::Unrecoverable(format!(
+                "transaction {tx_label} was rolled back after some of its events had been \
+                 delivered, because it outgrew the transaction buffer. Raise \
+                 transaction_buffer_bytes, then re-snapshot the tables it changed"
+            )));
+        }
+        self.begin(0);
+        Ok(())
+    }
+
     /// Events held for the open transaction.
     #[cfg(any(feature = "postgres", test))]
     pub(crate) fn len(&self) -> usize {
@@ -342,6 +359,22 @@ mod tests {
         assert_eq!(ids(&rest), ["1"]);
         assert_eq!(rest[0].transaction.as_ref().unwrap().total_events, Some(2));
         assert_eq!(released[0].transaction.as_ref().unwrap().total_events, None);
+    }
+
+    #[test]
+    fn a_rollback_drops_held_events_and_refuses_released_ones() {
+        let mut buffer = TransactionBuffer::new(u64::MAX);
+        buffer.begin(0);
+        buffer.push(row(0));
+        buffer.roll_back("7").unwrap();
+        assert!(buffer.commit("7").unwrap().0.is_empty());
+
+        let mut buffer = TransactionBuffer::new(1);
+        buffer.begin(0);
+        buffer.push(row(0));
+        assert_eq!(buffer.push(row(1)).len(), 1, "one event is released early");
+        let error = buffer.roll_back("7").unwrap_err();
+        assert!(matches!(error, Error::Unrecoverable(_)), "{error:?}");
     }
 
     /// The fingerprint is stored in checkpoints, so it must not change between builds.

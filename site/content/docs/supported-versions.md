@@ -5,10 +5,8 @@ weight = 15
 +++
 
 rustcdc is tested on PostgreSQL 15–19, MySQL 8.4 and 9.7, MariaDB 10.11, 11.4, 11.8 and 12.3,
-SQL Server 2017, 2019, 2022 and 2025, Apache Kafka 4.4.0 and Redpanda 26.2.6. Every release runs
-its container suites against these versions: the full suites (snapshot, stream,
-snapshot-to-stream handoff, type fidelity, process-crash replay) on the newest, and connect,
-capture and close on every other.
+SQL Server 2017, 2019, 2022 and 2025, Apache Kafka 4.4.0 and Redpanda 26.2.6. The full suites cover snapshot,
+stream, handoff, types and crash replay. The other versions are tested for connecting, capturing and closing.
 
 | Engine | Full suites | Also tested | Vendor support window, read 2026-11-12 |
 |---|---|---|---|
@@ -21,29 +19,23 @@ capture and close on every other.
 | Iceberg REST catalog | rustberg 0.5.0 | — | The Iceberg sink's suite, with authentication on; any REST catalog is supported |
 | S3-compatible store | RustFS 1.0.7 | — | The Iceberg suite's warehouse; AWS S3, GCS and ADLS Gen2 are supported |
 
-MySQL Innovation releases (26.x) and MariaDB rolling releases (13.x) are supported by their vendors
-for months, not years, and are not tested.
+MySQL Innovation releases (26.x) and MariaDB rolling releases (13.x) are not tested.
 
 ## Does rustcdc work with older or newer releases?
 
-Kafka compatibility follows [Krafka](https://github.com/hupe1980/krafka/blob/v0.40.0/README.md).
-Its supported brokers are Apache Kafka 3.9 and later and Redpanda. The table above lists
-the versions exercised by rustcdc. Protocol negotiation stays in Krafka.
+| Release | At startup | Tested |
+|---|---|---|
+| PostgreSQL before 15 | Accepted | no |
+| MySQL 8.0 and earlier | Fails: the server does not know `SHOW BINARY LOG STATUS` | no |
+| MariaDB before 10.11 | Accepted from 10.5, which introduced `binlog_row_metadata` | no |
+| SQL Server 2016 | Accepted | no |
+| SQL Server 2014 and earlier, Azure SQL Database | Refused | no |
+| A newer major than listed | Accepted | no |
+| Kafka 3.9 and later | Supported by the [Krafka](https://github.com/hupe1980/krafka/blob/v0.41.0/README.md) client | 4.4.0 only |
 
-- **PostgreSQL** before 15, **MySQL** 8.0 and **MariaDB** before 10.11 are out of vendor support.
-  rustcdc does not refuse them, and does not test them.
-- **SQL Server** 2016 is accepted at startup and not tested; 2014 and earlier are refused.
-- **A newer major** than the table lists is untested. When a vendor releases one, the window
-  check fails until it is added, and the newest tested release runs the full suites.
+## How to test another version
 
-## How this stays current
-
-The versions live in one file, `crates/rustcdc/tests/support/matrix.txt`, which every suite and CI
-job reads. `cargo xtask support-window` compares it with the vendor windows and names what to add,
-drop or promote; it runs before every release. The policy gate keeps this page in step with the
-file.
-
-To run any suite against another version without an edit:
+The versions are listed in `crates/rustcdc/tests/support/matrix.txt`. To run a suite against another one:
 
 ```sh
 RUSTCDC_TEST_POSTGRES=17-alpine CDC_RS_RUN_DOCKER_TESTS=1 \

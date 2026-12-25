@@ -586,6 +586,17 @@ async fn binlog_reports(
             "Verify binlog_row_value_options is empty.",
         );
     }
+    if config.server_flavor == rustcdc::ServerFlavor::MariaDb {
+        add(
+            "source.compression",
+            "Binary log events are not compressed.",
+            obs.uncompressed_events,
+            "binlog_events_uncompressed",
+            "binlog_events_compressed",
+            "binlog_compression_unknown",
+            "Verify log_bin_compress=OFF before writing new changes.",
+        );
+    }
     add(
         "source.position",
         "Binary log coordinates are readable.",
@@ -599,7 +610,7 @@ async fn binlog_reports(
         (
             "pass",
             "binlog_replication_ready",
-            "Check snapshot SELECT privileges separately.",
+            "Check snapshot SELECT and LOCK TABLES privileges separately.",
         )
     } else {
         (

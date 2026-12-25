@@ -4,7 +4,6 @@ mod barrier;
 pub(crate) mod owner_lease;
 
 use std::{
-    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::Write as _,
     path::{Path, PathBuf},
@@ -19,7 +18,7 @@ use crate::core::{Offset, Result};
 pub use barrier::{BarrierState, CommitBarrier};
 
 const FILE_CHECKPOINT_FORMAT_VERSION: u16 = 1;
-const FILE_CHECKPOINT_DEFAULT_FILE_MODE: u32 = 0o600;
+const FILE_CHECKPOINT_MODE: u32 = 0o600;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct FileCheckpointRecord {
@@ -27,7 +26,11 @@ struct FileCheckpointRecord {
     source_type: String,
     committed_event_count: u64,
     offset: serde_json::Value,
-    /// SHA-256 over the other three fields, hex-encoded.
+    /// The offset's exact bytes, hex-encoded, when JSON cannot hold them; `offset` is then
+    /// `null`. Only a custom source's: [`Offset::encode`] allows it any encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offset_hex: Option<String>,
+    /// SHA-256 over the other fields, hex-encoded.
     ///
     /// A checkpoint is the one piece of state whose silent corruption is unrecoverable:
     /// a flipped bit in an LSN or binlog position does not fail to parse, it resumes
@@ -41,22 +44,69 @@ struct FileCheckpointRecord {
 }
 
 impl FileCheckpointRecord {
-    /// Build a record with its checksum already computed.
-    fn new(source_type: String, committed_event_count: u64, offset: serde_json::Value) -> Self {
+    /// Build a record, checksum included, from the bytes [`Offset::encode`] produced.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::core::Error::CheckpointError`] for a built-in connector's offset that
+    /// is not JSON: its position could not be compared, and the runtime could not read it.
+    fn from_encoded(
+        source_type: String,
+        committed_event_count: u64,
+        encoded: &[u8],
+    ) -> Result<Self> {
+        let (offset, offset_hex) = match serde_json::from_slice(encoded) {
+            // An integer beyond 64 bits parses as a float, which is a different position.
+            Ok(offset) if !holds_float(&offset) => (offset, None),
+            Err(error) if compares_stream_position(&source_type) => {
+                return Err(crate::core::Error::CheckpointError(format!(
+                    "the checkpoint offset for source type '{source_type}' is not valid JSON: \
+                     {error}"
+                )));
+            }
+            _ => (
+                serde_json::Value::Null,
+                Some(encoded.iter().map(|byte| format!("{byte:02x}")).collect()),
+            ),
+        };
         let mut record = Self {
             checkpoint_format_version: FILE_CHECKPOINT_FORMAT_VERSION,
             source_type,
             committed_event_count,
             offset,
+            offset_hex,
             content_checksum: String::new(),
         };
         record.content_checksum = record.compute_checksum();
-        record
+        Ok(record)
+    }
+
+    fn into_offset(self) -> Result<Box<dyn Offset>> {
+        let Some(encoded) = self.offset_hex else {
+            return StoredCheckpointRecord::new(
+                self.source_type,
+                self.committed_event_count,
+                self.offset,
+            )
+            .decode_offset();
+        };
+        let bytes = (0..encoded.len())
+            .step_by(2)
+            .map(|at| {
+                encoded
+                    .get(at..at + 2)
+                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+            })
+            .collect::<Option<Vec<u8>>>()
+            .ok_or_else(|| {
+                crate::core::Error::CheckpointError("checkpoint offset_hex is not hex".into())
+            })?;
+        Ok(Box::new(GenericOffset::new(self.source_type, bytes)))
     }
 
     /// SHA-256 over the record's semantic content, excluding the checksum field itself.
     ///
-    /// The pre-image is a `serde_json` serialization of the three content fields. That is
+    /// The pre-image is a `serde_json` serialization of the content fields. That is
     /// deterministic here because `serde` emits struct fields in declaration order and
     /// `serde_json::Value::Object` is a `BTreeMap` (key-sorted) unless the `preserve_order`
     /// feature is enabled — which this crate does not enable. Re-serializing a parsed record
@@ -70,6 +120,8 @@ impl FileCheckpointRecord {
             source_type: &'a str,
             committed_event_count: u64,
             offset: &'a serde_json::Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            offset_hex: Option<&'a str>,
         }
 
         let preimage = ChecksumPreimage {
@@ -77,6 +129,7 @@ impl FileCheckpointRecord {
             source_type: &self.source_type,
             committed_event_count: self.committed_event_count,
             offset: &self.offset,
+            offset_hex: self.offset_hex.as_deref(),
         };
         // Serializing a struct of plain scalars plus an already-parsed `Value` cannot fail.
         let bytes = serde_json::to_vec(&preimage).unwrap_or_default();
@@ -206,7 +259,7 @@ pub struct MysqlOffset {
     /// Binlog file containing the committed position.
     pub binlog_file: String,
     /// Position inside the binlog file.
-    pub binlog_pos: u32,
+    pub binlog_pos: u64,
     /// Server flavor that produced this offset: `"mysql"` or `"mariadb"`.
     ///
     /// This is part of the offset because it determines the **checkpoint file name**. A
@@ -243,7 +296,7 @@ impl MysqlOffset {
     pub fn new(
         source_flavor: impl Into<String>,
         binlog_file: impl Into<String>,
-        binlog_pos: u32,
+        binlog_pos: u64,
         gtid: impl Into<String>,
     ) -> Self {
         Self {
@@ -491,6 +544,26 @@ pub trait Checkpoint: Send + Sync {
 
     /// Number of events durably committed, or `0` when no checkpoint exists.
     async fn get_committed_count(&self) -> Result<u64>;
+
+    /// Whether the last [`save`](Self::save) joined a transaction that has yet to commit.
+    ///
+    /// `true` is the one exception to "durable on return": a store that writes the checkpoint
+    /// into the sink's own transaction, so both commit or neither does. The runtime then
+    /// withholds the confirmation to the source until
+    /// [`CdcRuntime::confirm_external_commit`](crate::CdcRuntime::confirm_external_commit).
+    /// Confirming earlier would let the source discard changes that an abort leaves
+    /// delivered nowhere. A store that wraps another must forward this.
+    fn awaits_external_commit(&self) -> bool {
+        false
+    }
+
+    /// The transaction the last [`save`](Self::save) joined has committed.
+    ///
+    /// Called only while [`awaits_external_commit`](Self::awaits_external_commit) is `true`,
+    /// which it must no longer be afterwards. A store that wraps another must forward this.
+    async fn external_commit_succeeded(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// In-memory checkpoint store for **testing and examples only**.
@@ -511,18 +584,7 @@ pub trait Checkpoint: Send + Sync {
 /// [`FileCheckpoint`] to avoid full replay on every process restart.
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryCheckpoint {
-    entries: Arc<Mutex<VecDeque<StoredCheckpoint>>>,
-}
-
-#[cfg(any(test, feature = "test-harnesses"))]
-impl InMemoryCheckpoint {
-    /// Number of retained checkpoint entries. Test-only introspection.
-    pub fn history_len(&self) -> usize {
-        self.entries
-            .lock()
-            .map(|entries| entries.len())
-            .unwrap_or_default()
-    }
+    latest: Arc<Mutex<Option<StoredCheckpoint>>>,
 }
 
 /// File-backed checkpoint store for local durability.
@@ -555,7 +617,6 @@ pub struct FileCheckpoint {
 #[derive(Debug)]
 struct FileCheckpointInner {
     checkpoint_dir: PathBuf,
-    file_mode: u32,
     lease: Mutex<Option<owner_lease::OwnerLease>>,
     /// When set, this handle never acquires the owner lease and refuses to write.
     read_only: bool,
@@ -571,7 +632,6 @@ impl FileCheckpoint {
         Self {
             inner: Arc::new(FileCheckpointInner {
                 checkpoint_dir: checkpoint_dir.into(),
-                file_mode: FILE_CHECKPOINT_DEFAULT_FILE_MODE,
                 lease: Mutex::new(None),
                 read_only: false,
             }),
@@ -603,7 +663,6 @@ impl FileCheckpoint {
         Self {
             inner: Arc::new(FileCheckpointInner {
                 checkpoint_dir: checkpoint_dir.into(),
-                file_mode: FILE_CHECKPOINT_DEFAULT_FILE_MODE,
                 lease: Mutex::new(None),
                 read_only: true,
             }),
@@ -615,41 +674,9 @@ impl FileCheckpoint {
         &self.inner.checkpoint_dir
     }
 
-    /// Unix file mode applied to checkpoint files as they are created.
-    pub fn file_mode(&self) -> u32 {
-        self.inner.file_mode
-    }
-
     /// Whether this handle refuses to write.
     pub fn is_read_only(&self) -> bool {
         self.inner.read_only
-    }
-
-    /// Override the Unix mode checkpoint files are created with.
-    ///
-    /// The default is `0o600`, and [`Checkpoint::load`] **rejects** any file readable or
-    /// writable by group or other — a checkpoint names the database and the exact log
-    /// position a reader could resume from. Widen it only if the deployment genuinely
-    /// requires it, and pass the same mode to
-    /// [`FileCheckpoint::restore_from_record_with_mode`] when seeding.
-    ///
-    /// Must be called before the first read or write: files already on disk keep the
-    /// mode they were created with.
-    pub fn with_file_mode(mut self, file_mode: u32) -> Self {
-        // Sole owner at construction time, so this cannot fail in practice; falling back
-        // to a rebuild keeps the builder infallible if a caller cloned the handle.
-        match Arc::get_mut(&mut self.inner) {
-            Some(inner) => inner.file_mode = file_mode,
-            None => {
-                self.inner = Arc::new(FileCheckpointInner {
-                    checkpoint_dir: self.inner.checkpoint_dir.clone(),
-                    file_mode,
-                    lease: Mutex::new(None),
-                    read_only: self.inner.read_only,
-                })
-            }
-        }
-        self
     }
 }
 
@@ -878,13 +905,20 @@ impl FileCheckpointInner {
         //
         // `committed_event_count` is monotonic per source family (enforced by
         // `validate_monotonic_progress`), so the record with the highest count is by
-        // definition the furthest durable position. Ties fall back to mtime, then to
-        // path, so ordering is total and deterministic.
+        // definition the furthest durable position. At equal counts the stream position wins
+        // over the snapshot's: it is written when the handoff completes, before any further
+        // event is counted. Then mtime, then path, so ordering is total and deterministic.
         records.sort_by(
             |(left_time, left_path, left_record), (right_time, right_path, right_record)| {
                 left_record
                     .committed_event_count
                     .cmp(&right_record.committed_event_count)
+                    .then_with(|| {
+                        let is_stream = |record: &FileCheckpointRecord| {
+                            !record.source_type.ends_with("_snapshot")
+                        };
+                        is_stream(left_record).cmp(&is_stream(right_record))
+                    })
                     .then_with(|| left_time.cmp(right_time))
                     .then_with(|| left_path.cmp(right_path))
             },
@@ -941,10 +975,6 @@ impl FileCheckpointInner {
         )))
     }
 
-    fn write_permissions(&self, file: &File) -> Result<()> {
-        set_checkpoint_file_mode(file, self.file_mode)
-    }
-
     fn sync_parent_directory(&self, file_path: &Path) -> Result<()> {
         crate::core::durability::fsync_parent_directory(file_path)
     }
@@ -997,40 +1027,12 @@ impl FileCheckpoint {
     /// # Errors
     ///
     /// Returns [`crate::core::Error::CheckpointError`] if the directory does not exist, is not
-    /// writable, or if `offset_bytes` cannot be parsed as JSON.
+    /// writable, or if a built-in connector's `offset_bytes` are not JSON.
     pub fn restore_from_record(
         dir: &Path,
         source_type: &str,
         offset_bytes: Vec<u8>,
         committed_event_count: u64,
-    ) -> Result<()> {
-        Self::restore_from_record_with_mode(
-            dir,
-            source_type,
-            offset_bytes,
-            committed_event_count,
-            FILE_CHECKPOINT_DEFAULT_FILE_MODE,
-        )
-    }
-
-    /// Same as [`FileCheckpoint::restore_from_record`], but with an explicit file mode.
-    ///
-    /// Use this when the [`FileCheckpoint`] that will subsequently read the restored
-    /// checkpoint was configured with a non-default
-    /// [`FileCheckpoint::file_mode`].  The restored file **must** be written with
-    /// the same mode the reader enforces, otherwise [`Checkpoint::load`] rejects it as
-    /// having insecure permissions.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::core::Error::CheckpointError`] if the directory does not exist, is not
-    /// writable, or if `offset_bytes` cannot be parsed as JSON.
-    pub fn restore_from_record_with_mode(
-        dir: &Path,
-        source_type: &str,
-        offset_bytes: Vec<u8>,
-        committed_event_count: u64,
-        file_mode: u32,
     ) -> Result<()> {
         use std::io::Write as _;
 
@@ -1047,15 +1049,11 @@ impl FileCheckpoint {
             )));
         }
 
-        let offset_value: serde_json::Value =
-            serde_json::from_slice(&offset_bytes).map_err(|e| {
-                crate::core::Error::CheckpointError(format!(
-                    "restore_from_record: offset_bytes are not valid JSON: {e}"
-                ))
-            })?;
-
-        let record =
-            FileCheckpointRecord::new(source_type.to_string(), committed_event_count, offset_value);
+        let record = FileCheckpointRecord::from_encoded(
+            source_type.to_string(),
+            committed_event_count,
+            &offset_bytes,
+        )?;
 
         let final_path = dir.join(format!("checkpoint_{source_type}.json"));
         let stamp = std::time::SystemTime::now()
@@ -1072,7 +1070,7 @@ impl FileCheckpoint {
         // The restored file must carry the same restrictive mode `save()` writes, or
         // `load()`'s permission check rejects it and the runtime refuses to start on
         // exactly the checkpoint an operator just seeded for disaster recovery.
-        set_checkpoint_file_mode(&file, file_mode)?;
+        set_checkpoint_file_mode(&file)?;
         let payload = serde_json::to_vec_pretty(&record)?;
         file.write_all(&payload).map_err(crate::core::Error::from)?;
         file.sync_all().map_err(crate::core::Error::from)?;
@@ -1088,28 +1086,26 @@ impl FileCheckpoint {
 
 /// The full progress check [`FileCheckpoint::save`] performs before writing.
 ///
-/// Call this from a custom [`Checkpoint`] implementation **before** the durable write, so a
-/// rewound or conflicting position is refused instead of persisted. Running it afterwards
-/// reports damage that has already reached the authoritative store — which is the mistake
-/// worth designing against, because a mirror-then-validate ordering looks correct until a
-/// real regression arrives.
+/// Call this from a custom [`Checkpoint`] implementation **before** the durable write, so a rewound
+/// or conflicting position is refused instead of persisted.
 ///
 /// `existing` is the record currently stored for this source (`None` on the first write).
 ///
 /// Three rules, in the order they matter:
 ///
-/// 1. The committed-event count must not go backwards — that is a checkpoint forgetting
-///    progress.
-/// 2. Two records with the same count must carry the same offset, or one of them is wrong
-///    about what that count covers.
-/// 3. The connector-native stream coordinate must not regress while the count advances —
-///    see [`stream_position_regression`] for why that is checked per source rather than
-///    generically.
+/// 1. The committed-event count must not go backwards — that is a checkpoint forgetting progress.
+/// 2. Two records with the same count must carry the same offset, or one of them is wrong about
+///    what that count covers. There are two exceptions, both written by the runtime: a snapshot's
+///    record followed by its stream's, when the handoff completes, and a stream that moved
+///    **forward** without delivering an event. The second needs a position this crate can compare;
+///    see [`compares_stream_position`].
+/// 3. The connector-native stream coordinate must not regress while the count advances — see
+///    [`stream_position_regression`] for why that is checked per source rather than generically.
 ///
 /// # Errors
 ///
-/// Returns [`crate::core::Error::CheckpointError`] naming which rule failed and what to do
-/// about it.
+/// Returns [`crate::core::Error::CheckpointError`] naming which rule failed and what to do about
+/// it.
 ///
 /// ```
 /// use rustcdc::checkpoint::{validate_checkpoint_progress, StoredCheckpointRecord};
@@ -1143,8 +1139,12 @@ pub fn validate_checkpoint_progress(
         )));
     }
 
+    // The end of a snapshot is a new position without a new event.
+    let handoff = existing.source_type.strip_suffix("_snapshot") == Some(source_type.as_str());
     if existing.committed_event_count == next.committed_event_count
         && existing.offset != next.offset
+        && !handoff
+        && !moved_on_quietly(existing, next)
     {
         return Err(crate::core::Error::CheckpointError(format!(
             "refusing conflicting checkpoint write for source '{source_type}': \
@@ -1168,6 +1168,20 @@ pub fn validate_checkpoint_progress(
     }
 
     Ok(())
+}
+
+/// Whether `next` can be the later position of a stream that delivered nothing since
+/// `existing`. That it did not move backwards is left to [`stream_position_regression`],
+/// except on PostgreSQL, where that check tolerates what only delivered events can cause.
+fn moved_on_quietly(existing: &StoredCheckpointRecord, next: &StoredCheckpointRecord) -> bool {
+    if existing.source_type != next.source_type || !compares_stream_position(&next.source_type) {
+        return false;
+    }
+    if next.source_type != "postgres" {
+        return true;
+    }
+    let lsn = |record: &StoredCheckpointRecord| record.offset.get("lsn")?.as_u64();
+    existing.offset.get("slot_name") == next.offset.get("slot_name") && lsn(existing) < lsn(next)
 }
 
 /// A checkpoint record as a custom [`Checkpoint`] backend sees it.
@@ -1218,27 +1232,16 @@ impl StoredCheckpointRecord {
 
     /// Build a record from an [`Offset`] about to be written.
     ///
-    /// # A non-JSON offset still gets the count check
+    /// # Non-JSON offsets
     ///
-    /// The position half of the guard reads named fields out of the offset, so it needs the
-    /// encoding to be JSON. Every built-in offset is, and for those a non-JSON encoding is a
-    /// defect worth failing on. A **custom** `Offset` is different: the trait invites any byte
-    /// encoding, and [`stream_position_regression`] cannot compare an unrecognised source type
-    /// anyway — it returns `None` rather than guessing.
-    ///
-    /// So refusing here would have made the rewind guard *unavailable* to exactly the
-    /// backends it was made public for, and unavailable at runtime, with a
-    /// `SerializationError` that names nothing useful. Instead a non-JSON offset from a source
-    /// type the guard does not compare positions for records `null` and keeps the
-    /// committed-event-count check, which is the half that does apply. Nothing is lost, because
-    /// the position comparison would have been skipped either way.
+    /// The position half of the guard reads named fields, so it needs JSON. A custom [`Offset`] may
+    /// use any encoding: for a source type whose positions this crate does not compare, the record
+    /// holds `null` and only the committed-event-count check applies.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::core::Error::SerializationError`] if the encoded offset is not JSON
-    /// **and** the source type is one whose stream position this crate does compare — where a
-    /// non-JSON encoding is a bug rather than a design choice. The error names the source type
-    /// and says why the encoding matters.
+    /// Returns [`crate::core::Error::SerializationError`] if the encoded offset is not JSON **and**
+    /// the source type is one whose stream position this crate does compare.
     pub fn from_offset(offset: &dyn Offset, committed_event_count: u64) -> Result<Self> {
         let source_type = offset.source_type().to_string();
         let encoded = offset.encode()?;
@@ -1262,6 +1265,15 @@ impl StoredCheckpointRecord {
     }
 }
 
+fn holds_float(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Number(number) => number.is_f64(),
+        serde_json::Value::Array(items) => items.iter().any(holds_float),
+        serde_json::Value::Object(fields) => fields.values().any(holds_float),
+        _ => false,
+    }
+}
+
 /// Whether [`stream_position_regression`] compares stream positions for `source_type`.
 ///
 /// Exported because it is the difference between "the rewind guard checks your position" and
@@ -1281,33 +1293,23 @@ const POSITION_COMPARED_SOURCE_TYPES: [&str; 5] =
 
 /// Describe how `next` moved *behind* `existing`, or `None` if it did not.
 ///
-/// The committed-event count catches a checkpoint that forgets progress. It does not
-/// catch a checkpoint that keeps counting while the *position* rewinds — which is what
-/// a connector bug looks like from here, and is strictly worse: the count says the
-/// pipeline is healthy while the recorded resume point now sits before data the sink
-/// has already accepted. The MySQL transaction-compression defect had exactly this
-/// shape (every commit inside a compressed transaction recorded `<file>:0`), and
-/// nothing in the checkpoint layer objected.
+/// The committed-event count does not catch a checkpoint that keeps counting while the *position*
+/// rewinds, so that a restart resumes before data the sink has already accepted. This does.
 ///
-/// Only the connector-native stream coordinate is compared. Incremental-snapshot chunk
-/// cursors travel in the same record but are not totally ordered across tables, and an
-/// unrecognised source type is left alone rather than guessed at.
+/// Only the connector-native stream coordinate is compared. Incremental-snapshot chunk cursors
+/// travel in the same record but are not totally ordered across tables, and an unrecognised source
+/// type is left alone rather than guessed at. PostgreSQL LSNs legitimately go backwards under
+/// concurrent writers, and MySQL binlog coordinates are not compared when a GTID is present,
+/// because a failover resets them.
 ///
 /// # Using this from a custom `Checkpoint`
 ///
-/// [`FileCheckpoint`] applies this itself. Any other backend — DynamoDB, Redis, a Kafka
-/// topic — gets no guard unless it calls this, and the per-source reasoning is exactly the
-/// part that gets reimplemented wrong: PostgreSQL LSNs legitimately go backwards under
-/// concurrent writers, and MySQL binlog coordinates must not be compared at all when a GTID
-/// is present because they are server-local and a failover resets them.
+/// [`FileCheckpoint`] applies this itself; any other backend gets no guard unless it calls
+/// it, **before** the durable write. Prefer [`validate_checkpoint_progress`], which adds the
+/// event-count rules in the order [`FileCheckpoint::save`] applies them.
 ///
-/// **Call it before the durable write, not after.** A guard that runs after the authoritative
-/// store has accepted a rewound position reports damage that is already persisted. Prefer
-/// [`validate_checkpoint_progress`], which applies this plus the event-count rules in the
-/// same order [`FileCheckpoint::save`] does.
-///
-/// `existing` and `next` are the offset payloads — whatever [`Offset::encode`] produced,
-/// parsed as JSON.
+/// `existing` and `next` are the offset payloads — whatever [`Offset::encode`] produced, parsed as
+/// JSON.
 pub fn stream_position_regression(
     source_type: &str,
     existing: &serde_json::Value,
@@ -1315,19 +1317,13 @@ pub fn stream_position_regression(
 ) -> Option<String> {
     match source_type {
         "postgres" => {
-            // **Only a zero is checked, deliberately.** A PostgreSQL checkpoint offset is
-            // the individual change's own WAL LSN, and pgoutput emits changes in *commit*
-            // order while each keeps its original position. Two transactions that
-            // interleave in the WAL therefore arrive out of LSN order: if A writes at 100,
-            // B writes at 110 and commits at 120, and A only commits at 130, the stream
-            // yields B's change at 110 before A's at 100. The checkpoint legitimately goes
-            // backwards, and resuming from the lower LSN re-reads B — a duplicate, which
-            // is the documented at-least-once behaviour. A general comparison here would
-            // refuse that write and wedge any pipeline with concurrent writers.
+            // **Only a zero is checked.** An offset is the change's own WAL LSN, and pgoutput emits
+            // changes in *commit* order. If A writes at 100, B writes at 110 and commits at 120,
+            // and A commits at 130, the stream yields 110 before 100. The checkpoint legitimately
+            // goes backwards, and resuming from the lower LSN re-reads B, as at-least-once allows.
+            // A general comparison would wedge any pipeline with concurrent writers.
             //
-            // Zero is different: it is not a position the stream can reach, so it can only
-            // come from a decode or parse defect. That is the shape the MySQL
-            // transaction-compression defect took, and the reason this guard exists.
+            // Zero is not a position the stream can reach, so it comes from a decode defect.
             if existing.get("slot_name") != next.get("slot_name") {
                 return None;
             }
@@ -1335,12 +1331,10 @@ pub fn stream_position_regression(
             (after == 0 && before > 0).then(|| format!("postgres LSN {before} → 0"))
         }
         "mysql" | "mariadb" => {
-            // GTID is the authoritative coordinate whenever the server provides one,
-            // and binlog file+position is server-local: after a failover the new
-            // primary's coordinates are unrelated to the old one's and routinely
-            // lower, which is a legitimate resume rather than a regression. Compare
-            // file+position only when there is no GTID to defer to — which is the
-            // default configuration, and the one the compression defect corrupted.
+            // GTID is the authoritative coordinate whenever the server provides one. Binlog
+            // file+position is server-local: after a failover the new primary's are unrelated and
+            // routinely lower, which is a legitimate resume. Compare file+position only without a
+            // GTID.
             let gtid = next.get("gtid").and_then(serde_json::Value::as_str);
             if gtid.is_some_and(|value| !value.is_empty()) {
                 return None;
@@ -1403,31 +1397,35 @@ fn cdc_cursor_lsn(offset: &serde_json::Value) -> Option<&str> {
     Some(cursor.split_once(':').map_or(cursor, |(lsn, _)| lsn))
 }
 
-/// A binlog coordinate ordered the way the server orders it.
+/// The number the server orders a binlog file by.
 ///
 /// Binlog files are named `<base>.<6-digit sequence>` and roll over past `.999999`
 /// into seven digits, so the numeric suffix orders them and the textual name does not
 /// (`binlog.1000000` sorts before `binlog.999999` as text). A name that does not carry
 /// a numeric suffix is not comparable, so the caller skips the check rather than
 /// guessing.
-fn binlog_coordinate(offset: &serde_json::Value) -> Option<(u64, u32)> {
-    let file = offset.get("binlog_file")?.as_str()?;
-    let sequence = file.rsplit_once('.')?.1.parse::<u64>().ok()?;
-    let position = u32::try_from(offset.get("binlog_pos")?.as_u64()?).ok()?;
+pub(crate) fn binlog_sequence(file: &str) -> Option<u64> {
+    file.rsplit_once('.')?.1.parse().ok()
+}
+
+/// A binlog coordinate ordered the way the server orders it.
+fn binlog_coordinate(offset: &serde_json::Value) -> Option<(u64, u64)> {
+    let sequence = binlog_sequence(offset.get("binlog_file")?.as_str()?)?;
+    let position = offset.get("binlog_pos")?.as_u64()?;
     Some((sequence, position))
 }
 
 /// Apply the checkpoint file mode. No-op on non-unix platforms.
-fn set_checkpoint_file_mode(file: &File, mode: u32) -> Result<()> {
+fn set_checkpoint_file_mode(file: &File) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
 
-        file.set_permissions(std::fs::Permissions::from_mode(mode))
+        file.set_permissions(std::fs::Permissions::from_mode(FILE_CHECKPOINT_MODE))
             .map_err(crate::core::Error::from)?;
     }
     #[cfg(not(unix))]
-    let _ = (file, mode);
+    let _ = file;
     Ok(())
 }
 
@@ -1448,7 +1446,7 @@ impl FileCheckpointInner {
             .write(true)
             .open(&temp_path)
             .map_err(crate::core::Error::from)?;
-        self.write_permissions(&file)?;
+        set_checkpoint_file_mode(&file)?;
         let payload = serde_json::to_vec_pretty(&record)?;
         file.write_all(&payload).map_err(crate::core::Error::from)?;
         file.sync_all().map_err(crate::core::Error::from)?;
@@ -1465,13 +1463,7 @@ impl FileCheckpointInner {
             return Ok(None);
         };
 
-        StoredCheckpointRecord::new(
-            record.source_type,
-            record.committed_event_count,
-            record.offset,
-        )
-        .decode_offset()
-        .map(Some)
+        record.into_offset().map(Some)
     }
 
     fn committed_count_blocking(&self) -> Result<u64> {
@@ -1510,11 +1502,11 @@ impl Checkpoint for FileCheckpoint {
         // Encoding is pure CPU work on data the caller already owns, so it stays here —
         // only the filesystem half is worth a thread hop.
         let source_type = offset.source_type().to_string();
-        let record = FileCheckpointRecord::new(
+        let record = FileCheckpointRecord::from_encoded(
             source_type.clone(),
             committed_event_count,
-            serde_json::from_slice(&offset.encode()?)?,
-        );
+            &offset.encode()?,
+        )?;
         on_blocking_worker(Arc::clone(&self.inner), move |inner| {
             inner.save_blocking(source_type, record)
         })
@@ -1548,45 +1540,44 @@ impl Drop for FileCheckpointInner {
 #[async_trait]
 impl Checkpoint for InMemoryCheckpoint {
     async fn save(&mut self, offset: &dyn Offset, committed_event_count: u64) -> Result<()> {
-        tracing::warn!(
-            target: "rustcdc::checkpoint",
-            "InMemoryCheckpoint::save called — all checkpoint state is held in memory and will \
-             be lost on process restart, causing full replay and potential duplicate event delivery. \
-             Use FileCheckpoint or a durable backend for production deployments."
-        );
-        self.entries
-            .lock()
-            .map_err(|_| {
-                crate::core::Error::CheckpointError("checkpoint lock poisoned during save".into())
-            })?
-            .push_back(StoredCheckpoint {
-                offset: offset.clone_box(),
-                committed_event_count,
-            });
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                target: "rustcdc::checkpoint",
+                "InMemoryCheckpoint holds the checkpoint in memory only: a process restart loses \
+                 it. Use FileCheckpoint or a durable backend in production.",
+            );
+        });
+        *self.latest.lock().map_err(|_| {
+            crate::core::Error::CheckpointError("checkpoint lock poisoned during save".into())
+        })? = Some(StoredCheckpoint {
+            offset: offset.clone_box(),
+            committed_event_count,
+        });
         Ok(())
     }
 
     async fn load(&self) -> Result<Option<Box<dyn Offset>>> {
         Ok(self
-            .entries
+            .latest
             .lock()
             .map_err(|_| {
                 crate::core::Error::CheckpointError("checkpoint lock poisoned during load".into())
             })?
-            .back()
+            .as_ref()
             .map(|entry| entry.offset.clone()))
     }
 
     async fn get_committed_count(&self) -> Result<u64> {
         Ok(self
-            .entries
+            .latest
             .lock()
             .map_err(|_| {
                 crate::core::Error::CheckpointError(
                     "checkpoint lock poisoned during committed count lookup".into(),
                 )
             })?
-            .back()
+            .as_ref()
             .map(|entry| entry.committed_event_count)
             .unwrap_or_default())
     }
@@ -1677,7 +1668,8 @@ mod tests {
 
     use super::{
         Checkpoint, FILE_CHECKPOINT_FORMAT_VERSION, FileCheckpoint, FileCheckpointRecord,
-        InMemoryCheckpoint, MysqlOffset, PostgresOffset, stream_position_regression,
+        GenericOffset, InMemoryCheckpoint, MysqlOffset, PostgresOffset, StoredCheckpointRecord,
+        stream_position_regression, validate_checkpoint_progress,
     };
 
     #[tokio::test]
@@ -1976,6 +1968,80 @@ mod tests {
         assert!(seeded_checkpoint.load().await.unwrap().is_some());
     }
 
+    /// The handoff writes the stream's position at the count the snapshot ended with. Both
+    /// records are on disk then, and only one of them resumes without a gap.
+    #[tokio::test]
+    async fn at_equal_counts_the_stream_position_wins_over_the_snapshots() {
+        for snapshot_written_last in [false, true] {
+            let dir = tempdir().unwrap();
+            let mut checkpoint = FileCheckpoint::new(dir.path());
+            let snapshot = GenericOffset::new("postgres_snapshot", br#"{"table":0}"#.to_vec());
+            let stream = PostgresOffset::new(99, "slot-a");
+            if snapshot_written_last {
+                checkpoint.save(&stream, 3).await.unwrap();
+                checkpoint.save(&snapshot, 3).await.unwrap();
+            } else {
+                checkpoint.save(&snapshot, 3).await.unwrap();
+                checkpoint.save(&stream, 3).await.unwrap();
+            }
+            let loaded = checkpoint.load().await.unwrap().unwrap();
+            assert_eq!(loaded.source_type(), "postgres");
+        }
+    }
+
+    /// A store with one record per pipeline sees the handoff as a second offset at one count.
+    #[test]
+    fn a_handoff_at_an_equal_count_is_progress_and_its_reverse_is_a_conflict() {
+        let snapshot = StoredCheckpointRecord::new("mysql_snapshot", 3, json!({ "table": 0 }));
+        let stream = StoredCheckpointRecord::new("mysql", 3, json!({ "binlog_pos": 4 }));
+        validate_checkpoint_progress(Some(&snapshot), &stream).unwrap();
+        validate_checkpoint_progress(Some(&stream), &snapshot).unwrap_err();
+    }
+
+    /// A stream moves on while its tables are quiet. The same count at an earlier position, on
+    /// another slot, or at a position nothing here can compare stays a conflict.
+    #[test]
+    fn a_quiet_stream_moves_forward_at_an_equal_count_and_never_back() {
+        let check = |source: &str, before: serde_json::Value, after: serde_json::Value| {
+            validate_checkpoint_progress(
+                Some(&StoredCheckpointRecord::new(source, 3, before)),
+                &StoredCheckpointRecord::new(source, 3, after),
+            )
+            .is_ok()
+        };
+        let pg = |lsn: u64, slot: &str| json!({ "lsn": lsn, "slot_name": slot });
+        assert!(check("postgres", pg(10, "a"), pg(11, "a")));
+        assert!(!check("postgres", pg(10, "a"), pg(9, "a")));
+        assert!(!check("postgres", pg(10, "a"), pg(11, "b")));
+        let binlog = |pos: u64| json!({ "binlog_file": "b.000001", "binlog_pos": pos });
+        assert!(check("mysql", binlog(4), binlog(5)));
+        assert!(!check("mysql", binlog(5), binlog(4)));
+        let cursor = |lsn: &str| json!({ "cursor": lsn });
+        assert!(check("sqlserver", cursor("0x01"), cursor("0x02")));
+        assert!(!check("sqlserver", cursor("0x02"), cursor("0x01")));
+        assert!(!check("custom", json!(1), json!(2)));
+    }
+
+    /// [`Offset::encode`] allows any bytes, and a restart must get exactly those back.
+    #[tokio::test]
+    async fn a_custom_offset_comes_back_byte_for_byte() {
+        for encoded in [
+            &b"42"[..],
+            b"007",
+            b"1.50",
+            b"123456789012345678901234567890",
+            b"log-7/\"x\"",
+            &[0, 159, 146, 150],
+        ] {
+            let dir = tempdir().unwrap();
+            let mut checkpoint = FileCheckpoint::new(dir.path());
+            let offset = GenericOffset::new("custom", encoded.to_vec());
+            checkpoint.save(&offset, 1).await.unwrap();
+            let loaded = checkpoint.load().await.unwrap().unwrap();
+            assert_eq!(loaded.encode().unwrap(), encoded);
+        }
+    }
+
     #[tokio::test]
     async fn file_checkpoint_allows_snapshot_and_stream_variants_in_single_directory() {
         let dir = tempdir().unwrap();
@@ -1984,16 +2050,18 @@ mod tests {
         let snapshot_path = dir.path().join("checkpoint_postgres_snapshot.json");
         let stream_path = dir.path().join("checkpoint_postgres.json");
 
-        let snapshot_record = FileCheckpointRecord::new(
+        let snapshot_record = FileCheckpointRecord::from_encoded(
             "postgres_snapshot".to_string(),
             3,
-            json!({ "snapshot_id": "snap-1" }),
-        );
-        let stream_record = FileCheckpointRecord::new(
+            br#"{"snapshot_id":"snap-1"}"#,
+        )
+        .unwrap();
+        let stream_record = FileCheckpointRecord::from_encoded(
             "postgres".to_string(),
             9,
-            json!({ "lsn": 99, "slot_name": "slot-a" }),
-        );
+            br#"{"lsn":99,"slot_name":"slot-a"}"#,
+        )
+        .unwrap();
 
         std::fs::write(
             &snapshot_path,
@@ -2178,8 +2246,7 @@ mod tests {
 
     #[test]
     fn a_postgres_lsn_of_zero_is_still_caught() {
-        // Zero is not a position the stream can reach, so it can only come from a decode
-        // or parse defect — the shape the MySQL compression defect took.
+        // Zero is not a position the stream can reach, so it can only come from a decode defect.
         let before = json!({ "lsn": 5_000, "slot_name": "slot-a" });
         let after = json!({ "lsn": 0, "slot_name": "slot-a" });
         assert!(stream_position_regression("postgres", &before, &after).is_some());
@@ -2191,9 +2258,8 @@ mod tests {
 
     #[test]
     fn a_binlog_position_of_zero_is_caught_as_a_regression() {
-        // The exact shape of the MySQL transaction-compression defect: events unpacked
-        // from a compressed payload carried `log_pos = 0`, so the connector offered the
-        // checkpoint `<file>:0` while the committed count kept climbing.
+        // Events unpacked from a compressed payload carry `log_pos = 0`; taken at face value, the
+        // connector offers `<file>:0` while the committed count keeps climbing.
         let existing = json!({
             "gtid": "", "binlog_file": "binlog.000042", "binlog_pos": 88_371,
             "source_flavor": "mysql"
@@ -2303,7 +2369,7 @@ mod tests {
         let error = checkpoint
             .save(
                 &PostgresOffset {
-                    lsn: 301,
+                    lsn: 299,
                     slot_name: "slot-a".into(),
                     incremental_snapshot: None,
                     transaction: None,

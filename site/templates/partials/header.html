@@ -1,6 +1,6 @@
 <header class="site-header">
   <div class="wrap header-inner">
-    <a class="brand" href="{{ get_url(path='/') }}" aria-label="rustcdc home">
+    <a class="brand" href="{{ get_url(path='/', trailing_slash=true) }}" aria-label="rustcdc home">
       <svg class="brand-mark" width="26" height="26" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
         <path d="M16 3a13 13 0 1 1-9.2 3.8" fill="none" stroke="currentColor" stroke-width="3"
               stroke-linecap="round"/>
@@ -12,11 +12,11 @@
     </a>
 
     <nav class="site-nav" aria-label="Main">
-      <a href="{{ get_url(path='/docs/getting-started/') }}">Get started</a>
-      <a href="{{ get_url(path='/docs/') }}">Docs</a>
-      <a href="{{ get_url(path='/docs/configuration/') }}">Config</a>
-      <a href="{{ get_url(path='/docs/api/') }}">API</a>
-      <a href="{{ get_url(path='/docs/runbook/') }}">Runbook</a>
+      <a href="{{ get_url(path='/docs/getting-started/', trailing_slash=true) }}">Get started</a>
+      <a href="{{ get_url(path='/docs/', trailing_slash=true) }}">Docs</a>
+      <a href="{{ get_url(path='/docs/configuration/', trailing_slash=true) }}">Config</a>
+      <a href="{{ get_url(path='/docs/api/', trailing_slash=true) }}">API</a>
+      <a href="{{ get_url(path='/docs/runbook/', trailing_slash=true) }}">Runbook</a>
     </nav>
 
     <div class="header-actions">

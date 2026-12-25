@@ -34,6 +34,10 @@ pub(super) struct ConnectionState {
     pub(super) heartbeat_task: Option<JoinHandle<()>>,
     pub(super) snapshot_watermark: Option<u64>,
     pub(super) stream_start_watermark: Option<u64>,
+    /// `connect` created the slot and nothing has started on it since, so it holds nothing from
+    /// before that. Kept through a reconnect, which finds the slot and would take it for the old
+    /// one.
+    pub(super) slot_created: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +66,8 @@ pub(super) struct SnapshotCheckpointState {
     pub(super) snapshot_start_ts: u64,
     pub(super) snapshot_end_ts: u64,
     pub(super) snapshot_watermark: u64,
+    /// The secret behind this snapshot's row offsets. Never published.
+    pub(super) offset_key: crate::source::SnapshotOffsetKey,
     pub(super) current_table: usize,
     pub(super) next_chunk_index: u32,
     pub(super) tables: Vec<TableSnapshot>,

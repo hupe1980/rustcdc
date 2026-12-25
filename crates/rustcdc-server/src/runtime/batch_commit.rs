@@ -182,22 +182,19 @@ pub(crate) async fn handle_polled_batch(
 
     // ── Checkpoint *before* the barrier commit ───────────────────────────────
     //
-    // This ordering is what makes `effectively_once` exactly-once end to end rather than
-    // only atomic at the sink.
+    // `commit_ack` writes the durable position through the checkpoint store. With a Kafka state
+    // backend sharing the sink's producer, that write lands **inside the open transaction**, so the
+    // single `commit` below makes the batch's data and the position that describes it durable
+    // together. The other order leaves a window in which a crash re-delivers the batch to a
+    // `read_committed` consumer.
     //
-    // `commit_ack` writes the durable position through the checkpoint store. With a Kafka
-    // state backend sharing the sink's producer, that write lands **inside the open
-    // transaction**, so the single `commit` below makes the batch's data and
-    // the position that describes it durable together. There is no window between them:
-    // a crash before the commit discards both and the batch replays cleanly; a crash after
-    // it keeps both and the batch is not replayed.
+    // The one thing `commit_ack` must not do yet is tell the source: PostgreSQL discards WAL up to
+    // the confirmed position, and an abort after that leaves the batch nowhere. The store reports
+    // that its write joined the transaction, so the runtime holds the confirmation until
+    // `confirm_external_commit`, which only the committed barrier calls.
     //
-    // The previous order — commit the barrier, then checkpoint — left exactly that window
-    // open, and a crash inside it re-delivered the batch to a `read_committed` consumer.
-    //
-    // For any other state backend the checkpoint is a separate durability domain and the
-    // window remains; the configuration loader refuses that combination under
-    // `effectively_once` rather than letting it look closed.
+    // For any other state backend the checkpoint is a separate durability domain and the window
+    // remains; the configuration loader refuses that combination under `effectively_once`.
     let checkpoint_commit_latency_us =
         match commit_checkpoint_ack_if_present(runtime, ack_mode).await {
             Ok(latency) => latency,
@@ -219,7 +216,7 @@ pub(crate) async fn handle_polled_batch(
         };
 
     if let Err(outcome) =
-        commit_transactional_barrier_if_needed(sink, transactional_barrier_active).await
+        commit_transactional_barrier_if_needed(runtime, sink, transactional_barrier_active).await
     {
         return Some(outcome);
     }
@@ -329,6 +326,7 @@ async fn process_batch_events_with_barrier_abort(
 }
 
 async fn commit_transactional_barrier_if_needed(
+    runtime: &mut CdcRuntime,
     sink: &mut crate::pipeline::router::TableRouter,
     transactional_barrier_active: bool,
 ) -> Result<(), RuntimeLoopOutcome> {
@@ -337,7 +335,9 @@ async fn commit_transactional_barrier_if_needed(
     }
 
     match sink.commit_checkpoint_barrier().await {
-        Ok(_) => Ok(()),
+        Ok(_) => runtime.confirm_external_commit().await.map_err(|err| {
+            RuntimeLoopOutcome::runtime_error(RuntimeTerminalReasonCode::CheckpointCommitError, err)
+        }),
         Err(commit_err) => {
             if let Err(abort_err) = sink.abort_checkpoint_barrier().await {
                 tracing::warn!(
@@ -388,9 +388,7 @@ async fn record_batch_metrics_and_admin(
         metrics_accumulator.record_checkpoint_commit_latency(latency);
     }
 
-    metrics_accumulator
-        .update_transform_metrics(transform_pipeline)
-        .await;
+    metrics_accumulator.update_transform_metrics(transform_pipeline);
 
     let batch_delivery_latency_us = batch_delivery_started.elapsed().as_micros() as u64;
     metrics_accumulator.record_batch_delivery_latency(batch_delivery_latency_us);

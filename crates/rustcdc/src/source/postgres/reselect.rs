@@ -34,10 +34,11 @@ use crate::core::{Error, Event, Result};
 use super::parser::quote_pg_identifier;
 use super::query::row_as_text_json;
 
-/// Declared type of every column, per `(schema, table)`, read once per table per stream.
+/// Declared type of every column, per `(schema, table)`, read when a table is first needed.
 ///
-/// The catalog lookup is one round trip and the answer only changes under DDL, which
-/// restarts the stream — so caching it turns a per-event query into a per-table one.
+/// The catalog lookup is one round trip and the answer only changes under DDL, so caching it
+/// turns a per-event query into a per-table one. The stream drops a table's entry when its
+/// `RELATION` changes.
 pub(super) type ColumnTypeCache = HashMap<(String, String), HashMap<String, String>>;
 
 /// What one reselect pass did, for logging.

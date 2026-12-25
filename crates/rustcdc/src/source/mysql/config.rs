@@ -61,7 +61,6 @@ impl Default for MysqlSourceConfig {
             table_include_list: Vec::new(),
             table_exclude_list: Vec::new(),
             server_flavor: ServerFlavor::Mysql,
-            handoff_overlap_drain_budget_ms: Self::default_handoff_overlap_drain_budget_ms(),
             transaction_buffer_bytes: Self::default_transaction_buffer_bytes(),
         }
     }
@@ -74,13 +73,6 @@ impl MysqlSourceConfig {
     /// `server_flavor` is `ServerFlavor::MariaDb`.
     pub fn source_type(&self) -> &'static str {
         self.server_flavor.source_name()
-    }
-
-    /// Default wall-clock budget for handoff overlap drain: 8 × the default
-    /// stream poll interval (8 × 50 ms = 400 ms). Used as the serde `default`
-    /// when deserializing configs that predate this field.
-    pub const fn default_handoff_overlap_drain_budget_ms() -> u64 {
-        STREAM_POLL_INTERVAL_MS * 8
     }
 
     /// 256 MiB of one open transaction's events held before its XID.

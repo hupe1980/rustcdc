@@ -50,6 +50,11 @@ pub(super) async fn next_snapshot_chunk(
 
         let remaining = requested - events.len();
 
+        let offset_key = handle.offset_key.clone();
+        let snapshot_id = handle.snapshot.snapshot_id.clone();
+        let row_offset =
+            |key: &str| offset_key.row_offset(&snapshot_id, &schema_name, &bare_table, key);
+
         if live_query {
             let rows = handle
                 .fetch_live_rows(table_index, cursor_position.as_deref(), remaining)
@@ -77,10 +82,7 @@ pub(super) async fn next_snapshot_chunk(
                     op: Operation::Read,
                     source: SourceMetadata {
                         source_name: handle.source_name.clone(),
-                        offset: format!(
-                            "{}:{}:{}",
-                            handle.snapshot.binlog_file, handle.snapshot.binlog_pos, cursor_text
-                        ),
+                        offset: row_offset(&cursor_text),
                         timestamp: ts,
                     },
                     ts,
@@ -116,10 +118,7 @@ pub(super) async fn next_snapshot_chunk(
                     op: Operation::Read,
                     source: SourceMetadata {
                         source_name: handle.source_name.clone(),
-                        offset: format!(
-                            "{}:{}:{}",
-                            handle.snapshot.binlog_file, handle.snapshot.binlog_pos, cursor
-                        ),
+                        offset: row_offset(&cursor),
                         timestamp: ts,
                     },
                     ts,

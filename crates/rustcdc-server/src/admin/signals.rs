@@ -22,6 +22,26 @@ pub(super) struct ControlNotification {
     pub(super) state: String,
     pub(super) traceparent: Option<String>,
     pub(super) detail: serde_json::Value,
+    /// When the process that raised it started.
+    #[serde(skip)]
+    pub(super) run: Timestamp,
+}
+
+impl ControlNotification {
+    /// Unique across restarts, which the sequence alone is not: it starts at 1 in every
+    /// process, while consumers deduplicate and resume on this id.
+    pub(super) fn event_id(&self) -> String {
+        format!("{}-{}", self.run.as_microsecond(), self.id)
+    }
+}
+
+/// The sequence in a `Last-Event-ID` this process issued. An id from before a restart names
+/// nothing here, so its client gets the whole backlog.
+fn resume_sequence(event_id: &str, run: Timestamp) -> Option<u64> {
+    let (issued_by, sequence) = event_id.trim().split_once('-')?;
+    (issued_by == run.as_microsecond().to_string())
+        .then(|| sequence.parse().ok())
+        .flatten()
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -231,14 +251,80 @@ pub(super) fn validate_signal_conditions(
     Ok(normalized)
 }
 
-pub(super) fn normalize_optional_id(value: Option<&str>) -> Option<String> {
+fn normalize_optional_id(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
 }
 
-pub(super) fn generated_signal_id() -> String {
+/// Longest `signal_id`, `correlation_id` or `traceparent`. The ids go into every audit
+/// entry and notification of the signal, which must stay within the audit detail budget.
+const SIGNAL_ID_MAX_BYTES: usize = 256;
+
+/// The signal and correlation ids of a request, generated where it names none.
+pub(super) fn validate_signal_ids(
+    signal_id: Option<&str>,
+    correlation_id: Option<&str>,
+) -> Result<(String, String), String> {
+    let check = |name: &str, value: Option<&str>| {
+        let id = normalize_optional_id(value);
+        match &id {
+            Some(id) if id.len() > SIGNAL_ID_MAX_BYTES || id.contains(char::is_control) => {
+                Err(format!(
+                    "\"{name}\" must be at most {SIGNAL_ID_MAX_BYTES} bytes without control \
+                     characters"
+                ))
+            }
+            _ => Ok(id),
+        }
+    };
+    let signal_id = check("signal_id", signal_id)?.unwrap_or_else(generated_signal_id);
+    let correlation_id =
+        check("correlation_id", correlation_id)?.unwrap_or_else(|| signal_id.clone());
+    Ok((signal_id, correlation_id))
+}
+
+/// A trace header never fails the request it decorates; an unusable one is dropped.
+pub(super) fn normalize_traceparent(value: Option<&str>) -> Option<String> {
+    normalize_optional_id(value)
+        .filter(|value| value.len() <= SIGNAL_ID_MAX_BYTES && !value.contains(char::is_control))
+}
+
+/// Serialise a lifecycle record within the audit detail budget.
+///
+/// Notifications, replay detection and the signal metrics parse this text back, so it is
+/// shortened field by field: cut as a string it would no longer be JSON.
+pub(super) fn bounded_lifecycle_detail(mut detail: serde_json::Value) -> String {
+    const ADDITIONAL_DATA_MAX_BYTES: usize = 1024;
+    const SUFFIX: &str = " [truncated]";
+
+    let text = detail.to_string();
+    if text.len() <= AUDIT_DETAIL_MAX_BYTES {
+        return text;
+    }
+    let additional = &detail["additional_data"];
+    if additional.to_string().len() > ADDITIONAL_DATA_MAX_BYTES {
+        let mut kept = serde_json::json!({ "truncated": true });
+        if let Some(error) = additional["error"].as_str() {
+            kept["error"] = crate::text::truncate_utf8(error, 256, SUFFIX).into();
+        }
+        detail["additional_data"] = kept;
+    }
+    let message = detail["message"].as_str().unwrap_or_default().to_string();
+    let mut budget = message.len().min(AUDIT_DETAIL_MAX_BYTES);
+    loop {
+        let text = detail.to_string();
+        if text.len() <= AUDIT_DETAIL_MAX_BYTES || budget == 0 {
+            return text;
+        }
+        // Halved rather than computed: escaping makes the serialised length content-dependent.
+        budget /= 2;
+        detail["message"] = crate::text::truncate_utf8(&message, budget, SUFFIX).into();
+    }
+}
+
+fn generated_signal_id() -> String {
     format!("signal-{}", Timestamp::now().as_microsecond())
 }
 
@@ -265,6 +351,7 @@ pub(super) fn is_control_action_type(action_type: &str) -> bool {
 
 pub(super) fn notification_from_audit_entry(
     entry: &AuditTrailEntry,
+    run: Timestamp,
 ) -> Option<ControlNotification> {
     if !entry.action.starts_with("signal_") {
         return None;
@@ -305,13 +392,14 @@ pub(super) fn notification_from_audit_entry(
         state,
         traceparent,
         detail,
+        run,
     })
 }
 
 pub(super) fn collect_control_notifications(data: &AdminStateData) -> Vec<ControlNotification> {
     data.audit_recent_entries
         .iter()
-        .filter_map(notification_from_audit_entry)
+        .filter_map(|entry| notification_from_audit_entry(entry, data.started_at))
         .collect()
 }
 
@@ -326,7 +414,7 @@ pub(super) fn notification_to_cloudevent_with_source(
     let mut event = serde_json::Map::new();
     event.insert(
         "id".to_string(),
-        serde_json::Value::String(format!("{}", notification.id)),
+        serde_json::Value::String(notification.event_id()),
     );
     event.insert(
         "source".to_string(),
@@ -542,14 +630,18 @@ pub(super) async fn signal_action(
         Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
 
-    let signal_id =
-        normalize_optional_id(request.signal_id.as_deref()).unwrap_or_else(generated_signal_id);
-    let correlation_id = normalize_optional_id(request.correlation_id.as_deref())
-        .unwrap_or_else(|| signal_id.clone());
-    let traceparent = headers
-        .get("traceparent")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| normalize_optional_id(Some(value)));
+    let (signal_id, correlation_id) = match validate_signal_ids(
+        request.signal_id.as_deref(),
+        request.correlation_id.as_deref(),
+    ) {
+        Ok(ids) => ids,
+        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+    };
+    let traceparent = normalize_traceparent(
+        headers
+            .get("traceparent")
+            .and_then(|value| value.to_str().ok()),
+    );
     let conditions =
         match validate_signal_conditions(request.action_type, &tables, request.conditions) {
             Ok(conditions) => conditions,
@@ -774,17 +866,17 @@ pub(super) async fn notifications_stream_authed(
     // `Last-Event-ID` is how EventSource resumes after a dropped connection — the browser
     // replays it automatically. Ignoring it, as the previous handler did, meant every
     // reconnect re-delivered the entire ring buffer.
-    let resume_after = headers
-        .get("last-event-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok());
-
-    let backlog: Vec<ControlNotification> = {
+    let (backlog, resume_after) = {
         let data = admin.data.read().await;
-        collect_control_notifications(&data)
+        let resume_after = headers
+            .get("last-event-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|id| resume_sequence(id, data.started_at));
+        let backlog: Vec<ControlNotification> = collect_control_notifications(&data)
             .into_iter()
             .filter(|notification| resume_after.is_none_or(|after| notification.id > after))
-            .collect()
+            .collect();
+        (backlog, resume_after)
     };
 
     let stream = futures::stream::unfold(
@@ -835,13 +927,11 @@ pub(super) async fn notifications_stream_authed(
 
 /// Render one notification as an SSE event.
 ///
-/// The `id` is the audit sequence, which is what makes `Last-Event-ID` resumption work:
-/// it is monotonic, gapless and already the identity the audit trail uses.
 pub(super) fn notification_sse_event(
     notification: &ControlNotification,
 ) -> axum::response::sse::Event {
     axum::response::sse::Event::default()
-        .id(notification.id.to_string())
+        .id(notification.event_id())
         .event("notification")
         .json_data(notification_to_cloudevent(notification))
         .unwrap_or_else(|error| {

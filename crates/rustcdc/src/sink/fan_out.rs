@@ -332,6 +332,20 @@ impl SinkAdapter for FanOutSinkAdapter {
             .min()
     }
 
+    // ── Batches ───────────────────────────────────────────────────────────────
+
+    /// Tell every child **concurrently**: a retry re-sends to all of them, not only to the
+    /// one that failed.
+    async fn begin_batch(&mut self) -> Result<()> {
+        join_first_err(self.sinks.iter_mut().map(|s| s.begin_batch())).await
+    }
+
+    fn end_batch(&mut self) {
+        for sink in &mut self.sinks {
+            sink.end_batch();
+        }
+    }
+
     // ── Checkpoint barriers ────────────────────────────────────────────────────
 
     /// Begin the checkpoint barrier on every child **sequentially**.
@@ -584,6 +598,147 @@ mod tests {
         }
         fn name(&self) -> &str {
             "rename"
+        }
+    }
+
+    /// Logs every call. The lint keeps it complete: a hook added to the trait does not pass
+    /// clippy until it is here, and then the test below fails for each wrapper that drops it.
+    struct Calls(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    impl Calls {
+        async fn log(&self, call: &'static str) -> crate::core::Result<()> {
+            self.0.lock().expect("lock").push(call);
+            Ok(())
+        }
+    }
+
+    #[deny(clippy::missing_trait_methods)]
+    impl SinkAdapter for Calls {
+        async fn send(&mut self, _event: &Event) -> crate::core::Result<()> {
+            self.log("send").await
+        }
+        async fn flush(&mut self) -> crate::core::Result<()> {
+            self.log("flush").await
+        }
+        async fn close(&mut self) -> crate::core::Result<()> {
+            self.log("close").await
+        }
+        async fn close_with_timeout(&mut self, _timeout_ms: u64) -> crate::core::Result<()> {
+            self.close().await
+        }
+        async fn preflight_check(&mut self) -> crate::core::Result<()> {
+            self.log("preflight_check").await
+        }
+        async fn begin_batch(&mut self) -> crate::core::Result<()> {
+            self.log("begin_batch").await
+        }
+        fn end_batch(&mut self) {
+            self.0.lock().expect("lock").push("end_batch");
+        }
+        async fn begin_checkpoint_barrier(&mut self) -> crate::core::Result<()> {
+            self.log("begin_checkpoint_barrier").await
+        }
+        async fn commit_checkpoint_barrier(&mut self) -> crate::core::Result<()> {
+            self.log("commit_checkpoint_barrier").await
+        }
+        async fn abort_checkpoint_barrier(&mut self) -> crate::core::Result<()> {
+            self.log("abort_checkpoint_barrier").await
+        }
+        fn name(&self) -> &str {
+            "calls"
+        }
+        fn delivery_guarantee(&self) -> crate::sink::SinkDeliveryGuarantee {
+            crate::sink::SinkDeliveryGuarantee::EffectivelyOnce
+        }
+        fn idempotent_delivery_capable(&self) -> bool {
+            true
+        }
+        fn transactional_checkpoint_barrier_capable(&self) -> bool {
+            true
+        }
+        fn queue_depth(&self) -> Option<usize> {
+            Some(7)
+        }
+        fn flush_tick_interval(&self) -> Option<std::time::Duration> {
+            Some(std::time::Duration::from_secs(7))
+        }
+        fn delivery_metrics(&self) -> Option<crate::sink::SinkDeliveryMetrics> {
+            Some(crate::sink::SinkDeliveryMetrics {
+                events_sent: 7,
+                ..Default::default()
+            })
+        }
+        fn is_closed(&self) -> bool {
+            self.0.lock().expect("lock").contains(&"close")
+        }
+        fn exported_events(&self) -> Option<&[Event]> {
+            None
+        }
+        fn boxed(self) -> BoxedSink {
+            BoxedSink::new(self)
+        }
+    }
+
+    /// Every hook reaches the wrapped sink, through each adapter that wraps one. A dropped hook
+    /// fails nothing by itself: the sink just never hears of the retry, or the barrier.
+    #[tokio::test]
+    async fn every_wrapper_forwards_every_hook() {
+        use crate::pipeline::TableRouter;
+
+        for wrapper in ["boxed", "fan-out", "route", "default route"] {
+            let log = std::sync::Arc::default();
+            let inner = Calls(std::sync::Arc::clone(&log)).boxed();
+            let mut sink = match wrapper {
+                "boxed" => inner,
+                "fan-out" => FanOutSinkAdapter::new(vec![inner]).expect("child").boxed(),
+                "route" => TableRouter::builder("r")
+                    .route("*", inner)
+                    .build_unchecked()
+                    .boxed(),
+                _ => TableRouter::builder("r")
+                    .default(inner)
+                    .build_unchecked()
+                    .boxed(),
+            };
+            assert_eq!(sink.queue_depth(), Some(7), "{wrapper}");
+            assert_eq!(
+                sink.flush_tick_interval(),
+                Some(std::time::Duration::from_secs(7)),
+                "{wrapper}"
+            );
+            assert_eq!(sink.delivery_metrics().expect(wrapper).events_sent, 7);
+            assert_eq!(
+                sink.delivery_guarantee(),
+                crate::sink::SinkDeliveryGuarantee::EffectivelyOnce
+            );
+            assert!(sink.idempotent_delivery_capable(), "{wrapper}");
+            assert!(sink.transactional_checkpoint_barrier_capable(), "{wrapper}");
+
+            sink.preflight_check().await.expect("hook");
+            sink.begin_batch().await.expect("hook");
+            sink.begin_checkpoint_barrier().await.expect("hook");
+            sink.send(&make_event("t")).await.expect("hook");
+            sink.flush().await.expect("hook");
+            sink.end_batch();
+            sink.commit_checkpoint_barrier().await.expect("hook");
+            sink.abort_checkpoint_barrier().await.expect("hook");
+            sink.close().await.expect("hook");
+            assert!(sink.is_closed(), "{wrapper}");
+            assert_eq!(
+                *log.lock().expect("lock"),
+                [
+                    "preflight_check",
+                    "begin_batch",
+                    "begin_checkpoint_barrier",
+                    "send",
+                    "flush",
+                    "end_batch",
+                    "commit_checkpoint_barrier",
+                    "abort_checkpoint_barrier",
+                    "close",
+                ],
+                "{wrapper}"
+            );
         }
     }
 

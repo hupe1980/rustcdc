@@ -2,20 +2,12 @@
 
 //! Type-fidelity and REPLICA IDENTITY coverage for the PostgreSQL connector.
 //!
-//! # Why this file exists
+//! Most other integration schemas are `BIGINT` + `TEXT`. These tests assert on the *decoded values*
+//! of types whose handling is easy to get silently wrong: exact numerics, timestamps, UUIDs,
+//! binary, JSON, arrays and enums.
 //!
-//! Every other integration schema in this repository is `BIGINT` + `TEXT`. That gap is
-//! exactly what allowed a silent-corruption defect to survive in the SQL Server
-//! connector: its client-side decoder handled five Rust types and returned `null` for
-//! decimal, datetime2, uniqueidentifier, varbinary and xml — indistinguishable from a
-//! genuine SQL NULL — and no test used any of those types.
-//!
-//! These tests assert on the *decoded values* of types whose handling is easy to get
-//! silently wrong: exact numerics, timestamps, UUIDs, binary, JSON, arrays and enums.
-//!
-//! They also cover `REPLICA IDENTITY DEFAULT` — the PostgreSQL default and the
-//! overwhelmingly common production configuration — which every other integration test
-//! avoids by forcing `FULL`.
+//! They also cover `REPLICA IDENTITY DEFAULT`, the PostgreSQL default, which most other integration
+//! tests avoid by forcing `FULL`.
 
 #[path = "support/matrix.rs"]
 mod matrix;
@@ -377,13 +369,10 @@ async fn postgres_replica_identity_default_reports_key_only_before_image() -> ru
         .iter()
         .find(|event| event.op == Operation::Delete)
         .expect("expected a delete event");
-    assert!(
-        delete
-            .before
-            .row()
-            .and_then(|before| before.get("id"))
-            .is_some(),
-        "a DELETE must identify the row it removed"
+    assert_eq!(
+        delete.before,
+        BeforeImage::key_only(serde_json::json!({"id": "1"})),
+        "a DELETE identifies the row by its key and says nothing about the other columns"
     );
 
     Ok(())

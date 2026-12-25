@@ -1,12 +1,13 @@
 use figment::{
     Figment,
-    providers::{Env, Format, Toml},
+    providers::{Env, Format, Serialized, Toml},
 };
 use std::path::Path;
 
 use super::schema::{
     AdminProbeAuthMode, AppConfig, DeliveryContract, KNOWN_SOURCE_DRIVERS, SinkConfig, StateBackend,
 };
+use super::shape::Shape;
 use super::source_profile::validate_source_config;
 use crate::error::ConfigError;
 use crate::token_manifest_policy;
@@ -14,11 +15,11 @@ use crate::token_manifest_policy;
 /// Load the configuration from (in ascending priority):
 ///
 /// 1. The TOML file at `config_path`
-/// 2. Environment variables prefixed with `RUSTCDC_`, using `__ as the nested-
-///    key separator (e.g. `RUSTCDC_SOURCE__POSTGRES__HOST` → `source.postgres.host`)
+/// 2. Environment variables prefixed with `RUSTCDC_`, using `__` as the nested-key separator (e.g.
+///    `RUSTCDC_SOURCE__POSTGRES__HOST` → `source.postgres.host`). A setting that takes text gets
+///    the variable's text as it is; any other is parsed as a TOML value.
 ///
-/// The caller is responsible for applying any additional CLI overrides on top of
-/// the returned `AppConfig`.
+/// The caller applies any CLI overrides on top of the returned `AppConfig`.
 pub fn load(config_path: &Path) -> Result<AppConfig, ConfigError> {
     load_and_migrate(config_path)
 }
@@ -29,12 +30,7 @@ pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
         .extract()
         .map_err(|e| ConfigError::Load(Box::new(e)))?;
 
-    let raw: serde_json::Value = Figment::new()
-        .merge(Toml::file(config_path))
-        .merge(Env::prefixed("RUSTCDC_").map(|key| {
-            // RUSTCDC_SOURCE__POSTGRES__HOST  →  source.postgres.host
-            key.as_str().to_lowercase().replace("__", ".").into()
-        }))
+    let raw: serde_json::Value = overlay_environment(Figment::new().merge(Toml::file(config_path)))
         .extract()
         .map_err(|e| ConfigError::Load(Box::new(e)))?;
 
@@ -45,7 +41,7 @@ pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
     // secret-bearing field can be populated without embedding plaintext credentials in
     // the file.
     let base_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
-    resolve_secret_references(&mut migrated_raw, "", base_dir)?;
+    resolve_secret_references(&mut migrated_raw, &Shape::root(), "", base_dir)?;
 
     reject_uncompiled_source_driver(&migrated_raw)?;
     reject_removed_delivery_contracts(&migrated_raw)?;
@@ -88,7 +84,7 @@ pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
     if let Some(mut file_raw) = file_migrated {
         // Errors here were already reported by the merged pass above; a file that only
         // parses with the env overlay applied simply skips the check.
-        if resolve_secret_references(&mut file_raw, "", base_dir).is_ok() {
+        if resolve_secret_references(&mut file_raw, &Shape::root(), "", base_dir).is_ok() {
             reject_unknown_config_keys(&file_raw, &round_tripped)?;
         }
     }
@@ -99,22 +95,34 @@ pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
     Ok(config)
 }
 
+fn overlay_environment(file: Figment) -> Figment {
+    Env::prefixed("RUSTCDC_")
+        .iter()
+        .fold(file, |figment, (key, text)| {
+            // RUSTCDC_SOURCE__POSTGRES__HOST  →  source.postgres.host
+            let path = key.as_str().to_lowercase().replace("__", ".");
+            // Parsed, an all-digit password is a number and `[a]` a list.
+            let value = if Shape::at(&path).takes_text() {
+                figment::value::Value::from(text)
+            } else {
+                match text.parse() {
+                    Ok(value) => value,
+                    Err(infallible) => match infallible {},
+                }
+            };
+            figment.merge(Serialized::default(&path, value))
+        })
+}
+
 /// Reject configuration keys the schema does not recognise.
 ///
-/// `#[serde(deny_unknown_fields)]` cannot be used here: the config leans on
-/// `#[serde(flatten)]` for `SourceConfig`, `NamedSinkConfig` and `RegistryBinding`, and
-/// the two attributes are mutually exclusive — serde cannot know which flattened target
-/// a key belongs to, so it accepts everything.
+/// `#[serde(deny_unknown_fields)]` cannot be combined with the `#[serde(flatten)]` that
+/// `SourceConfig`, `NamedSinkConfig` and `RegistryBinding` use. So the check runs after parsing:
+/// re-serialise the parsed `AppConfig` and diff its key paths against the raw document. Anything
+/// absent from the round trip was dropped.
 ///
-/// So the check runs after parsing instead: re-serialise the parsed `AppConfig` and diff
-/// its key paths against the raw document. Anything present in the input and absent from
-/// the round trip was silently dropped.
-///
-/// This matters more than typo ergonomics. A misspelled `table_include_list` does not
-/// fail — it captures **every table in the database**, which is a data-exposure change
-/// the operator never asked for. Verified against the real defect this found: a
-/// `snapshot_tables` key indented under `[state]` parsed cleanly and did nothing.
-fn reject_unknown_config_keys(
+/// A misspelled `table_include_list` would otherwise capture **every table in the database**.
+pub(super) fn reject_unknown_config_keys(
     raw: &serde_json::Value,
     round_tripped: &serde_json::Value,
 ) -> Result<(), ConfigError> {
@@ -288,17 +296,11 @@ fn source_key_path(raw: &serde_json::Value) -> Option<String> {
 
 /// Reject a `[source]` naming a connector this binary was not built with.
 ///
-/// Connectors are cargo features (see the `[features]` block in `Cargo.toml`), so
-/// `SourceDriver`'s variants are `#[cfg]`-gated and a config selecting an uncompiled one
-/// would otherwise fail as serde's `unknown variant \`sqlserver\`, expected \`postgres\``.
-/// That message is accurate and actively misleading: it reads as "there is no such
-/// connector" when the truth is "this binary does not have it", and the fix — a rebuild
-/// with a feature flag, or the published image, which has them all — is nowhere in it.
-///
-/// Running *before* deserialization is what makes the message reachable at all. Every
-/// known driver is listed in [`KNOWN_SOURCE_DRIVERS`] whether or not it is compiled in,
-/// which is also what keeps this honest: a name that is neither known nor compiled falls
-/// through to serde, so a genuine typo still gets serde's list of what is valid here.
+/// `SourceDriver`'s variants are `#[cfg]`-gated, so serde would answer `unknown variant
+/// \`sqlserver\``, which reads as "there is no such connector" and does not name the feature to
+/// rebuild with. Runs before deserialization for that reason. A name missing from
+/// [`KNOWN_SOURCE_DRIVERS`] falls through to serde, so a typo still gets the list of what is
+/// valid.
 fn reject_uncompiled_source_driver(raw: &serde_json::Value) -> Result<(), ConfigError> {
     let Some(requested) = raw
         .get("source")
@@ -419,32 +421,16 @@ fn resolve_debezium_json_database(config: &mut AppConfig) {
 /// A typed Iceberg table takes its columns from each row's shape, which `row_shape = "id"`
 /// delivers without columns: every row would be dead-lettered. Refused here instead.
 fn validate_iceberg_typed_tables(config: &AppConfig) -> Result<(), ConfigError> {
-    fn find(path: String, sink: &SinkConfig, out: &mut Vec<String>) {
-        match sink {
-            SinkConfig::Fan(fan) => {
-                for (i, child) in fan.sinks.iter().enumerate() {
-                    find(format!("{path}.sinks[{i}]"), &child.sink, out);
-                }
-            }
-            SinkConfig::Iceberg(iceberg)
-                if iceberg.layout == super::sink::IcebergLayout::TablePerSource =>
-            {
-                out.push(path);
-            }
-            _ => {}
-        }
-    }
     if config.runtime.row_shape != super::schema::RowShapeDelivery::Id {
         return Ok(());
     }
-    let mut typed = Vec::new();
-    find("sink".to_string(), &config.sink, &mut typed);
-    for named in &config.sinks {
-        find(format!("sinks.{}", named.name), &named.sink, &mut typed);
-    }
-    match typed.first() {
+    let typed = leaf_sinks(config).into_iter().find(|(_, sink)| {
+        matches!(sink, SinkConfig::Iceberg(iceberg)
+            if iceberg.layout == super::sink::IcebergLayout::TablePerSource)
+    });
+    match typed {
         None => Ok(()),
-        Some(path) => Err(ConfigError::Invalid(format!(
+        Some((path, _)) => Err(ConfigError::Invalid(format!(
             "{path}: layout = \"table_per_source\" types each table from the row's shape, and \
              runtime.row_shape = \"id\" delivers shapes without their columns. Remove \
              runtime.row_shape, or set layout = \"event_log\""
@@ -506,12 +492,8 @@ fn validate_debezium_json(config: &AppConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Inline every `registry_ref = "<name>"` from the shared `[registries.<name>]` pool.
-///
-/// The pool existed in the schema and was documented, but nothing read it — a codec
-/// could only carry its registry inline, so three sinks against one registry meant
-/// three copies of the URL and credentials, and the copies are what drift apart.
-/// Resolving here means everything downstream sees one shape.
+/// Inline every `registry_ref = "<name>"` from the shared `[registries.<name>]` pool, so everything
+/// downstream sees one shape.
 fn resolve_registry_refs(config: &mut AppConfig) -> Result<(), ConfigError> {
     let pool = config.registries.clone();
 
@@ -573,7 +555,6 @@ fn resolve_sink_registry_refs(
     Ok(())
 }
 
-/// Is this JSON value an `{ env = "VAR" }` reference?
 /// A deferred secret: `{ env = "VAR" }` or `{ file = "path" }`, and nothing else beside it.
 enum SecretReference<'a> {
     Env(&'a str),
@@ -619,15 +600,18 @@ fn read_secret_file(file: &Path, path: &str) -> Result<String, ConfigError> {
 ///
 /// Runs on the raw (already-migrated) document, so it applies uniformly to every
 /// secret-bearing field — source passwords, sink tokens, state-backend URLs —
-/// without each field needing its own deserializer. An unset variable or an unreadable file
-/// is a hard error naming it and the config path, because silently defaulting a credential
-/// to an empty string produces a far less debuggable failure at connect time.
+/// without each field needing its own deserializer. A table with operator-chosen keys is
+/// never itself a reference: `tags = { env = "prod" }` is a tag. An unset variable or an
+/// unreadable file is a hard error naming it and the config path, because silently
+/// defaulting a credential to an empty string produces a far less debuggable failure at
+/// connect time.
 fn resolve_secret_references(
     value: &mut serde_json::Value,
+    shape: &Shape,
     path: &str,
     base_dir: &Path,
 ) -> Result<(), ConfigError> {
-    match as_secret_reference(value) {
+    match as_secret_reference(value).filter(|_| !shape.is_map()) {
         Some(SecretReference::Env(var_name)) => {
             let resolved = std::env::var(var_name).map_err(|_| {
                 ConfigError::Invalid(format!(
@@ -644,6 +628,10 @@ fn resolve_secret_references(
         }
         None => {}
     }
+    // Reported here because serde would quote the value.
+    if shape.is_secret() && !value.is_string() && !value.is_null() {
+        return Err(literal_secret(path, ""));
+    }
 
     match value {
         serde_json::Value::Object(map) => {
@@ -653,17 +641,47 @@ fn resolve_secret_references(
                 } else {
                     format!("{path}.{key}")
                 };
-                resolve_secret_references(child, &child_path, base_dir)?;
+                resolve_secret_references(child, &shape.child(key), &child_path, base_dir)?;
             }
         }
         serde_json::Value::Array(items) => {
+            let shape = shape.item();
             for (index, child) in items.iter_mut().enumerate() {
-                resolve_secret_references(child, &format!("{path}[{index}]"), base_dir)?;
+                resolve_secret_references(child, &shape, &format!("{path}[{index}]"), base_dir)?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// Stands where a credential would. Long enough for every key the sinks and masks check.
+const OFFLINE_STAND_IN: &str = "offline-stand-in-for-a-secret-that-was-not-read";
+
+/// Put [`OFFLINE_STAND_IN`] in place of every reference and every secret, following none.
+pub(super) fn stand_in_for_secrets(document: &mut serde_json::Value) {
+    fn walk(value: &mut serde_json::Value, shape: &Shape) {
+        let reference = !shape.is_map() && as_secret_reference(value).is_some();
+        if reference || (shape.is_secret() && !value.is_null()) {
+            *value = serde_json::Value::String(OFFLINE_STAND_IN.to_string());
+            return;
+        }
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map.iter_mut() {
+                    walk(child, &shape.child(key));
+                }
+            }
+            serde_json::Value::Array(items) => {
+                let shape = shape.item();
+                for child in items {
+                    walk(child, &shape);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(document, &Shape::root());
 }
 
 /// What a `SecretString` field serialises as; the round trip marks every secret's path.
@@ -702,16 +720,19 @@ fn reject_literal_secrets(
     let Some(first) = found.first() else {
         return Ok(());
     };
-    Err(ConfigError::Invalid(format!(
-        "{first} is a secret and must not be written into the config file: use \
+    let others = match &found[1..] {
+        [] => String::new(),
+        others => format!(" Also: {}.", others.join(", ")),
+    };
+    Err(literal_secret(first, &others))
+}
+
+fn literal_secret(path: &str, others: &str) -> ConfigError {
+    ConfigError::Invalid(format!(
+        "{path} is a secret and must not be written into the config file: use \
          {{ env = \"VAR\" }} or {{ file = \"path\" }}. A literal is readable by anyone who \
-         can read the file, its backups and the images it is baked into.{}",
-        if found.len() > 1 {
-            format!(" Also: {}.", found[1..].join(", "))
-        } else {
-            String::new()
-        }
-    )))
+         can read the file, its backups and the images it is baked into.{others}"
+    ))
 }
 
 /// `segments` are the keys and labels from the root; a key with a dot in it is quoted when
@@ -1181,6 +1202,8 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
         validate_sink_config(&format!("sinks.{}", named.name), &named.sink)?;
     }
 
+    config.dlq.validate().map_err(ConfigError::Invalid)?;
+
     validate_delivery_contract(config)?;
 
     for backend in [
@@ -1254,6 +1277,23 @@ fn routed_sinks(config: &AppConfig) -> Vec<(String, &SinkConfig)> {
         .collect()
 }
 
+/// Every sink that talks to a destination: [`routed_sinks`], with each fan-out replaced by
+/// its children.
+fn leaf_sinks(config: &AppConfig) -> Vec<(String, &SinkConfig)> {
+    routed_sinks(config)
+        .into_iter()
+        .flat_map(|(path, sink)| match sink {
+            SinkConfig::Fan(fan) => fan
+                .sinks
+                .iter()
+                .enumerate()
+                .map(|(i, child)| (format!("{path}.sinks[{i}]"), &child.sink))
+                .collect(),
+            _ => vec![(path, sink)],
+        })
+        .collect()
+}
+
 /// How a sink reaches `effectively_once`, if it can at all.
 ///
 /// # Why a mechanism rather than a pair of booleans
@@ -1298,10 +1338,10 @@ fn effectively_once_mechanism(sink: &SinkConfig) -> Option<EffectivelyOnceMechan
 fn validate_delivery_contract(config: &AppConfig) -> Result<(), ConfigError> {
     let routed = routed_sinks(config);
 
-    // Checked for every routed sink, not only the default one: `delivery_mode` is a
-    // statement about the contract, and a named sink in transactional mode under
+    // Checked for every sink, not only the default one: `delivery_mode` is a statement
+    // about the contract, and a named sink or fan-out child in transactional mode under
     // `at_least_once` opens a transaction nothing ever couples a checkpoint to.
-    for (path, sink) in &routed {
+    for (path, sink) in leaf_sinks(config) {
         if let SinkConfig::Kafka(kafka) = sink
             && matches!(
                 kafka.delivery_mode,
@@ -1309,10 +1349,19 @@ fn validate_delivery_contract(config: &AppConfig) -> Result<(), ConfigError> {
             )
             && config.delivery_contract != DeliveryContract::EffectivelyOnce
         {
-            return Err(ConfigError::Invalid(format!(
-                "delivery_contract must be \"effectively_once\" when \
-                 {path}.delivery_mode=\"transactional\""
-            )));
+            let in_fan_out = !routed.iter().any(|(routed_path, _)| *routed_path == path);
+            return Err(ConfigError::Invalid(if in_fan_out {
+                format!(
+                    "{path}.delivery_mode=\"transactional\" is not supported inside a \
+                     fan-out: no transaction spans its children. Use \
+                     \"at_least_once_idempotent\""
+                )
+            } else {
+                format!(
+                    "delivery_contract must be \"effectively_once\" when \
+                     {path}.delivery_mode=\"transactional\""
+                )
+            }));
         }
     }
 
@@ -1466,38 +1515,24 @@ fn state_backend_label(backend: &super::state::StateBackend) -> &'static str {
 
 /// A sink's durability wait must finish inside the runtime's flush timeout.
 ///
-/// `runtime.sink_flush_timeout_ms` wraps `sink.flush()` in a `tokio::time::timeout`. When it
-/// fires first the flush future is **dropped mid-wait** — after the records have been sent.
-/// The run loop then retries the batch, and the records go to the destination twice.
-///
-/// This is not hypothetical: the Snowflake sink shipped with both defaults at 60 000 ms, so
-/// they raced and the runtime usually won. Both sinks that wait for a destination-side
-/// acknowledgement are checked here, because the shape is the trap, not the vendor.
+/// `runtime.sink_flush_timeout_ms` wraps `sink.flush()` in a `tokio::time::timeout`. When it fires
+/// first the flush future is **dropped mid-wait**, after the records have been sent; the run loop
+/// then retries the batch, and the records go to the destination twice.
 fn validate_durability_waits_fit_the_flush_timeout(config: &AppConfig) -> Result<(), ConfigError> {
     /// Headroom for the send itself plus one round trip.
     const SLACK_MS: u64 = 5_000;
 
     let flush_timeout = config.runtime.sink_flush_timeout_ms;
-    let mut queue: Vec<&SinkConfig> = vec![&config.sink];
-    queue.extend(config.sinks.iter().map(|named| &named.sink));
-
-    while let Some(sink) = queue.pop() {
-        let (field, wait) = match sink {
-            SinkConfig::Fan(fan) => {
-                queue.extend(fan.sinks.iter().map(|child| &child.sink));
-                continue;
-            }
-            SinkConfig::Snowflake(snowflake) => (
-                "sink.snowflake.commit_timeout_ms",
-                snowflake.commit_timeout_ms,
-            ),
-            SinkConfig::Zerobus(zerobus) => ("sink.zerobus.ack_timeout_ms", zerobus.ack_timeout_ms),
+    for (path, sink) in leaf_sinks(config) {
+        let (key, wait) = match sink {
+            SinkConfig::Snowflake(snowflake) => ("commit_timeout_ms", snowflake.commit_timeout_ms),
+            SinkConfig::Zerobus(zerobus) => ("ack_timeout_ms", zerobus.ack_timeout_ms),
             _ => continue,
         };
 
         if wait + SLACK_MS > flush_timeout {
             return Err(ConfigError::Invalid(format!(
-                "{field} ({wait}) must be at least {SLACK_MS} ms below \
+                "{path}.{key} ({wait}) must be at least {SLACK_MS} ms below \
                  runtime.sink_flush_timeout_ms ({flush_timeout}), which wraps the whole \
                  flush. Otherwise the runtime cancels the durability wait mid-flight — the \
                  records are already sent, the batch is retried, and a bound the caller \
@@ -1540,7 +1575,9 @@ fn validate_sink_config(path: &str, sink: &SinkConfig) -> Result<(), ConfigError
         SinkConfig::Kafka(kafka) => kafka.validate().map_err(relabel)?,
         SinkConfig::Iceberg(iceberg) => iceberg.validate().map_err(relabel)?,
         SinkConfig::Http(http) => http.validate().map_err(relabel)?,
-        _ => {}
+        SinkConfig::Snowflake(snowflake) => snowflake.validate().map_err(relabel)?,
+        SinkConfig::Zerobus(zerobus) => zerobus.validate().map_err(relabel)?,
+        SinkConfig::Stdout(_) | SinkConfig::FileJsonl(_) => {}
     }
 
     validate_sink_codec(path, sink)
@@ -1556,7 +1593,7 @@ fn relabel_sink_error(path: &str, error: String) -> String {
     if path == "sink" {
         return error;
     }
-    for kind in ["kafka", "iceberg", "http"] {
+    for kind in ["kafka", "iceberg", "http", "snowflake", "zerobus"] {
         if let Some(rest) = error.strip_prefix(&format!("sink.{kind}.")) {
             return format!("{path}.{kind}.{rest}");
         }

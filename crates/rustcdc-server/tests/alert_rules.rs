@@ -168,16 +168,11 @@ fn is_emitted(referenced: &str, emitted: &BTreeSet<String>) -> bool {
 
 /// The runtime families the library's renderer actually emits.
 ///
-/// Rendered rather than grepped. Scanning a source tree for a metric name is a weaker
-/// question than it looks: it passes when the name appears *anywhere* — in a comment, in
-/// dead code, or in a second renderer nothing calls. That is exactly how the replication
-/// slot lag came to have two spellings, `rustcdc_replication_slot_lag_bytes` here and
-/// `rustcdc_runtime_replication_slot_lag_bytes` in a duplicate renderer this crate used
-/// to carry, with the shipped rules referencing both — so one of the two could never
-/// fire, on the signal whose unbounded growth fills a PostgreSQL primary's WAL volume.
+/// Rendered rather than grepped: a name in a comment, in dead code or in a renderer nothing calls
+/// would satisfy a search, and the rule on it could never fire.
 ///
-/// The fixture populates every optional field and uses a stalled verdict, so the
-/// conditional families are emitted too.
+/// The fixture populates every optional field and uses a stalled verdict, so the conditional
+/// families are emitted too.
 fn rendered_runtime_families() -> BTreeSet<String> {
     let snapshot: rustcdc::core::RuntimeAdminSnapshot = serde_json::from_value(serde_json::json!({
         "source_type": "postgres",
@@ -363,5 +358,56 @@ fn every_slot_status_an_alert_selects_is_one_the_renderer_emits() {
     assert!(
         selected.contains("unreserved"),
         "the one state that warns while the slot can still be saved must page"
+    );
+}
+
+/// A comparison that is true once a counter has ever moved, or a quantile over the whole life
+/// of the process, pages until the next restart. What is wrong with `expression`, if anything.
+fn never_clears(expression: &str) -> Option<&'static str> {
+    let compact: String = expression.split_whitespace().collect();
+    let mut rest = compact.as_str();
+    while let Some(at) = rest.find("_total") {
+        rest = &rest[at + "_total".len()..];
+        let after = match rest.strip_prefix('{') {
+            Some(labels) => labels.split_once('}').map_or("", |(_, after)| after),
+            None => rest,
+        };
+        if after.starts_with(['>', '<', '=', '!']) {
+            return Some("compares a lifetime counter; use increase() or rate()");
+        }
+    }
+    (compact.contains("histogram_quantile(") && !compact.contains("rate("))
+        .then_some("takes a quantile over the life of the process; wrap the buckets in rate()")
+}
+
+#[test]
+fn no_alert_expression_fires_forever() {
+    assert!(never_clears("rustcdc_x_total > 0").is_some());
+    assert!(never_clears("rustcdc_x_total{sink=\"a\"} >= 1").is_some());
+    assert!(never_clears("histogram_quantile(0.99, rustcdc_x_bucket) > 1").is_some());
+    assert!(never_clears("increase(rustcdc_x_total{sink=\"a\"}[5m]) > 0").is_none());
+    assert!(never_clears("histogram_quantile(0.9, rate(rustcdc_x_bucket[5m])) > 1").is_none());
+
+    let text = std::fs::read_to_string(repo_root().join("monitoring/rustcdc_slo_alerts.yml"))
+        .expect("read alert rules");
+    let mut checked = 0;
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(first) = line.strip_prefix("        expr:") else {
+            continue;
+        };
+        let mut expression = first.trim().trim_start_matches('>').to_string();
+        while let Some(more) = lines.next_if(|next| next.starts_with("          ")) {
+            expression.push_str(more);
+        }
+        checked += 1;
+        if let Some(problem) = never_clears(&expression) {
+            panic!("`{}` {problem}", expression.trim());
+        }
+    }
+    assert_eq!(
+        checked,
+        text.matches("- alert:").count(),
+        "every rule is read"
     );
 }

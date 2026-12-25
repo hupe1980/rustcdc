@@ -5,9 +5,7 @@ use crate::{
     source::{helpers::now_millis, schema_catalog::table_schema_from_catalog},
 };
 
-use super::{
-    CaptureInstanceMeta, SqlServerStreamHandle, load_capture_metas_for_config, lsn_bytes_to_hex,
-};
+use super::{CaptureInstanceMeta, SqlServerStreamHandle, load_capture_metas_for_config};
 
 impl SqlServerStreamHandle {
     async fn load_capture_metas(&self) -> Result<Vec<CaptureInstanceMeta>> {
@@ -51,7 +49,9 @@ impl SqlServerStreamHandle {
         };
         captured.to_event(
             "sqlserver",
-            lsn_bytes_to_hex(&self.stream.lsn_end),
+            // The position before every change still to come, not the window's end: a
+            // checkpoint of this event resumes there.
+            format!("{}#instance={}", self.position(), meta.capture_instance),
             now_millis(),
         )
     }
@@ -184,65 +184,11 @@ mod tests {
             table: capture_instance.trim_start_matches("dbo_").to_string(),
             primary_key: vec!["id".into()],
             captured_columns: vec!["id".into()],
+            large_columns: Vec::new(),
             capture_floor,
             created_at: String::new(),
             shape: None,
         }
-    }
-
-    /// A stream row carries the capture instance's columns, declared types, nullability and
-    /// key, and shares the instance's one `Arc` rather than building its own.
-    #[test]
-    fn sqlserver_rows_carry_the_capture_shape() {
-        use crate::source::schema_catalog::CatalogColumn;
-
-        let meta = CaptureInstanceMeta {
-            capture_instance: "dbo_orders".into(),
-            schema: "dbo".into(),
-            table: "orders".into(),
-            primary_key: vec!["id".into()],
-            captured_columns: vec![
-                CatalogColumn {
-                    name: "id".into(),
-                    data_type: "bigint".into(),
-                    nullable: false,
-                },
-                CatalogColumn {
-                    name: "note".into(),
-                    data_type: "nvarchar(255)".into(),
-                    nullable: true,
-                },
-            ],
-            capture_floor: [0u8; 10],
-            created_at: String::new(),
-            shape: None,
-        }
-        .with_shape();
-
-        let row = super::super::stream_window::build_sqlserver_event_for_tests(&meta);
-        let shape = row
-            .shape
-            .as_ref()
-            .expect("a captured row carries its shape");
-        assert!(std::sync::Arc::ptr_eq(shape, meta.shape.as_ref().unwrap()));
-        assert_eq!((shape.schema(), shape.table()), ("dbo", "orders"));
-        let columns: Vec<_> = shape
-            .columns()
-            .unwrap()
-            .iter()
-            .map(|column| {
-                (
-                    column.name.as_str(),
-                    column.data_type.as_str(),
-                    column.nullable,
-                )
-            })
-            .collect();
-        assert_eq!(
-            columns,
-            [("id", "bigint", false), ("note", "nvarchar(255)", true)]
-        );
-        assert_eq!(shape.primary_key().unwrap(), ["id".to_string()]);
     }
 
     #[test]

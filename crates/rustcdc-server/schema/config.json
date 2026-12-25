@@ -888,7 +888,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Amazon SQS.\n\n# Why SQS is offered here and *not* as a sink\n\nA dead-letter queue is a terminal work queue: a human or a repair job reads a\nrecord, acts on it, and deletes it. That is exactly what SQS is, and it brings two\nthings the file and Kafka targets cannot — **redrive-to-source**, which replays a\nDLQ back to its origin with one API call, and broker-level age alarms\n(`ApproximateAgeOfOldestMessage`) that page someone when a quarantined record is\ngoing stale.\n\nIt is also the durable target for an AWS deployment writing to Snowflake or Iceberg\nwith no Kafka anywhere, which would otherwise have nothing but a file on a pod\nfilesystem — gone at exactly the moment the operator reaches for it.\n\nA **sink** is the opposite shape and SQS is deliberately not offered as one. A CDC\nconsumer re-reads history: it joins late, replays from a position, runs a second\nconsumer group for a backfill. SQS consumers *delete* what they read, retention caps\nat 14 days, there are no consumer groups and no compaction, and FIFO deduplication\ncovers a 5-minute window — which cannot underpin any delivery contract this server\nadvertises. Shipping it as a sink would mean a destination that looks like the\nothers and silently supports neither replay nor `effectively_once`.",
+          "description": "Amazon SQS.\n\nA dead-letter queue is a terminal work queue, which is what SQS is. It brings\nredrive-to-source, which replays a queue to its origin with one API call, and age alarms\n(`ApproximateAgeOfOldestMessage`). It is also the durable target for a deployment without\nKafka, where a file would live on a pod's filesystem.\n\nSQS is not offered as a **sink**: consumers delete what they read, so nothing can replay\nhistory or join late, and FIFO deduplication covers five minutes, which cannot support a\ndelivery contract.",
           "properties": {
             "enabled": {
               "description": "Turn quarantining on. With this `false` (the default) a non-recoverable\ndelivery failure terminates the pipeline.",
@@ -1016,7 +1016,7 @@
               "type": "integer"
             },
             "batch_retry_time_budget_ms": {
-              "description": "Hard wall-clock retry budget per flushed batch in milliseconds.\nOnce exceeded, remaining retries/salvage attempts fail closed to prevent retry storms.",
+              "description": "Hard wall-clock retry budget per flushed batch in milliseconds.\nA retry whose wait would exceed it is not made: the flush fails and the pipeline retries\nthe batch under its recovery policy.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -1031,6 +1031,13 @@
                 }
               ],
               "description": "Optional bearer token used for Authorization header."
+            },
+            "ca_cert_file": {
+              "description": "PEM file with the private CA that signed the receiver's certificate. Trusted in\naddition to the public ones; read once, at startup.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "codec": {
               "anyOf": [
@@ -1089,7 +1096,7 @@
               "description": "[Standard Webhooks](https://www.standardwebhooks.com/) request signing.\n\nAbsent by default, because there is no key to default to. Configure it whenever the\nreceiver is not you: `bearer_token` proves the sender holds a secret, but it does\nnot prove the body is unaltered, and it is replayable by anyone who captures a\nrequest or reads a proxy log."
             },
             "tcp_keepalive_secs": {
-              "description": "TCP keep-alive interval in seconds.  `null` disables keep-alive probes.\nRecommended: 30 s on cloud environments where NAT/LB tables expire idle\nconnections in < 60 s.",
+              "description": "TCP keep-alive interval in seconds.\nRecommended: 30 s on cloud environments where NAT/LB tables expire idle\nconnections in < 60 s.",
               "format": "uint64",
               "minimum": 0,
               "type": [
@@ -1117,10 +1124,6 @@
             "url": {
               "description": "Target endpoint URL.",
               "type": "string"
-            },
-            "verify_tls": {
-              "description": "Whether to verify peer TLS certificates.",
-              "type": "boolean"
             }
           },
           "required": [
@@ -1301,7 +1304,7 @@
             },
             "json_schemas": {
               "additionalProperties": {
-                "type": "string"
+                "$ref": "#/definitions/TextOrReference"
               },
               "description": "JSON Schemas typing events by their table name, which for an outbox event is its\nevent type: `\"order.placed\" = { file = \"schemas/order-placed.json\" }`. Holds each\nschema's text once the configuration is loaded.",
               "type": "object"
@@ -1756,7 +1759,7 @@
           "type": "integer"
         },
         "batch_retry_time_budget_ms": {
-          "description": "Hard wall-clock retry budget per flushed batch in milliseconds.\nOnce exceeded, remaining retries/salvage attempts fail closed to prevent retry storms.",
+          "description": "Hard wall-clock retry budget per flushed batch in milliseconds.\nA retry whose wait would exceed it is not made: the flush fails and the pipeline retries\nthe batch under its recovery policy.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -1771,6 +1774,13 @@
             }
           ],
           "description": "Optional bearer token used for Authorization header."
+        },
+        "ca_cert_file": {
+          "description": "PEM file with the private CA that signed the receiver's certificate. Trusted in\naddition to the public ones; read once, at startup.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "codec": {
           "anyOf": [
@@ -1829,7 +1839,7 @@
           "description": "[Standard Webhooks](https://www.standardwebhooks.com/) request signing.\n\nAbsent by default, because there is no key to default to. Configure it whenever the\nreceiver is not you: `bearer_token` proves the sender holds a secret, but it does\nnot prove the body is unaltered, and it is replayable by anyone who captures a\nrequest or reads a proxy log."
         },
         "tcp_keepalive_secs": {
-          "description": "TCP keep-alive interval in seconds.  `null` disables keep-alive probes.\nRecommended: 30 s on cloud environments where NAT/LB tables expire idle\nconnections in < 60 s.",
+          "description": "TCP keep-alive interval in seconds.\nRecommended: 30 s on cloud environments where NAT/LB tables expire idle\nconnections in < 60 s.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -1846,10 +1856,6 @@
         "url": {
           "description": "Target endpoint URL.",
           "type": "string"
-        },
-        "verify_tls": {
-          "description": "Whether to verify peer TLS certificates.",
-          "type": "boolean"
         }
       },
       "required": [
@@ -1933,7 +1939,7 @@
         },
         "properties": {
           "additionalProperties": {
-            "$ref": "#/definitions/SecretString"
+            "$ref": "#/definitions/TextOrReference"
           },
           "description": "Further catalog and file IO properties, such as `s3.endpoint`, `s3.path-style-access`\nor `header.X-Iceberg-Access-Delegation`. A credential among them (`s3.secret-access-key`)\nmust be a deferred secret reference.",
           "type": "object"
@@ -2004,7 +2010,7 @@
         },
         "json_schemas": {
           "additionalProperties": {
-            "type": "string"
+            "$ref": "#/definitions/TextOrReference"
           },
           "description": "JSON Schemas typing events by their table name, which for an outbox event is its\nevent type: `\"order.placed\" = { file = \"schemas/order-placed.json\" }`. Holds each\nschema's text once the configuration is loaded.",
           "type": "object"
@@ -2327,12 +2333,12 @@
           "type": "string"
         },
         {
-          "const": "scram_sha256",
+          "const": "scram_sha_256",
           "description": "Salted challenge-response; the password never crosses the wire.",
           "type": "string"
         },
         {
-          "const": "scram_sha512",
+          "const": "scram_sha_512",
           "description": "SCRAM with SHA-512.",
           "type": "string"
         },
@@ -2791,12 +2797,6 @@
           "description": "Position by MySQL GTID set. Leave false for MariaDB.\n\nBinlog coordinates are server-local, so a file+position resume after a failover\nreads an unrelated point in an unrelated file. Enable this wherever failover is\npossible.",
           "type": "boolean"
         },
-        "handoff_overlap_drain_budget_ms": {
-          "description": "Wall-clock budget in milliseconds for draining overlap events during snapshot-to-stream\nhandoff deduplication.\n\nDuring handoff, the connector polls the stream for events that overlap between the\nsnapshot consistent-read LSN and the stream start position. For high-traffic tables\nwith large batches, a hard poll-count cap can be exhausted before overlap is fully\ndrained, silently delivering duplicate rows.\n\nThis budget replaces the legacy hard-coded `polls < 8` cap with an explicit\nwall-clock limit. When the budget is exhausted with remaining overlap events,\na `tracing::warn!` is emitted with the residual count.\n\nSet to `0` to disable the budget (unlimited drain time — not recommended\nfor latency-sensitive deployments). Default: `stream_poll_interval_ms * 8`.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
         "host": {
           "description": "Server hostname or IP.",
           "type": "string"
@@ -2986,7 +2986,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "AES-256-GCM encryption to `enc:v1:<nonce>:<ciphertext>`, reversible with\n`decrypt` and the same key.\n\nCiphertexts are bound to `table + JSON path` as associated data, so a value\nrelocated to another column fails authentication instead of decrypting as\nauthentic. **Non-deterministic** — a fresh nonce per call means the same input\nencrypts differently every time, so never apply it to a primary-key column or\nto any field a downstream deduplicates on.",
+          "description": "AES-256-GCM encryption to `enc:v1:<nonce>:<ciphertext>`, reversible with\n`decrypt` and the same key.\n\nCiphertexts are bound to `table + JSON path` as associated data, so a value moved to\nanother table or column fails authentication; one swapped between two rows of the\nsame column does not. **Non-deterministic** — a fresh nonce per call means the same input\nencrypts differently every time, so it is refused on a primary-key column and does\nnot suit any field a downstream deduplicates on.",
           "properties": {
             "key": {
               "$ref": "#/definitions/SecretString"
@@ -3051,12 +3051,6 @@
         "gtid_mode_enabled": {
           "description": "Position by MySQL GTID set. Leave false for MariaDB.\n\nBinlog coordinates are server-local, so a file+position resume after a failover\nreads an unrelated point in an unrelated file. Enable this wherever failover is\npossible.",
           "type": "boolean"
-        },
-        "handoff_overlap_drain_budget_ms": {
-          "description": "Wall-clock budget in milliseconds for draining overlap events during snapshot-to-stream\nhandoff deduplication.\n\nDuring handoff, the connector polls the stream for events that overlap between the\nsnapshot consistent-read LSN and the stream start position. For high-traffic tables\nwith large batches, a hard poll-count cap can be exhausted before overlap is fully\ndrained, silently delivering duplicate rows.\n\nThis budget replaces the legacy hard-coded `polls < 8` cap with an explicit\nwall-clock limit. When the budget is exhausted with remaining overlap events,\na `tracing::warn!` is emitted with the residual count.\n\nSet to `0` to disable the budget (unlimited drain time — not recommended\nfor latency-sensitive deployments). Default: `stream_poll_interval_ms * 8`.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
         },
         "host": {
           "description": "Server hostname or IP.",
@@ -3234,7 +3228,7 @@
               "type": "integer"
             },
             "batch_retry_time_budget_ms": {
-              "description": "Hard wall-clock retry budget per flushed batch in milliseconds.\nOnce exceeded, remaining retries/salvage attempts fail closed to prevent retry storms.",
+              "description": "Hard wall-clock retry budget per flushed batch in milliseconds.\nA retry whose wait would exceed it is not made: the flush fails and the pipeline retries\nthe batch under its recovery policy.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -3249,6 +3243,13 @@
                 }
               ],
               "description": "Optional bearer token used for Authorization header."
+            },
+            "ca_cert_file": {
+              "description": "PEM file with the private CA that signed the receiver's certificate. Trusted in\naddition to the public ones; read once, at startup.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "codec": {
               "anyOf": [
@@ -3311,7 +3312,7 @@
               "description": "[Standard Webhooks](https://www.standardwebhooks.com/) request signing.\n\nAbsent by default, because there is no key to default to. Configure it whenever the\nreceiver is not you: `bearer_token` proves the sender holds a secret, but it does\nnot prove the body is unaltered, and it is replayable by anyone who captures a\nrequest or reads a proxy log."
             },
             "tcp_keepalive_secs": {
-              "description": "TCP keep-alive interval in seconds.  `null` disables keep-alive probes.\nRecommended: 30 s on cloud environments where NAT/LB tables expire idle\nconnections in < 60 s.",
+              "description": "TCP keep-alive interval in seconds.\nRecommended: 30 s on cloud environments where NAT/LB tables expire idle\nconnections in < 60 s.",
               "format": "uint64",
               "minimum": 0,
               "type": [
@@ -3332,10 +3333,6 @@
             "url": {
               "description": "Target endpoint URL.",
               "type": "string"
-            },
-            "verify_tls": {
-              "description": "Whether to verify peer TLS certificates.",
-              "type": "boolean"
             }
           },
           "required": [
@@ -3515,7 +3512,7 @@
             },
             "json_schemas": {
               "additionalProperties": {
-                "type": "string"
+                "$ref": "#/definitions/TextOrReference"
               },
               "description": "JSON Schemas typing events by their table name, which for an outbox event is its\nevent type: `\"order.placed\" = { file = \"schemas/order-placed.json\" }`. Holds each\nschema's text once the configuration is loaded.",
               "type": "object"
@@ -4150,7 +4147,7 @@
         "url": {
           "anyOf": [
             {
-              "$ref": "#/definitions/SecretString"
+              "$ref": "#/definitions/TextOrReference"
             }
           ],
           "description": "PostgreSQL connection URL used for the durable state backend.\n\nThe URL typically embeds credentials (`postgres://user:pass@host/db`);\nit is stored as a `SecretString` so it is redacted from logs and\nconfig-dump endpoints.  Use an env-var reference\n(`{ env = \"POSTGRES_STATE_URL\" }`) instead of an inline value."
@@ -4188,7 +4185,7 @@
         "url": {
           "anyOf": [
             {
-              "$ref": "#/definitions/SecretString"
+              "$ref": "#/definitions/TextOrReference"
             }
           ],
           "description": "Redis connection URL, e.g. `redis://localhost:6379` or\n`rediss://user:password@host:6380` for TLS.\n\nThe URL may embed credentials; it is stored as a `SecretString` so it\nis redacted from logs and config-dump endpoints."
@@ -4731,7 +4728,7 @@
               "type": "integer"
             },
             "batch_retry_time_budget_ms": {
-              "description": "Hard wall-clock retry budget per flushed batch in milliseconds.\nOnce exceeded, remaining retries/salvage attempts fail closed to prevent retry storms.",
+              "description": "Hard wall-clock retry budget per flushed batch in milliseconds.\nA retry whose wait would exceed it is not made: the flush fails and the pipeline retries\nthe batch under its recovery policy.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -4746,6 +4743,13 @@
                 }
               ],
               "description": "Optional bearer token used for Authorization header."
+            },
+            "ca_cert_file": {
+              "description": "PEM file with the private CA that signed the receiver's certificate. Trusted in\naddition to the public ones; read once, at startup.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "codec": {
               "anyOf": [
@@ -4804,7 +4808,7 @@
               "description": "[Standard Webhooks](https://www.standardwebhooks.com/) request signing.\n\nAbsent by default, because there is no key to default to. Configure it whenever the\nreceiver is not you: `bearer_token` proves the sender holds a secret, but it does\nnot prove the body is unaltered, and it is replayable by anyone who captures a\nrequest or reads a proxy log."
             },
             "tcp_keepalive_secs": {
-              "description": "TCP keep-alive interval in seconds.  `null` disables keep-alive probes.\nRecommended: 30 s on cloud environments where NAT/LB tables expire idle\nconnections in < 60 s.",
+              "description": "TCP keep-alive interval in seconds.\nRecommended: 30 s on cloud environments where NAT/LB tables expire idle\nconnections in < 60 s.",
               "format": "uint64",
               "minimum": 0,
               "type": [
@@ -4825,10 +4829,6 @@
             "url": {
               "description": "Target endpoint URL.",
               "type": "string"
-            },
-            "verify_tls": {
-              "description": "Whether to verify peer TLS certificates.",
-              "type": "boolean"
             }
           },
           "required": [
@@ -5002,7 +5002,7 @@
             },
             "json_schemas": {
               "additionalProperties": {
-                "type": "string"
+                "$ref": "#/definitions/TextOrReference"
               },
               "description": "JSON Schemas typing events by their table name, which for an outbox event is its\nevent type: `\"order.placed\" = { file = \"schemas/order-placed.json\" }`. Holds each\nschema's text once the configuration is loaded.",
               "type": "object"
@@ -5583,12 +5583,6 @@
               "description": "Position by MySQL GTID set. Leave false for MariaDB.\n\nBinlog coordinates are server-local, so a file+position resume after a failover\nreads an unrelated point in an unrelated file. Enable this wherever failover is\npossible.",
               "type": "boolean"
             },
-            "handoff_overlap_drain_budget_ms": {
-              "description": "Wall-clock budget in milliseconds for draining overlap events during snapshot-to-stream\nhandoff deduplication.\n\nDuring handoff, the connector polls the stream for events that overlap between the\nsnapshot consistent-read LSN and the stream start position. For high-traffic tables\nwith large batches, a hard poll-count cap can be exhausted before overlap is fully\ndrained, silently delivering duplicate rows.\n\nThis budget replaces the legacy hard-coded `polls < 8` cap with an explicit\nwall-clock limit. When the budget is exhausted with remaining overlap events,\na `tracing::warn!` is emitted with the residual count.\n\nSet to `0` to disable the budget (unlimited drain time — not recommended\nfor latency-sensitive deployments). Default: `stream_poll_interval_ms * 8`.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
             "host": {
               "description": "Server hostname or IP.",
               "type": "string"
@@ -5714,12 +5708,6 @@
             "gtid_mode_enabled": {
               "description": "Position by MySQL GTID set. Leave false for MariaDB.\n\nBinlog coordinates are server-local, so a file+position resume after a failover\nreads an unrelated point in an unrelated file. Enable this wherever failover is\npossible.",
               "type": "boolean"
-            },
-            "handoff_overlap_drain_budget_ms": {
-              "description": "Wall-clock budget in milliseconds for draining overlap events during snapshot-to-stream\nhandoff deduplication.\n\nDuring handoff, the connector polls the stream for events that overlap between the\nsnapshot consistent-read LSN and the stream start position. For high-traffic tables\nwith large batches, a hard poll-count cap can be exhausted before overlap is fully\ndrained, silently delivering duplicate rows.\n\nThis budget replaces the legacy hard-coded `polls < 8` cap with an explicit\nwall-clock limit. When the budget is exhausted with remaining overlap events,\na `tracing::warn!` is emitted with the residual count.\n\nSet to `0` to disable the budget (unlimited drain time — not recommended\nfor latency-sensitive deployments). Default: `stream_poll_interval_ms * 8`.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
             },
             "host": {
               "description": "Server hostname or IP.",
@@ -6147,12 +6135,6 @@
                   "description": "Position by MySQL GTID set. Leave false for MariaDB.\n\nBinlog coordinates are server-local, so a file+position resume after a failover\nreads an unrelated point in an unrelated file. Enable this wherever failover is\npossible.",
                   "type": "boolean"
                 },
-                "handoff_overlap_drain_budget_ms": {
-                  "description": "Wall-clock budget in milliseconds for draining overlap events during snapshot-to-stream\nhandoff deduplication.\n\nDuring handoff, the connector polls the stream for events that overlap between the\nsnapshot consistent-read LSN and the stream start position. For high-traffic tables\nwith large batches, a hard poll-count cap can be exhausted before overlap is fully\ndrained, silently delivering duplicate rows.\n\nThis budget replaces the legacy hard-coded `polls < 8` cap with an explicit\nwall-clock limit. When the budget is exhausted with remaining overlap events,\na `tracing::warn!` is emitted with the residual count.\n\nSet to `0` to disable the budget (unlimited drain time — not recommended\nfor latency-sensitive deployments). Default: `stream_poll_interval_ms * 8`.",
-                  "format": "uint64",
-                  "minimum": 0,
-                  "type": "integer"
-                },
                 "host": {
                   "description": "Server hostname or IP.",
                   "type": "string"
@@ -6298,12 +6280,6 @@
                 "gtid_mode_enabled": {
                   "description": "Position by MySQL GTID set. Leave false for MariaDB.\n\nBinlog coordinates are server-local, so a file+position resume after a failover\nreads an unrelated point in an unrelated file. Enable this wherever failover is\npossible.",
                   "type": "boolean"
-                },
-                "handoff_overlap_drain_budget_ms": {
-                  "description": "Wall-clock budget in milliseconds for draining overlap events during snapshot-to-stream\nhandoff deduplication.\n\nDuring handoff, the connector polls the stream for events that overlap between the\nsnapshot consistent-read LSN and the stream start position. For high-traffic tables\nwith large batches, a hard poll-count cap can be exhausted before overlap is fully\ndrained, silently delivering duplicate rows.\n\nThis budget replaces the legacy hard-coded `polls < 8` cap with an explicit\nwall-clock limit. When the budget is exhausted with remaining overlap events,\na `tracing::warn!` is emitted with the residual count.\n\nSet to `0` to disable the budget (unlimited drain time — not recommended\nfor latency-sensitive deployments). Default: `stream_poll_interval_ms * 8`.",
-                  "format": "uint64",
-                  "minimum": 0,
-                  "type": "integer"
                 },
                 "host": {
                   "description": "Server hostname or IP.",
@@ -6726,6 +6702,17 @@
         }
       ]
     },
+    "TextOrReference": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/definitions/SecretString"
+        }
+      ],
+      "description": "How the schema describes a value that is a credential only sometimes: the loader decides\nby its content or key, so an editor accepts both spellings."
+    },
     "TopicNamingConfig": {
       "additionalProperties": false,
       "description": "How rendered topic names are made legal.",
@@ -6749,7 +6736,7 @@
       "oneOf": [
         {
           "additionalProperties": false,
-          "description": "Replace `after` with `after[field]` when that value is an object.",
+          "description": "Replace the row with the object in `field`, or the text of one.\n\nApplied to `after`, and to a full `before` image that has the document.",
           "properties": {
             "field": {
               "type": "string"
@@ -6767,7 +6754,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Merge object fields from `after[field]` into `after`.",
+          "description": "Merge the fields of the object in `field`, or the text of one, into the row.\n\nApplied to `after`, and to a full `before` image that has the document.",
           "properties": {
             "field": {
               "type": "string"
@@ -6813,6 +6800,7 @@
               "type": "array"
             },
             "include_tables": {
+              "description": "Table patterns, matched like `when.tables`.",
               "items": {
                 "type": "string"
               },
@@ -6856,7 +6844,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Project event metadata into `after[target_field]` object.",
+          "description": "Project event metadata into the `after[target_field]` object.\n\nA delete or truncate has no `after` and passes unchanged.",
           "properties": {
             "fields": {
               "items": {
@@ -6879,7 +6867,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Materialize deterministic key material into `after[target_field]`.",
+          "description": "Materialize deterministic key material into `after[target_field]`.\n\nA delete or truncate has no `after` and passes unchanged.",
           "properties": {
             "source": {
               "anyOf": [
@@ -6903,7 +6891,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Mask, hash or encrypt fields by dotted JSON path.\n\n```toml\n[[pipeline.transforms]]\nname = \"redact_pii\"\n[[pipeline.transforms.actions]]\ntype = \"mask\"\n  [pipeline.transforms.actions.rules]\n  email          = { type = \"redact\", placeholder = \"***\" }\n  ssn            = { type = \"hmac_sha256\", key = { env = \"PII_HMAC_KEY\" } }\n  \"emails.*\"     = { type = \"redact\" }\n  card_number    = { type = \"truncate\", keep = 4 }\n```\n\nA trailing `.*` matches every child one level down — the only way to cover a\nvariable-length array, since enumerating `emails.0`, `emails.1`, … leaks\nwhatever the operator did not guess. A rule on an object- or array-valued field\nmasks the whole subtree.",
+          "description": "Mask, hash or encrypt fields by dotted JSON path.\n\n```toml\n[[pipeline.transforms]]\nname = \"redact_pii\"\n[[pipeline.transforms.actions]]\ntype = \"mask\"\n  [pipeline.transforms.actions.rules]\n  email          = { type = \"redact\", placeholder = \"***\" }\n  ssn            = { type = \"hmac_sha256\", key = { env = \"PII_HMAC_KEY\" } }\n  \"emails.*\"     = { type = \"redact\" }\n  card_number    = { type = \"truncate\", keep = 4 }\n```\n\nA trailing `.*` matches every child one level down — the only way to cover a\nvariable-length array, since enumerating `emails.0`, `emails.1`, … leaks\nwhatever the operator did not guess. A rule that matches an object or array masks\nall of it.\n\n`redact`, `null`, `truncate` and `encrypt` are refused on a primary-key column, where\nthey would leave rows that cannot be told apart.",
           "properties": {
             "default_rule": {
               "anyOf": [
@@ -6936,7 +6924,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Copy, rename, remove and set fields by dotted JSON path.",
+          "description": "Copy, rename, remove and set fields by dotted JSON path.\n\nRenaming a primary-key column to another top-level name renames the key with it.",
           "properties": {
             "copy": {
               "description": "`[from, to]` pairs; the source value is copied and left in place.",
@@ -6975,7 +6963,7 @@
               "type": "object"
             },
             "strict": {
-              "description": "Fail the event when a source or removal path is missing (default: `false`).\n\nOff, a renamed-away column silently produces no output field. On, it is a\ntransform error routed through `runtime.transform_error_policy`.",
+              "description": "Fail the event when a source or removal path is missing from a complete row\n(default: `false`). A key-only pre-image, a schema change and a column the source\nreported as unavailable are not failures.\n\nOff, a renamed-away column silently produces no output field. On, it is a\ntransform error routed through `runtime.transform_error_policy`.",
               "type": "boolean"
             },
             "type": {
@@ -6993,7 +6981,7 @@
           "description": "Unwrap the transactional-outbox pattern.\n\nAn `INSERT` into `table` whose row carries `aggregate_id`, `event_type` and\n`payload` is rewritten into the domain event it represents: `event.table`\nbecomes the `event_type`, `after` becomes the `payload`, and `aggregate_id`\nbecomes the key — so each aggregate keeps its own ordering downstream.\n\nOnly `INSERT` is treated as a domain event; an `UPDATE` or `DELETE` against the\noutbox table is a cleanup job's housekeeping and passes through untouched.",
           "properties": {
             "table": {
-              "description": "The table outbox rows are written to, e.g. `outbox_events`.",
+              "description": "The table outbox rows are written to, matched like `when.tables`.",
               "type": "string"
             },
             "type": {
@@ -7095,12 +7083,14 @@
           "type": "array"
         },
         "schemas": {
+          "description": "Schema names, matched whole and ignoring case.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "tables": {
+          "description": "Table patterns, matched like `[[pipeline.routes]]`: a case-insensitive glob on\n`schema.table`. A pattern without a schema matches the table in any schema.",
           "items": {
             "type": "string"
           },
@@ -7190,7 +7180,7 @@
       "additionalProperties": false,
       "properties": {
         "fuel_yield_interval": {
-          "description": "Cooperative async yield interval in fuel units (`None` disables fuel).\nMaps to `rustcdc::WasmConfig::fuel_async_yield_interval`.",
+          "description": "Cooperative async yield interval in fuel units (`None` disables fuel).",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -7205,13 +7195,13 @@
           "type": "integer"
         },
         "max_event_bytes": {
-          "description": "Maximum accepted serialized event size passed to the wasm module (bytes).\nEnforced by cdc-server before invoking the WASM runtime.",
+          "description": "Maximum serialized event size passed to the module (bytes). A larger event is a\ntransform error. The guest holds the input, its parsed form and its output at once,\nso keep this well under `max_memory_bytes`.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "max_memory_bytes": {
-          "description": "Maximum allowed linear memory size for one transform instance (bytes).\nConverted to megabytes when passed to `rustcdc::WasmConfig::memory_limit_mb`.",
+          "description": "Maximum allowed linear memory size for one transform instance (bytes).\nA Rust module needs a little over 1 MiB before it allocates anything.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -7224,7 +7214,7 @@
           ]
         },
         "timeout_ms": {
-          "description": "Timeout in milliseconds for a single transform invocation.\nMaps to `rustcdc::WasmConfig::timeout_ms`.",
+          "description": "Timeout in milliseconds for a single transform invocation.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"

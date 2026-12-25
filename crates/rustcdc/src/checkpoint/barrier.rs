@@ -595,7 +595,6 @@ mod tests {
         assert_eq!(accepted, 100);
         assert_eq!(committed, 100);
         assert_eq!(barrier.state(), BarrierState::Committed);
-        assert!(checkpoint.history_len() > 0);
 
         let loaded = checkpoint.load().await.unwrap().unwrap();
         let encoded = loaded.encode().unwrap();

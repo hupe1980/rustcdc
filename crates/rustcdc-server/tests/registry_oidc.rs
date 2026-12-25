@@ -7,6 +7,9 @@
 //! after startup that is. The library's registry client is consulted on every new subject
 //! and schema id for as long as it lives.
 
+#[path = "fixtures/private_pki.rs"]
+mod private_pki;
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -282,42 +285,9 @@ struct Server {
     mock: Arc<Mock>,
 }
 
-/// A private CA, and a certificate for 127.0.0.1 it signs. The validity is short because
-/// the macOS platform verifier enforces the CA/Browser Forum limit even for an extra root.
-fn private_pki() -> (String, String, String) {
-    use rcgen::{
-        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-        KeyUsagePurpose,
-    };
-    let now = time::OffsetDateTime::now_utc();
-    let window = |params: &mut CertificateParams| {
-        params.not_before = now - time::Duration::days(1);
-        params.not_after = now + time::Duration::days(30);
-    };
-
-    let mut ca = CertificateParams::new(Vec::<String>::new()).expect("CA params");
-    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    window(&mut ca);
-    let ca_key = KeyPair::generate().expect("CA key");
-    let ca_cert = ca.self_signed(&ca_key).expect("CA certificate");
-    let issuer = Issuer::new(ca, ca_key);
-
-    let mut leaf = CertificateParams::new(vec!["127.0.0.1".to_string()]).expect("leaf params");
-    leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    window(&mut leaf);
-    let leaf_key = KeyPair::generate().expect("leaf key");
-    let leaf_cert = leaf
-        .signed_by(&leaf_key, &issuer)
-        .expect("leaf certificate");
-
-    (ca_cert.pem(), leaf_cert.pem(), leaf_key.serialize_pem())
-}
-
 async fn serve(mock: Mock) -> Server {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let (ca_pem, cert_pem, key_pem) = private_pki();
+    let (ca_pem, cert_pem, key_pem) = private_pki::private_pki();
     let mock = Arc::new(mock);
     let app = Router::new()
         .route("/oauth/token", post(token))
@@ -466,6 +436,33 @@ async fn a_schema_with_data_contract_rules_is_refused() {
         .expect_err("the rules cannot be applied");
     assert_eq!(error.kind(), rustcdc::core::ErrorKind::Terminal, "{error}");
     assert!(error.to_string().contains("encrypt-ssn"), "{error}");
+}
+
+/// The Kafka sink reads a key as naming a row: a keyless delete with one is tombstoned, and
+/// compaction then erases every record of every keyless table that shares it.
+#[tokio::test]
+async fn no_registry_codec_gives_a_keyless_event_a_key() {
+    let server = serve(Mock::default()).await;
+    for kind in [
+        "avro_confluent",
+        "json_schema_confluent",
+        "protobuf_confluent",
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        load_config(dir.path(), &server, "confluent", "", "");
+        let path = dir.path().join("cdc.toml");
+        let text = std::fs::read_to_string(&path).expect("config");
+        std::fs::write(&path, text.replace("protobuf_confluent", kind)).expect("config");
+        let config = rustcdc_server::config::load(&path).expect("the configuration loads");
+        let codec = build_codec(&config).await.expect("the codec builds");
+
+        let keyed = codec.encode_async(&event(1)).await.expect("encodes");
+        assert!(keyed.key.is_some(), "{kind}");
+        let mut keyless = event(1);
+        keyless.primary_key = None;
+        let keyless = codec.encode_async(&keyless).await.expect("encodes");
+        assert_eq!(keyless.key, None, "{kind}");
+    }
 }
 
 async fn first_event_after_the_startup_token_expired(flavor: &str, routing: &str) -> Arc<Mock> {

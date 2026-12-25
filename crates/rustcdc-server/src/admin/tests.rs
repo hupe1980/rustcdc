@@ -511,7 +511,7 @@ pub(super) async fn raise_test_signal(admin: &AdminState, signal_id: &str, corre
 
 pub(super) async fn open_notification_stream(
     admin: &AdminState,
-    last_event_id: Option<u64>,
+    last_event_id: Option<&str>,
 ) -> axum::response::Response {
     let mut read_headers = HeaderMap::new();
     read_headers.insert(
@@ -521,7 +521,7 @@ pub(super) async fn open_notification_stream(
     if let Some(id) = last_event_id {
         read_headers.insert(
             "last-event-id",
-            HeaderValue::from_str(&id.to_string()).expect("valid header"),
+            HeaderValue::from_str(id).expect("valid header"),
         );
     }
     notifications_stream_authed(
@@ -606,15 +606,9 @@ pub(super) async fn the_config_endpoint_requires_a_read_token() {
 
 /// A panicking handler answers `500`, and does not leak the panic payload.
 ///
-/// Without the guard a panic unwinds into tokio, which aborts the task: the client gets a
-/// connection reset with no status and no body, and nothing reaches the log — so the
-/// failure is indistinguishable from a network fault and gets diagnosed as one. This is
-/// not hypothetical; see `a_multi_byte_message_across_the_audit_budget_does_not_panic`
-/// for the defect that reached this path from outside.
-///
-/// The guard is exercised through `panic_guard()` — the same constructor `router()`
-/// applies — rather than through a route that exists in production, because none of them
-/// should ever panic.
+/// Without the guard the client gets a connection reset and nothing reaches the log, which reads as
+/// a network fault. Exercised through `panic_guard()`, the constructor `router()` applies, because
+/// no route in production should ever panic.
 #[tokio::test]
 pub(super) async fn a_panicking_admin_handler_answers_500_without_leaking_the_payload() {
     use axum::routing::get;
@@ -751,7 +745,7 @@ pub(super) async fn admin_state_stores_redacted_config_json() {
             "Bearer top-secret".to_string(),
         )]),
         bearer_token: Some(rustcdc::SecretString::new("top-secret-token")),
-        verify_tls: true,
+        ca_cert_file: None,
         pool_max_idle_per_host: 10,
         pool_idle_timeout_secs: None,
         tcp_keepalive_secs: None,
@@ -826,11 +820,9 @@ pub(super) fn alert_rules_file_contains_expected_slo_gates() {
     assert!(rules.contains("CDCAdminControlPlaneDown"));
     assert!(rules.contains("CDCAdminManifestStaleBlocked"));
     assert!(rules.contains("CDCAdminRevokedTokenUseDetected"));
-    assert!(rules.contains("CDCAdminShutdownCompletionErrors"));
     assert!(rules.contains("CDCReconciliationRecoveryDetected"));
     assert!(rules.contains("CDCReconciliationRecoveryProofFailed"));
-    assert!(rules.contains("CDCAdminAuthAbuse"));
-    assert!(rules.contains("CDCAdminRateLimiterContentionHigh"));
+    assert!(rules.contains("CDCAdminRateLimited"));
     assert!(rules.contains("CDCDataCorrectnessDegradation"));
     assert!(rules.contains("CDCHttpBatchOldestEventAgeHigh"));
     assert!(rules.contains("CDCRuntimeRecoverableBreakerOpen"));
@@ -882,18 +874,13 @@ pub(super) async fn an_unparseable_signal_record_still_lets_the_offset_advance()
     );
 }
 
-/// An action still in flight past its budget must hold the offset **and** stay unledgered.
+/// An action still in flight past its budget must hold the offset **and** stay unledgered: a ledger
+/// entry written at dispatch would, after a crash here, leave the command recorded and never
+/// executed.
 ///
-/// This is the ordering that separates the fix from the defect. If the ledger entry were
-/// written when the record was dispatched rather than when its action settled, this record
-/// would be marked processed while still running — and a crash here would leave it
-/// committed-in-the-ledger and never executed, which is the original at-most-once loss with
-/// extra steps.
-///
-/// The stall is constructed rather than waited for: a `STARTED` lifecycle entry with no
-/// terminal entry is exactly what an in-flight action looks like to
-/// `latest_signal_action_state`, and the in-flight guard makes the dispatch return
-/// `ExistingState` instead of starting a second one.
+/// The stall is constructed rather than waited for: a `STARTED` lifecycle entry with no terminal
+/// entry is what an in-flight action looks like to `latest_signal_action_state`, and the in-flight
+/// guard makes the dispatch return `ExistingState`.
 #[tokio::test]
 pub(super) async fn an_action_still_running_holds_the_offset_and_is_not_ledgered() {
     let cfg = sample_config();
@@ -1237,7 +1224,7 @@ pub(super) async fn a_panicking_signal_action_does_not_kill_the_worker() {
     // `signal_action_requires_async_worker` excludes `log_marker`, which completes inline
     // in `execute_signal_action_envelope` and would never exercise the recovery path.
     admin
-        .process_source_signal_ingress_payload(
+        .process_signal_ingress_payload(
             serde_json::json!({
                 "signal_id": "sig-panics",
                 "action_type": "pause_snapshot",
@@ -1245,6 +1232,7 @@ pub(super) async fn a_panicking_signal_action_does_not_kill_the_worker() {
             })
             .to_string()
             .as_bytes(),
+            SignalIngressSource::Kafka,
         )
         .await;
 
@@ -1275,7 +1263,7 @@ pub(super) async fn a_panicking_signal_action_does_not_kill_the_worker() {
 
     // And it must still do work: a following action reaches a terminal state.
     admin
-        .process_source_signal_ingress_payload(
+        .process_signal_ingress_payload(
             serde_json::json!({
                 "signal_id": "sig-after-panic",
                 "action_type": "log_marker",
@@ -1283,6 +1271,7 @@ pub(super) async fn a_panicking_signal_action_does_not_kill_the_worker() {
             })
             .to_string()
             .as_bytes(),
+            SignalIngressSource::Kafka,
         )
         .await;
     wait_for_signal_state(&admin, "sig-after-panic", "log_marker", "COMPLETED").await;
@@ -1721,13 +1710,9 @@ async fn notifications_stream_replays_the_backlog_and_stays_open() {
     );
 }
 
-/// **The defect this closes.** The endpoint advertised `text/event-stream` but wrote
-/// a snapshot of the ring buffer and closed. A client that connected and waited never
-/// saw anything else; `EventSource` turned it into a reconnect-per-notification poll
-/// with full re-delivery each time.
-///
-/// This asserts the property that was missing: an event raised *after* the client
-/// connected arrives on the open connection.
+/// An event raised *after* the client connected arrives on the open connection: a snapshot of the
+/// ring buffer followed by a close would turn `EventSource` into a poll that re-delivers everything
+/// each time.
 #[tokio::test]
 async fn notifications_stream_delivers_events_raised_after_connecting() {
     let cfg = sample_config();
@@ -1765,9 +1750,15 @@ async fn notifications_stream_resumes_after_the_last_event_id() {
     raise_test_signal(&admin, "sig-old-1", "corr-old-1").await;
 
     // Everything already recorded is at or below this sequence.
-    let high_water = admin.data.read().await.audit_entries_total;
+    let high_water = {
+        let data = admin.data.read().await;
+        collect_control_notifications(&data)
+            .last()
+            .unwrap()
+            .event_id()
+    };
 
-    let stream_response = open_notification_stream(&admin, Some(high_water)).await;
+    let stream_response = open_notification_stream(&admin, Some(&high_water)).await;
     let reader = tokio::spawn(async move { read_sse_frames(stream_response, 1).await });
 
     raise_test_signal(&admin, "sig-new-1", "corr-new-1").await;
@@ -2746,35 +2737,6 @@ async fn signal_lifecycle_conformance_matrix_for_http_file_kafka_and_source_ingr
             .is_some()
     );
 
-    let source_exec_payload = serde_json::to_vec(&serde_json::json!({
-        "signal_id": "sig-matrix-source-exec-1",
-        "correlation_id": "corr-matrix-source-exec-1",
-        "action_type": "execute_snapshot",
-        "tables": ["public.orders"],
-        "message": "matrix source execute",
-        "additional_data": {"ingress": "source"},
-    }))
-    .expect("serialize source matrix execute payload");
-    assert!(
-        admin
-            .process_source_signal_ingress_payload(source_exec_payload.as_slice())
-            .await
-    );
-
-    let source_log_payload = serde_json::to_vec(&serde_json::json!({
-        "signal_id": "sig-matrix-source-log-1",
-        "correlation_id": "corr-matrix-source-log-1",
-        "action_type": "log_marker",
-        "message": "matrix source log",
-        "additional_data": {"ingress": "source"},
-    }))
-    .expect("serialize source matrix log payload");
-    assert!(
-        admin
-            .process_source_signal_ingress_payload(source_log_payload.as_slice())
-            .await
-    );
-
     wait_for_signal_state(&admin, "sig-matrix-http-1", "execute_snapshot", "ABORTED").await;
     wait_for_signal_state(
         &admin,
@@ -2792,14 +2754,6 @@ async fn signal_lifecycle_conformance_matrix_for_http_file_kafka_and_source_ingr
     )
     .await;
     wait_for_signal_state(&admin, "sig-matrix-kafka-log-1", "log_marker", "COMPLETED").await;
-    wait_for_signal_state(
-        &admin,
-        "sig-matrix-source-exec-1",
-        "execute_snapshot",
-        "ABORTED",
-    )
-    .await;
-    wait_for_signal_state(&admin, "sig-matrix-source-log-1", "log_marker", "COMPLETED").await;
     sleep(Duration::from_millis(500)).await;
 
     let data = admin.data.read().await;
@@ -2874,37 +2828,6 @@ async fn signal_lifecycle_conformance_matrix_for_http_file_kafka_and_source_ingr
         kafka_log.iter().filter(|n| n.state == "COMPLETED").count(),
         1,
         "kafka log marker must emit exactly one terminal notification"
-    );
-
-    let source_exec: Vec<_> = notifications
-        .iter()
-        .filter(|n| {
-            n.signal_id == "sig-matrix-source-exec-1" && n.action_type == "execute_snapshot"
-        })
-        .collect();
-    assert!(source_exec.iter().any(|n| n.state == "STARTED"));
-    assert!(source_exec.iter().any(|n| n.state == "IN_PROGRESS"));
-    assert!(source_exec.iter().any(|n| n.state == "ABORTED"));
-    assert_eq!(
-        source_exec.iter().filter(|n| n.state == "ABORTED").count(),
-        1,
-        "source execute must emit exactly one terminal notification"
-    );
-
-    let source_log: Vec<_> = notifications
-        .iter()
-        .filter(|n| n.signal_id == "sig-matrix-source-log-1" && n.action_type == "log_marker")
-        .collect();
-    assert!(source_log.iter().any(|n| n.state == "STARTED"));
-    assert!(source_log.iter().any(|n| n.state == "COMPLETED"));
-    assert!(
-        source_log.iter().all(|n| n.state != "IN_PROGRESS"),
-        "source log marker lifecycle must not emit IN_PROGRESS"
-    );
-    assert_eq!(
-        source_log.iter().filter(|n| n.state == "COMPLETED").count(),
-        1,
-        "source log marker must emit exactly one terminal notification"
     );
 
     let slo = slo_json(&data);
@@ -3756,12 +3679,8 @@ async fn a_redelivered_signal_record_is_not_executed_twice() {
     );
 }
 
-/// A record that was never decided must be re-executed after a restart.
-///
-/// The mirror of the test above, and the half that catches an over-eager ledger: if
-/// `mark_signal_ingress_processed` were called before the action ran rather than after it,
-/// this record would be skipped and the command lost — which is the original defect
-/// wearing the fix's clothes.
+/// A record that was never decided must be re-executed after a restart: a
+/// `mark_signal_ingress_processed` called before the action ran would lose the command.
 #[tokio::test]
 async fn an_undelivered_signal_record_still_runs_after_a_restart() {
     let cfg = sample_config();

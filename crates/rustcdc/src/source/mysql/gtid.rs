@@ -3,33 +3,25 @@
 //! # The problem a GTID set solves
 //!
 //! The DBLog watermark bracket asks one question of every live event: *could the chunk `SELECT`
-//! have seen this?* A binlog file-and-position answers it **wrongly** on MySQL, and the reason
-//! is in the commit pipeline rather than in this crate.
+//! have seen this?* A binlog file-and-position answers it **wrongly** on MySQL. With
+//! `binlog_order_commits = ON` (the default) a transaction is written to the binlog in the
+//! **flush** stage, where `File`/`Position` advance, and engine-committed afterwards. So a
+//! transaction can sit *below* a watermark and still be invisible to a `SELECT` that starts next.
 //!
-//! With `binlog_order_commits = ON` (the default) a transaction is written to the binlog in the
-//! **flush** stage and engine-committed afterwards. `SHOW MASTER STATUS`'s `File`/`Position`
-//! advance at the flush, so a transaction can sit *below* a watermark taken from them and still
-//! be invisible to a `SELECT` that starts next — the chunk then holds the row's pre-image, the
-//! position test does not suppress it, and the stale value is emitted over the newer one.
-//!
-//! `Executed_Gtid_Set` is different: it is updated **after** the engine commit. A GTID present
-//! in it therefore belongs to a transaction whose rows are already visible, which is the safe
-//! direction and what makes the bracket sound:
+//! `Executed_Gtid_Set` is updated **after** the engine commit, so a GTID present in it belongs to a
+//! transaction whose rows are already visible:
 //!
 //! - low watermark = `Executed_Gtid_Set` read before the chunk read;
 //! - high watermark = `Executed_Gtid_Set` read after it;
 //! - an event is **inside** the bracket when its GTID is in `high` and not in `low`;
-//! - an event whose GTID is **not in `high`** committed after the chunk read finished, so the
-//!   chunk is emitted before it.
+//! - an event whose GTID is **not in `high`** committed after the chunk read finished, so the chunk
+//!   is emitted before it.
 //!
-//! Both bounds come from the set. Mixing them — a set-based lower bound with an ordinal upper
-//! bound — is unsound in a way that is easy to reach: an event inside the ordinal high bound but
-//! absent from `high`'s set committed *after* that read, and suppressing it would discard the
-//! newer value.
+//! Both bounds come from the set: an event inside an ordinal high bound but absent from `high`'s
+//! set committed *after* that read, and suppressing it would discard the newer value.
 //!
-//! This is the mechanism Debezium's read-only incremental snapshot uses, and it requires
-//! `gtid_mode = ON`. Without it the connector falls back to the ordinal test and its documented
-//! residual window.
+//! This requires `gtid_mode = ON`. Without it the connector falls back to the ordinal test and its
+//! documented residual window.
 //!
 //! # Wire format
 //!
@@ -39,18 +31,26 @@
 //! ```
 //!
 //! Comma-separated per source uuid, each with one or more colon-separated intervals that are a
-//! single number or an inclusive `start-end` range. The server may fold the value across lines,
-//! so whitespace is insignificant.
+//! single number or an inclusive `start-end` range. The server may fold the value across lines, so
+//! whitespace is insignificant.
+//!
+//! MySQL 8.4 adds tags: `uuid:1-5:deploy:1-3` names transactions 1-5 without a tag and 1-3 under
+//! `deploy`. Each tag numbers its own transactions, so a tag belongs to the key, not the interval.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Write as _, str::FromStr as _};
 
-/// A parsed MySQL GTID set: per-source-uuid inclusive transaction-number intervals.
+use mysql_common::packets::Sid;
+
+/// A parsed MySQL GTID set: inclusive transaction-number intervals per `uuid` or `uuid:tag`.
+///
+/// The one reading of a GTID set in this connector: watermarks, the checkpoint's executed set
+/// and the dump request all go through it.
 ///
 /// Intervals are kept sorted and coalesced, so [`GtidSet::contains`] is a binary search and two
 /// sets built from equal contents compare equal however the server grouped them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct GtidSet {
-    /// Uuid (lowercased) → sorted, non-overlapping, non-adjacent `(start, end)` intervals.
+    /// `uuid` or `uuid:tag` (lowercased) → sorted, non-overlapping, non-adjacent `(start, end)` intervals.
     sources: BTreeMap<String, Vec<(u64, u64)>>,
 }
 
@@ -84,17 +84,24 @@ impl GtidSet {
                 .ok_or_else(|| format!("GTID set entry '{entry}' has no source uuid"))?
                 .to_ascii_lowercase();
 
-            let mut intervals = Vec::new();
-            for interval in parts {
-                intervals.push(parse_interval(interval, &entry)?);
+            let mut key = uuid.clone();
+            let mut intervals = 0;
+            for part in parts {
+                if part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                    key = format!("{uuid}:{}", part.to_ascii_lowercase());
+                    intervals = 0;
+                } else {
+                    let interval = parse_interval(part, &entry)?;
+                    sources.entry(key.clone()).or_default().push(interval);
+                    intervals += 1;
+                }
             }
-            if intervals.is_empty() {
+            if intervals == 0 {
                 return Err(format!(
-                    "GTID set entry '{entry}' names a source uuid with no transaction intervals"
+                    "GTID set entry '{entry}' names a source uuid or tag with no transaction \
+                     intervals"
                 ));
             }
-
-            sources.entry(uuid).or_default().extend(intervals);
         }
 
         for intervals in sources.values_mut() {
@@ -134,13 +141,77 @@ impl GtidSet {
         }
     }
 
+    /// Add every transaction of `other`.
+    pub(super) fn merge(&mut self, other: Self) {
+        for (source, intervals) in other.sources {
+            let held = self.sources.entry(source).or_default();
+            held.extend(intervals);
+            coalesce(held);
+        }
+    }
+
+    /// The set as `COM_BINLOG_DUMP_GTID` takes it. `mysql_common` owns the wire encoding.
+    pub(super) fn to_sids(&self) -> Result<Vec<Sid<'static>>, String> {
+        self.entries()
+            .map(|entry| {
+                Sid::from_str(&entry).map_err(|error| format!("invalid GTID '{entry}': {error}"))
+            })
+            .collect()
+    }
+
+    /// One `source:interval[:interval...]` per source. A one-transaction interval is written
+    /// `11`: MySQL rejects `11-11`.
+    fn entries(&self) -> impl Iterator<Item = String> + '_ {
+        self.sources.iter().map(|(source, intervals)| {
+            let mut entry = source.clone();
+            for (start, end) in intervals {
+                if start == end {
+                    let _ = write!(entry, ":{start}");
+                } else {
+                    let _ = write!(entry, ":{start}-{end}");
+                }
+            }
+            entry
+        })
+    }
+
+    /// Whether every transaction of this set is in `other`.
+    pub(super) fn is_subset_of(&self, other: &Self) -> bool {
+        let mut union = other.clone();
+        union.merge(self.clone());
+        union == *other
+    }
+
     /// `true` when the set names no transactions, which is what `gtid_mode = OFF` reports.
     pub(super) fn is_empty(&self) -> bool {
         self.sources.values().all(|intervals| intervals.is_empty())
     }
 }
 
-/// Split `uuid:seqno`, or `None` if it is not a single GTID.
+impl std::fmt::Display for GtidSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.entries().collect::<Vec<_>>().join(","))
+    }
+}
+
+/// Render one event's GTID: `uuid:gno`, or `uuid:tag:gno`.
+pub(super) fn format_gtid(sid: [u8; 16], tag: Option<&str>, gno: u64) -> String {
+    let sid = u128::from_be_bytes(sid);
+    let uuid = format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        sid >> 96,
+        (sid >> 80) & 0xffff,
+        (sid >> 64) & 0xffff,
+        (sid >> 48) & 0xffff,
+        sid & 0xffff_ffff_ffff,
+    );
+    match tag {
+        Some(tag) => format!("{uuid}:{tag}:{gno}"),
+        None => format!("{uuid}:{gno}"),
+    }
+}
+
+/// Split `uuid[:tag]:seqno`, or `None` if it is not a single GTID.
 ///
 /// Deliberately rejects a range (`uuid:1-5`) and a multi-interval GTID: an event carries one
 /// transaction, and accepting a range would answer the membership question about whichever end
@@ -198,7 +269,7 @@ fn coalesce(intervals: &mut Vec<(u64, u64)>) {
 
 #[cfg(test)]
 mod tests {
-    use super::GtidSet;
+    use super::{GtidSet, format_gtid};
 
     fn set(raw: &str) -> GtidSet {
         GtidSet::parse(raw).expect("parses")
@@ -351,5 +422,51 @@ mod tests {
         let high = set(&format!("{A}:1-10,{B}:1-3"));
         let gtid = format!("{B}:2");
         assert!(high.contains_gtid(&gtid) && !low.contains_gtid(&gtid));
+    }
+
+    /// Each tag numbers its own transactions. Read as untagged ones, `tag:1-1000` claims
+    /// untagged 1-1000 were executed, and the server never sends those after a restart.
+    #[test]
+    fn tagged_transactions_stay_under_their_tag() {
+        let mut executed = set(&format!("{A}:1-5:Deploy:1-1000:other:7"));
+        assert!(executed.contains_gtid(&format!("{A}:5")));
+        assert!(!executed.contains_gtid(&format!("{A}:6")));
+        assert!(executed.contains_gtid(&format!("{A}:deploy:6")));
+
+        executed.merge(set(&format!("{A}:6")));
+        executed.merge(set(&format!("{A}:deploy:1001")));
+        let rendered = executed.to_string();
+        assert_eq!(rendered, format!("{A}:1-6,{A}:deploy:1-1001,{A}:other:7"));
+        assert_eq!(set(&rendered), executed);
+
+        let sids = executed.to_sids().unwrap();
+        let sids: Vec<String> = sids.iter().map(ToString::to_string).collect();
+        assert_eq!(sids.join(","), rendered);
+        assert!(GtidSet::parse(&format!("{A}:1-5:deploy")).is_err());
+    }
+
+    #[test]
+    fn an_event_gtid_carries_its_tag() {
+        let sid = u128::from_str_radix(&A.replace('-', ""), 16)
+            .unwrap()
+            .to_be_bytes();
+        assert_eq!(format_gtid(sid, None, 23), format!("{A}:23"));
+        assert_eq!(
+            format_gtid(sid, Some("deploy"), 23),
+            format!("{A}:deploy:23")
+        );
+    }
+
+    /// Merging keeps every interval and coalesces neighbours, so the set stays one range
+    /// however many transactions the stream reads.
+    #[test]
+    fn merging_accumulates_and_stays_compact() {
+        let mut executed = set(&format!("{A}:1-10"));
+        for gno in 11..=500 {
+            executed.merge(set(&format!("{A}:{gno}")));
+        }
+        assert_eq!(executed.to_string(), format!("{A}:1-500"));
+        executed.merge(set(&format!("{A}:600,{B}:3")));
+        assert_eq!(executed.to_string(), format!("{A}:1-500:600,{B}:3"));
     }
 }

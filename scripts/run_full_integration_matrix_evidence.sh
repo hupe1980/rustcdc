@@ -268,13 +268,13 @@ sqlserver_suites=(
   "sqlserver window truncation|sqlserver_window_truncation_integration|sqlserver"
   "sqlserver idle window|sqlserver_idle_window_integration|sqlserver"
   "sqlserver handoff|sqlserver_handoff_integration|sqlserver"
+  "sqlserver change semantics|sqlserver_change_semantics_integration|sqlserver"
   "sqlserver process crash|runtime_sqlserver_process_crash_integration|sqlserver"
 )
 
 reliability_suites=(
   "reliability data loss detection|data_loss_detection|postgres,test-harnesses"
-  "reliability deterministic replay failure fixtures|deterministic_replay_failure_fixtures|postgres,test-harnesses"
-  "reliability deterministic replay golden fixtures|deterministic_replay_golden_fixtures|postgres,test-harnesses"
+  "reliability runtime recovery|runtime_recovery|postgres,test-harnesses"
   "reliability runtime health states|runtime_health_states|postgres,test-harnesses"
   "reliability fault injection soak matrix|fault_injection_soak_matrix|postgres,test-harnesses"
   "reliability wasm runtime integration|wasm_runtime_integration|postgres,wasm,test-harnesses"

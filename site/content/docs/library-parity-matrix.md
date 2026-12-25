@@ -1,167 +1,69 @@
 +++
-title = "rustcdc vs Debezium Engine, Supabase etl and go-mysql"
-description = "How rustcdc compares to Debezium Engine, Supabase etl, go-mysql and pglogrepl: capabilities it implements, its known limits, and its non-goals."
+title = "rustcdc compared with Debezium, Supabase etl and go-mysql"
+description = "How rustcdc compares with Debezium, Supabase etl, go-mysql and pglogrepl: databases, destinations, delivery, snapshots, and where another tool fits better."
 weight = 150
 +++
 
-rustcdc is an embeddable CDC library, so it is compared with other embeddable CDC libraries —
-Debezium Engine, Supabase `etl`, go-mysql and pglogrepl — not with managed CDC platforms. This
-page lists what it implements, where it is behind, its architectural limits, and what it
-deliberately does not do.
+Choose rustcdc for PostgreSQL, MySQL, MariaDB or SQL Server when you want a server without a JVM or
+a library inside a Rust application. Choose another tool when you need a database or destination
+that rustcdc does not have.
 
-## Which libraries is rustcdc compared with?
+Statements about other projects come from their own documentation, read on 25 December 2026:
+[Debezium 3.8](https://debezium.io/documentation/reference/stable/),
+[Supabase `etl`](https://supabase.github.io/etl/),
+[go-mysql](https://github.com/go-mysql-org/go-mysql) and
+[pglogrepl](https://github.com/jackc/pglogrepl).
 
-Primary comparators (library/protocol-level):
-- Debezium Engine (embedded Java mode) — the reference implementation for CDC semantics, and the
-  source of the DBLog incremental snapshot both projects implement
-- Supabase `etl` (Rust) — the closest thing to a peer: also embeddable, also at-least-once, also
-  built on PostgreSQL logical replication
-- go-mysql (Go)
-- python-mysql-replication (Python)
-- pglogrepl (Go)
-- wal2json (PostgreSQL output plugin in C)
+| | rustcdc | Debezium | Supabase `etl` | go-mysql | pglogrepl |
+|---|---|---|---|---|---|
+| **What it is** | Server and Rust crate | Kafka Connect connectors, a standalone server and an embeddable Java engine | Standalone replicator and Rust library | Go library | Go library |
+| **Runs on** | Native binary | JVM | Native binary | Your Go program | Your Go program |
+| **Databases** | PostgreSQL, MySQL, MariaDB, SQL Server; Snowflake in the library | These four and Oracle, Db2, MongoDB, Cassandra, CockroachDB, plus incubating ones | PostgreSQL 15–19 | MySQL, MariaDB | PostgreSQL |
+| **Destinations** | Kafka, Iceberg, Snowflake, Databricks, HTTP, files, or your own sink | Kafka through Kafka Connect; Debezium Server adds Kinesis, Pub/Sub, Pulsar, NATS, Redis, Iceberg, Databricks and more | ClickHouse, BigQuery, DuckLake, Snowflake, or your own | You write it | You write it |
+| **License** | MIT or Apache-2.0 | Apache-2.0 | Apache-2.0 | MIT | MIT |
 
-### How does rustcdc compare with Supabase `etl`?
+## Is rustcdc a replacement for Debezium?
 
-The comparison a Rust reader will make, checked against `etl`'s repository:
+For its four databases it can be, if a destination above suits you. Consumers see a difference:
+rustcdc has its own event format, and its
+[Debezium-compatible JSON](@/docs/debezium-json.md) is experimental and covers PostgreSQL rows only.
 
-| | Supabase `etl` | rustcdc |
+| | rustcdc | Debezium |
 |---|---|---|
-| Distribution | Git dependency only — **not published on crates.io** | crates.io |
-| PostgreSQL client | `tokio-postgres` and `postgres-replication` from a **fork** (`iambriccardo/rust-postgres`, pinned by revision) | stock `tokio-postgres`, plus a replication client this crate implements over the documented wire protocol |
-| Sources | PostgreSQL 14–18 | PostgreSQL, MySQL, MariaDB, SQL Server behind one `Source` trait, plus Snowflake as a **source** over the `CHANGES` clause |
-| Destinations | A catalogue it owns — BigQuery stable, ClickHouse/DuckLake/Snowflake in progress | `SinkAdapter`: you write the destination, the runtime owns ordering and acknowledgement |
-| Delivery | at-least-once | at-least-once |
+| **Default delivery** | At least once | At least once after a crash |
+| **Stronger delivery** | `effectively_once` with transactional Kafka, Iceberg or Snowflake | [Exactly-once](https://debezium.io/documentation/reference/stable/configuration/eos.html) through Kafka Connect 3.3 or later in distributed mode |
+| **Incremental snapshot** | Writes nothing to the source, on every connector | Uses a signalling table in the source; a read-only mode exists for PostgreSQL, MySQL and MariaDB |
+| **Large unchanged PostgreSQL values** | Named in the event; `reselect_unavailable_columns` reads them | A placeholder; a post-processor can read them |
+| **Snapshot control** | Request, pause, resume and stop through the API or console | Signals through a table, Kafka, JMX or a file |
 
-Stock `tokio-postgres` exposes no replication-mode API, so a project either patches the client —
-which rules out crates.io, since a published crate may not depend on a Git revision — or
-implements the protocol, as rustcdc does. The destination model is a trade, not a deficit:
-`etl` ships warehouse sinks you do not have to write; rustcdc ships a sink contract for the
-systems nobody ships.
+## How does rustcdc compare with Supabase `etl`?
 
-Out-of-scope comparators for parity gating:
-- Managed CDC platforms and control planes
-- Standalone daemons as end-state products (for example, Maxwell)
+Both are written in Rust and deliver at least once. `etl` reads only PostgreSQL and writes to
+analytics databases; rustcdc reads more databases and writes to more kinds of destination, but not to
+ClickHouse, BigQuery or DuckLake. `etl` is installed from Git and says it is still before its first
+versioned release. rustcdc is on crates.io and is also before 1.0.
 
-## How is each capability scored?
+## How does it compare with go-mysql and pglogrepl?
 
-Each capability is assigned one of:
-- Must-have: required for library-grade release confidence
-- Should-have: materially improves integrator ergonomics and operability
-- Non-goal: intentionally outside embedded-library scope
+They are protocol libraries for Go. They give you the log's events and leave delivery to
+you. go-mysql's `canal` package adds an initial dump of the tables.
 
-Status values:
-- Implemented
-- Partial
-- Missing
-- Non-goal
+## Where does another tool fit better?
 
-## Must-have capabilities (release gate)
+- **A database rustcdc cannot read**, such as Oracle, Db2, MongoDB or Cassandra: Debezium.
+- **A destination it cannot write**, such as Kinesis, Pub/Sub or BigQuery, when you do not want to
+  write a sink: Debezium Server or `etl`.
+- **Kafka Connect is your platform**, with its connectors and operations: Debezium.
+- **Hosted service**: rustcdc has none.
+- **A stable API**: rustcdc is before 1.0, and a minor version can contain breaking changes.
 
-| Capability | Why this is mandatory for a library | rustcdc status | Evidence |
-|---|---|---|---|
-| Multi-source CDC capture (PostgreSQL, MySQL, MariaDB, SQL Server) | One event envelope, one checkpoint model and one set of delivery semantics across engines | Implemented | crates/rustcdc/src/source/ |
-| Snapshot + streaming handoff semantics | Prevents data-loss windows during bootstrap | Implemented | crates/rustcdc/src/core/runtime.rs, tests/*snapshot* |
-| Ack/checkpoint commit barrier semantics | Supports at-least-once delivery discipline in embedders | Implemented | crates/rustcdc/src/core/runtime.rs |
-| Crash/restart correctness validation | Ensures resume and offset safety after failure | Implemented | tests/crash_recovery_model.rs, tests/data_loss_detection.rs, tests/runtime_postgres_process_crash_integration.rs, tests/runtime_mysql_process_crash_integration.rs, tests/runtime_sqlserver_process_crash_integration.rs |
-| Deterministic replay and fault-injection coverage | Reproducible correctness verification under adverse paths | Implemented | crates/rustcdc/src/deterministic_replay/, crates/rustcdc/src/fault_injection/, tests/fault_injection_soak_matrix.rs |
-| Capability reporting matches connector behavior | Prevents control-plane and operational misconfiguration | Implemented | crates/rustcdc/src/core/runtime.rs, crates/rustcdc/src/source/postgres.rs, crates/rustcdc/src/source/mysql.rs, crates/rustcdc/src/source/sqlserver.rs |
-| Public docs/API contract aligned with implementation | Prevents integration failures caused by stale guidance | **Implemented** — every Rust block in `README.md` and `site/content/docs/` is compiled and run by `cargo test --doc --all-features`, gated in CI. Blocks that cannot run are marked `ignore` with a stated reason. | `markdown_doctests` in crates/rustcdc/src/lib.rs, .github/workflows/ci.yml |
+## What are rustcdc's own limits?
 
-## Should-have capabilities
-
-| Capability | Why it matters | rustcdc status | Evidence |
-|---|---|---|---|
-| Durable schema history backend beyond in-memory | Improves restart durability for long-lived deployments | Implemented | crates/rustcdc/src/schema_history/mod.rs |
-| Runtime health/admin introspection depth | Faster incident response and safer operations | Implemented | crates/rustcdc/src/core/runtime.rs |
-| Structured observability (metrics/tracing/logging) | Production diagnosis and SLO ownership | Implemented | tests/otel_metrics_integration.rs, tests/otel_tracing_integration.rs, tests/logging_structured.rs |
-| Built-in field mapping transform primitives (copy/rename/set/remove) | Covers common schema-alignment workloads without mandatory custom/WASM code | Implemented | crates/rustcdc/src/transform/field_mapping.rs, crates/rustcdc/src/transform/mod.rs, site/content/docs/config-reference.md |
-| Example/build matrix across sources | Prevents connector-specific integration drift | Implemented | .github/workflows/ci.yml, scripts/ci-policy-gate.sh, crates/rustcdc/examples/ |
-| Connector version-compatibility test depth | Reduces production surprises on engine upgrades | Implemented (connector-specific depth varies) | tests/postgres_version_matrix.rs |
-| Resume-coordinate correctness under non-default server options | The coordinate a checkpoint records is only as good as the server option it was captured under, and the defaults hide the failures | Implemented | tests/mysql_binlog_compression_integration.rs (`binlog_transaction_compression = ON`), tests/sqlserver_window_truncation_integration.rs (two capture instances, truncated window), crates/rustcdc/src/checkpoint/mod.rs (`stream_position_regression`) |
-| PostgreSQL streaming replication protocol (`START_REPLICATION ... LOGICAL`) | The mechanism logical replication was designed around; the SQL alternative re-reads WAL on every poll and cannot be pushed | Implemented | crates/rustcdc/src/source/postgres/wire/, tests/postgres_wal_transport_parity_integration.rs (parity with `SqlPeek`, SCRAM-SHA-256, MD5, checkpoint resume) |
-| Logical decoding messages (`pg_logical_emit_message`) | The table-free transactional outbox: an application event written into the WAL by the transaction that wrote the row, with no outbox table to create, poll or vacuum. Debezium decodes these, so operators arrive expecting them | Implemented, opt-in — `capture_logical_messages`. A transactional message arrives inside its transaction, in commit order with the rows written beside it; a non-transactional one is captured even when nothing commits around it | crates/rustcdc/src/source/postgres/decoder.rs, tests/postgres_stream_integration.rs (`postgres_stream_captures_logical_decoding_messages`) |
-| Incremental snapshot that never writes to the source | A snapshot needing write access to the captured database is refused outright in many environments (read replicas, least-privilege roles, regulated estates) | Implemented — read-only **by construction** on all three connectors. Watermarks come from the source's own log coordinate (`pg_current_wal_lsn`, `SHOW MASTER STATUS`/`SHOW BINARY LOG STATUS`, `sys.fn_cdc_get_max_lsn`), so nothing is inserted into the source. Debezium's default incremental snapshot writes markers to a signal table and needs a separate read-only variant (MySQL + GTID only) to avoid it. | crates/rustcdc/src/source/incremental_snapshot/driver.rs, crates/rustcdc/src/source/{postgres,mysql,sqlserver}/incremental_snapshot.rs |
-| The LSN read point never advances past what has been harvested | A CDC watermark taken from a capture job's harvest position stands still while the database is quiet. Clamping the window to stay non-inverted makes the next advance step from the clamped end, so every empty poll pushes the read point further above the harvested maximum — and a later change is captured only if its LSN is still above wherever it crept to. The obvious repair, parking one step past the maximum, *skips* that parked LSN once the maximum moves | Implemented — an empty window is represented (`start > end`) rather than clamped, and the lower bound moves only when something was consumed, so an empty window reopens from its original start with nothing skipped. Six unit tests pin the transitions including that skip; three live SQL Server suites exercise real window advancement | crates/rustcdc/src/source/sqlserver/stream_window.rs (`a_quiet_database_does_not_walk_the_read_point_forward`, `an_empty_window_reopens_without_skipping_the_lsn_it_was_parked_at`) |
-| Watermark bracket accounts for **commit visibility**, not just log position | A read-only watermark is a log coordinate, and a transaction reaches the log *before* it becomes visible to a new snapshot — PostgreSQL clears the proc array after the WAL flush, MySQL engine-commits after the binlog flush. A chunk read starting in that gap holds a pre-image whose event sits *below* the low watermark, so the position test never suppresses it and the stale value overwrites the newer one, silently. Every read-only watermark implementation shares the exposure, including Debezium's read-only incremental snapshot | Implemented on PostgreSQL — the bracket is `position <= high && (position > low \|\| in_flight.contains(tx_id))`, with the id set read from `pg_current_snapshot()` between the low watermark and the chunk read. That call order is what makes the two tests exhaustive. SQL Server needs nothing: its watermark comes from the capture tables, so it lags visibility rather than leading it. MySQL closes it by a **different mechanism**: no in-flight id exists on a scale a binlog event shares, so it brackets by executed-GTID **set difference** instead — `Executed_Gtid_Set` is updated after the engine commit while the binlog coordinate advances before it. Requires `gtid_mode = ON`; without it, and on every MariaDB release, the ordinal test and its documented residual window apply | crates/rustcdc/src/source/incremental_snapshot/driver.rs (`a_transaction_below_the_low_watermark_but_still_invisible_is_suppressed`, `the_high_watermark_still_bounds_the_in_flight_set`), crates/rustcdc/src/source/postgres/incremental_snapshot.rs, [architecture](@/docs/architecture.md#the-low-watermark-is-not-the-whole-bracket) |
-| Unchanged-TOAST columns recovered inside the snapshot bracket | Suppressing a complete chunk row in favour of an incomplete stream event puts the omitted column in *neither* delivery, because a `Merge` into a row the consumer does not have yet applies nothing. Emitting the chunk row instead resurrects every other column's stale value. Debezium's incremental snapshot has the same shape and takes the loss | Implemented — the event is repaired from the chunk's own image of that row and delivered as a complete `Replace`. Sound where a fresh read is not: the value comes from a `SELECT` at a snapshot the driver knows the position of, `unavailable_columns` means the `UPDATE` did not modify those columns, and every write in between is itself inside the bracket and already folded in. Bounded to columns the chunk read, for that key's own row; anything unfillable is logged rather than passed silently | crates/rustcdc/src/source/incremental_snapshot/driver.rs (`an_omitted_toast_column_is_filled_from_the_chunks_own_image`, `a_later_event_is_filled_from_an_earlier_events_value_not_the_chunks`, `an_event_past_the_high_watermark_is_not_repaired`), [architecture](@/docs/architecture.md#a-complete-chunk-row-suppressed-by-an-incomplete-event) |
-| Unchanged-TOAST columns recovered on the **live stream** | The snapshot bracket can repair a hole from the chunk's own image; the steady-state stream has no such image, so an `UPDATE` that does not touch a TOASTed column ships without it. Debezium covers this with `ReselectColumnsPostProcessor` | Implemented, opt-in — `source.postgres.reselect_unavailable_columns` issues one keyed `SELECT` per affected event and removes the filled columns from `unavailable_columns`. The values use the **same projection as the snapshot path**, so a reselected `boolean` reads `t` as the WAL would have carried it rather than the `true` a `::text` cast yields. A row deleted before the reselect runs leaves the columns **absent** rather than `NULL`, so a failed recovery cannot be mistaken for a real value, and `before` holes are never filled — reading the row now cannot recover what a column held beforehand | crates/rustcdc/src/source/postgres/reselect.rs, crates/rustcdc/tests/postgres_reselect_integration.rs (`unchanged_toasted_values_are_absent_by_default_and_reselected_when_asked`, `a_row_deleted_before_the_reselect_leaves_the_columns_absent`), [config reference](@/docs/config-reference.md#reselect-unavailable-columns) |
-| A deliberate re-snapshot is distinguishable from a replay | A snapshot row's identity is the row, not a log position, so re-reading an unchanged row is byte-identical to the first read — and a content-derived dedup guard drops it. The operator's re-snapshot request then succeeds and delivers nothing, silently, because both halves are individually behaving correctly | Implemented — the snapshot state carries a `generation` that advances per request and across a stop, and it is part of the row's synthetic offset. A chunk re-read after a mid-snapshot reconnect stays in its generation and is still deduplicated, so replay suppression is not traded away for it | crates/rustcdc/src/source/incremental_snapshot/driver.rs (`a_re_snapshotted_row_survives_the_idempotency_guard`, `a_replay_within_one_generation_is_still_suppressed`), [architecture](@/docs/architecture.md#a-re-snapshot-must-not-look-like-a-replay) |
-| Composite primary keys are all-or-nothing | A key built from the columns that happen to be present looks valid and addresses **every row sharing them**: `DELETE FROM t WHERE tenant_id = 7` deletes the tenant, and an upsert collapses it onto one row. As a message key it merges distinct rows into one compaction group | Implemented — `Event::primary_key_values()` returns `None` unless every declared key column is present, so the event routes to `RowWrite::None { MissingPrimaryKey }` and a sink must handle it explicitly. The transform pipeline enforces the same invariant from the other side, rejecting a stage that drops *any* key column | crates/rustcdc/src/core/event.rs (`primary_key_values_refuses_a_partial_composite_key`, `a_partial_composite_key_yields_no_row_write_rather_than_a_wide_delete`), crates/rustcdc/src/transform/mod.rs |
-| Fixture integrity is verified where fixtures are actually loaded | A corpus of hand-maintained JSON degrades silently: a lost message means fewer replayed events, the golden is re-recorded to match, and the scenario retires unnoticed. A metadata field that is only checked in a constructor the loading path never calls is documentation, not validation | Implemented — `message_count` is verified by `Fixture::validate`, which `ReplaySession::new` runs, and the error names the fixture and both numbers. It counts *messages*, not events: an aborted transaction discards its buffered events. `Fixture::new` returns `Result` rather than asserting | crates/rustcdc/src/deterministic_replay/fixtures.rs (`a_miscounted_fixture_is_refused_on_the_path_that_actually_loads_files`), [reliability testing](@/docs/reliability-testing.md#fixture-integrity-is-checked-on-the-path-that-loads-files) |
-| Replay fixtures can express an *incomplete* payload | Comparing a field is necessary but not sufficient: if the fixture format cannot produce a non-empty `unavailable_columns`, both sides of that comparison are always equal and the field has the appearance of coverage with none of the substance | Implemented — the fixture payload carries `before_is_key_only` and both unavailable-column lists, with a wrong shape rejected rather than ignored, and `postgres_unchanged_toast_v1` exercises a TOASTed column that was not modified alongside one that was — the pair that shows why the two lists are never merged. Every replayed event is also validated against the envelope contract, so a golden cannot freeze a malformed event in place | crates/rustcdc/src/deterministic_replay/replay.rs, fixtures/deterministic_replay/postgres_unchanged_toast_v1.*, [reliability testing](@/docs/reliability-testing.md#a-comparison-is-only-as-good-as-what-the-fixtures-can-express) |
-| The replay harness compares every deterministic field | A golden-fixture suite is only as strong as its comparison: a field the diff ignores is invisible to every fixture, however many there are, and the suite then reports success on exactly the regressions it exists to catch | Implemented — `semantic_diff` compares all seven deterministic fields (`primary_key`, both unavailable-column lists, `envelope_version`, `source.offset`, `transaction`, snapshot chunk position). The two fields that vary per run are excluded *with a documented reason*, and a test asserts each compared field produces a diff when mutated while the excluded ones do not — so a field added to the envelope later cannot land unwatched | crates/rustcdc/src/deterministic_replay/diff.rs (`every_deterministic_field_is_actually_compared`, `per_run_varying_fields_stay_ignored`), [reliability testing](@/docs/reliability-testing.md#what-it-compares-and-why-the-list-matters-more-than-it-looks) |
-| The partial-payload contract survives every codec | A schema declaring a field is not an encoder writing it. If one output format drops `before_unavailable_columns`, its consumers cannot tell a TOASTed before-image column from a genuine `NULL` — while consumers of the *same stream* in another format can, so the contract silently depends on which codec you picked | Implemented — JSON, Avro, Protobuf and CloudEvents all carry `before_is_key_only` and both unavailable-column lists, and the Avro and Protobuf decoders read them back. The three are written by one loop rather than independent branches, and a test asserts the whole envelope as a set rather than field by field, because the failure mode is a field added to `Event` and not to a codec | crates/rustcdc/src/codec/cloudevents.rs (`the_cloudevents_data_carries_every_partial_payload_field`, `no_envelope_field_is_silently_dropped`), crates/rustcdc/src/codec/avro.rs, crates/rustcdc/src/codec/protobuf.rs |
-| A binary column's representation is a property of the column | Deciding text-vs-hex from the bytes makes the same column render both ways across rows, and no decoder is then correct for it: hex-decoding corrupts the text rows, reading text corrupts the binary ones, and a `VARCHAR` holding `deadbeef` becomes indistinguishable from a `VARBINARY` holding those bytes | Implemented — MySQL uses the binlog's charset metadata (collation `63` is `binary`), because the column type cannot tell `BLOB` from `TEXT` or `VARBINARY` from `VARCHAR`. The charset resolution is `mysql_common`'s own, the same one its value parser uses, so an off-by-one in character-column indexing — which would hex-encode real text — is not this crate's to make. Each connector's exact encoding is documented per connector rather than claimed uniform | crates/rustcdc/src/source/mysql/query.rs (`a_binary_column_is_hex_encoded_whatever_its_bytes_happen_to_be`, `the_charset_and_not_the_type_decides`, `non_character_columns_are_never_hex_encoded`), [config reference](@/docs/config-reference.md#binary-column-encoding-per-connector) |
-| Filter thresholds compare exact decimals | Column values are text precisely because a JSON number is an IEEE-754 double downstream; a filter that narrows them back to `f64` decides row membership at 53 bits, so `id > 9007199254740992` silently mis-sorts snowflake ids and `numeric(38,4)` amounts | Implemented — the ordering operators compare sign, then integer digits by length and lexicographically, then fraction digits, with no mantissa ceiling and no dependency. A non-numeric or exponent operand evaluates to `false` rather than guessing an order | crates/rustcdc/src/transform/filter_projection.rs (`comparison_is_exact_past_the_f64_mantissa`, `comparison_is_exact_for_high_precision_decimals`) |
-| One glob semantics for every table pattern | A router that matches globs beside filters that match exact strings is a trap: `table_exclude_list = ["public.tmp_*"]` would exclude nothing, which is indistinguishable from tables that never changed. Debezium's equivalents take regexes, so operators arrive expecting patterns to work | Implemented — one matcher *and one case rule*, shared by routing and connector filtering, with the pattern table documented. Case folding lives in the matcher, so a server that folds identifiers cannot pass a table through the include list and then match no route. The matcher is greedy-with-one-backtrack rather than doubly recursive, so a config typo cannot hang a pipeline on a pathological pattern | crates/rustcdc/src/core/glob.rs (`a_pathological_pattern_returns_promptly`, `an_unqualified_pattern_matches_every_schema`), crates/rustcdc/src/source/mod.rs, [config reference](@/docs/config-reference.md#table-filter-patterns) |
-| Incremental snapshot survives a mid-flight reconnect | A snapshot of a large table spans a long window; any transient disconnect inside it must not lose progress | Implemented | tests/postgres_incremental_snapshot_reconnect_integration.rs (terminates the walsender mid-snapshot and asserts completion without duplicates) |
-| Chunk emitted **at** the high watermark, not after later log events | A batched log reader straddles the watermark, and delivering the batch whole before the chunk resurrects the row's pre-`SELECT` value — the failure the override window exists to prevent, moved one step later | Implemented — a straddling batch is split at the first event past the high watermark: head, chunk, tail, with no durable position reported while the tail is held back | crates/rustcdc/src/source/incremental_snapshot/driver.rs (`a_batch_straddling_the_high_watermark_delivers_the_chunk_before_the_tail`, `a_chunk_row_is_non_persistent_while_later_log_events_are_held_back`) |
-| Acknowledgement tokens are single-use | `AckToken` is `Clone` and `ack_mode()` mints copies, so without a guard a double-ack would advance the checkpoint over events the caller was never handed | Implemented — tokens carry an epoch the accepting commit spends | crates/rustcdc/src/core/runtime.rs (`an_ack_token_cannot_be_committed_twice`) |
-| DDL recording is idempotent under replay | At-least-once means a crash between recording a schema change and committing replays it; re-applying an `ALTER` diff wedged the pipeline on every subsequent restart | Implemented — `record_ddl(ddl_id, ddl)` returns the version already assigned | crates/rustcdc/src/schema_history/mod.rs (`a_replayed_alter_diff_returns_the_version_it_already_got`, `a_ddl_replayed_after_a_restart_is_recognised_from_the_file`) |
-| Durable state stores never block the embedder's executor | The crate runs inside the caller's Tokio runtime; an inline `fsync` stalls every task on that worker and wedges a current-thread runtime | Implemented — `FileCheckpoint` and `FileSchemaHistory` run all filesystem work on `spawn_blocking`, matching what `FileJsonlSink` already did | crates/rustcdc/src/checkpoint/mod.rs (`on_blocking_worker`), crates/rustcdc/src/schema_history/mod.rs |
-| Restart resumes at a boundary, not at the last event's own position | PostgreSQL logical decoding filters at transaction granularity, so a checkpoint holding a change LSN replays that whole transaction on every restart — a *guaranteed* duplicate per deploy, and under `SqlPeek` an unbounded re-emit per poll. Nudging the LSN forward does not fix it | Implemented — `StreamHandle::resume_offset_for` returns the pgoutput COMMIT `end_lsn` for a transaction's last event and, for earlier ones, the position before its BEGIN, so a crash inside a transaction larger than one batch replays it. MySQL and SQL Server resume exclusively and need no override | tests/postgres_restart_resume_integration.rs (both transports), tests/runtime_postgres_process_crash_integration.rs (`runtime_postgres_process_kill_after_the_first_batch_of_a_large_transaction_loses_no_row`), crates/rustcdc/src/source/postgres.rs (`only_the_last_event_of_a_transaction_resumes_from_its_end`) |
-| Cancel-safety stated, and honoured by the crate's own APIs | `tokio::select!` is the obvious way to add a shutdown signal, and racing a poll that is mid-transform discards events that have left the source | Implemented — documented under `# Cancel safety`, and `run_to_completion` / `event_batches_cancellable` check the token between polls rather than racing it | crates/rustcdc/src/core/runtime/runtime_poll.rs, crates/rustcdc/src/core/runtime/runtime_lifecycle.rs |
-| Aggregated failures keep their retry classification | A fan-out flush that reports a transient broker reset as terminal halts a pipeline that should have retried — and makes the outcome depend on which call surfaced the failure | Implemented — `Error::Aggregate { kind, .. }` under `ErrorKind::severity()` | crates/rustcdc/src/core/error.rs (`an_aggregate_reports_the_most_severe_kind_not_the_last_one`) |
-| Checkpoint rewind guard usable by third-party backends | Every non-trivial deployment has a `Checkpoint` that is not a `FileCheckpoint`, and the per-source reasoning is exactly what gets reimplemented wrong | Implemented — `stream_position_regression` and `validate_checkpoint_progress` are public, and `FileCheckpoint` calls the shared helper so the two cannot drift | crates/rustcdc/src/checkpoint/mod.rs |
-| Snapshot pause / resume / stop | Debezium ships `pause-snapshot`, `resume-snapshot` and `stop-snapshot` signals and operators arrive expecting them. Without them, taking backfill load off a production primary means stopping the pipeline and clearing the checkpoint — which also stops capture | Implemented — `CdcRuntime::{pause,resume,stop}_incremental_snapshot`. Pause takes effect at a chunk boundary, and **both** pause and stop are durable in the checkpoint, so neither silently lifts on a deploy. Stop is recorded as an explicit flag rather than inferred from absent cursors: a configured table with no cursor is indistinguishable from one that has not started, so inferring it re-ran the whole backfill on the next restart | crates/rustcdc/src/source/incremental_snapshot/driver.rs (`pausing_stops_chunk_reads_while_the_live_stream_keeps_flowing`, `the_paused_flag_is_durable_across_a_restart`, `a_stopped_snapshot_stays_stopped_across_a_restart`, `requesting_a_table_clears_the_stopped_flag`) |
-| Control operations reachable from another task | An event loop holds `&mut CdcRuntime` for its lifetime, so every control operation is otherwise unreachable from an admin endpoint without the embedder hand-building an mpsc/oneshot bridge | Implemented — `CdcRuntime::control_handle()` returns a cloneable `RuntimeControl`; commands apply between polls, progress reads from a per-poll published snapshot and cannot block | crates/rustcdc/src/core/runtime/control.rs, crates/rustcdc/src/core/runtime.rs (`a_control_handle_drives_the_runtime_from_another_task`, `a_control_command_fails_fast_once_the_runtime_is_gone`) |
-| Snapshot restricted to a subset of rows, **including on-demand requests** | A backfill is otherwise all-or-nothing, so restricting it to one tenant or one time range means not using it. And the filter belongs to the *request*: routing a one-off through static configuration means editing a file and restarting to run what was meant to be a signal — which is why Debezium's `execute-snapshot` carries `data-collections` and `additional-conditions` together | Implemented — `IncrementalSnapshotConfig::with_table_condition` for the deployment, `SnapshotRequest::with_condition` for a request, with the request overriding the configuration per table. Bounds the chunk reads only; the live stream keeps carrying every change to the table. The effective filter is reported per table in `IncrementalSnapshotState`, so "did my filter apply?" is observable rather than inferable from row counts | crates/rustcdc/src/source/incremental_snapshot/driver.rs, tests/postgres_snapshot_filter_integration.rs, crates/rustcdc/src/source/sqlserver/parser.rs (`a_row_filter_is_parenthesised_so_an_or_cannot_widen_the_keyset_seek`) |
-| Every integration suite is actually run by CI | An allow-list guard is silent about suites nobody added, and a test that never runs still reads as evidence in a review | Implemented — the policy gate requires every `tests/*.rs` to appear in the workflow, in a script CI runs, or in an explicit helper list | scripts/ci-policy-gate.sh (`run_test_suite_coverage_check`) |
-| One value representation across every connector and capture path | A snapshot row and a stream row for the same column arriving with different JSON types forces every sink to branch on which path delivered it — and a JSON number silently corrupts `numeric(38,4)` and `bigint` past 2^53 | Implemented — every scalar is a JSON string rendered by the column type's own output function, so a snapshot and the stream agree character for character | tests/postgres_value_representation_integration.rs, crates/rustcdc/src/source/postgres/query.rs (`row_as_text_json`), crates/rustcdc/src/source/sqlserver/parser.rs (`decode_row_json_as_text`) |
-| Delivery loop supplied by the library | `poll → send → flush → acknowledge` has exactly one safe order, and reversing the last two is silent data loss that surfaces months later | Implemented — `CdcRuntime::run_to_completion` | crates/rustcdc/src/core/runtime/runtime_lifecycle.rs (`run_to_completion_flushes_the_sink_before_acknowledging`) |
-
-## Intentional non-goals
-
-| Capability | Classification rationale |
+| Limit | Consequence |
 |---|---|
-| Managed SaaS control plane and hosted UI | Service/platform concern, outside embeddable crate boundary |
-| Turnkey sink ecosystem with hundreds of connectors | Platform distribution concern; library exposes traits/APIs instead |
-| Full orchestration and fleet management | Application/platform responsibility |
-
-## Known architectural limits
-
-Consequences of the mechanism or the Rust ecosystem rather than gaps against the comparison set;
-they shape the operational envelope:
-
-| Limit | Consequence | Why it stands |
-|---|---|---|
-| SQL Server capture is polling-based | p99 latency ≈ `stream_poll_interval_ms` plus the capture agent's own delay | Inherent to SQL Server CDC; no log-reading interface exists. Do not compare its latency numbers against the log-based connectors. |
-| MySQL binlog timestamps have whole-second resolution | Any lag figure derived from `SourceMetadata::timestamp` over-reports by up to 1 000 ms (median ~480 ms) | The binlog common header carries seconds. PostgreSQL and SQL Server both carry microsecond commit timestamps and are exact. |
-| PostgreSQL streaming replication does not implement SCRAM channel binding (`SCRAM-SHA-256-PLUS`) | A server that offers *only* `-PLUS` cannot be authenticated by the streaming transport; use `WalTransport::SqlPeek`, which authenticates through `tokio-postgres` | Certificate verification is on by default (`verify_full`) and `sslmode=require` is enforced, so the MITM channel binding defends against already needs a certificate chaining to a trusted root for the right hostname. The residual risk is a downgrade, which is logged when the server advertises `-PLUS`. |
-| `SqlPeek` fallback is 4–5× slower than the default transport | Environments that cannot grant a replication connection pay a measured 4–5× on capture time, and each poll re-reads WAL from the slot's `restart_lsn` rather than continuing from the last position | Inherent to `pg_logical_slot_peek_binary_changes` being non-consuming. Numbers and method: [measured performance](@/docs/reliability-testing.md#measured-performance) |
-| MySQL trades the connection pool for credential refresh | `auth_mode = AwsIamToken` disables pooling on MySQL: one freshly authenticated connection per request | `mysql_async::Opts` is immutable and the driver has no per-connection credential hook, so a pool authenticates every connection it ever opens with the password resolved when it was built — an RDS IAM token expires in 15 minutes. PostgreSQL re-resolves per connection and keeps its pooling. The handshake cost is affordable at a CDC connector's request rate, and applies only when the operator opts in. [Config reference](@/docs/config-reference.md#aws-iam-database-authentication-for-rds-and-aurora) |
-| Snowflake `CHANGES` is a net-effect window, not a log | A row updated three times inside one window yields one event; a row inserted and deleted inside it yields none. `Event::transaction` is always `None`, and there is no source order within a window | Inherent to the mechanism. The alternative — Snowflake Streams — requires a **write** to the source account to advance its offset, and commits that write before rustcdc's checkpoint, which turns a crash into silent at-most-once loss. Reasoning: [Snowflake source](@/docs/snowflake.md#why-not-snowflake-streams) |
-| The Snowflake transport is the embedder's | `SnowflakeSource` takes a `SnowflakeQueryExecutor` rather than opening its own connection | Snowflake speaks no wire protocol this crate could implement; reaching it needs HTTPS plus JWT/OAuth/WIF, which is a dependency tree the default build does not carry and — with no self-hostable server — could never be tested in CI. It also means every Snowflake authentication method works, including ones that do not exist yet. |
-| No two-phase-commit (`PREPARE TRANSACTION`) decoding on PostgreSQL | Prepared transactions are decoded at `COMMIT PREPARED`, not at `PREPARE` | The connector negotiates pgoutput v2 at most, never the v3 `two_phase` option, and **Debezium does not decode them either**. The decoder *rejects* v3 messages rather than letting them fall through unhandled, so a plugin mismatch is loud instead of a silent misreading of transaction boundaries. Relevant only to workloads using explicit 2PC on the source. |
-
-## Where the comparison still favours the alternatives
-
-| Gap | Consequence |
-|---|---|
-| No Oracle, Db2, MongoDB or Cassandra connector | Debezium covers engines rustcdc does not, and Oracle in particular is where a large share of real CDC demand sits |
-| Snowflake has no container-backed evidence | Every other connector is pinned against a real server in CI. Snowflake has no self-hostable implementation, so its statement text and result-set shape are unverified against a live account — [stated in full](@/docs/snowflake.md#evidence-and-the-gap-in-it) |
-
-Throughput: `cargo xtask bench -p rustcdc --bench runtime_throughput` drives the whole runtime — poll, guard, transforms, sink, ack, commit barrier, durable
-checkpoint — and reports events per second, with the database excluded on purpose so the
-number measures the library rather than someone's laptop. Figures and method:
-[end-to-end runtime throughput](@/docs/reliability-testing.md#end-to-end-runtime-throughput).
-
-## Is rustcdc complete enough for production library use?
-
-For embedded-library scope, yes, with conditions:
-- The must-have set is implemented for every relational connector, and pinned by restart evidence.
-- The should-have set is implemented; the remaining risk is deployment-specific policy tuning.
-- The architectural limits above are open. Evaluate a workload that sits against one of them (a
-  latency SLO below the SQL Server poll interval, a PostgreSQL server that requires SCRAM
-  channel binding) explicitly.
-
-## How to read a row
-
-**Gap** names a capability, not a feature request. **Why it matters** is the failure it
-prevents — if a row cannot state one, it does not belong here. **Status** is `Implemented`,
-`Partial` with the limit named, or `Non-goal` with the reason. **Evidence** points at the
-code and the test that pins it; a status with no evidence is an opinion.
-
-A row exists only where a capability is comparable across projects. Where rustcdc is behind,
-the row says so.
+| SQL Server is polled | Latency includes the poll interval and the capture job's delay |
+| MySQL and MariaDB timestamps have whole seconds | A lag computed from `source.timestamp` can be up to a second too high |
+| MariaDB, and MySQL without GTID mode | An incremental snapshot can deliver an older row last if the row changes while its chunk is read ([why](@/docs/architecture.md#the-low-watermark-is-not-the-whole-bracket)) |
+| No SCRAM channel binding on the PostgreSQL log connection | A server that offers only `SCRAM-SHA-256-PLUS` needs `SqlPeek` |
+| PostgreSQL prepared transactions | Delivered at `COMMIT PREPARED`, not at `PREPARE` |
+| Snowflake source | Polled net changes: a row changed three times in one window gives one event. Tested without a live account ([details](@/docs/snowflake.md#evidence-and-the-gap-in-it)) |

@@ -589,6 +589,27 @@ homebrew-install=homebrew-tap"
   echo "Release job order check passed (builds -> crates.io -> image tags -> release -> Homebrew)."
 }
 
+# A dispatch can be started from a tag, so `refs/tags/` alone does not mean "a release".
+# The jobs listed here publish nothing; every other one must name the push event.
+require_release_jobs_publish_on_push_only() {
+  local ungated
+  ungated="$(awk '
+    function report() { if (job != "" && !gated && !harmless[job]) print job }
+    BEGIN { harmless["verify"]; harmless["binary-build"]; harmless["homebrew-install"]
+            for (name in harmless) harmless[name] = 1 }
+    /^jobs:$/ { in_jobs = 1; next }
+    in_jobs && /^  [a-z][a-z0-9-]*:$/ { report(); job = substr($1, 1, length($1) - 1); gated = 0 }
+    index($0, "    if: github.event_name == '\''push'\'' && startsWith(github.ref, '\''refs/tags/v'\'')") == 1 { gated = 1 }
+    END { report() }
+  ' "$RELEASE_WORKFLOW")"
+  if [[ -n "$ungated" ]]; then
+    echo "FAIL: release.yml jobs that would publish on workflow_dispatch:" >&2
+    printf '  %s\n' $ungated >&2
+    exit 1
+  fi
+  echo "Release trigger check passed (publishing jobs run on a pushed tag only)."
+}
+
 run_workflow_drift_check() {
   require_file_absent ".github/workflows/publish.yml"
   require_file_absent ".github/workflows/nightly-evidence.yml"
@@ -674,6 +695,7 @@ run_workflow_drift_check() {
   require_file_present ".github/workflows/release.yml"
   require_match "^name: release$" "$RELEASE_WORKFLOW" "release workflow name"
   require_release_job_order
+  require_release_jobs_publish_on_push_only
 
   # The tag trigger belongs to release.yml and to nothing else. A tag trigger in ci.yml
   # would re-run the whole matrix on a commit main already tested, and release.yml reads
@@ -942,7 +964,7 @@ run_reexport_coverage_check() {
   # The rule is **all-or-nothing per module**, and it configures itself: if `crates/rustcdc/src/lib.rs`
   # re-exports anything from a module, it must re-export everything that module
   # re-exports. Modules `lib.rs` deliberately keeps namespaced — `checkpoint`,
-  # `testkit`, `fault_injection`, `deterministic_replay`, `schema_history` — have no
+  # `testkit`, `fault_injection`, `schema_history` — have no
   # crate-root surface to be inconsistent with and are skipped. Adding a single item
   # from one of them to `lib.rs` opts it in, which is the intended tripwire.
   #

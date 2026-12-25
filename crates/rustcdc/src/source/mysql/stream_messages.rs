@@ -1,13 +1,14 @@
 use crate::{
     core::{
-        BeforeImage, EVENT_ENVELOPE_VERSION, Event, Operation, SourceMetadata, TransactionMetadata,
+        BeforeImage, EVENT_ENVELOPE_VERSION, Error, Event, Operation, Result, SourceMetadata,
+        TransactionMetadata,
     },
     source::table_is_allowed,
 };
 
 use super::{
-    MysqlBinlogMessage, MysqlRowChange, MysqlStreamHandle, parser::format_mysql_source_offset,
-    query::merge_gtid_into_set,
+    MysqlBinlogMessage, MysqlRowChange, MysqlStreamHandle, ServerFlavor, gtid::GtidSet,
+    parser::format_mysql_source_offset,
 };
 
 impl MysqlStreamHandle {
@@ -19,17 +20,33 @@ impl MysqlStreamHandle {
         })
     }
 
-    fn source_meta_at(
-        &self,
-        binlog_file: &str,
-        binlog_pos: u32,
-        timestamp_ms: u64,
-    ) -> SourceMetadata {
+    /// The source of every event of the open transaction: where it starts, which is known
+    /// before any event is released. The commit's coordinate is not known until the commit.
+    fn tx_source(&self) -> SourceMetadata {
         SourceMetadata {
             source_name: self.source_name.clone(),
-            offset: format_mysql_source_offset(binlog_file, binlog_pos, &self.stream.gtid),
-            timestamp: timestamp_ms,
+            offset: self.tx_event_offset.clone(),
+            timestamp: self.current_commit_ts,
         }
+    }
+
+    fn is_allowed(&self, schema: Option<&str>, table: &str) -> bool {
+        table_is_allowed(
+            schema,
+            table,
+            &self.table_include_list,
+            &self.table_exclude_list,
+        )
+    }
+
+    /// What an error calls the open transaction.
+    fn tx_label(&self) -> String {
+        let start = if self.tx_start.is_empty() {
+            "the stream start"
+        } else {
+            self.tx_start.as_str()
+        };
+        format!("starting at {start}")
     }
 
     fn build_event(
@@ -46,13 +63,7 @@ impl MysqlStreamHandle {
                 .map_or(BeforeImage::Unavailable, BeforeImage::full),
             after: change.after,
             op,
-            // The start coordinate, known before any event is released: the commit's is
-            // not known until the XID.
-            source: SourceMetadata {
-                source_name: self.source_name.clone(),
-                offset: self.tx_event_offset.clone(),
-                timestamp: self.current_commit_ts,
-            },
+            source: self.tx_source(),
             ts: self.current_commit_ts,
             schema: change.schema,
             table: change.table,
@@ -77,31 +88,19 @@ impl MysqlStreamHandle {
             .await
     }
 
-    fn commit_current_transaction(
+    /// End the open transaction at `binlog_file:binlog_pos`, returning the events still held.
+    fn end_transaction(
         &mut self,
         tx_id: u64,
         timestamp_ms: u64,
         binlog_file: String,
-        binlog_pos: u32,
-        gtid: Option<String>,
-    ) -> crate::core::Result<Vec<Event>> {
-        self.current_commit_ts = timestamp_ms;
-        self.current_tx_id = Some(tx_id);
-        // The XID names the transaction's own GTID, already merged at its GTID event; a
-        // union keeps the executed set whichever the caller passed.
-        let effective_gtid = match gtid {
-            Some(gtid) => merge_gtid_into_set(&self.stream.gtid, &gtid),
-            None => self.stream.gtid.clone(),
-        };
-        let end = format_mysql_source_offset(&binlog_file, binlog_pos, &effective_gtid);
-        let (mut events, layout) = self.tx_buffer.commit(&format!(
-            "starting at {}",
-            if self.tx_start.is_empty() {
-                "the stream start"
-            } else {
-                self.tx_start.as_str()
-            }
-        ))?;
+        binlog_pos: u64,
+    ) -> Result<Vec<Event>> {
+        self.merge_announced_gtid()?;
+        let end =
+            format_mysql_source_offset(&binlog_file, binlog_pos, &self.stream.executed.to_string());
+        let label = self.tx_label();
+        let (mut events, layout) = self.tx_buffer.commit(&label)?;
         // MySQL writes the commit time only at the XID: events released before it keep
         // their BEGIN's.
         for event in &mut events {
@@ -120,13 +119,32 @@ impl MysqlStreamHandle {
 
         self.stream.binlog_file = binlog_file;
         self.stream.binlog_pos = binlog_pos;
-        self.stream.gtid = effective_gtid;
 
         self.events_polled = self.events_polled.saturating_add(events.len() as u64);
         self.current_tx_id = None;
         self.current_commit_ts = 0;
 
         Ok(events)
+    }
+
+    /// Add the announced GTID to the executed set: what it named has ended.
+    ///
+    /// A union, never an overwrite. A set holding one GTID tells the server this replica
+    /// executed only that transaction, and it resends everything before it. MariaDB's
+    /// `domain-server-sequence` is not a member of a set, and that stream resumes by file and
+    /// position.
+    fn merge_announced_gtid(&mut self) -> Result<()> {
+        let Some(gtid) = self.tx_gtid.take() else {
+            return Ok(());
+        };
+        if !self.stream.tracks_gtids || self.source_name == ServerFlavor::MariaDb.source_name() {
+            return Ok(());
+        }
+        let executed = GtidSet::parse(&gtid).map_err(|error| {
+            Error::SourceError(format!("mysql announced an unreadable GTID: {error}"))
+        })?;
+        self.stream.executed.merge(executed);
+        Ok(())
     }
 
     /// Hold an event of the open transaction, releasing what the buffer gives back.
@@ -139,7 +157,7 @@ impl MysqlStreamHandle {
     pub(super) async fn process_messages(
         &mut self,
         messages: Vec<MysqlBinlogMessage>,
-    ) -> crate::core::Result<Vec<Event>> {
+    ) -> Result<Vec<Event>> {
         self.shapes.start_batch();
         let mut committed = Vec::new();
         for message in messages {
@@ -148,18 +166,25 @@ impl MysqlStreamHandle {
                     tx_id,
                     timestamp_ms,
                 } => {
+                    if self.tx_buffer.next_index() > 0 {
+                        return Err(Error::Unrecoverable(format!(
+                            "the binlog began a transaction before the one {} ended. This \
+                             connector did not recognise how that one ended, so it cannot tell \
+                             whether its changes stand",
+                            self.tx_label()
+                        )));
+                    }
                     self.current_tx_id = Some(tx_id);
                     self.current_commit_ts = timestamp_ms;
-                    let before = self.gtid_before_tx.take();
                     self.tx_start = format_mysql_source_offset(
                         &self.stream.binlog_file,
                         self.stream.binlog_pos,
-                        before.as_deref().unwrap_or(&self.stream.gtid),
+                        &self.stream.executed.to_string(),
                     );
                     self.tx_event_offset = format_mysql_source_offset(
                         &self.stream.binlog_file,
                         self.stream.binlog_pos,
-                        self.tx_gtid.take().as_deref().unwrap_or(""),
+                        self.tx_gtid.as_deref().unwrap_or(""),
                     );
                     // The checkpoint's in-transaction position belongs to the first
                     // transaction decoded: the stream resumed from just before it.
@@ -178,55 +203,60 @@ impl MysqlStreamHandle {
                     self.tx_buffer.begin(skip);
                 }
                 MysqlBinlogMessage::WriteRows(change) => {
-                    if table_is_allowed(
-                        change.schema.as_deref(),
-                        &change.table,
-                        &self.table_include_list,
-                        &self.table_exclude_list,
-                    ) {
-                        let shape = self.row_shape(&change).await;
-                        let event = self.build_event(Operation::Insert, change, shape);
-                        self.hold(event, &mut committed);
-                    }
+                    self.hold_row(Operation::Insert, change, &mut committed)
+                        .await;
                 }
                 MysqlBinlogMessage::UpdateRows(change) => {
-                    if table_is_allowed(
-                        change.schema.as_deref(),
-                        &change.table,
-                        &self.table_include_list,
-                        &self.table_exclude_list,
-                    ) {
-                        let shape = self.row_shape(&change).await;
-                        let event = self.build_event(Operation::Update, change, shape);
-                        self.hold(event, &mut committed);
-                    }
+                    self.hold_row(Operation::Update, change, &mut committed)
+                        .await;
                 }
                 MysqlBinlogMessage::DeleteRows(change) => {
-                    if table_is_allowed(
-                        change.schema.as_deref(),
-                        &change.table,
-                        &self.table_include_list,
-                        &self.table_exclude_list,
-                    ) {
-                        let shape = self.row_shape(&change).await;
-                        let event = self.build_event(Operation::Delete, change, shape);
-                        self.hold(event, &mut committed);
-                    }
+                    self.hold_row(Operation::Delete, change, &mut committed)
+                        .await;
                 }
-                MysqlBinlogMessage::Xid {
+                MysqlBinlogMessage::Commit {
                     tx_id,
                     timestamp_ms,
                     binlog_file,
                     binlog_pos,
-                    gtid,
                 } => {
-                    committed.extend(self.commit_current_transaction(
+                    committed.extend(self.end_transaction(
                         tx_id,
                         timestamp_ms,
                         binlog_file,
                         binlog_pos,
-                        gtid,
                     )?);
+                }
+                MysqlBinlogMessage::Rollback {
+                    tx_id,
+                    timestamp_ms,
+                    binlog_file,
+                    binlog_pos,
+                } => {
+                    let label = self.tx_label();
+                    self.tx_buffer.roll_back(&label)?;
+                    self.end_transaction(tx_id, timestamp_ms, binlog_file, binlog_pos)?;
+                }
+                MysqlBinlogMessage::XaPrepare {
+                    tx_id,
+                    timestamp_ms,
+                    binlog_file,
+                    binlog_pos,
+                } => {
+                    // The outcome comes in a later transaction, possibly days later, and the
+                    // checkpoint cannot stay before the prepare while the rest moves on.
+                    if self.tx_buffer.next_index() > 0 {
+                        return Err(Error::Unrecoverable(format!(
+                            "the XA transaction {} changed captured tables and ended in XA \
+                             PREPARE. Two-phase XA transactions are not supported: whether its \
+                             changes stand is decided later, and this connector will not guess. \
+                             Exclude the tables that XA transactions write, or have the \
+                             application use XA COMMIT ... ONE PHASE; then take a new snapshot \
+                             and start from its position",
+                            self.tx_label()
+                        )));
+                    }
+                    self.end_transaction(tx_id, timestamp_ms, binlog_file, binlog_pos)?;
                 }
                 MysqlBinlogMessage::Rotate {
                     binlog_file,
@@ -236,116 +266,60 @@ impl MysqlStreamHandle {
                     self.stream.binlog_pos = binlog_pos;
                 }
                 MysqlBinlogMessage::Gtid { gtid } => {
-                    // Union, never overwrite — see `merge_gtid_into_set`. Replacing the
-                    // executed set with a single GTID makes the checkpoint claim the
-                    // replica has executed only that one transaction, so resuming from
-                    // it replays everything before it.
-                    self.gtid_before_tx = Some(self.stream.gtid.clone());
-                    self.tx_gtid = Some(gtid.clone());
-                    self.stream.gtid = merge_gtid_into_set(&self.stream.gtid, &gtid);
-                }
-                MysqlBinlogMessage::Ddl {
-                    captured,
-                    timestamp_ms,
-                    binlog_file,
-                    binlog_pos,
-                } => {
-                    if self.tx_buffer.next_index() > 0 {
-                        if let Some(tx_id) = self.current_tx_id {
-                            committed.extend(self.commit_current_transaction(
-                                tx_id,
-                                timestamp_ms,
-                                binlog_file.clone(),
-                                binlog_pos,
-                                None,
-                            )?);
-                        } else {
-                            self.tx_buffer.begin(0);
-                        }
+                    // Whatever the previous GTID named has ended, even if nothing said so.
+                    if self.tx_buffer.next_index() == 0 {
+                        self.merge_announced_gtid()?;
                     }
-
-                    self.stream.binlog_file = binlog_file;
-                    self.stream.binlog_pos = binlog_pos;
+                    self.tx_gtid = Some(gtid);
+                }
+                MysqlBinlogMessage::Ddl { captured } => {
                     // Whatever the catalogue said about this table may be stale from here on,
                     // filtered or not: it is re-read before a later row may carry it.
                     self.shapes.invalidate(&captured.schema, &captured.table);
-                    // The position advances whether or not the statement is emitted — a
-                    // filtered DDL still moved the binlog on, and a checkpoint that
-                    // pretended otherwise would replay it.
-                    //
-                    // The event itself is subject to the same include/exclude lists as
-                    // every row event, or an operator who allow-listed `app.orders` would
-                    // receive `ALTER TABLE` statements — full column lists included — for
-                    // every other table on the server.
-                    if table_is_allowed(
-                        Some(captured.schema.as_str()),
-                        &captured.table,
-                        &self.table_include_list,
-                        &self.table_exclude_list,
-                    ) {
-                        let offset = format_mysql_source_offset(
-                            &self.stream.binlog_file,
-                            self.stream.binlog_pos,
-                            &self.stream.gtid,
+                    // Subject to the same lists as every row event, or an operator who
+                    // allow-listed `app.orders` would receive the full column lists of every
+                    // other table on the server.
+                    if self.is_allowed(Some(captured.schema.as_str()), &captured.table) {
+                        let mut event = captured.to_event(
+                            &self.source_name,
+                            self.tx_event_offset.clone(),
+                            self.current_commit_ts,
                         );
-                        let event = captured.to_event(&self.source_name, offset, timestamp_ms);
-                        committed.push(event);
-                        self.events_polled = self.events_polled.saturating_add(1);
+                        event.transaction = self.tx_meta();
+                        self.hold(event, &mut committed);
                     }
                 }
-                MysqlBinlogMessage::Truncate {
-                    schema,
-                    table,
-                    timestamp_ms,
-                    binlog_file,
-                    binlog_pos,
-                } => {
-                    // TRUNCATE is a DDL statement — it implicitly commits any open tx first.
-                    if self.tx_buffer.next_index() > 0 {
-                        if let Some(tx_id) = self.current_tx_id {
-                            committed.extend(self.commit_current_transaction(
-                                tx_id,
-                                timestamp_ms,
-                                binlog_file.clone(),
-                                binlog_pos,
-                                None,
-                            )?);
-                        } else {
-                            self.tx_buffer.begin(0);
-                        }
-                    }
-
-                    self.stream.binlog_file = binlog_file.clone();
-                    self.stream.binlog_pos = binlog_pos;
-
-                    if table_is_allowed(
-                        schema.as_deref(),
-                        &table,
-                        &self.table_include_list,
-                        &self.table_exclude_list,
-                    ) {
-                        let source = self.source_meta_at(&binlog_file, binlog_pos, timestamp_ms);
-                        committed.push(Event {
+                MysqlBinlogMessage::Truncate { schema, table } => {
+                    if self.is_allowed(schema.as_deref(), &table) {
+                        let event = Event {
                             before: BeforeImage::Unavailable,
                             after: None,
                             op: Operation::Truncate,
-                            source,
-                            ts: timestamp_ms,
+                            source: self.tx_source(),
+                            ts: self.current_commit_ts,
                             schema,
                             table,
                             primary_key: None,
                             snapshot: None,
-                            transaction: None,
+                            transaction: self.tx_meta(),
                             envelope_version: EVENT_ENVELOPE_VERSION,
                             shape: None,
                             unavailable_columns: Vec::new(),
-                        });
-                        self.events_polled = self.events_polled.saturating_add(1);
+                        };
+                        self.hold(event, &mut committed);
                     }
                 }
                 MysqlBinlogMessage::Heartbeat => {}
             }
         }
         Ok(committed)
+    }
+
+    async fn hold_row(&mut self, op: Operation, change: MysqlRowChange, released: &mut Vec<Event>) {
+        if self.is_allowed(change.schema.as_deref(), &change.table) {
+            let shape = self.row_shape(&change).await;
+            let event = self.build_event(op, change, shape);
+            self.hold(event, released);
+        }
     }
 }

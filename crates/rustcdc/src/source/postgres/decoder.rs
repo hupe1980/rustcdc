@@ -690,6 +690,71 @@ impl LivePgOutputMessageProvider {
     }
 }
 
+/// What an idle advance asks of the server.
+#[async_trait]
+trait IdleSlot {
+    /// The position up to which WAL is flushed, which is as far as a peek reads.
+    async fn flushed_lsn(&self) -> Result<u64>;
+    /// Whether the slot holds a change that has not been confirmed.
+    async fn has_changes(&self) -> Result<bool>;
+    async fn advance(&self, lsn: u64) -> Result<()>;
+}
+
+/// Move an idle slot forward, and return where it stands and how far behind it was.
+///
+/// Advancing discards whatever the slot holds below the target, so the target must be a
+/// position known to have nothing below it. Order is what makes it known: the position is read
+/// first, and the peek after it covers everything up to it. A change committed since is past
+/// the target, or is what the peek reports.
+async fn advance_idle_slot(slot: &impl IdleSlot, confirmed: u64) -> Result<(u64, u64)> {
+    let target = slot.flushed_lsn().await?;
+    let lag = target.saturating_sub(confirmed);
+    if lag == 0 || slot.has_changes().await? {
+        return Ok((confirmed, lag));
+    }
+    slot.advance(target).await?;
+    Ok((target, lag))
+}
+
+#[async_trait]
+impl IdleSlot for LivePgOutputMessageProvider {
+    async fn flushed_lsn(&self) -> Result<u64> {
+        let row = self
+            .client
+            .query_one("SELECT pg_current_wal_flush_lsn()::text", &[])
+            .await
+            .map_err(PgError::from)
+            .map_err(|error| {
+                Error::SourceError(format!(
+                    "idle advance: failed querying the flushed WAL position: {error}"
+                ))
+            })?;
+        parser::parse_pg_lsn(&row.get::<_, String>(0))
+    }
+
+    async fn has_changes(&self) -> Result<bool> {
+        let changes = self
+            .client
+            .query(
+                &peek_query(self.capture_logical_messages, self.local_origin_only),
+                &[&self.slot_name, &1_i32, &self.publication_name],
+            )
+            .await
+            .map_err(PgError::from)
+            .map_err(|error| {
+                Error::SourceError(format!(
+                    "idle advance: failed peeking slot '{}': {error}",
+                    self.slot_name
+                ))
+            })?;
+        Ok(!changes.is_empty())
+    }
+
+    async fn advance(&self, lsn: u64) -> Result<()> {
+        super::query::advance_replication_slot(&self.client, &self.slot_name, lsn).await
+    }
+}
+
 /// The peek, with the same plugin options `START_REPLICATION` sends on the streaming
 /// transport. The options are constants; the slot, the limit and the publication are bound.
 fn peek_query(capture_logical_messages: bool, local_origin_only: bool) -> String {
@@ -879,56 +944,9 @@ impl PgOutputMessageProvider for LivePgOutputMessageProvider {
     }
 
     async fn idle_advance(&mut self) -> Result<u64> {
-        // Query the current write-ahead log LSN and advance the replication slot
-        // to that position. This releases WAL segments that PostgreSQL would
-        // otherwise retain indefinitely when no committed events are flowing.
-        let rows = self
-            .client
-            .query("SELECT pg_current_wal_lsn()::text", &[])
-            .await
-            .map_err(PgError::from)
-            .map_err(|e| {
-                Error::SourceError(format!(
-                    "idle advance: failed querying current WAL LSN: {e}"
-                ))
-            })?;
-
-        let Some(row) = rows.first() else {
-            return Ok(0);
-        };
-        let lsn_text: String = row.get(0);
-        let current_lsn = parser::parse_pg_lsn(&lsn_text)?;
-
-        // Compute lag before advancing so we return the pre-advance slack.
-        let lag_bytes = current_lsn.saturating_sub(self.confirmed_lsn);
-
-        if current_lsn > self.confirmed_lsn {
-            self.client
-                .query_opt(
-                    "SELECT 1 FROM pg_replication_slot_advance($1::text::name, $2::text::pg_lsn)",
-                    &[
-                        &self.slot_name as &(dyn tokio_postgres::types::ToSql + Sync),
-                        &lsn_text as &(dyn tokio_postgres::types::ToSql + Sync),
-                    ],
-                )
-                .await
-                .map_err(PgError::from)
-                .map_err(|e| {
-                    Error::SourceError(format!(
-                        "idle advance: failed advancing slot '{}' to {}: {e}",
-                        self.slot_name, lsn_text
-                    ))
-                })?;
-            self.confirmed_lsn = current_lsn;
-            tracing::debug!(
-                target: "rustcdc::source::postgres",
-                slot = %self.slot_name,
-                lsn = %lsn_text,
-                lag_bytes,
-                "postgres replication slot advanced during idle period",
-            );
-        }
-        Ok(lag_bytes)
+        let (confirmed, lag) = advance_idle_slot(self, self.confirmed_lsn).await?;
+        self.confirmed_lsn = confirmed;
+        Ok(lag)
     }
 }
 
@@ -1028,11 +1046,8 @@ mod tests {
         assert!(cur.read_cstring().is_err());
     }
 
-    /// Regression test for the idle-advance stall bug:
-    /// `confirm_lsn(X)` must call `pg_replication_slot_advance` even when
-    /// `X == confirmed_lsn` (i.e. the same LSN set by a prior `idle_advance`).
-    /// The old `<=` guard would skip the SQL, leaving the checkpoint unwritten
-    /// and causing a permanent silent stall via the idempotency filter.
+    /// `confirm_lsn(X)` must call `pg_replication_slot_advance` even when `X == confirmed_lsn`, as
+    /// set by an earlier `idle_advance`: skipping it would leave the checkpoint unconfirmed.
     #[tokio::test]
     async fn confirm_lsn_calls_advance_when_lsn_equals_confirmed() {
         use std::sync::{Arc, Mutex};
@@ -1087,5 +1102,75 @@ mod tests {
             calls.lock().unwrap().is_empty(),
             "confirm_lsn must skip advance when lsn < confirmed_lsn"
         );
+    }
+
+    /// A log whose writer commits a change between any two of the advance's own steps.
+    struct RacingLog {
+        head: std::sync::Mutex<u64>,
+        changes: std::sync::Mutex<Vec<u64>>,
+        /// Commit after this many calls.
+        commit_after: usize,
+        calls: std::sync::Mutex<usize>,
+        confirmed: std::sync::Mutex<u64>,
+    }
+
+    impl RacingLog {
+        fn step(&self) {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            if *calls == self.commit_after {
+                let mut head = self.head.lock().unwrap();
+                *head += 50;
+                self.changes.lock().unwrap().push(*head);
+            }
+        }
+    }
+
+    #[async_trait]
+    impl IdleSlot for RacingLog {
+        async fn flushed_lsn(&self) -> Result<u64> {
+            let head = *self.head.lock().unwrap();
+            self.step();
+            Ok(head)
+        }
+        async fn has_changes(&self) -> Result<bool> {
+            let confirmed = *self.confirmed.lock().unwrap();
+            let found = self
+                .changes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|lsn| *lsn > confirmed);
+            self.step();
+            Ok(found)
+        }
+        async fn advance(&self, lsn: u64) -> Result<()> {
+            *self.confirmed.lock().unwrap() = lsn;
+            Ok(())
+        }
+    }
+
+    /// The slot discards what lies below the position it is advanced to, so no interleaving of
+    /// a commit may leave an undelivered change there.
+    #[tokio::test]
+    async fn an_idle_advance_never_passes_a_change_committed_while_it_ran() {
+        for commit_after in 1..=3 {
+            let log = RacingLog {
+                head: std::sync::Mutex::new(100),
+                changes: std::sync::Mutex::new(Vec::new()),
+                commit_after,
+                calls: std::sync::Mutex::new(0),
+                confirmed: std::sync::Mutex::new(40),
+            };
+            let (confirmed, lag) = advance_idle_slot(&log, 40).await.unwrap();
+            assert_eq!(confirmed, *log.confirmed.lock().unwrap());
+            assert_eq!(lag, 60);
+            for change in log.changes.lock().unwrap().iter() {
+                assert!(
+                    *change > confirmed,
+                    "commit after step {commit_after}: slot at {confirmed} discards {change}"
+                );
+            }
+        }
     }
 }

@@ -55,6 +55,13 @@ pub enum Command {
     /// Load, parse, and validate the configuration file without starting the pipeline.
     ValidateConfig(ValidateConfigArgs),
 
+    /// Run example events through the configured transforms and routes, offline.
+    ///
+    /// Reads the config file and the test file, and nothing else: no secret is resolved, no
+    /// connection opened, nothing written. Exits 0 when every test passes, 1 on a mismatch,
+    /// 2 when a file cannot be used, 3 when the configuration needs a WebAssembly module.
+    Test(TestArgs),
+
     /// Check a prerequisite without starting capture or changing state.
     Doctor {
         #[command(subcommand)]
@@ -239,6 +246,19 @@ pub struct ValidateConfigArgs {
     /// Emit the parsed (redacted) configuration as JSON.
     #[arg(long)]
     pub print_json: bool,
+}
+
+// ── Test ──────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Parser)]
+pub struct TestArgs {
+    /// Example events and what should arrive where, as TOML or JSON.
+    #[arg(value_name = "FILE")]
+    pub tests: PathBuf,
+
+    /// Emit the report as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 // ── Status ────────────────────────────────────────────────────────────────────

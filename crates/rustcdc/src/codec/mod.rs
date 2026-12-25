@@ -161,36 +161,24 @@ pub trait EventEncoder: Send + Sync {
     /// The default implementation serialises the object returned by
     /// [`Event::primary_key_values`] as compact JSON.
     ///
-    /// Override this method to produce a different key format (e.g. Avro-encoded
-    /// keys, string-formatted composite keys, or opaque binary keys).
+    /// Override this method to produce a different key format (e.g. Avro-encoded keys,
+    /// string-formatted composite keys, or opaque binary keys).
     ///
     /// # `Ok(None)` and `Err` are different things
     ///
-    /// This returns `Result<Option<Vec<u8>>>` because those two outcomes must not be
-    /// confused, and a bare `Option` confused them:
+    /// - **`Ok(None)`** — the event has no key: a `TRUNCATE`, a `SCHEMA_CHANGE`, a table with no
+    ///   primary key, or a payload missing a key column (see [`Event::primary_key_values`], which
+    ///   is all-or-nothing). Publishing it unkeyed is correct.
+    /// - **`Err`** — the event *does* have a key and the encoder could not render it.
     ///
-    /// - **`Ok(None)`** — the event genuinely has no key. A `TRUNCATE`, a `SCHEMA_CHANGE`, a
-    ///   table with no primary key, or a payload missing a key column (see
-    ///   [`Event::primary_key_values`], which is all-or-nothing). Publishing it unkeyed is
-    ///   correct: a Kafka producer round-robins it rather than collapsing every keyless event
-    ///   onto one partition.
-    /// - **`Err`** — encoding failed. The event *does* have a key and the encoder could not
-    ///   render it.
-    ///
-    /// Collapsing the second into the first is a silent correctness failure, not a lost error
-    /// message. A keyed sink treats `None` as "unkeyed", so the record is produced without a
-    /// key: partition routing becomes round-robin, **ordering for that row is lost**, and log
-    /// compaction stops collapsing it. The record still arrives, so nothing looks wrong. This
-    /// is the same failure the transform pipeline refuses to allow a transform to cause — see
-    /// [`TransformPipeline::apply`](crate::transform::TransformPipeline::apply), which errors
-    /// rather than emit an event whose key it destroyed — and it would have been inconsistent
-    /// to let an encoder cause it quietly.
+    /// Returning `None` for the second publishes the record without its key: **ordering for that
+    /// row is lost** and log compaction stops collapsing it, with nothing to see.
     ///
     /// # Use case
     ///
-    /// Kafka / Pulsar producers need a separate key payload for message routing and
-    /// log-compaction. Passing the result of `encode_key()` as the Kafka message key
-    /// ensures that all events for the same row land on the same partition.
+    /// Kafka / Pulsar producers need a separate key payload for message routing and log-compaction.
+    /// Passing the result of `encode_key()` as the Kafka message key ensures that all events for
+    /// the same row land on the same partition.
     ///
     /// # Errors
     ///
@@ -258,7 +246,7 @@ impl CodecOutput {
 ///
 /// A format owns the meaning of its key and of which events it has a record for, so the
 /// codec states them; a sink setting could be configured to disagree with the format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CodecDelivery {
     /// Publish an event the codec gives no key with no message key at all. When `false`,
@@ -267,9 +255,22 @@ pub struct CodecDelivery {
     /// Deliver an update that changes the primary key as a delete under the old key (and
     /// its tombstone, where the sink writes them) followed by an insert under the new one,
     /// so a compacted topic drops the old key.
+    ///
+    /// On by default: a record is keyed by the new row, so otherwise nothing is ever
+    /// published under the old key, and a consumer keeps a row the source no longer has.
     pub split_key_changes: bool,
     /// The format has no record for a schema-change event; the sink skips it.
     pub skip_schema_changes: bool,
+}
+
+impl Default for CodecDelivery {
+    fn default() -> Self {
+        Self {
+            unkeyed_when_keyless: false,
+            split_key_changes: true,
+            skip_schema_changes: false,
+        }
+    }
 }
 
 /// An update that changes the primary key, as the delete and insert a format with
@@ -469,39 +470,20 @@ impl Codec for BoxedCodec {
 
 /// The `async` counterpart of [`Codec`], for encoders that must await.
 ///
-/// # Why this exists
-///
-/// Two of the three Confluent encoders resolve their subject **lazily**, on first
-/// encode, because `SubjectNameStrategy::RecordName` and `TopicRecordName` exist precisely
-/// to give each record type its own subject — resolving eagerly at construction would
-/// defeat them. Their `encode` is therefore `async`, which fits neither [`Codec`] nor
-/// [`EventEncoder`].
-///
-/// `AsyncCodec` lets a sink hold all three Confluent formats behind one type, so no
-/// embedder has to hand-roll the same three-variant dispatch enum.
-///
-/// (The Confluent encoders are named as plain code rather than linked: they live behind
-/// the `schemreg` feature, and an intra-doc link from this ungated trait to a gated item
-/// is a broken link in every build that does not enable it.)
+/// The Confluent JSON Schema and Protobuf encoders resolve their subject on first encode, because
+/// `SubjectNameStrategy::RecordName` and `TopicRecordName` give each record type its own.
+/// `AsyncCodec` lets a sink hold all Confluent formats behind one type.
 ///
 /// # Relationship to [`Codec`]
 ///
-/// There is a blanket `impl<T: Codec> AsyncCodec for T`, so **every synchronous codec is
-/// already an `AsyncCodec`** and a sink only ever needs to accept this one trait. Generic
-/// code bounded on `AsyncCodec` therefore takes [`JsonCodec`] and
-/// `ConfluentProtobufEncoder` alike.
+/// There is a blanket `impl<T: Codec> AsyncCodec for T`, so **every synchronous codec is already an
+/// `AsyncCodec`** and a sink only ever needs to accept this one trait. Generic code bounded on
+/// `AsyncCodec` therefore takes [`JsonCodec`] and `ConfluentProtobufEncoder` alike.
 ///
-/// Two consequences of the blanket impl are worth knowing:
-///
-/// - A type cannot implement both traits by hand. Implement [`Codec`] when encoding never
-///   awaits, and `AsyncCodec` only when it must.
-/// - The encode method is [`encode_async`](Self::encode_async), *not* `encode`. A trait
-///   that is blanket-implemented over another must not reuse its method names: with both
-///   traits in scope, `codec.encode(..)` would be an `E0034` ambiguity on every synchronous
-///   codec — an error the library would be handing to its users on the hottest call in the
-///   API. [`content_type`](Self::content_type) does share a name, because the blanket impl
-///   forwards it and both traits return the same value, so the worst case there is a
-///   compiler-suggested disambiguation that cannot change behaviour.
+/// - A type cannot implement both traits by hand. Implement [`Codec`] when encoding never awaits,
+///   and `AsyncCodec` only when it must.
+/// - The encode method is [`encode_async`](Self::encode_async), *not* `encode`, so that calling
+///   `encode` with both traits in scope is not ambiguous.
 ///
 /// # Example
 ///

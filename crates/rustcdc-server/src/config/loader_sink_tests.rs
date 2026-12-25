@@ -468,9 +468,8 @@ record_headers = "none"
 }
 
 /// The reason for the name. `sink.http.headers` is a map of user-supplied request headers
-/// whose credential-bearing entries `redaction.rs` redacts by key, and both sink configs
-/// flatten into `sink.*`. Sharing the name would put two unrelated meanings at one config
-/// path — and the redaction rule is keyed on exactly that path.
+/// whose values `redaction.rs` redacts, and both sink configs flatten into `sink.*`.
+/// Sharing the name would put two unrelated meanings at one config path.
 #[test]
 fn the_kafka_record_header_setting_does_not_collide_with_http_request_headers() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -491,13 +490,10 @@ x-tenant = "acme"
     let json = serde_json::to_string(&cfg).expect("serialize");
     let rendered = crate::redaction::redact_secrets(&json);
     assert!(
-        !rendered.contains("not-a-real-token"),
-        "an http `authorization` header must still be redacted: {rendered}"
+        !rendered.contains("not-a-real-token") && !rendered.contains("acme"),
+        "an http header value must be redacted: {rendered}"
     );
-    assert!(
-        rendered.contains("acme"),
-        "a non-credential http header is topology, not a secret: {rendered}"
-    );
+    assert!(rendered.contains("x-tenant"), "its name stays: {rendered}");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -574,9 +570,8 @@ key = { env = "CDC_TEST_SOURCE_PASSWORD" }
     assert!(error.contains("sink.http.signing.key"), "{error}");
 }
 
-/// The defect found while adding signing: HTTP validation ran only for the default
-/// `[sink]`, so a named entry or a fan-out child skipped the URL policy entirely —
-/// `verify_tls = false` was rejected in one position and accepted in another.
+/// The URL policy holds for every sink, not only the default `[sink]`: a named entry or a fan-out
+/// child sends to a plaintext endpoint just as well.
 #[test]
 fn a_named_http_sink_is_validated_like_the_default_one() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -590,8 +585,7 @@ type = "stdout"
 [[sinks]]
 name = "webhook"
 type = "http"
-url = "https://example.com/cdc"
-verify_tls = false
+url = "http://example.com/cdc"
 
 [[pipeline.routes]]
 table_pattern = "public.*"
@@ -602,7 +596,7 @@ sink = "webhook"
     let error = load(&path)
         .expect_err("named http sink must be validated")
         .to_string();
-    assert!(error.contains("verify_tls"), "{error}");
+    assert!(error.contains("https"), "{error}");
     assert!(error.contains("sinks.webhook"), "{error}");
 }
 
@@ -834,9 +828,8 @@ dir = "{}"
     assert!(error.contains("requires a PostgreSQL source"), "{error}");
 }
 
-/// Loopback is loopback however it is spelled. `url` renders an IPv6 host with its
-/// brackets, so a check that compared the host string against `"::1"` refused
-/// `http://[::1]:8080` while accepting `http://127.0.0.1:8080`.
+/// Loopback is loopback however it is spelled: `url` renders an IPv6 host with its brackets, so
+/// comparing the host string with `"::1"` is not enough.
 #[test]
 fn an_ipv6_loopback_http_sink_url_is_accepted_like_the_ipv4_one() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1042,4 +1035,115 @@ fn a_reserved_oidc_form_parameter_is_refused() {
             "{key}: {error}"
         );
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Rules that must hold at load, not when the destination is first opened
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn dead_letter_settings_are_checked_at_load() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sink = "[sink]\ntype = \"stdout\"\n";
+    for (dlq, named) in [
+        (
+            "type = \"file\"\npath = \"dlq.jsonl\"\nmax_bytes = 0",
+            "dlq.max_bytes",
+        ),
+        (
+            "type = \"kafka\"\nbrokers = \"b:9092\"\ntopic = \"not a topic\"",
+            "dlq.topic",
+        ),
+        (
+            "type = \"sqs\"\nqueue_url = \"http://sqs.eu-central-1.amazonaws.com/1/q\"",
+            "dlq.queue_url",
+        ),
+        (
+            "type = \"kafka\"\nbrokers = \"b:9092\"\ntopic = \"dlq\"\n\
+             [dlq.security]\nprotocol = \"sasl_ssl\"",
+            "dlq.security.sasl",
+        ),
+    ] {
+        let path = topic_fixture_with(dir.path(), sink, &format!("[dlq]\nenabled = true\n{dlq}"));
+        let error = load(&path).expect_err(named).to_string();
+        assert!(error.contains(named), "{named}: {error}");
+        assert!(!error.contains("sink.kafka"), "wrong table: {error}");
+    }
+}
+
+#[test]
+fn snowflake_and_zerobus_settings_are_checked_at_load_wherever_they_sit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let snowflake = "type = \"snowflake\"\naccount_url = \"http://acme.snowflakecomputing.com\"\n\
+                     account = \"A\"\nuser = \"U\"\ndatabase = \"D\"\nschema = \"S\"\npipe = \"P\"\n\
+                     auth = { type = \"programmatic_access_token\", token = { env = \"CDC_LOADER_TEST_BEARER\" } }\n";
+    let zerobus = "type = \"zerobus\"\nendpoint = \"https://z.example.com\"\n\
+                   unity_catalog_url = \"https://w.example.com\"\ntable = \"events\"\n\
+                   auth = { type = \"oauth\", client_id = \"c\", client_secret = { env = \"CDC_LOADER_TEST_BEARER\" } }\n";
+    for (body, key) in [(snowflake, "account_url"), (zerobus, "table")] {
+        for (document, prefix) in [
+            (format!("[sink]\n{body}"), "sink."),
+            (
+                format!(
+                    "[sink]\ntype = \"stdout\"\n\n[[sinks]]\nname = \"dw\"\n{body}\n\
+                     [[pipeline.routes]]\ntable_pattern = \"*\"\nsink = \"dw\"\n"
+                ),
+                "sinks.dw.",
+            ),
+            (
+                format!("[sink]\ntype = \"fan_out\"\n\n[[sink.sinks]]\n{body}"),
+                "sink.sinks[0].",
+            ),
+        ] {
+            let path = topic_fixture(dir.path(), &document);
+            let error = load(&path).expect_err(key).to_string();
+            assert!(
+                error.contains(prefix) && error.contains(&format!("{key} ")),
+                "{prefix}{key}: {error}"
+            );
+        }
+    }
+}
+
+/// A transactional producer inside a fan-out opens a transaction no checkpoint is coupled
+/// to, exactly like one at the top level.
+#[test]
+fn a_transactional_fan_out_child_is_refused_like_a_top_level_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = topic_fixture(
+        dir.path(),
+        "[sink]\ntype = \"fan_out\"\n\n[[sink.sinks]]\ntype = \"stdout\"\n\n[[sink.sinks]]\n\
+         type = \"kafka\"\nbrokers = \"b:9092\"\ntopic = \"t\"\n\
+         delivery_mode = \"transactional\"\ntransactional_id = \"x\"\n",
+    );
+    let error = load(&path).expect_err("must be refused").to_string();
+    assert!(error.contains("sink.sinks[1].delivery_mode"), "{error}");
+    assert!(
+        error.contains("at_least_once_idempotent") && !error.contains("effectively_once"),
+        "names the setting that works, not a contract that refuses fan-out: {error}"
+    );
+}
+
+#[test]
+fn scram_mechanisms_are_spelled_as_documented() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let document = |mechanism: &str| {
+        format!(
+            "[sink]\ntype = \"kafka\"\nbrokers = \"b:9093\"\ntopic = \"t\"\n\n\
+             [sink.security]\nprotocol = \"sasl_ssl\"\n\n[sink.security.sasl]\n\
+             mechanism = \"{mechanism}\"\nusername = \"u\"\n\
+             password = {{ env = \"CDC_LOADER_TEST_BEARER\" }}\n"
+        )
+    };
+    for mechanism in ["scram_sha_256", "scram_sha_512"] {
+        load(&topic_fixture(dir.path(), &document(mechanism)))
+            .unwrap_or_else(|e| panic!("{mechanism}: {e}"));
+    }
+    let error = load(&topic_fixture(dir.path(), &document("scram-sha-512")))
+        .expect_err("one spelling")
+        .to_string();
+    assert!(
+        error.contains("`scram_sha_512`"),
+        "names the right one: {error}"
+    );
 }

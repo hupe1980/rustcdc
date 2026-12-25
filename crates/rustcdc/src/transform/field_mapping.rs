@@ -2,12 +2,19 @@
 
 use serde_json::{Map, Value};
 
-use crate::core::{Error, Event, Result};
+use crate::core::{Error, Event, Operation, Result};
 
 use super::Transform;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 /// Copy, rename, inject, and remove fields by dotted path.
+///
+/// Rules run in the order copy, rename, set, remove, on both row images. Renaming a
+/// primary-key column to another top-level name renames it in [`Event::primary_key`] too.
+///
+/// A value the source could not supply ([`Event::unavailable_columns`]) stays unknown under
+/// its new name: copying or renaming it lists the destination column as unavailable. Writing
+/// a field *inside* an unavailable column does nothing, since the rest of it is unknown.
 pub struct FieldMappingConfig {
     /// Copy value from source path to destination path.
     pub copy: Vec<(String, String)>,
@@ -17,7 +24,10 @@ pub struct FieldMappingConfig {
     pub set_literals: Vec<(String, Value)>,
     /// Remove a field path.
     pub remove: Vec<String>,
-    /// When enabled, missing source/remove paths return an error.
+    /// Return an error when a copy, rename or remove path is missing from a complete row.
+    ///
+    /// A key-only pre-image, a schema change and a logical message are not complete rows, and
+    /// a column the source reported as unavailable is not missing.
     pub strict: bool,
 }
 
@@ -119,150 +129,174 @@ impl FieldMappingTransform {
         })
     }
 
-    /// Apply the rules to one payload; returns whether a copy, rename or literal rewrote a
+    /// Apply the rules to one row image; returns whether a copy, rename or literal rewrote a
     /// column (a removal alone does not count — the shape guard narrows for it).
-    fn apply_payload(&self, payload: Option<&mut Value>) -> Result<bool> {
-        // Do NOT create a synthetic payload for None values.
-        // Insert.before, Delete.after, and all Truncate payloads are intentionally
-        // None per the canonical event envelope contract.  Creating an object here
-        // would produce phantom payloads that fail event.validate() downstream.
-        // set_literal rules are only applied to payloads that already exist.
-        let Some(value) = payload else {
+    ///
+    /// An event without the image stays without it: a synthetic payload would contradict
+    /// the operation.
+    fn apply_image(
+        &self,
+        row: Option<&mut Value>,
+        unavailable: &mut Vec<String>,
+        strict: bool,
+    ) -> Result<bool> {
+        let Some(row) = row else {
             return Ok(false);
         };
-        let mut rewrote = !self.set_rules.is_empty();
-
-        if !value.is_object() {
+        if !row.is_object() {
             return Err(Error::TransformError(
                 "field_mapping requires object payloads".into(),
             ));
         }
+        let mut image = Image { row, unavailable };
+        let mut rewrote = !self.set_rules.is_empty();
+        let missing = |rule: &str, path: &str| {
+            Error::TransformError(format!("field_mapping {rule} path missing: {path}"))
+        };
 
         for rule in &self.copy_rules {
-            match get_path(value, &rule.from).cloned() {
-                Some(source) => {
-                    set_path(value, &rule.to, source)?;
-                    rewrote = true;
-                }
-                None if self.config.strict => {
-                    return Err(Error::TransformError(format!(
-                        "field_mapping copy source path missing: {}",
-                        rule.from_raw
-                    )));
-                }
-                None => {}
+            let field = image.read(&rule.from);
+            if strict && matches!(field, Field::Missing) {
+                return Err(missing("copy source", &rule.from_raw));
             }
+            rewrote |= image.write(&rule.to, &rule.to_raw, field)?;
         }
-
         for rule in &self.rename_rules {
-            match remove_path(value, &rule.from) {
-                Some(source) => {
-                    set_path(value, &rule.to, source)?;
-                    rewrote = true;
-                }
-                None if self.config.strict => {
-                    return Err(Error::TransformError(format!(
-                        "field_mapping rename source path missing: {}",
-                        rule.from_raw
-                    )));
-                }
-                None => {}
+            let field = image.take(&rule.from);
+            if strict && matches!(field, Field::Missing) {
+                return Err(missing("rename source", &rule.from_raw));
             }
+            rewrote |= image.write(&rule.to, &rule.to_raw, field)?;
         }
-
         for rule in &self.set_rules {
-            set_path(value, &rule.to, rule.value.clone()).map_err(|error| {
-                Error::TransformError(format!(
-                    "field_mapping set path {} failed: {error}",
-                    rule.to_raw
-                ))
-            })?;
+            image.write(&rule.to, &rule.to_raw, Field::Value(rule.value.clone()))?;
         }
-
         for rule in &self.remove_rules {
-            let removed = remove_path(value, &rule.parts);
-            if removed.is_none() && self.config.strict {
-                return Err(Error::TransformError(format!(
-                    "field_mapping remove path missing: {}",
-                    rule.raw
-                )));
+            let field = image.take(&rule.parts);
+            if strict && matches!(field, Field::Missing) {
+                return Err(missing("remove", &rule.raw));
             }
         }
-
         Ok(rewrote)
     }
 
-    /// Keep an unavailable-column list in step with the column names this stage rewrote.
+    /// Rename key columns with their fields.
     ///
-    /// `Event::unavailable_columns` names top-level columns the *source* could not supply
-    /// — a PostgreSQL unchanged-TOAST value, say — and a sink reads it as "leave this
-    /// column alone". Renaming or removing a column without rewriting the list leaves the
-    /// event describing a column that no longer exists under that name, which is the same
-    /// failure the list was introduced to prevent: the renamed column is simply absent,
-    /// and a sink that merges present columns and skips unavailable ones has no reason to
-    /// leave it alone.
-    ///
-    /// Only single-segment paths are column names; a nested path addresses a field inside
-    /// a column's value and cannot change whether the column itself was supplied.
-    fn remap_unavailable(&self, columns: &mut Vec<String>) {
-        if columns.is_empty() {
-            return;
-        }
-
-        fn column_of(parts: &[String]) -> Option<&str> {
-            match parts {
-                [single] => Some(single.as_str()),
-                _ => None,
-            }
-        }
-
-        // A copy or a literal gives the destination column a value, so it is no longer
-        // unavailable — whatever it now holds, the sink is meant to write it.
-        let destinations = self
-            .copy_rules
-            .iter()
-            .map(|rule| &rule.to)
-            .chain(self.set_rules.iter().map(|rule| &rule.to));
-        for destination in destinations {
-            if let Some(name) = column_of(destination) {
-                columns.retain(|existing| existing != name);
-            }
-        }
-
-        // A rename carries the property with the column: the value was unavailable
-        // before the rename and is still unavailable after it, under the new name.
+    /// Not when the destination is already part of the key: two key columns cannot become
+    /// one, and leaving the key alone lets the key guard refuse the event.
+    fn rename_key(&self, key: &mut [String]) {
         for rule in &self.rename_rules {
-            let (Some(from), Some(to)) = (column_of(&rule.from), column_of(&rule.to)) else {
-                continue;
-            };
-            if let Some(slot) = columns.iter_mut().find(|existing| *existing == from) {
-                *slot = to.to_string();
+            if let ([from], [to]) = (rule.from.as_slice(), rule.to.as_slice())
+                && !key.contains(to)
+                && let Some(column) = key.iter_mut().find(|column| *column == from)
+            {
+                column.clone_from(to);
             }
         }
+    }
+}
 
-        // A removed column is gone from the payload; saying it is unavailable describes
-        // a column the sink can no longer see.
-        for rule in &self.remove_rules {
-            if let Some(name) = column_of(&rule.parts) {
-                columns.retain(|existing| existing != name);
+/// What a row image says about one path.
+enum Field {
+    Value(Value),
+    /// Its column is one the source could not supply.
+    Unavailable,
+    Missing,
+}
+
+/// A row and the columns the source could not supply for it, changed together so that no
+/// rule can leave one describing the other's past.
+struct Image<'a> {
+    row: &'a mut Value,
+    unavailable: &'a mut Vec<String>,
+}
+
+impl Image<'_> {
+    fn is_unavailable(&self, parts: &[String]) -> bool {
+        parts
+            .first()
+            .is_some_and(|column| self.unavailable.contains(column))
+    }
+
+    fn absent(&self, parts: &[String]) -> Field {
+        if self.is_unavailable(parts) {
+            Field::Unavailable
+        } else {
+            Field::Missing
+        }
+    }
+
+    fn read(&self, parts: &[String]) -> Field {
+        match get_path(self.row, parts) {
+            Some(value) => Field::Value(value.clone()),
+            None => self.absent(parts),
+        }
+    }
+
+    fn take(&mut self, parts: &[String]) -> Field {
+        match remove_path(self.row, parts) {
+            Some(value) => Field::Value(value),
+            None => {
+                let field = self.absent(parts);
+                if let [column] = parts {
+                    self.unavailable.retain(|listed| listed != column);
+                }
+                field
             }
+        }
+    }
+
+    /// Write `field` at `parts`; returns whether the row changed.
+    fn write(&mut self, parts: &[String], raw: &str, field: Field) -> Result<bool> {
+        match (field, parts) {
+            (Field::Missing, _) => Ok(false),
+            (Field::Value(value), [column]) => {
+                self.unavailable.retain(|listed| listed != column);
+                set_path(self.row, parts, value)?;
+                Ok(true)
+            }
+            // The column would hold this field and lose the ones nobody can see. A single
+            // unavailable column is handled by the other arms.
+            (_, [_, _, ..]) if self.is_unavailable(parts) => Ok(false),
+            (Field::Value(value), _) => {
+                set_path(self.row, parts, value).map_err(|error| {
+                    Error::TransformError(format!("field_mapping cannot write {raw}: {error}"))
+                })?;
+                Ok(true)
+            }
+            (Field::Unavailable, [column]) => {
+                if !self.unavailable.contains(column) {
+                    self.unavailable.push(column.clone());
+                }
+                Ok(remove_path(self.row, parts).is_some())
+            }
+            // One unknown field of a column whose others are known: there is no way to say
+            // so, and the field is left out.
+            (Field::Unavailable, _) => Ok(false),
         }
     }
 }
 
 impl Transform for FieldMappingTransform {
     fn apply(&self, event: &mut Event) -> Result<bool> {
-        let rewrote_before = self.apply_payload(event.before.row_mut())?;
-        let rewrote_after = self.apply_payload(event.after.as_mut())?;
+        let strict =
+            self.config.strict && !matches!(event.op, Operation::SchemaChange | Operation::Message);
+
+        let rewrote_before = if let Some((row, unavailable)) = event.before.full_parts_mut() {
+            self.apply_image(Some(row), unavailable, strict)?
+        } else {
+            self.apply_image(event.before.row_mut(), &mut Vec::new(), false)?
+        };
+        let rewrote_after =
+            self.apply_image(event.after.as_mut(), &mut event.unavailable_columns, strict)?;
+        if let Some(key) = event.primary_key.as_deref_mut() {
+            self.rename_key(key);
+        }
         // A renamed, copied or overwritten column no longer carries what the shape declares
         // under that name — even where the column names happen to match a narrowing.
         if rewrote_before || rewrote_after {
             event.shape = None;
         }
-        if let Some(columns) = event.before.unavailable_columns_mut() {
-            self.remap_unavailable(columns);
-        }
-        self.remap_unavailable(&mut event.unavailable_columns);
         Ok(true)
     }
 
@@ -650,6 +684,80 @@ mod tests {
 
         assert!(transform.apply(&mut event).unwrap());
         assert_eq!(event.unavailable_columns, vec!["other".to_string()]);
+    }
+
+    fn mapped(config: FieldMappingConfig, after: serde_json::Value, holes: &[&str]) -> Event {
+        let mut event = event();
+        event.op = Operation::Update;
+        event.before = crate::core::BeforeImage::Unavailable;
+        event.after = Some(after);
+        event.unavailable_columns = holes.iter().map(ToString::to_string).collect();
+        assert!(
+            FieldMappingTransform::new(config)
+                .unwrap()
+                .apply(&mut event)
+                .unwrap()
+        );
+        event.validate().expect("the event contradicts itself");
+        event
+    }
+
+    #[test]
+    fn an_unavailable_source_makes_its_destination_unavailable() {
+        for (from, to, holes) in [
+            ("body", "copy", vec!["body", "copy"]),
+            // A field inside an unavailable column is as unknown as the column.
+            ("body.title", "copy", vec!["body", "copy"]),
+            // The destination held another value, which the copy would have replaced.
+            ("body", "id2", vec!["body", "id2"]),
+        ] {
+            let event = mapped(
+                FieldMappingConfig {
+                    copy: vec![(from.into(), to.into())],
+                    strict: true,
+                    ..FieldMappingConfig::default()
+                },
+                json!({"id": 1, "id2": 2}),
+                &["body"],
+            );
+            assert_eq!(event.unavailable_columns, holes, "{from} -> {to}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_inside_an_unavailable_column() {
+        let event = mapped(
+            FieldMappingConfig {
+                set_literals: vec![("meta.source".into(), json!("cdc"))],
+                ..FieldMappingConfig::default()
+            },
+            json!({"id": 1}),
+            &["meta"],
+        );
+        assert_eq!(event.after, Some(json!({"id": 1})));
+        assert_eq!(event.unavailable_columns, ["meta"]);
+    }
+
+    #[test]
+    fn a_rename_moves_a_key_column_but_never_merges_two() {
+        let rename = |to: &str| {
+            let mut event = event();
+            event.after = Some(json!({"id": 1, "tenant": 7}));
+            event.primary_key = Some(vec!["tenant".into(), "id".into()]);
+            FieldMappingTransform::new(FieldMappingConfig {
+                rename: vec![("id".into(), to.into())],
+                ..FieldMappingConfig::default()
+            })
+            .unwrap()
+            .apply(&mut event)
+            .unwrap();
+            event
+        };
+        assert_eq!(
+            rename("order_id").primary_key_values(),
+            Some(json!({"tenant": 7, "order_id": 1}))
+        );
+        assert!(!rename("tenant").has_resolvable_key());
     }
 
     #[tokio::test]

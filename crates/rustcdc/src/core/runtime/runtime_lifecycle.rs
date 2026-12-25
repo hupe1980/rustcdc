@@ -56,6 +56,15 @@ impl CdcRuntime {
                 self.record_runtime_error("runtime.start.barrier_hydrate", error)
             })?;
 
+        // What an earlier run of this runtime remembered describes events it may have handed
+        // back unacknowledged. Suppressing those as duplicates now would lose them.
+        self.idempotency_guard = Self::build_idempotency_guard(&self.config.options)?;
+        self.queued_fingerprints.clear();
+        self.recorded_shapes.clear();
+        self.pending_confirmation_lsn = None;
+        self.awaiting_external_commit = None;
+        self.unconfirmed_stall_polls = 0;
+
         if matches!(self.source, RuntimeSource::Disabled) {
             self.state = RuntimeState::Running;
             self.observability().tracer.trace_checkpoint_barrier("open");
@@ -70,97 +79,12 @@ impl CdcRuntime {
             ));
         }
 
-        let mut checkpoint_offset = self.config.checkpoint.load().await?;
-        if let Some(offset) = checkpoint_offset.as_ref()
-            && self.is_snapshot_checkpoint(offset.as_ref())
-        {
-            if self.config.incremental_snapshot.is_some() {
-                return Err(Error::ConfigError(
-                    "cannot resume incremental snapshot startup from a snapshot checkpoint".into(),
-                ));
-            }
-            if !self.source_capabilities().snapshot_checkpoint_resume {
-                tracing::warn!(
-                    target: "rustcdc::runtime",
-                    source = self.config.source.source_type().unwrap_or("unknown"),
-                    "snapshot checkpoint resume is unsupported by connector; restarting snapshot from scratch"
-                );
-                checkpoint_offset = None;
-            }
-
-            if checkpoint_offset.is_some() && self.config.snapshot_tables.is_empty() {
-                return Err(Error::ConfigError(
-                    "snapshot_tables must not be empty when resuming from a snapshot checkpoint"
-                        .into(),
-                ));
-            }
-        }
-
+        let checkpoint = self.config.checkpoint.load().await?;
         self.source
             .connect()
             .await
             .inspect_err(|error| self.record_runtime_error("runtime.start.connect", error))?;
-
-        if let Some(incremental) = self.config.incremental_snapshot.clone() {
-            self.snapshot = None;
-            self.stream = Some(
-                self.source
-                    .start_incremental_snapshot(incremental, checkpoint_offset.as_deref())
-                    .await?,
-            );
-            self.handoff_complete = true;
-
-            self.state = RuntimeState::Running;
-            self.observability().tracer.trace_checkpoint_barrier("open");
-            self.reset_run_counters();
-            return Ok(());
-        }
-
-        if let Some(offset) = checkpoint_offset.as_ref() {
-            if self.is_snapshot_checkpoint(offset.as_ref()) {
-                self.snapshot = Some(
-                    self.source
-                        .start_snapshot_from_checkpoint(
-                            &self.config.snapshot_tables,
-                            offset.as_ref(),
-                        )
-                        .await?,
-                );
-                let stream_resume_from = self
-                    .stream_resume_offset_for_snapshot_checkpoint(offset.as_ref())?
-                    .ok_or_else(|| {
-                        Error::StateError(
-                            "cannot resume streaming after snapshot checkpoint: no \
-                             'snapshot_watermark' LSN was found in the checkpoint payload. \
-                             Streaming without a known start position risks a data-loss window. \
-                             Re-run the snapshot from scratch to obtain a fresh watermark."
-                                .into(),
-                        )
-                    })?;
-                self.stream = Some(
-                    self.source
-                        .start_stream(Some(stream_resume_from.as_ref()))
-                        .await?,
-                );
-                self.handoff_complete = false;
-            } else {
-                self.stream = Some(self.source.start_stream(Some(offset.as_ref())).await?);
-                self.snapshot = None;
-                self.handoff_complete = true;
-            }
-        } else if self.config.snapshot_tables.is_empty() {
-            self.snapshot = None;
-            self.stream = Some(self.source.start_stream(None).await?);
-            self.handoff_complete = true;
-        } else {
-            self.snapshot = Some(
-                self.source
-                    .start_snapshot(&self.config.snapshot_tables)
-                    .await?,
-            );
-            self.stream = Some(self.source.start_stream(None).await?);
-            self.handoff_complete = false;
-        }
+        Box::pin(self.open_source(checkpoint)).await?;
 
         self.state = RuntimeState::Running;
         self.observability().tracer.trace_checkpoint_barrier("open");
@@ -192,247 +116,49 @@ impl CdcRuntime {
         self.total_events_skipped = 0;
     }
 
-    fn is_snapshot_checkpoint(&self, offset: &dyn Offset) -> bool {
-        let Some(source_type) = self.config.source.source_type() else {
-            return false;
-        };
-        let expected_snapshot_source = format!("{source_type}_snapshot");
-        offset.source_type() == expected_snapshot_source
-    }
-
-    #[allow(unused_variables)]
-    fn stream_resume_offset_for_snapshot_checkpoint(
-        &self,
-        snapshot_checkpoint: &dyn Offset,
-    ) -> Result<Option<Box<dyn Offset>>> {
-        #[cfg(feature = "postgres")]
-        if matches!(&self.config.source, RuntimeSourceConfig::Postgres(_)) {
-            return Ok(Some(Box::new(
-                self.postgres_stream_offset_from_snapshot_checkpoint(snapshot_checkpoint)?,
-            )));
-        }
-
-        #[cfg(feature = "mysql")]
-        let mysql_family = {
-            let mysql_family = matches!(&self.config.source, RuntimeSourceConfig::Mysql(_));
-            #[cfg(feature = "mariadb")]
-            let mysql_family =
-                mysql_family || matches!(&self.config.source, RuntimeSourceConfig::MariaDb(_));
-            mysql_family
-        };
-
-        #[cfg(feature = "mysql")]
-        if mysql_family {
-            // The flavor determines the checkpoint file name, so it must travel with
-            // the offset — see `MysqlOffset::source_flavor`.
-            let flavor = {
-                #[cfg(feature = "mariadb")]
-                {
-                    if matches!(&self.config.source, RuntimeSourceConfig::MariaDb(_)) {
-                        "mariadb"
-                    } else {
-                        "mysql"
-                    }
-                }
-                #[cfg(not(feature = "mariadb"))]
-                {
-                    "mysql"
-                }
-            };
-            let offset =
-                Self::mysql_stream_offset_from_snapshot_checkpoint(snapshot_checkpoint, flavor)?;
-            #[cfg(feature = "mariadb")]
-            if matches!(&self.config.source, RuntimeSourceConfig::MariaDb(_)) {
-                return Ok(Some(Box::new(GenericOffset::new(
-                    "mariadb",
-                    offset.encode()?,
-                ))));
-            }
-            return Ok(Some(Box::new(offset)));
-        }
-
-        #[cfg(feature = "sqlserver")]
-        if matches!(&self.config.source, RuntimeSourceConfig::SqlServer(_)) {
-            return Ok(Some(Box::new(
-                Self::sqlserver_stream_offset_from_snapshot_checkpoint(snapshot_checkpoint)?,
-            )));
-        }
-
-        Ok(None)
-    }
-
-    #[cfg(feature = "postgres")]
-    fn postgres_stream_offset_from_snapshot_checkpoint(
-        &self,
-        snapshot_checkpoint: &dyn Offset,
-    ) -> Result<PostgresOffset> {
-        let payload = snapshot_checkpoint.encode()?;
-        let value: serde_json::Value = serde_json::from_slice(&payload)
-            .map_err(|error| Error::CheckpointError(error.to_string()))?;
-
-        let lsn = value
-            .get("snapshot_watermark")
-            .and_then(|entry| entry.as_u64())
-            .ok_or_else(|| {
-                Error::CheckpointError(
-                    "postgres snapshot checkpoint is missing 'snapshot_watermark'".into(),
-                )
-            })?;
-
-        let slot_name = match &self.config.source {
-            RuntimeSourceConfig::Postgres(cfg) => cfg.replication_slot_name.clone(),
-            _ => {
-                return Err(Error::StateError(
-                    "postgres stream resume conversion called for non-postgres runtime source"
-                        .into(),
-                ));
-            }
-        };
-
-        Ok(PostgresOffset::new(lsn, slot_name))
-    }
-
-    #[cfg(feature = "mysql")]
-    fn mysql_stream_offset_from_snapshot_checkpoint(
-        snapshot_checkpoint: &dyn Offset,
-        source_flavor: &str,
-    ) -> Result<MysqlOffset> {
-        let payload = snapshot_checkpoint.encode()?;
-        let value: serde_json::Value = serde_json::from_slice(&payload)
-            .map_err(|error| Error::CheckpointError(error.to_string()))?;
-
-        let binlog_file = value
-            .get("binlog_file")
-            .and_then(|entry| entry.as_str())
-            .ok_or_else(|| {
-                Error::CheckpointError("mysql snapshot checkpoint is missing 'binlog_file'".into())
-            })?
-            .to_string();
-        let binlog_pos = value
-            .get("binlog_pos")
-            .and_then(|entry| entry.as_u64())
-            .ok_or_else(|| {
-                Error::CheckpointError("mysql snapshot checkpoint is missing 'binlog_pos'".into())
-            })?;
-        let binlog_pos = u32::try_from(binlog_pos).map_err(|_| {
-            Error::CheckpointError("mysql snapshot checkpoint binlog_pos exceeds u32".into())
-        })?;
-        let gtid = value
-            .get("gtid")
-            .and_then(|entry| entry.as_str())
-            .unwrap_or_default()
-            .to_string();
-
-        Ok(MysqlOffset::new(
-            source_flavor,
-            binlog_file,
-            binlog_pos,
-            gtid,
-        ))
-    }
-
-    #[cfg(feature = "sqlserver")]
-    fn sqlserver_stream_offset_from_snapshot_checkpoint(
-        snapshot_checkpoint: &dyn Offset,
-    ) -> Result<GenericOffset> {
-        let payload = snapshot_checkpoint.encode()?;
-        let value: serde_json::Value = serde_json::from_slice(&payload)
-            .map_err(|error| Error::CheckpointError(error.to_string()))?;
-
-        let lsn_start = value
-            .get("lsn_start")
-            .and_then(|entry| entry.as_array())
-            .ok_or_else(|| {
-                Error::CheckpointError(
-                    "sqlserver snapshot checkpoint is missing 'lsn_start'".into(),
-                )
-            })?;
-
-        if lsn_start.len() != 10 {
-            return Err(Error::CheckpointError(
-                "sqlserver snapshot checkpoint lsn_start must contain exactly 10 bytes".into(),
-            ));
-        }
-
-        let mut bytes = Vec::with_capacity(10);
-        for value in lsn_start {
-            let byte = value.as_u64().ok_or_else(|| {
-                Error::CheckpointError(
-                    "sqlserver snapshot checkpoint lsn_start contains non-byte value".into(),
-                )
-            })?;
-            let byte = u8::try_from(byte).map_err(|_| {
-                Error::CheckpointError(
-                    "sqlserver snapshot checkpoint lsn_start contains out-of-range byte".into(),
-                )
-            })?;
-            bytes.push(byte);
-        }
-
-        Ok(GenericOffset::new(
-            "sqlserver",
-            serde_json::to_vec(&format!(
-                "0x{}",
-                bytes
-                    .iter()
-                    .map(|byte| format!("{byte:02X}"))
-                    .collect::<String>()
-            ))
-            .map_err(|error| Error::SerializationError(error.to_string()))?,
-        ))
-    }
-
     /// Drive the whole pipeline into the registered sink until `shutdown` is cancelled.
-    ///
-    /// This is the loop every embedder writes, written once:
     ///
     /// ```text
     /// poll a batch → send each event → flush the sink → acknowledge
     /// ```
     ///
-    /// The ordering is the part worth having in the library. Flushing **before**
-    /// acknowledging is what makes at-least-once hold: acknowledge first and a crash in
-    /// the gap advances the durable checkpoint past events the sink never accepted, and
-    /// nothing replays them. It is one line to get wrong and it fails silently, months
-    /// later, as rows that are simply missing downstream.
+    /// Flushing **before** acknowledging is what makes at-least-once hold: the other way round, a
+    /// crash in the gap advances the durable checkpoint past events the sink never accepted, and
+    /// nothing replays them.
     ///
     /// Register the sink with [`CdcRuntime::register_sink`] and
     /// [`start`](CdcRuntime::start) the runtime first.
     ///
     /// # Returns
     ///
-    /// The number of events delivered and acknowledged, once `shutdown` is cancelled.
-    /// The runtime is still `Running` and the sink still registered — call
+    /// The number of events delivered and acknowledged, once `shutdown` is cancelled. The runtime
+    /// is still `Running` and the sink still registered — call
     /// [`stop`](CdcRuntime::stop) to shut down and close the sink.
     ///
-    /// Cancellation is observed **between** polls, never in the middle of one, because
-    /// [`poll_event_batch`](CdcRuntime::poll_event_batch) is not cancel-safe. Shutdown
-    /// therefore takes up to `max_poll_wait_ms` — the budget the poll already returns
-    /// within.
+    /// Cancellation is observed **between** polls, never in the middle of one, because a cancelled
+    /// [`poll_event_batch`](CdcRuntime::poll_event_batch) costs a reconnect and the acknowledgement
+    /// after it must not be cancelled at all. Shutdown therefore takes up to `max_poll_wait_ms`,
+    /// the budget the poll returns within.
     ///
     /// # Errors
     ///
-    /// Returns on the first error from the source, a transform, the sink, or the
-    /// checkpoint. A batch that failed mid-delivery is **not** acknowledged, so it is
-    /// redelivered by the next poll — retrying is calling this again. Because that
-    /// batch is left in flight, [`stop`](CdcRuntime::stop) refuses until it is
-    /// acknowledged; [`force_stop`](CdcRuntime::force_stop) hands it back instead.
+    /// Returns on the first error from the source, a transform, the sink, or the checkpoint. A
+    /// batch that failed mid-delivery is **not** acknowledged, so it is redelivered by the next
+    /// poll — retrying is calling this again. Because that batch is left in flight,
+    /// [`stop`](CdcRuntime::stop) refuses until it is acknowledged;
+    /// [`force_stop`](CdcRuntime::force_stop) hands it back instead.
     ///
     /// # When to write the loop yourself
     ///
-    /// When the write has to be coordinated with something the runtime cannot see — your
-    /// own database transaction, a two-phase commit, per-branch error handling across a
-    /// fan-out. [`poll_event_batch`](CdcRuntime::poll_event_batch) and
+    /// When the write has to be coordinated with something the runtime cannot see — your own
+    /// database transaction, a two-phase commit, per-branch error handling across a fan-out.
+    /// [`poll_event_batch`](CdcRuntime::poll_event_batch) and
     /// [`commit_ack`](CdcRuntime::commit_ack) remain the supported way to do that.
     ///
     /// # Flush frequency
     ///
-    /// Every batch is flushed, including for a sink that would rather batch across
-    /// several. That is not tunable here, and deliberately so: the acknowledgement
-    /// cannot outrun the flush without giving up the guarantee, so a rarer flush means a
-    /// rarer acknowledgement and a growing redelivery window. Batch inside the sink
-    /// (raise [`RuntimeOptions::max_buffer_size`] to hand it more per call) rather than
-    /// by acknowledging late.
+    /// Every batch is flushed. The acknowledgement cannot outrun the flush, so a rarer flush would
+    /// mean a growing redelivery window. To batch more, raise [`RuntimeOptions::max_buffer_size`].
     pub async fn run_to_completion(
         &mut self,
         shutdown: tokio_util::sync::CancellationToken,
@@ -467,11 +193,8 @@ impl CdcRuntime {
         let mut delivered = 0u64;
 
         loop {
-            // Checked between polls, never raced against one. `poll_event_batch` is not
-            // cancel-safe: dropping it after the source has handed over a batch but before
-            // the runtime has staged it discards events that have left the source's buffer
-            // and never reached the commit barrier. Nothing acknowledges them, so a restart
-            // replays them — but a runtime that keeps polling skips them permanently.
+            // Checked between polls, never raced against one: a cancelled poll reopens the
+            // source, and this runtime may go on polling.
             //
             // Shutdown latency is therefore bounded by `max_poll_wait_ms`, which is the
             // budget the poll already promises to return within.
@@ -493,6 +216,9 @@ impl CdcRuntime {
             }
 
             let count = batch.len();
+            sink.begin_batch().await.inspect_err(|error| {
+                self.record_runtime_error("runtime.run.sink_begin_batch", error);
+            })?;
             for event in batch.events() {
                 sink.send(event).await.inspect_err(|error| {
                     self.record_runtime_error("runtime.run.sink_send", error);
@@ -508,8 +234,7 @@ impl CdcRuntime {
                 })?;
             }
 
-            // Durable at the sink *before* the checkpoint moves. Reversing these two is
-            // the silent data-loss bug this method exists to stop embedders writing.
+            // Durable at the sink *before* the checkpoint moves; the other order loses data.
             sink.flush().await.inspect_err(|error| {
                 self.record_runtime_error("runtime.run.sink_flush", error);
                 tracing::error!(
@@ -521,6 +246,7 @@ impl CdcRuntime {
                 );
             })?;
 
+            sink.end_batch();
             self.commit_ack(batch.ack_mode()).await?;
             delivered = delivered.saturating_add(count as u64);
         }
@@ -571,6 +297,7 @@ impl CdcRuntime {
 
         self.snapshot = None;
         self.stream = None;
+        self.awaiting_external_commit = None;
         self.started_at_ms = None;
         self.last_source_event_ts_ms = None;
         self.observability()
@@ -659,6 +386,7 @@ impl CdcRuntime {
 
         self.snapshot = None;
         self.stream = None;
+        self.awaiting_external_commit = None;
         self.started_at_ms = None;
         self.last_source_event_ts_ms = None;
         self.observability()

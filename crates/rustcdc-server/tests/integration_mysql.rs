@@ -1,41 +1,17 @@
-//! End-to-end capture against a real MySQL server.
+//! End-to-end capture against a real MySQL server: connecting, the `binlog_format` check, GTID
+//! handling and resume from a stored position.
 //!
-//! # Why this exists
-//!
-//! Until this file, **MySQL had no end-to-end test in this repository**. It is on the
-//! README's front table alongside PostgreSQL, and the whole binlog path — connect,
-//! `binlog_format` verification, GTID handling, resume from a stored position — had never
-//! been run against the database it names. A review scored that as the project's highest
-//! risk, on the grounds that green CI was overstating coverage: PostgreSQL had a
-//! container-managed suite and three of four connectors had nothing.
-//!
-//! The precedent is not hypothetical. `tests/integration_postgres.rs` found a real resume
-//! defect on its first run, and later caught a primary-key defect it had been silently
-//! reproducing for its entire existence. Integration tests here find real defects
-//! immediately.
-//!
-//! # What MySQL makes harder than PostgreSQL, and why the assertions differ
-//!
-//! PostgreSQL's replication slot is server-side durable state: the server remembers the
-//! consumer's position, so "resume without loss" is testable by stopping the pipeline,
-//! writing, and restarting.
-//!
-//! MySQL has no slot. The binlog is a server-global log with its own retention, and the
-//! *client* remembers its position — here, in the checkpoint. That makes the resume test
-//! stronger in one way (it exercises this project's own checkpoint, not the server's
-//! bookkeeping) and weaker in another (nothing on the server side prevents the position
-//! from ageing out). The assertions below are written for what MySQL actually guarantees.
-//!
-//! # Running it
+//! MySQL has no replication slot: the binlog has its own retention and the *client* remembers its
+//! position, in the checkpoint. So the resume test exercises this project's own checkpoint, and
+//! nothing on the server keeps the position from ageing out.
 //!
 //! ```text
-//! RUSTCDC_INTEGRATION=1 cargo test --all-features --test integration_mysql
+//! RUSTCDC_INTEGRATION=1 cargo test -p rustcdc-server --all-features --test integration_mysql -- --test-threads=1
 //! ```
 //!
-//! Requires a working Docker daemon; the test manages the container itself so the local
-//! and CI paths are identical. Without `RUSTCDC_INTEGRATION=1` every test here returns
-//! immediately — and `tests/architecture.rs` asserts that CI still runs it, so this suite
-//! cannot quietly stop running.
+//! Requires a working Docker daemon; the test manages the container itself. Without
+//! `RUSTCDC_INTEGRATION=1` every test here returns immediately, and `tests/architecture.rs` asserts
+//! that CI runs it.
 
 #[path = "../../rustcdc/tests/support/matrix.rs"]
 mod matrix;
@@ -139,11 +115,9 @@ fn start_mysql() {
 
     // **Probe over TCP, and require two consecutive successes.**
     //
-    // The `mysql` image's entrypoint runs an initialisation pass with a temporary server
-    // before starting the real one. Probing the socket, or accepting the first success,
-    // can observe that temporary server and return while the real one is still coming up —
-    // after which the next command fails with a connection error that looks like a broken
-    // fixture. The PostgreSQL suite had exactly this defect and it failed one run in four.
+    // The `mysql` image's entrypoint runs an initialisation pass with a temporary server before
+    // starting the real one. Probing the socket, or accepting the first success, can observe that
+    // temporary server and return while the real one is still coming up.
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut consecutive = 0;
     while Instant::now() < deadline {
@@ -179,16 +153,16 @@ fn stop_mysql() {
 
 /// Schema and a least-privilege replication role.
 ///
-/// `REPLICATION SLAVE` is what lets the connector read the binlog; `REPLICATION CLIENT`
-/// lets it call `SHOW MASTER STATUS` to learn where the log currently is. `SELECT` is for
-/// snapshots. A role missing any of the three fails in a different place, which is why the
-/// grant is spelled out rather than using root.
+/// `REPLICATION SLAVE` is what lets the connector read the binlog; `REPLICATION CLIENT` lets it
+/// call `SHOW MASTER STATUS` to learn where the log currently is. `SELECT` is for snapshots, and
+/// `LOCK TABLES` for opening them. Spelled out rather than using root, because a role missing any
+/// of these fails in a different place.
 fn provision_schema() {
     mysql(&format!(
         "CREATE TABLE orders (id BIGINT PRIMARY KEY, note VARCHAR(255) NOT NULL);
          CREATE USER 'cdc_user'@'%' IDENTIFIED BY '{CDC_PASSWORD}';
          GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'cdc_user'@'%';
-         GRANT SELECT ON {DATABASE}.* TO 'cdc_user'@'%';
+         GRANT SELECT, LOCK TABLES ON {DATABASE}.* TO 'cdc_user'@'%';
          FLUSH PRIVILEGES;"
     ));
 }
@@ -473,11 +447,9 @@ fn insert_update_and_delete_are_captured_in_order() {
 
 /// The primary key is the table's real key, not every column.
 ///
-/// The MySQL analogue of the PostgreSQL `REPLICA IDENTITY FULL` defect, and worth asserting
-/// for the same reason: the Kafka message key is derived from these columns, so a key that
-/// widens to the whole row means a compacted topic can never collapse a row's history and
-/// one row's versions hash to different partitions. `binlog_row_image=FULL` sends every
-/// column, which is exactly the condition under which the mistake is easy to make.
+/// The Kafka message key is derived from these columns, so a key that widens to the whole row means
+/// a compacted topic can never collapse a row's history. `binlog_row_image=FULL` sends every
+/// column, which is the condition under which the mistake is easy to make.
 #[test]
 fn the_primary_key_is_the_declared_key_not_every_column() {
     if !setup() {
@@ -568,11 +540,9 @@ fn the_resume_position_does_not_lose_events() {
     stop_mysql();
 }
 
-/// A clean restart with no new writes must redeliver nothing.
-///
-/// The sharpest form of the no-replay property, and the one that caught a real defect on
-/// the PostgreSQL side: start, insert, idle, shut down cleanly, restart with **no** new
-/// DML. Anything that appears is a redelivery of an already-checkpointed event.
+/// A clean restart with no new writes must redeliver nothing: start, insert, idle, shut down
+/// cleanly, restart with **no** new DML. Anything that appears is a redelivery of an
+/// already-checkpointed event.
 #[test]
 fn a_clean_restart_redelivers_nothing() {
     if !setup() {

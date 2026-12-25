@@ -1,14 +1,16 @@
 use rustcdc::outbox::OutboxTransform;
 use rustcdc::schema_history::{ColumnDef, TableSchema};
-use rustcdc::transform::{ShapeGuard, UnmatchedRule};
-use rustcdc::wasm::{TransformResult, WasmConfig as RustcdcWasmConfig, WasmRuntime};
+use rustcdc::transform::{KeyGuard, ShapeGuard, UnmatchedRule, json_object};
+use rustcdc::wasm::{
+    TransformResult, WasmConfig as RustcdcWasmConfig, WasmRuntime, WasmRuntimeMetrics,
+};
 use rustcdc::{
     BeforeImage, CapturedDdl, Error, Event, FieldMappingConfig, FieldMappingTransform,
     MaskHashConfig, MaskHashTransform, MaskRule, Operation, Result, fingerprint_event_stable,
 };
 use serde_json::{Map, Value};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::pipeline::MaskRuleConfig;
 use crate::config::schema::{
@@ -63,11 +65,16 @@ impl RuleChain {
     /// The envelope is validated after the rules, and the row's shape claim is released
     /// when they changed its columns.
     pub fn apply(&self, event: Event) -> Result<Option<Event>> {
+        self.apply_observed(event, |_| {})
+    }
+
+    /// [`apply`](Self::apply), telling `matched` the name of every rule whose `when` holds.
+    pub fn apply_observed(&self, event: Event, matched: impl FnMut(&str)) -> Result<Option<Event>> {
         if self.rules.is_empty() {
             return Ok(Some(event));
         }
         let shape = ShapeGuard::capture(&event);
-        let Some(event) = apply_rules(event, &self.rules)? else {
+        let Some(event) = apply_rules_observed(event, &self.rules, matched)? else {
             return Ok(None);
         };
         let mut event = finalize_transformed(event)?;
@@ -75,26 +82,25 @@ impl RuleChain {
         Ok(Some(event))
     }
 
-    /// Never-matched rules, each named `{rule}/{stage}`.
+    /// Patterns that never matched, each named `{rule}/{stage}`: the operator greps for the
+    /// name they wrote, not for the stage's.
     pub fn unmatched_rules(&self) -> Vec<UnmatchedRule> {
         self.rules
             .iter()
             .flat_map(|rule| {
-                rule.actions
-                    .iter()
-                    .filter_map(|action| match action {
-                        CompiledAction::Native {
-                            transform,
-                            warn_on_unmatched: true,
-                        } => Some(transform.unmatched_rules()),
-                        _ => None,
-                    })
-                    .flatten()
+                let actions = rule.actions.iter().flat_map(|action| match &action.kind {
+                    CompiledAction::Native {
+                        transform,
+                        warn_on_unmatched: true,
+                    } => transform.unmatched_rules(),
+                    CompiledAction::Filter(filter) => filter.unmatched(),
+                    _ => Vec::new(),
+                });
+                rule.when
+                    .unmatched()
+                    .into_iter()
+                    .chain(actions)
                     .map(|mut unmatched| {
-                        // rustcdc names the *stage* (`mask_hash`); the operator wrote
-                        // `name = "redact_pii"` in the config and that is what they will
-                        // grep for. Qualify with both so the alert label points at the
-                        // rule they can actually go and fix.
                         unmatched.transform = format!("{}/{}", rule.name, unmatched.transform);
                         unmatched
                     })
@@ -124,31 +130,209 @@ impl rustcdc::transform::Transform for ChildChain {
 }
 
 /// A transform rule with its actions built once, at startup.
-///
-/// The rustcdc stages are stateful — `MaskHashTransform` counts per-rule hits so an
-/// operator can find a rule that never fires — and building one per event would both
-/// allocate on the hot path and reset those counters every time.
 struct CompiledRule {
     name: String,
-    when: TransformWhenConfig,
-    actions: Vec<CompiledAction>,
+    when: When,
+    actions: Vec<NamedAction>,
+}
+
+struct NamedAction {
+    /// `transform rule 'redact_pii' (mask)`, for errors.
+    label: String,
+    kind: CompiledAction,
 }
 
 enum CompiledAction {
     /// An action implemented directly against the event payload.
     Inline(TransformActionConfig),
+    Filter(Filter),
     /// A prebuilt rustcdc stage (masking, field mapping, outbox).
     ///
-    /// Kept rather than rebuilt per event: these are stateful — `MaskHashTransform`
-    /// counts per-rule hits so an operator can find a rule that never fires — and
-    /// rebuilding one per event would both allocate on the hot path and reset those
-    /// counters every time.
+    /// Kept rather than rebuilt per event: `MaskHashTransform` counts per-rule hits so an
+    /// operator can find a rule that never fires.
     Native {
         transform: Box<dyn rustcdc::transform::Transform>,
-        /// Report this stage's never-matched rules — `unmatched_rules()` is on the
-        /// `Transform` trait, so every stage answers it uniformly.
+        /// Report this stage's never-matched rules.
         warn_on_unmatched: bool,
     },
+}
+
+/// Names a rule selects by, remembering which of them ever matched.
+///
+/// A name that never matches fails open: the rule it belongs to does nothing, or a filter
+/// drops what it was meant to keep, and neither is an error.
+struct Names {
+    patterns: Vec<(String, AtomicBool)>,
+    matches: fn(&str, &str) -> bool,
+}
+
+impl Names {
+    /// Table patterns, matched like `[[pipeline.routes]]`: a case-insensitive glob on
+    /// `schema.table`, where a pattern without a schema matches the table in any.
+    fn tables(patterns: Vec<String>) -> Self {
+        Self::new(patterns, rustcdc::pipeline::table_matches)
+    }
+
+    /// Schema and operation names, matched whole and ignoring case.
+    fn exact(names: Vec<String>) -> Self {
+        Self::new(names, |name, value| name.eq_ignore_ascii_case(value))
+    }
+
+    fn new(patterns: Vec<String>, matches: fn(&str, &str) -> bool) -> Self {
+        Self {
+            patterns: patterns
+                .into_iter()
+                .map(|pattern| (pattern, AtomicBool::new(false)))
+                .collect(),
+            matches,
+        }
+    }
+
+    /// Whether any pattern matches. All are tried, so that one overlapped by an earlier
+    /// pattern is not reported as dead.
+    fn any(&self, value: &str) -> bool {
+        let mut found = false;
+        for (pattern, hit) in &self.patterns {
+            if (self.matches)(pattern, value) {
+                hit.store(true, Ordering::Relaxed);
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// An empty list admits everything.
+    fn admits(&self, value: &str) -> bool {
+        self.patterns.is_empty() || self.any(value)
+    }
+
+    /// Whether some pattern has matched, or there is none to match.
+    fn ever_admitted(&self) -> bool {
+        self.patterns.is_empty()
+            || self
+                .patterns
+                .iter()
+                .any(|(_, hit)| hit.load(Ordering::Relaxed))
+    }
+
+    fn unmatched(&self, kind: &str, field: &str) -> Vec<UnmatchedRule> {
+        self.patterns
+            .iter()
+            .filter(|(_, hit)| !hit.load(Ordering::Relaxed))
+            .map(|(name, _)| {
+                UnmatchedRule::new(kind, kind, format!("{field} = {name}"), consequence(kind))
+            })
+            .collect()
+    }
+}
+
+fn consequence(kind: &str) -> &'static str {
+    match kind {
+        "filter" => {
+            "Nothing this name was meant to keep is being delivered — check for a typo, or a \
+             table renamed upstream or by an earlier rule."
+        }
+        _ => {
+            "The rule's actions are not applied to these events — check for a typo, or a table \
+             renamed upstream or by an earlier rule. A mask that does not run ships its \
+             columns in clear text."
+        }
+    }
+}
+
+/// A rule's `when`: an empty list matches everything.
+struct When {
+    tables: Names,
+    schemas: Names,
+    ops: Names,
+}
+
+impl When {
+    fn compile(when: TransformWhenConfig) -> Self {
+        Self {
+            tables: Names::tables(when.tables),
+            schemas: Names::exact(when.schemas),
+            ops: Names::exact(when.ops),
+        }
+    }
+
+    fn matches(&self, event: &Event) -> bool {
+        admits_table(&self.tables, event)
+            && self.schemas.admits(event.schema.as_deref().unwrap_or(""))
+            && self.ops.admits(event.op.to_str())
+    }
+
+    /// Tables are consulted first, then schemas, then operations, so a list is judged only
+    /// once the ones before it have admitted an event.
+    ///
+    /// Operation names are checked at load, so one that has not occurred is no typo: only a
+    /// rule none of whose operations ever occurred is reported, as one entry.
+    fn unmatched(&self) -> Vec<UnmatchedRule> {
+        let mut unmatched =
+            names_unmatched("when", &self.tables, &self.schemas, ["tables", "schemas"]);
+        if self.tables.ever_admitted() && self.schemas.ever_admitted() && !self.ops.ever_admitted()
+        {
+            let ops: Vec<&str> = self
+                .ops
+                .patterns
+                .iter()
+                .map(|(op, _)| op.as_str())
+                .collect();
+            unmatched.push(UnmatchedRule::new(
+                "when",
+                "when",
+                format!("ops = {}", ops.join(", ")),
+                consequence("when"),
+            ));
+        }
+        unmatched
+    }
+}
+
+fn names_unmatched(
+    kind: &str,
+    tables: &Names,
+    schemas: &Names,
+    [table_field, schema_field]: [&str; 2],
+) -> Vec<UnmatchedRule> {
+    let mut unmatched = tables.unmatched(kind, table_field);
+    if tables.ever_admitted() {
+        unmatched.extend(schemas.unmatched(kind, schema_field));
+    }
+    unmatched
+}
+
+struct Filter {
+    include_tables: Names,
+    include_schemas: Names,
+    include_ops: Names,
+    exclude_ops: Names,
+}
+
+impl Filter {
+    fn keeps(&self, event: &Event) -> bool {
+        let op = event.op.to_str();
+        admits_table(&self.include_tables, event)
+            && self
+                .include_schemas
+                .admits(event.schema.as_deref().unwrap_or(""))
+            && self.include_ops.admits(op)
+            && !self.exclude_ops.any(op)
+    }
+
+    fn unmatched(&self) -> Vec<UnmatchedRule> {
+        names_unmatched(
+            "filter",
+            &self.include_tables,
+            &self.include_schemas,
+            ["include_tables", "include_schemas"],
+        )
+    }
+}
+
+/// Only a rule that names tables pays for the qualified name.
+fn admits_table(tables: &Names, event: &Event) -> bool {
+    tables.patterns.is_empty() || tables.any(&event.qualified_table_name())
 }
 
 fn compile_rules(rules: Vec<TransformRuleConfig>) -> Result<Vec<CompiledRule>> {
@@ -158,11 +342,20 @@ fn compile_rules(rules: Vec<TransformRuleConfig>) -> Result<Vec<CompiledRule>> {
             let actions = rule
                 .actions
                 .into_iter()
-                .map(|action| compile_action(&rule.name, action))
+                .map(|action| {
+                    Ok(NamedAction {
+                        label: format!(
+                            "transform rule '{}' ({})",
+                            rule.name,
+                            action_label(&action)
+                        ),
+                        kind: compile_action(&rule.name, action)?,
+                    })
+                })
                 .collect::<Result<Vec<_>>>()?;
             Ok(CompiledRule {
                 name: rule.name,
-                when: rule.when,
+                when: When::compile(rule.when),
                 actions,
             })
         })
@@ -226,6 +419,17 @@ fn compile_action(rule_name: &str, action: TransformActionConfig) -> Result<Comp
             transform: Box::new(OutboxTransform::new(table)),
             warn_on_unmatched: true,
         }),
+        TransformActionConfig::Filter {
+            include_tables,
+            include_schemas,
+            include_ops,
+            exclude_ops,
+        } => Ok(CompiledAction::Filter(Filter {
+            include_tables: Names::tables(include_tables),
+            include_schemas: Names::exact(include_schemas),
+            include_ops: Names::exact(include_ops),
+            exclude_ops: Names::exact(exclude_ops),
+        })),
         other => Ok(CompiledAction::Inline(other)),
     }
 }
@@ -279,127 +483,15 @@ impl std::fmt::Debug for TransformPipeline {
 
 enum TransformRuntime {
     Native,
-    /// A pool of independently-lockable rustcdc `WasmRuntime`s (each auto-inits on
-    /// first transform).
-    ///
-    /// A pool of *runtimes* rather than one, because `WasmRuntime::transform` takes
-    /// `&mut self`. That signature forces an exclusive lock around every transform, so a
-    /// single runtime serialises the whole stage: `wasm.instance_pool_size` and
-    /// `runtime.prepare_parallelism` would do nothing, and only one of N instances could run.
-    ///
-    /// Upstream is built for concurrency one layer down: `WasmModule::transform_bytes`
-    /// takes `&self` and dispatches across a semaphore-guarded instance pool. Only the
-    /// public wrapper's `&mut self` — needed for a lazy `initialized` flag, since its
-    /// counters are already atomics — makes that unreachable. Holding N runtimes of one
-    /// instance each restores the intended concurrency with the same total instance
-    /// count; the cost is compiling the module once per runtime at startup.
-    ///
-    /// The real fix is upstream: `&self` on `transform` would make the existing pool
-    /// work for every embedder and let this collapse back to a single runtime.
-    Wasm(Arc<WasmPool>),
-}
-
-/// Round-robin over independently-lockable WASM runtimes.
-pub(crate) struct WasmPool {
-    runtimes: Vec<Mutex<WasmRuntime>>,
-    /// Dispatch cursor. `Relaxed` is right: this only has to spread load, and a missed
-    /// increment costs one extra contended lock, not correctness.
-    next: std::sync::atomic::AtomicUsize,
-    /// Slots currently held.
-    in_use: std::sync::atomic::AtomicUsize,
-    /// The most slots ever held at once.
-    ///
-    /// This is the only number that answers "is `instance_pool_size` doing anything?".
-    /// `instance_pool_size` reports what was *configured*; a pool of eight that never has
-    /// more than one slot in use looks identical to a pool of one from the outside, and
-    /// costs eight compiled modules' worth of memory to do it.
-    peak_in_use: std::sync::atomic::AtomicUsize,
-}
-
-/// A pool slot, checked out.
-///
-/// Exists to decrement `in_use` on drop; a bare `MutexGuard` cannot, and doing it at each
-/// call site would be forgotten on the first early return.
-pub(crate) struct PooledRuntime<'a> {
-    guard: tokio::sync::MutexGuard<'a, WasmRuntime>,
-    in_use: &'a std::sync::atomic::AtomicUsize,
-}
-
-impl std::ops::Deref for PooledRuntime<'_> {
-    type Target = WasmRuntime;
-    fn deref(&self) -> &Self::Target {
-        &self.guard
-    }
-}
-
-impl std::ops::DerefMut for PooledRuntime<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
-    }
-}
-
-impl Drop for PooledRuntime<'_> {
-    fn drop(&mut self) {
-        self.in_use
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-impl WasmPool {
-    /// Take the next runtime in rotation, waiting if it is busy.
-    ///
-    /// Deliberately not "scan for a free one": under saturation every slot is busy and
-    /// the scan degrades into a spin, while round-robin queues fairly behind the slot
-    /// whose turn it is. Under light load the cursor almost always lands on an idle
-    /// slot anyway.
-    async fn acquire(&self) -> PooledRuntime<'_> {
-        use std::sync::atomic::Ordering;
-        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.runtimes.len();
-        let guard = self.runtimes[index].lock().await;
-        let held = self.in_use.fetch_add(1, Ordering::Relaxed) + 1;
-        self.peak_in_use.fetch_max(held, Ordering::Relaxed);
-        PooledRuntime {
-            guard,
-            in_use: &self.in_use,
-        }
-    }
-
-    /// The most slots ever held at once. See [`WasmPool::peak_in_use`].
-    fn peak_in_use(&self) -> usize {
-        self.peak_in_use.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// A runtime for read-only metric collection.
-    async fn any(&self) -> tokio::sync::MutexGuard<'_, WasmRuntime> {
-        self.runtimes[0].lock().await
-    }
-
-    fn len(&self) -> usize {
-        self.runtimes.len()
-    }
-}
-
-/// Snapshot of WASM runtime metrics sourced from `WasmRuntime::metrics()`.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct WasmRuntimeMetricsSnapshot {
-    pub(crate) instance_pool_size: u64,
-    /// High-water mark of simultaneously-busy pool slots.
-    pub(crate) instance_pool_peak_in_use: u64,
-    pub(crate) transform_total: u64,
-    pub(crate) transform_error_total: u64,
-    pub(crate) filtered_total: u64,
-    pub(crate) timeout_total: u64,
+    /// Shared with the task each guest call runs on.
+    Wasm(Arc<WasmRuntime>),
 }
 
 impl TransformPipeline {
     /// Build a `TransformPipeline` from configuration.
     ///
-    /// For `mode = "wasm"`, this loads, validates, and pre-compiles the WASM
-    /// module synchronously via `rustcdc::WasmRuntime::new_with_config`.  Any
-    /// ABI contract violations (missing exports, wrong ABI version, forbidden
-    /// imports) are returned as `Err` here so the server fails fast at startup.
-    ///
-    /// The WASM epoch ticker is started lazily on the first `apply()` call.
+    /// For `mode = "wasm"` this loads the module and builds every instance, so a module that
+    /// breaks the ABI, does not fit its limits or fails its `init` stops the server here.
     pub fn from_config(
         runtime_cfg: TransformRuntimeConfig,
         rules: Vec<TransformRuleConfig>,
@@ -414,39 +506,14 @@ impl TransformPipeline {
                             .to_string(),
                     )
                 })?;
-                let wasm_config = RustcdcWasmConfig {
+                TransformRuntime::Wasm(Arc::new(WasmRuntime::new_with_config(RustcdcWasmConfig {
                     module_path: module_path.clone(),
                     timeout_ms: cfg.timeout_ms,
-                    // Use the tighter of max_memory_bytes and max_event_bytes as the
-                    // memory limit so WasmRuntime::transform() enforces the per-event
-                    // size guard in its single serialization — no second to_vec() needed
-                    // in apply().  Ceiling-divide to bytes → MiB to stay within the
-                    // operator's byte-precise intent.
-                    memory_limit_mb: {
-                        let limit_bytes = cfg.max_memory_bytes.min(cfg.max_event_bytes);
-                        let mb = (limit_bytes as u64).div_ceil(1024 * 1024);
-                        u64::max(1, mb)
-                    },
+                    max_memory_bytes: cfg.max_memory_bytes,
+                    max_event_bytes: cfg.max_event_bytes,
                     instance_pool_size: cfg.instance_pool_size,
                     fuel_async_yield_interval: cfg.fuel_yield_interval,
-                };
-                // One runtime per requested pool slot, each holding a single wasmtime
-                // instance, so the total instance count matches what the operator asked
-                // for and the slots are genuinely schedulable in parallel.
-                let pool_size = cfg.instance_pool_size.max(1);
-                let mut runtimes = Vec::with_capacity(pool_size);
-                for _ in 0..pool_size {
-                    let mut slot_config = wasm_config.clone();
-                    slot_config.instance_pool_size = 1;
-                    runtimes.push(Mutex::new(WasmRuntime::new_with_config(slot_config)?));
-                }
-
-                TransformRuntime::Wasm(Arc::new(WasmPool {
-                    runtimes,
-                    next: std::sync::atomic::AtomicUsize::new(0),
-                    in_use: std::sync::atomic::AtomicUsize::new(0),
-                    peak_in_use: std::sync::atomic::AtomicUsize::new(0),
-                }))
+                })?))
             }
         };
 
@@ -571,43 +638,11 @@ impl TransformPipeline {
         unmatched.len()
     }
 
-    /// Returns a live metrics snapshot from the WASM runtime, or a zeroed
-    /// snapshot when the pipeline uses native mode.
-    /// High-water mark of simultaneously-busy WASM pool slots, or `None` outside WASM mode.
-    ///
-    /// Public because `tests/wasm_transform.rs` asserts the pool's concurrency with it.
-    /// Wall-clock comparisons measure that property unreliably: under a full `cargo test`
-    /// the worker threads contend with every other test binary. A high-water mark is the
-    /// same property observed directly, and does not care how busy the machine is.
-    ///
-    /// It is also the number an operator needs. `instance_pool_size` reports what was
-    /// configured; a pool of eight that never exceeds one slot in use is
-    /// indistinguishable from a pool of one except for the memory it wastes.
-    pub async fn wasm_pool_peak_in_use(&self) -> Option<u64> {
+    /// The WASM runtime's counters, or `None` in native mode.
+    pub fn wasm_metrics(&self) -> Option<WasmRuntimeMetrics> {
         match &self.runtime {
-            TransformRuntime::Wasm(pool) => Some(pool.peak_in_use() as u64),
+            TransformRuntime::Wasm(runtime) => Some(runtime.metrics()),
             TransformRuntime::Native => None,
-        }
-    }
-
-    pub(crate) async fn wasm_metrics(&self) -> WasmRuntimeMetricsSnapshot {
-        match &self.runtime {
-            TransformRuntime::Native => WasmRuntimeMetricsSnapshot::default(),
-            TransformRuntime::Wasm(pool) => {
-                let guard = pool.any().await;
-                let m = guard.metrics();
-                WasmRuntimeMetricsSnapshot {
-                    // The runtime reports its own (now always 1) pool size; the number
-                    // the operator configured and that actually bounds concurrency is
-                    // the number of runtimes.
-                    instance_pool_size: pool.len() as u64,
-                    instance_pool_peak_in_use: pool.peak_in_use() as u64,
-                    transform_total: m.transform_total,
-                    transform_error_total: m.transform_error_total,
-                    filtered_total: m.filtered_total,
-                    timeout_total: m.timeout_total,
-                }
-            }
         }
     }
 
@@ -615,16 +650,27 @@ impl TransformPipeline {
         let Some(event) = self.rules.apply(event)? else {
             return Ok(None);
         };
-        let TransformRuntime::Wasm(pool) = &self.runtime else {
+        let TransformRuntime::Wasm(runtime) = &self.runtime else {
             return Ok(Some(event));
         };
-        // WasmRuntime::transform() serializes the event exactly once and enforces
-        // memory_limit_mb (which we set to min(max_memory_bytes, max_event_bytes) at
-        // construction time). No pre-serialization is needed here — doing so would
-        // allocate and serialize twice.
-        let mut guard = pool.acquire().await;
-        match guard.transform(&event).await? {
+        let key = KeyGuard::capture(&event);
+        // A guest call occupies its thread, and the prepare stage polls every event from one
+        // task: only a task per call lets the pool's instances run at the same time.
+        let runtime = Arc::clone(runtime);
+        let mut call = tokio::task::JoinSet::new();
+        call.spawn(async move { runtime.transform(&event).await });
+        let result = match call.join_next().await {
+            Some(joined) => joined
+                .map_err(|e| Error::StateError(format!("WASM transform task failed: {e}")))??,
+            None => {
+                return Err(Error::StateError(
+                    "WASM transform task vanished".to_string(),
+                ));
+            }
+        };
+        match result {
             TransformResult::Ok(transformed) => {
+                key.check("WASM module", &transformed)?;
                 let mut transformed = finalize_transformed(*transformed)?;
                 // A module can rewrite any value under any name, which no comparison of
                 // column names can see; and whatever shape it returns is its own claim,
@@ -656,18 +702,11 @@ fn finalize_transformed(mut event: Event) -> Result<Event> {
     Ok(event)
 }
 
-/// Drop availability-list entries for columns a transform has materialized.
+/// Drop the entries of `unavailable_columns` (the event's, and `BeforeImage::Full`'s) for columns a
+/// transform has filled. The payload now carries a value, and `Event::validate()` rejects a column
+/// that is present *and* listed.
 ///
-/// `unavailable_columns` — on the event for the after-image, and inside
-/// `BeforeImage::Full` for the pre-image — is the source's claim that a column's value
-/// could not be supplied (PostgreSQL unchanged-TOAST). A transform that inserts or
-/// renames a column into the payload supersedes that claim — the payload now carries a
-/// value, and `Event::validate()` (rustcdc ≥ 0.7.0) rejects the present-*and*-listed
-/// contradiction because the dangerous reading (trust the payload) is the one a sink
-/// takes.
-///
-/// Only `BeforeImage::Full` carries such a list: a key-only image omits its non-key
-/// columns by design rather than by TOAST, so there is nothing there to reconcile.
+/// A key-only image has no such list: it omits its non-key columns by design.
 fn reconcile_availability_lists(event: &mut Event) {
     if !event.unavailable_columns.is_empty()
         && let Some(Value::Object(after)) = event.after.as_ref()
@@ -687,27 +726,39 @@ fn reconcile_availability_lists(event: &mut Event) {
 }
 
 fn apply_rules(event: Event, rules: &[CompiledRule]) -> Result<Option<Event>> {
+    apply_rules_observed(event, rules, |_| {})
+}
+
+fn apply_rules_observed(
+    event: Event,
+    rules: &[CompiledRule],
+    mut matched: impl FnMut(&str),
+) -> Result<Option<Event>> {
+    let key = KeyGuard::capture(&event);
     let mut current = event;
 
     for rule in rules {
-        if !matches_when(&current, &rule.when) {
+        if !rule.when.matches(&current) {
             continue;
         }
+        matched(&rule.name);
 
         for action in &rule.actions {
-            match action {
-                CompiledAction::Inline(action) => {
-                    let Some(next) = apply_action(current, action)? else {
-                        return Ok(None);
-                    };
-                    current = next;
+            let keep = match &action.kind {
+                CompiledAction::Inline(config) => {
+                    current = apply_action(current, config)
+                        .map_err(|error| error.context(action.label.clone()))?;
+                    true
                 }
-                CompiledAction::Native { transform, .. } => {
-                    if !transform.apply(&mut current)? {
-                        return Ok(None);
-                    }
-                }
+                CompiledAction::Filter(filter) => filter.keeps(&current),
+                CompiledAction::Native { transform, .. } => transform
+                    .apply(&mut current)
+                    .map_err(|error| error.context(action.label.clone()))?,
+            };
+            if !keep {
+                return Ok(None);
             }
+            key.check(&action.label, &current)?;
         }
     }
 
@@ -904,95 +955,62 @@ fn schema_change_probe(table: &QualifiedTable) -> Event {
     .to_event("preflight", String::new(), 0)
 }
 
-fn matches_when(event: &Event, when: &TransformWhenConfig) -> bool {
-    matches_values(&event.table, &when.tables)
-        && matches_optional_value(event.schema.as_deref(), &when.schemas)
-        && matches_values(event.op.to_str(), &when.ops)
-}
-
-/// An empty allow-list admits everything.
-fn matches_values(value: &str, allowed: &[String]) -> bool {
-    allowed.is_empty() || lists_value(value, allowed)
-}
-
-/// An empty list names nothing, which is what a deny-list needs.
-fn lists_value(value: &str, listed: &[String]) -> bool {
-    listed
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(value))
-}
-
-fn matches_optional_value(value: Option<&str>, allowed: &[String]) -> bool {
-    if allowed.is_empty() {
-        return true;
-    }
-    let Some(value) = value else {
-        return false;
-    };
-    allowed
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(value))
-}
-
-fn apply_action(event: Event, action: &TransformActionConfig) -> Result<Option<Event>> {
+/// Apply an action that rewrites the event in place of dropping it.
+///
+/// `unwrap`, `flatten`, `metadata_projection` and `key_shaping` shape rows. A delete or a
+/// truncate has no after-image, and creating one would contradict its operation.
+fn apply_action(mut event: Event, action: &TransformActionConfig) -> Result<Event> {
     match action {
-        // Both put a nested value's fields where the table's columns were; whatever names
-        // result, the table's shape no longer describes them.
-        TransformActionConfig::Unwrap { field } => {
-            unwrap_after_field(event, field).map(|mut event| {
-                event.shape = None;
-                Some(event)
-            })
-        }
+        TransformActionConfig::Unwrap { field } => reshape(&mut event, field, |_, document| {
+            // The columns the source could not supply were the old row's.
+            (document, Unavailable::Cleared)
+        })?,
         TransformActionConfig::Flatten { field, prefix } => {
-            flatten_after_field(event, field, prefix.as_deref()).map(|mut event| {
-                event.shape = None;
-                Some(event)
-            })
-        }
-        TransformActionConfig::Filter {
-            include_tables,
-            include_schemas,
-            include_ops,
-            exclude_ops,
-        } => {
-            let op = event.op.to_str();
-            if !matches_values(&event.table, include_tables)
-                || !matches_optional_value(event.schema.as_deref(), include_schemas)
-                || !matches_values(op, include_ops)
-                || lists_value(op, exclude_ops)
-            {
-                return Ok(None);
-            }
-            Ok(Some(event))
+            let prefix = prefix.as_deref().unwrap_or_default();
+            reshape(&mut event, field, |mut row, document| {
+                row.extend(
+                    document
+                        .into_iter()
+                        .map(|(key, value)| (format!("{prefix}{key}"), value)),
+                );
+                (row, Unavailable::Kept)
+            })?;
         }
         TransformActionConfig::Route { table, schema } => {
-            let mut event = event;
             if let Some(table) = table {
-                event.table = table.clone();
+                event.table.clone_from(table);
             }
             if let Some(schema) = schema {
                 event.schema = Some(schema.clone());
             }
-            Ok(Some(event))
         }
         TransformActionConfig::MetadataProjection {
             target_field,
             fields,
-        } => project_metadata(event, target_field, fields).map(Some),
+        } => {
+            let metadata = Value::Object(metadata_of(&event, fields));
+            insert_after(&mut event, target_field, metadata);
+        }
         TransformActionConfig::KeyShaping {
             target_field,
             source,
-        } => shape_key(event, target_field, *source).map(Some),
+        } => {
+            let key = shaped_key(&event, *source)?;
+            insert_after(&mut event, target_field, key);
+        }
         // Built once by `compile_action` and dispatched through `CompiledAction`, so
         // they never reach this per-event path.
-        TransformActionConfig::Mask { .. }
+        TransformActionConfig::Filter { .. }
+        | TransformActionConfig::Mask { .. }
         | TransformActionConfig::FieldMapping { .. }
-        | TransformActionConfig::Outbox { .. } => Err(Error::ConfigError(format!(
-            "internal: {} is a prebuilt stage and must not be dispatched per event",
-            action_label(action)
-        ))),
+        | TransformActionConfig::Outbox { .. } => {
+            return Err(Error::ConfigError(format!(
+                "internal: {} is a prebuilt stage and must not be dispatched per event",
+                action_label(action)
+            )));
+        }
     }
+    Ok(event)
 }
 
 fn action_label(action: &TransformActionConfig) -> &'static str {
@@ -1009,61 +1027,64 @@ fn action_label(action: &TransformActionConfig) -> &'static str {
     }
 }
 
-fn unwrap_after_field(mut event: Event, field: &str) -> Result<Event> {
-    let table = event.table.clone();
-    let map = ensure_after_object_mut(&mut event)?;
-    let nested = map.remove(field).ok_or_else(|| {
-        Error::TransformError(format!(
-            "transform unwrap failed: after.{field} is missing for table '{table}'"
-        ))
-    })?;
-
-    let Value::Object(object) = nested else {
-        return Err(Error::TransformError(format!(
-            "transform unwrap failed: after.{field} is not an object for table '{}'",
-            event.table
-        )));
-    };
-
-    event.after = Some(Value::Object(object));
-    // The payload was replaced wholesale — the source's per-column availability
-    // claims described the *old* shape and no longer apply to the unwrapped one.
-    event.unavailable_columns.clear();
-    Ok(event)
+enum Unavailable {
+    Kept,
+    Cleared,
 }
 
-fn flatten_after_field(mut event: Event, field: &str, prefix: Option<&str>) -> Result<Event> {
-    let table = event.table.clone();
-    let map = ensure_after_object_mut(&mut event)?;
-    let nested = map.remove(field).ok_or_else(|| {
-        Error::TransformError(format!(
-            "transform flatten failed: after.{field} is missing for table '{table}'"
-        ))
-    })?;
-
-    let Value::Object(object) = nested else {
-        return Err(Error::TransformError(format!(
-            "transform flatten failed: after.{field} is not an object for table '{}'",
-            event.table
-        )));
+/// Rebuild each full row image from the row without `field` and the object `field` held.
+///
+/// Both images, so that a delete addresses the row an insert created. The before-image is
+/// best effort: a key-only one has no document, and an update may have started from none.
+/// The after-image of a table row must have it, unless the source reported it unavailable.
+fn reshape(
+    event: &mut Event,
+    field: &str,
+    rebuild: impl Fn(Map<String, Value>, Map<String, Value>) -> (Map<String, Value>, Unavailable),
+) -> Result<()> {
+    let apply = |row: &mut Map<String, Value>, unavailable: &mut Vec<String>, document| {
+        let mut rest = std::mem::take(row);
+        rest.remove(field);
+        let (rebuilt, availability) = rebuild(rest, document);
+        *row = rebuilt;
+        if matches!(availability, Unavailable::Cleared) {
+            unavailable.clear();
+        }
     };
 
-    for (key, value) in object {
-        let merged_key = match prefix {
-            Some(prefix) => format!("{prefix}{key}"),
-            None => key,
-        };
-        map.insert(merged_key, value);
+    let mut reshaped = false;
+    if let Some((Value::Object(row), unavailable)) = event.before.full_parts_mut()
+        && let Some(document) = row.get(field).and_then(json_object)
+    {
+        apply(row, unavailable, document);
+        reshaped = true;
     }
 
-    Ok(event)
+    if let Some(Value::Object(row)) = event.after.as_mut() {
+        if let Some(document) = row.get(field).and_then(json_object) {
+            apply(row, &mut event.unavailable_columns, document);
+            reshaped = true;
+        } else if matches!(
+            event.op,
+            Operation::Insert | Operation::Update | Operation::Read
+        ) && !event.unavailable_columns.iter().any(|name| name == field)
+        {
+            return Err(Error::TransformError(format!(
+                "after.{field} is not a JSON object, or text holding one, for table '{}'",
+                event.table
+            )));
+        }
+    }
+
+    // The document's fields stand where the table's columns were; whatever names result,
+    // the table's shape no longer describes them.
+    if reshaped {
+        event.shape = None;
+    }
+    Ok(())
 }
 
-fn project_metadata(
-    mut event: Event,
-    target_field: &str,
-    fields: &[TransformMetadataField],
-) -> Result<Event> {
+fn metadata_of(event: &Event, fields: &[TransformMetadataField]) -> Map<String, Value> {
     let mut metadata = Map::new();
 
     for field in fields {
@@ -1121,49 +1142,24 @@ fn project_metadata(
         }
     }
 
-    let map = ensure_after_object_mut(&mut event)?;
-    map.insert(target_field.to_string(), Value::Object(metadata));
-    Ok(event)
+    metadata
 }
 
-fn shape_key(mut event: Event, target_field: &str, source: TransformKeySource) -> Result<Event> {
-    let key_value = match source {
-        TransformKeySource::PrimaryKey => {
-            match (event.primary_key.as_ref(), event.after.as_ref()) {
-                (Some(primary_keys), Some(Value::Object(after))) => {
-                    let mut shaped = Map::new();
-                    for key in primary_keys {
-                        let value = after.get(key).cloned().unwrap_or(Value::Null);
-                        shaped.insert(key.clone(), value);
-                    }
-                    Value::Object(shaped)
-                }
-                _ => Value::Null,
-            }
-        }
-        TransformKeySource::Fingerprint => {
-            let fingerprint = fingerprint_event_stable(&event)
-                .map_err(|e| Error::SerializationError(e.to_string()))?;
-            Value::String(fingerprint)
-        }
-    };
-
-    let map = ensure_after_object_mut(&mut event)?;
-    map.insert(target_field.to_string(), key_value);
-    Ok(event)
+/// The key, `null` for an event without one: a key missing a column would address every row
+/// that shares the rest of it.
+fn shaped_key(event: &Event, source: TransformKeySource) -> Result<Value> {
+    Ok(match source {
+        TransformKeySource::PrimaryKey => event.primary_key_values().unwrap_or(Value::Null),
+        TransformKeySource::Fingerprint => Value::String(
+            fingerprint_event_stable(event)
+                .map_err(|e| Error::SerializationError(e.to_string()))?,
+        ),
+    })
 }
 
-fn ensure_after_object_mut(event: &mut Event) -> Result<&mut Map<String, Value>> {
-    if event.after.is_none() {
-        event.after = Some(Value::Object(Map::new()));
-    }
-
-    match event.after.as_mut() {
-        Some(Value::Object(map)) => Ok(map),
-        _ => Err(Error::TransformError(format!(
-            "transform requires event.after object for table '{}'",
-            event.table
-        ))),
+fn insert_after(event: &mut Event, field: &str, value: Value) {
+    if let Some(Value::Object(row)) = event.after.as_mut() {
+        row.insert(field.to_string(), value);
     }
 }
 
@@ -1242,7 +1238,8 @@ mod tests {
     }
 
     /// A row the probe cannot satisfy still reaches the sink at runtime under its table's
-    /// name, so an erroring rule keeps the row table; the schema event, an extra, is dropped.
+    /// name, so an erroring rule keeps the row table. The schema event has no row to unwrap and
+    /// passes, so its topic is demanded too.
     #[test]
     fn a_rule_that_errors_on_the_probe_keeps_the_row_table() {
         let rules: Vec<TransformRuleConfig> = serde_json::from_value(json!([
@@ -1252,7 +1249,10 @@ mod tests {
         let probes = PreflightProbes::for_tables(&[table("public.outbox")])
             .through_pipeline(&TransformRuntimeConfig::default(), &rules);
         assert_eq!(probes.row_tables(), vec![table("public.outbox")]);
-        assert!(probes.schema_event_tables().is_empty());
+        assert_eq!(
+            schema_event_names(&probes),
+            vec!["public.outbox__ddl_events"]
+        );
     }
 
     /// A per-row failure is the row's transform failing, not a misconfiguration: it is what
@@ -1686,6 +1686,7 @@ mod tests {
     #[test]
     fn unwrap_clears_stale_availability_claims() {
         let mut event = sample_event();
+        event.primary_key = Some(vec!["name".to_string()]);
         event.unavailable_columns = vec!["region".to_string()];
 
         let rules = vec![TransformRuleConfig {

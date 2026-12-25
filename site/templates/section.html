@@ -5,19 +5,26 @@
   {% set description = section.description %}
   {% set current_url = section.permalink %}
   {% set og_type = "website" %}
+  {% set ancestors = section.ancestors %}
+  {% set current_title = section.title %}
   {% include "partials/head.html" %}
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
-    "@type": "CollectionPage",
-    "name": {{ section.title | json_encode | safe }},
-    "description": {{ section.description | default(value=config.description) | json_encode | safe }},
-    "url": {{ section.permalink | json_encode | safe }},
-    "isPartOf": {
-      "@type": "WebSite",
-      "name": {{ config.title | json_encode | safe }},
-      "url": {{ config.base_url | json_encode | safe }}
-    }
+    "@graph": [
+      {
+        "@type": "CollectionPage",
+        "name": {{ section.title | json_encode | safe }},
+        "description": {{ section.description | default(value=config.description) | json_encode | safe }},
+        "url": {{ section.permalink | json_encode | safe }},
+        "isPartOf": {
+          "@type": "WebSite",
+          "name": {{ config.title | json_encode | safe }},
+          "url": {{ (config.base_url ~ "/") | json_encode | safe }}
+        }
+      },
+      {% include "partials/breadcrumb_ld.html" %}
+    ]
   }
   </script>
 {% endblock head %}
@@ -30,6 +37,10 @@
   {% include "partials/sidebar.html" %}
 
   <article class="docs-body">
+    {% set ancestors = section.ancestors %}
+    {% set current_title = section.title %}
+    {% include "partials/breadcrumb.html" %}
+
     <header class="docs-head">
       <h1>{{ section.title }}</h1>
       {% if section.description %}<p class="docs-lede">{{ section.description }}</p>{% endif %}

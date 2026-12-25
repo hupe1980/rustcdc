@@ -1,704 +1,201 @@
 +++
 title = "Embedded pipeline operations"
-description = "Operate an application that embeds rustcdc: slot, binlog and CDC maintenance, health verdicts, alert thresholds, credential rotation and disaster recovery."
+description = "Run an application that embeds rustcdc: keep source logs long enough, alert on health verdicts, rotate credentials and recover when changes are lost."
 weight = 100
 +++
 
-Operating an application that embeds the rustcdc library means maintaining the source's capture
-state (PostgreSQL slots, MySQL binlogs, SQL Server CDC), alerting on the runtime's health verdict
-rather than on flat counters, rotating credentials, and recovering by re-snapshot when the source
-has discarded what the checkpoint needs. For the `rustcdc` server, see the
+To operate an application that embeds the rustcdc library, keep the source's log for longer than your
+longest outage, alert on the runtime's health verdict instead of flat counters, and snapshot again when
+the source has discarded what the checkpoint needs. For the `rustcdc` server, see the
 [incident runbook](@/docs/runbook.md) and [Operations](@/docs/operations.md).
-
-## Table of Contents
-
-1. [PostgreSQL Source Management](#postgresql-source-management)
-2. [MySQL Source Management](#mysql-source-management)
-3. [SQL Server Source Management](#sql-server-source-management)
-4. [Metric Alerting and Monitoring](#metric-alerting-and-monitoring)
-5. [Troubleshooting Common Failures](#troubleshooting-common-failures)
-6. [Secret Rotation](#secret-rotation)
-7. [Disaster Recovery](#disaster-recovery)
-
----
 
 ## What the examples assume {#integration-scaffolding-assumptions}
 
-The examples use `systemctl` for your service, `http://localhost:9090/metrics` for the metrics
-endpoint your application serves, and `/var/rustcdc` for the `FileCheckpoint` directory. Replace
-them with your own; [Deployment](@/docs/deployment.md) shows how to wire health and metrics.
-
-> **The `rustcdc` crate ships no binary.** `systemctl stop rustcdc` and
-> `curl localhost:9090/metrics` below refer to **your** wrapper; [`rustcdc-server`](@/docs/_index.md)
-> is a ready-made one. Nothing flushes on SIGTERM unless you implement it:
-> `CdcRuntime::drain_and_stop()` commits and returns the drained events, so **you must consume
-> the returned `Vec<Event>`** — dropping it is data loss. No HTTP server is provided either:
-> the crate renders `admin_snapshot_json()` and Prometheus text; binding a port is yours.
-
----
+The library ships no binary, HTTP server or signal handler. Below, `rustcdc` is the name of **your**
+systemd service, `http://localhost:9090/metrics` the endpoint it serves, and `/var/rustcdc` its
+`FileCheckpoint` directory. [Deployment](@/docs/deployment.md) shows how to serve health and metrics.
 
 ## PostgreSQL Source Management
 
-> **The default WAL transport holds the replication slot.** `WalTransport::StreamingReplication`
-> keeps a walsender attached for the life of the stream, and PostgreSQL refuses
-> `pg_replication_slot_advance` and `pg_drop_replication_slot` on an active slot
-> (`SQLSTATE 55006`, *"replication slot is active for PID N"*). Every slot procedure below
-> therefore stops the pipeline first. The server
-> reaps the walsender a moment after the socket closes, so retry briefly if the first attempt
-> still reports the slot active. `SELECT slot_name, active, active_pid FROM
-> pg_replication_slots;` shows the holder.
->
-> The connecting role also needs the **`REPLICATION`** attribute and a direct connection; a
-> pooler in transaction-pooling mode cannot carry a replication stream. Where neither can be
-> arranged, `WalTransport::SqlPeek` reads the same slot over an ordinary connection — see
-> [`wal_transport`](@/docs/config-reference.md#wal-transport) for what that costs.
+Server settings, the role and the publication are described in
+[Setting up PostgreSQL](@/docs/connectors/postgres.md#3-setting-up-postgresql). For an embedded
+pipeline:
 
-
-### Replication Slot Setup
-
-**Prerequisites:**
-- A supported PostgreSQL ([Supported versions](@/docs/supported-versions.md))
-- Logical replication enabled: `wal_level = logical` in postgresql.conf
-- Sufficient WAL retention (at least 1GB, preferably 10GB+)
-
-**Initial Setup:**
-
-```bash
-# On PostgreSQL server
-CREATE ROLE cdc_user WITH LOGIN REPLICATION PASSWORD '<provision-from-secret-manager>';
-GRANT CONNECT ON DATABASE your_database TO cdc_user;
-GRANT USAGE ON SCHEMA public TO cdc_user;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO cdc_user;
-```
-
-**rustcdc Connector Fields (PostgreSQL):**
-
-- `host`, `port`, `user`, `password`, `database`
-- `replication_slot_name`, `publication_name`
-- `conn_timeout_secs`
-- `stream_poll_interval_ms` (poll cadence; lower for latency, higher for throughput batching)
-- `max_events_per_poll` (per-poll event budget)
-- transport selection: `transport = TransportConfig::tls()` (default with `tls` feature) or `TransportConfig::tls_with_ca_cert_path(...)`
-
-### Replication Slot Lifecycle
-
-**Creation:**
-- Create the slot yourself (`pg_create_logical_replication_slot('<slot>', 'pgoutput')`), or set
-  `PostgresSourceConfig::create_replication_slot_if_missing = true` (default `false`) to let the
-  connector create it at startup
-- Slot name: `PostgresSourceConfig::replication_slot_name`
-
-**Monitoring Slot Health:**
+- **Create the slot yourself**, or set `PostgresSourceConfig::create_replication_slot_if_missing = true`
+  for the first start only. A slot that is recreated later starts at the current position.
+- **Stop the pipeline before you drop or advance the slot.** A running stream holds it, and PostgreSQL
+  answers `SQLSTATE 55006`, *"replication slot is active for PID N"*. The server may take a moment to
+  release it.
+- **Watch what the slot retains.** An unread slot keeps WAL until the disk is full, and holds back
+  vacuum on the catalogue.
 
 ```sql
--- Check slot status
-SELECT slot_name, slot_type, active, restart_lsn, confirmed_flush_lsn 
+SELECT slot_name, active, active_pid, confirmed_flush_lsn,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) AS retained_bytes
 FROM pg_replication_slots;
-
--- Check lag in bytes
-SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) AS lag_bytes
-FROM pg_replication_slots WHERE slot_name = 'your_slot_name';
 ```
 
-### Replication Slot Divergence Recovery
+`max_slot_wal_keep_size` caps the retained WAL. Past the cap the slot is
+[invalidated](@/docs/connectors/postgres.md#an-invalidated-slot) and you have to snapshot again.
 
-**Symptom:** Error message similar to:
-```text
-ERROR: source error: postgres checkpoint/slot divergence for slot '...'
-```
+### When the checkpoint and the slot no longer fit
 
-The checkpoint's LSN is ahead of the slot's `confirmed_flush_lsn`. Root causes:
-1. **The slot was dropped and recreated**, so it starts at the current WAL position
-2. **The checkpoint belongs to another slot or server**, for example after a restore
+Starting the stream fails with an `Unrecoverable` error when the checkpoint is past the end of the
+server's WAL, or when the connector had to create the slot and it starts after the checkpoint. Typical
+causes are a server restored to an earlier point, a promoted standby that was behind, or a dropped slot.
 
-**Recovery Steps:**
+**Changes between the two positions may be missing, and only a new snapshot reads them.** Never move the
+checkpoint to the slot's position to clear the error: the pipeline then starts and silently skips every
+change in between. [Force a re-snapshot](#forcing-a-re-snapshot) instead.
 
-**Option A: Manual Slot Recovery (Recommended)**
-
-```bash
-# 1. Stop rustcdc instance gracefully
-systemctl stop rustcdc
-# or send SIGTERM to the process
-
-# 2. Verify checkpoint is readable
-cat /var/rustcdc/checkpoint_postgres.json
-# Should be valid JSON and contain postgres offset state
-
-# If the checkpoint/slot alignment no longer matches, reset the pair together
-# instead of forcing a resume attempt.
-
-# 3. Check current WAL position on PostgreSQL
-psql -U cdc_user -d your_database -c "SELECT pg_current_wal_lsn();"
-
-# 4. If checkpoint LSN is older than current WAL minus retention:
-#    a) Create a replacement checkpoint using the runtime file format envelope:
-CURRENT_LSN_HEX=$(psql -U cdc_user -d your_database -Atc "
-SELECT
-  (('x' || split_part(pg_current_wal_lsn()::text, '/', 1))::bit(32)::bigint * 4294967296) +
-  (('x' || split_part(pg_current_wal_lsn()::text, '/', 2))::bit(32)::bigint);
-")
-
-#    Seed a replacement checkpoint. Checkpoint files carry an integrity checksum, so
-#    they cannot be written correctly by hand — use the bundled tool, which also writes
-#    atomically, applies the required 0600 mode, and fsyncs the directory.
-#
-#    Do this only while the connector is STOPPED. Seeding a position AHEAD of what was
-#    actually delivered downstream skips every event in between, permanently. When in
-#    doubt seed behind: the delivery contract is at-least-once, so downstream must
-#    already tolerate duplicates.
-cargo run --example seed_checkpoint --features postgres -- \
-  --dir /var/rustcdc \
-  --source-type postgres \
-  --committed-event-count 0 \
-  --offset "{\"lsn\": $CURRENT_LSN_HEX, \"slot_name\": \"rustcdc_postgres_new\"}"
-
-# Confirm the runtime will accept it before restarting the service. A checkpoint that
-# fails its integrity check is rejected at load, so verify now rather than at startup.
-jq -e '.checkpoint_format_version == 1 and .content_checksum != null' \
-  /var/rustcdc/checkpoint_postgres.json
-
-#    b) Optionally create new replication slot on PostgreSQL
-psql -U cdc_user -d your_database -c "SELECT * FROM pg_create_logical_replication_slot('rustcdc_postgres_new', 'pgoutput');"
-
-# 5. Restart rustcdc
-systemctl start rustcdc
-
-# 6. Verify slot is active and consuming
-psql -U cdc_user -d your_database -c "SELECT slot_name, active, confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = 'rustcdc_postgres_new';"
-```
-
-**Option B: Force Reset (Data Loss Risk)**
-
-**Warning:** this discards uncommitted events and loses data unless coordinated with downstream systems.
-
-Before executing force reset, record and confirm this checklist in the incident/change ticket:
-
-- Change ticket created (for example `INC-12345`) with operator + reviewer names.
-- Current checkpoint/offset snapshot archived.
-- Downstream consumers paused or explicitly verified dedup-safe.
-- Replication-slot/binlog retention and catch-up impact reviewed.
-- Rollback plan prepared and on-call ownership confirmed.
-
-```bash
-# 1. Stop rustcdc
-systemctl stop rustcdc
-
-# 2. Drop old slot
-psql -U cdc_user -d your_database -c "SELECT pg_drop_replication_slot('rustcdc_postgres_old');"
-
-# 3. Delete ALL checkpoint files for this source family to force a fresh start.
-#    Deleting only `checkpoint_postgres.json` leaves `checkpoint_postgres_snapshot.json`
-#    behind, and `load()` picks the record with the highest committed count across the
-#    directory — so the snapshot checkpoint is resumed and the outcome is not "fresh".
-rm -f /var/rustcdc/checkpoint_postgres.json \
-      /var/rustcdc/checkpoint_postgres_snapshot.json
-
-# 4. Restart rustcdc (will start fresh from current WAL position)
-systemctl start rustcdc
-```
-
-### Preventive Maintenance
-
-**Daily Checks:**
-
-```bash
-#!/bin/bash
-# Check runtime lag every hour (milliseconds)
-LAG_MS=$(curl -s http://localhost:9090/metrics | awk '/^rustcdc_runtime_replication_lag_ms / {print $2; exit}')
-
-if [ -n "$LAG_MS" ] && [ "$LAG_MS" -gt 30000 ]; then  # 30 seconds
-  echo "WARNING: rustcdc replication lag exceeds 30s" | mail -s "rustcdc Alert" ops@company.com
-fi
-```
-
----
+*Limit:* a slot that somebody else recreated or advanced is not detected. Snapshot again after either.
 
 ## MySQL Source Management
 
-### Binlog Configuration
-
-**Prerequisites:**
-- A supported MySQL or MariaDB ([Supported versions](@/docs/supported-versions.md))
-- Binlog enabled: `log_bin = ON` in my.cnf
-- GTID enabled (recommended): `gtid_mode = ON`
-- Binlog retention: `binlog_expire_logs_auto_purge = 0` (manual management recommended)
-
-**Configuration (my.cnf):**
-
-```ini
-[mysqld]
-log_bin = /var/log/mysql/mysql-bin
-binlog_format = ROW
-gtid_mode = ON
-enforce_gtid_consistency = ON
-log_slave_updates = ON
-binlog_expire_logs_auto_purge = 0
-# Retention: Keep 7 days of binlogs (adjust per your needs)
-# FLUSH BINARY LOGS EVERY 24 HOURS via cron is recommended
-```
-
-**User Setup:**
-
-```sql
-CREATE USER 'cdc_user'@'%' IDENTIFIED BY '<provision-from-secret-manager>';
-GRANT SELECT, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'cdc_user'@'%';
-FLUSH PRIVILEGES;
-```
-
-**rustcdc Connector Fields (MySQL):**
-
-- `host`, `port`, `user`, `password`, `database`
-- `server_id`, `gtid_mode_enabled`, `binlog_format_check`
-- `conn_timeout_secs`
-- `stream_poll_interval_ms` (poll cadence; lower for latency, higher for throughput batching)
-- `max_events_per_poll` (per-poll event budget)
-- transport selection: `transport = TransportConfig::tls()` (default with `tls` feature) or `TransportConfig::tls_with_ca_cert_path(...)`
+Server settings and grants are described in
+[Setting up MySQL](@/docs/connectors/mysql.md#3-setting-up-mysql).
 
 ### Binlog Retention Strategy
 
-**Recommended: Manual Cleanup with Monitoring**
+Set `binlog_expire_logs_seconds` above your longest outage and let the server purge. If you purge by
+hand, never purge a file the checkpoint still needs: `offset.binlog_file` in
+`/var/rustcdc/checkpoint_mysql.json` (`checkpoint_mariadb.json` for MariaDB) names the oldest one. A
+restart after its binlogs were purged fails and needs a new snapshot.
 
-```bash
-#!/bin/bash
-# Run daily via cron
-MYSQL_USER="cdc_user"
-MYSQL_HOST="localhost"
-MYSQL_CLIENT_CNF="/etc/rustcdc/mysql-client.cnf"  # file contains credentials with 0600 perms
+### Which position does a restart use?
 
-# Get current replication position from rustcdc checkpoint wrapper
-CHECKPOINT=$(cat /var/rustcdc/checkpoint_mysql.json | jq -r '.offset.gtid')
-
-# Log checkpoint for audit
-echo "$(date): Current checkpoint: $CHECKPOINT" >> /var/log/rustcdc-binlog-retention.log
-
-# Purge binlogs older than 7 days, but preserve current GTID
-mysql --defaults-extra-file="$MYSQL_CLIENT_CNF" -h "$MYSQL_HOST" -u "$MYSQL_USER" -e "PURGE BINARY LOGS BEFORE DATE_SUB(NOW(), INTERVAL 7 DAY);"
-
-# Verify retention
-mysql --defaults-extra-file="$MYSQL_CLIENT_CNF" -h "$MYSQL_HOST" -u "$MYSQL_USER" -e "SHOW BINARY LOGS;" >> /var/log/rustcdc-binlog-retention.log
-```
-
-### GTID Mode Verification
-
-```sql
--- Check GTID status
-SHOW VARIABLES LIKE 'gtid_mode';
--- Should output: gtid_mode | ON
-
--- Check replication position (used by rustcdc)
-SHOW MASTER STATUS\G
--- Note: GTID set for checkpoint tracking
-```
-
-### MysqlOffset Resume Priority
-
-`MysqlOffset` tracks two position fields: `gtid` (a GTID set string), and `binlog_file` + `binlog_pos`. Which one a restart uses:
-
-**Resume order:**
-
-1. **GTID-mode servers** — When the server has `gtid_mode=ON` and the stored `gtid` field is non-empty, the connector resumes using the GTID set. This is the preferred path because GTID positions are server-globally unique and survive binlog rotation without ambiguity.
-
-2. **Non-GTID or empty GTID field** — When `gtid` is empty (GTID mode off, or a checkpoint written while it was off), the connector falls back to `binlog_file` + `binlog_pos`. This requires the named binlog file to still be present on the server (see [Binlog Retention Strategy](#binlog-retention-strategy)).
-
-**Operational implications:**
-
-- After switching a server from non-GTID to GTID mode, existing checkpoints have an empty `gtid` field, so the runtime uses file/position until a checkpoint is written in GTID mode.
-- If binlog files have been purged and the checkpoint references a rotated-away file, restart will fail with a `SourceError` indicating the position is unavailable. Remedy: reset the checkpoint to an empty offset and trigger a fresh snapshot.
-- For cross-server failover (primary → replica promotion), GTID-mode checkpoints are portable; file/position checkpoints are not — they are specific to the binlog sequence of the original primary.
-
----
+| Configuration | Checkpoint | Restart |
+|---|---|---|
+| `gtid_mode_enabled = true` | Has a GTID set | From the GTID set. Works on another server of the same topology |
+| `gtid_mode_enabled = true` | Has none | **Refused**: turn the setting off, or snapshot again |
+| `gtid_mode_enabled = false`, and MariaDB | Any | From binlog file and position, valid only on the server that wrote them |
 
 ## SQL Server Source Management
 
-### CDC Setup on SQL Server
+Enabling CDC, the Agent and the reader's grants are described in
+[Setting up SQL Server](@/docs/connectors/sqlserver.md#3-setting-up-sql-server).
 
-**Prerequisites:**
-- A supported SQL Server ([Supported versions](@/docs/supported-versions.md))
-- SQL Server Agent running
-- A privileged account for setup and a separate reader with the SELECT grants below
-
-**Enable CDC on Database:**
+The cleanup job deletes change rows after 3 days by default, whether or not they were read. Raise the
+retention above your longest outage:
 
 ```sql
--- Connect with a setup account in sysadmin
-USE your_database;
-GO
-
--- Enable CDC on database
-EXEC sys.sp_cdc_enable_db;
-GO
-
--- Enable CDC on specific table
-EXEC sys.sp_cdc_enable_table
-    @source_schema = N'dbo',
-    @source_name = N'users',
-    @role_name = N'cdc_role',
-    @supports_net_changes = 0;
-GO
-
--- Verify CDC enabled
-SELECT name FROM sys.databases WHERE database_id = DB_ID() AND is_cdc_enabled = 1;
+EXEC sys.sp_cdc_change_job @job_type = N'cleanup', @retention = 14400;   -- minutes: 10 days
 ```
 
-**Create CDC User (Recommended):**
+`SELECT sys.fn_cdc_get_max_lsn();` shows the newest position the capture job has reached. If it stands
+still while tables change, check that SQL Server Agent is running.
 
-```sql
--- Create login
-CREATE LOGIN cdc_user WITH PASSWORD = '<provision-from-secret-manager>';
-
--- Create user in database
-USE your_database;
-CREATE USER cdc_user FOR LOGIN cdc_user;
-
-GRANT SELECT ON cdc.change_tables TO cdc_user;
-GRANT SELECT ON cdc.captured_columns TO cdc_user;
-GRANT SELECT ON cdc.index_columns TO cdc_user;
--- Repeat for each selected table and each active capture instance.
-GRANT SELECT ON dbo.users TO cdc_user;
-GRANT SELECT ON cdc.fn_cdc_get_all_changes_dbo_users TO cdc_user;
-ALTER ROLE cdc_role ADD MEMBER cdc_user;
-```
-
-### LSN Progression Monitoring
-
-```sql
--- Highest LSN available in the change tables
-SELECT sys.fn_varbintohexstr(sys.fn_cdc_get_max_lsn()) AS max_lsn;
-
--- Check change table progress (used by rustcdc)
-SELECT TOP (10)
-    CAST(start_lsn AS VARCHAR(32)) AS start_lsn,
-    CAST(end_lsn AS VARCHAR(32)) AS end_lsn
-FROM cdc.lsn_time_mapping
-ORDER BY start_lsn DESC;
-```
-
-### SQL Server CDC Cleanup
-
-```sql
--- Cleanup old CDC tables (keep last 7 days of LSN)
-EXEC sys.sp_cdc_cleanup_change_tables
-    @capture_instance = N'dbo_users',
-    @low_water_mark = NULL;  -- Use default retention
-GO
-```
-
-### SQL Server Connection and Poll Tuning
-
-`SqlServerSourceConfig` exposes explicit concurrency/throughput controls:
-
-- `prereq_pool_size`
-- `stream_poll_interval_ms`
-- `max_events_per_poll`
-
-Recommended starting profiles:
-
-| Profile | prereq_pool_size | stream_poll_interval_ms | max_events_per_poll |
-|---|---:|---:|---:|
-| Low-latency | 4 | 250 | 5000 |
-| Balanced | 4-8 | 1000 | 10000-20000 |
-| Throughput-heavy | 8-16 | 2000-5000 | 20000-50000 |
-
-Rollout guidance:
-
-1. Change one knob set at a time.
-2. Observe `rustcdc_runtime_replication_lag_ms`, checkpoint progression, and source CPU.
-3. Revert if lag drops but source CPU or lock contention spikes.
-
-### SQL Server Tail-Latency Watch (p99)
-
-For SQL Server, watch the p99/p95 spread for poll latency in evidence runs.
-Large sustained spread indicates burstiness or source-side pressure even when p95 stays low.
-
-Operator policy:
-
-- Warning: p99 > 10x p95 for 3 consecutive evidence runs.
-- Escalate: p99 > 50x p95 with user-visible lag growth.
-
-First response actions:
-
-1. Increase `max_events_per_poll` for burst absorption.
-2. Increase `stream_poll_interval_ms` modestly (for example, 1000 -> 2000) to reduce poll churn.
-3. Validate source indexing and CDC capture table growth on SQL Server.
-
----
+`stream_poll_interval_ms` and `max_events_per_poll` trade latency against load on the server. Change one
+at a time and compare `rustcdc_runtime_replication_lag_ms`. No starting profile has been measured.
 
 ## Structured Log Field Schema
 
-Connector log records from `StructuredLogger` are `tracing` events with stable structured fields, suitable for log-aggregation alert rules.
+The library logs through `tracing`. Connection events carry stable fields:
 
-### Common fields (present on every log record)
+| `event` | Level | Fields |
+|---|---|---|
+| `source_connected` | INFO | `source_type` |
+| `source_disconnected` | INFO | `source_type` |
+| `connection_error` | ERROR | `source_type`, `error` with credentials redacted |
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `source_type` | `string` | Connector type (`postgres`, `mysql`, `mariadb`, `sqlserver`) |
-| `event` | `string` | Event name (see table below) |
-
-### Event names and additional fields
-
-| Event name (`event =`) | Level | Additional fields | Description |
-|---|---|---|---|
-| `source_connected` | INFO | — | Source database connection established |
-| `source_disconnected` | INFO | — | Source database connection closed |
-| `insecure_transport` | WARN | `mode`, `details` | TLS verification is disabled |
-| `connection_error` | ERROR | `error` | Connection-level error |
-| `snapshot_started` | INFO | `table` | Snapshot phase started for table |
-| `snapshot_chunk_received` | DEBUG | `table`, `chunk_size` | Snapshot batch received |
-| `snapshot_complete` | INFO | `table` | Snapshot phase completed for table |
-| `stream_started` | INFO | `offset` | Streaming replication started at offset |
-| `stream_events_received` | DEBUG | `table`, `event_count`, `offset` | Batch of stream events received |
-| `stream_error` | ERROR | `error` | Streaming-level error |
-| `checkpoint_saved` | INFO | `offset`, `committed_count` | Checkpoint durably persisted |
-| `checkpoint_loaded` | INFO | `offset`, `committed_count` | Checkpoint loaded on startup |
-| `checkpoint_error` | WARN | `error` | Checkpoint operation warning |
-| `transform_applied` | DEBUG | `transform`, `table`, `offset` | Transform stage applied to event |
-| `transform_error` | WARN | `transform`, `error` | Transform stage returned an error |
-
-> **Note:** `error` fields are sanitized by `sanitize_context()` — DSN credentials and common key=value secrets are redacted before logging. You will see `***redacted***` in place of password/token values.
-
-### Example log-aggregation filter (Loki)
-
-```text
-{app="rustcdc"} | json | event = "checkpoint_saved" | committed_count > 0
-```
-
-### Alert rule guidance
-
-- Alert on `event = "source_disconnected"` sustained for > 30s with no `source_connected` following.
-- Alert on `event = "stream_error"` rate > 1/min.
-- Alert on `event = "checkpoint_error"` — any occurrence warrants investigation.
-- Use `committed_count` from `checkpoint_saved` to derive event throughput rate.
-
----
+A connection without certificate checks logs a warning under the target
+`rustcdc::transport::security`. Everything else in the log is text for people: alert on metrics.
+`StructuredLogger` has further methods, for snapshots, streams, checkpoints and transforms, which only your
+own code calls.
 
 ## Metric Alerting and Monitoring
 
-### Two surfaces, one set of names
+`admin_metrics_prometheus()` renders the Prometheus text you serve. The `metrics` feature also exports
+OpenTelemetry instruments, whose names translate to the same series.
 
-Metrics reach you two ways, and the names below work for both:
+| Only in | Signals |
+|---|---|
+| Prometheus text | Health verdict and stall cause, liveness, readiness, idempotency counters, skipped events |
+| OpenTelemetry | Errors, lag in events, histograms of event processing and checkpoint commits |
 
-- the **text exposition** from `runtime.admin_snapshot()` / the Prometheus endpoint — always
-  available, no feature flag;
-- **OpenTelemetry**, under the `metrics` feature, exported through a collector.
-
-Every OTel instrument is named so the standard OTel → Prometheus translation (dots to underscores,
-`_total` appended to counters) produces **the same series name** as the text exposition, so a
-threshold below applies whichever path you scrape.
-
-**The two surfaces carry different quantities.**
-Only the text exposition has `rustcdc_runtime_health`, `_liveness`, `_readiness`, the idempotency
-counters and `_events_skipped_total`. Only OTel has replication lag in events, the checkpoint
-offset, snapshot progress and the event-processing and checkpoint-commit duration histograms. For
-the alerts on this page, scrape the text exposition; add OTel when you want the latency
-distributions.
-
-`rustcdc.runtime.events_filtered` is an embedder-facing hook rather than a pipeline metric — the
-runtime never feeds it, so it reads zero unless your code calls `record_events_filtered`. Do not
-alert on it expecting the runtime's own filtering, which is `_events_skipped_total` and
-`_events_deduplicated_total` in the text exposition.
+*Limit:* the OpenTelemetry instruments for checkpoint offset, snapshot progress, buffer size and filtered
+events are never fed by the runtime.
 
 ### Recommended Alert Thresholds
 
-**Critical (Page On-Call):**
+The thresholds are starting points, not measured values.
 
-| Metric | Threshold | Action |
-|--------|-----------|--------|
-| **`rustcdc_replication_slot_lag_bytes`** (PostgreSQL) | **Sustained growth over 15 min, or > 25% of free `pg_wal` volume** | **The single most operationally critical PostgreSQL CDC signal.** A slot pins WAL *and* catalog xmin; unbounded growth ends in a full `pg_wal` volume or, in the extreme, a transaction-ID-wraparound shutdown of the **primary**. See [PostgreSQL WAL retention](#postgresql-source-management). Distinguish *idle-nonzero* (normal) from *monotonically growing* (act now) — alert on the derivative, not the level. |
-| `rustcdc_runtime_replication_lag_ms` | > 30000 ms | Investigate source/database lag, downstream throughput, and checkpoint commits |
-| `rustcdc_runtime_liveness` | == 0 | Runtime stopped or unhealthy; investigate process and startup logs |
-| `rustcdc_runtime_health{verdict="stalled"}` | == 1 | The runtime's own verdict that progress has stopped. Join `rustcdc_runtime_stall_cause` for which of the five causes fired — they have different owners. See [Health verdict](#health-verdict-idle-vs-stalled). |
-| **`rustcdc_runtime_events_skipped_total`** | **Any increase** | **Data was lost.** `TransformErrorPolicy::Skip` drops the event *and* the checkpoint advances past it, so it is never replayed. Recover it from the dead-letter handler; if none was configured the runtime refuses to start under `Skip`, so one exists. |
+**Page:**
 
-**Warning (ticket, not a page):**
-
-| Metric | Threshold | Action |
-|--------|-----------|--------|
-| `rustcdc_transform_rules_unmatched{kind="mask"}` | Present at all, after real traffic | **A configured column is shipping in clear text.** The rule's path does not match any field: a typo, a column renamed upstream, or a path-mutating transform (`FieldMappingTransform`, `UnwrapTransform`) ordered *before* the mask stage. Nothing errors, so this metric is the only signal. Fix the path or the stage order — do not delete the rule. |
-| `rustcdc_transform_rules_unmatched{kind="route"}` | Present at all, after real traffic | Events that rule was meant to route are going to `default_destination`. Routing fails open, so the only symptom is a destination that stays empty. Check the table name against the source, and remember exact-table rules win over patterns. |
-| `rustcdc_transform_rules_unmatched{kind="filter"}` | Present at all, after real traffic | A filter predicate has been evaluated and never matched, so it is contributing nothing to the `FilterMode`. Usually a typo in a field path or a value that never occurs. Rules that were never *reached* (short-circuited under `FilterMode::All`) are deliberately not reported. |
-| `rustcdc_runtime_idempotency_evictions_total` | Sustained growth | The dedup window is too small for this deployment's replay distance, so duplicates older than the window stop being suppressed. Delivery stays at-least-once, but a sink relying on the guard will start seeing repeats. Raise `IdempotencyOptions::capacity`. |
-| `rustcdc_runtime_idempotency_unidentifiable_total` | Growth on a table you expected to be keyed | Events with neither transaction metadata nor a resolvable primary key are deliberately **not** deduplicated — suppressing them could drop distinct rows. Expected for keyless tables; unexpected growth means a primary key is missing or its columns are absent from the row image (check `REPLICA IDENTITY` on PostgreSQL, `binlog_row_image` on MySQL). |
-| `rustcdc_runtime_buffer_depth` | At `max_buffer_size` for > 5 min | The embedder is not acknowledging. The runtime is applying backpressure (`ErrorKind::Backpressure`), which is flow control, not a failure — but sustained saturation means the sink cannot keep up. |
-
-### Health verdict: idle vs stalled
-
-`RuntimeState` alone cannot answer whether a connector is *healthy*. It has only
-`Idle | Running | Stopping | Stopped`, and `Idle` there means *not yet started*. A connector
-streaming from a quiet database and one hung on a dead socket both report `state=running`,
-`readiness=true`, and flat counters.
-
-`RuntimeAdminSnapshot::health` resolves that ambiguity. It is a `HealthVerdict`:
-
-| Verdict | Meaning | Alert? |
+| Metric | Condition | Meaning |
 |---|---|---|
-| `Healthy` | The poll loop is turning and committed progress is current. | No |
-| `Idle` | The loop is turning, but the source has produced nothing. Normal for a quiet database. | No |
-| `Stalled { reason }` | Progress has stopped for a reason the runtime can name. | **Yes** |
-| `NotRunning` | The runtime has not been started, or has stopped. | No — but check it was intentional |
+| `rustcdc_runtime_health{verdict="stalled"}` | `== 1` for 5 min | Progress has stopped. `rustcdc_runtime_stall_cause` names the owner |
+| `rustcdc_runtime_liveness` | `== 0` | The runtime has stopped |
+| `rustcdc_replication_slot_lag_bytes` | Growing for 15 min, or above 25 % of the free WAL volume | PostgreSQL retains WAL. A constant value is normal |
+| `rustcdc_replication_slot_wal_status{status="unreserved"}` | `== 1` | The slot is lost at the next server checkpoint unless the pipeline catches up |
+| `rustcdc_runtime_events_skipped_total` | Any increase | `TransformErrorPolicy::Skip` dropped an event for good. Recover it from the dead-letter handler |
 
-`HealthVerdict::is_alertable()` returns `true` for exactly `Stalled`, so an embedder's health
-endpoint can gate on it directly. The verdict is derived from these signals, checked
-in this order. Each carries a stable `StallCause` to route on, and a `reason` naming the
-condition, the measurements and the remedy:
+**Ticket:**
 
-0. **`SourcePositionLost`** — a poll or `start()` failed with
-   `SourceErrorKind::SlotInvalidated`: PostgreSQL invalidated the replication slot. Checked
-   first, and before `NotRunning`, because it explains every other symptom. Never cleared
-   within a run; the remedy is a new slot and a re-snapshot, not a restart.
-1. **`UnconfirmedSourcePosition`** — a checkpoint committed but the source-side confirmation
-   (`confirmed_flush_lsn` and equivalents) failed repeatedly. Retention keeps growing at the
-   source even though the consumer is making progress.
-2. **`DeliveryFailing`** — the embedder reported, through `record_delivery_failure`, that the
-   batch it holds keeps failing, for longer than the stall threshold. It is checked before the
-   next two because a held batch produces both of their symptoms.
-3. **`PollLoopNotTurning`** — `now - last_poll_at_ms` exceeds `max_poll_wait_ms × 6` (floor
-   30s). Either a poll is blocked inside the source or nothing is calling `poll_event_batch`.
-4. **`ConsumerNotAcknowledging`** — events were polled but not committed, and
-   `last_commit_at_ms` is stale. The embedder has stopped calling `commit_ack`; this is *not*
-   a source problem.
+| Metric | Condition | Meaning |
+|---|---|---|
+| `rustcdc_transform_rules_unmatched{kind="mask"}` | Present after real traffic | **A column is shipping in clear text.** Fix the path, or mask before the stage that moves the field |
+| `rustcdc_transform_rules_unmatched{kind="route"}` | Present after real traffic | Events go to the default destination |
+| `rustcdc_transform_rules_unmatched{kind="filter"}` | Present after real traffic | A filter never matches, usually a typo |
+| `rustcdc_runtime_idempotency_evictions_total` | Steady growth | Older duplicates pass. Raise `IdempotencyOptions::capacity` |
+| `rustcdc_runtime_idempotency_unidentifiable_total` | Growth on a keyed table | Key columns are missing from the row image |
+| `rustcdc_runtime_replication_lag_ms` | High **and** the verdict is `healthy` | The pipeline is behind |
 
-### A quiet source is `Idle`, not `Stalled`
-
-`last_poll_at_ms` is stamped on **every** return from `poll_event_batch`, empty batches
-included, so an idle source — where every poll legitimately returns nothing — keeps check 2
-silent. What separates `Healthy` from `Idle` is a *second* timestamp, `last_delivery_at_ms`,
-which moves only when events actually arrive:
-
-| `rustcdc_runtime_poll_age_ms` | `rustcdc_runtime_delivery_age_ms` | Verdict | Alert? |
-|---|---|---|---|
-| low | low | `Healthy` | No |
-| low | high | `Idle` — the database is quiet | **No.** Never page on this |
-| high | any | `Stalled { PollLoopNotTurning }` | **Yes** |
-
-### Comparing verdicts in your own code
-
-`reason` embeds live measurements, so two `Stalled` values one evaluation apart are never
-equal even when nothing has changed. A "log only when the verdict changed" guard written
-against the whole value fires every time it runs.
-
-Compare `HealthVerdict::change_key()` instead — the verdict label plus the `StallCause`. It is
-stable while the condition is, and still changes when one stall becomes a different one.
-
-The same verdict is exposed on the Prometheus surface as a set of gauges of which exactly one
-is `1`, so an alert rule is unambiguous:
-
-```text
-rustcdc_runtime_health{verdict="stalled"} == 1
-```
-
-Alert on that expression. Do not alert on flat `events_committed_total` alone — it fires on every
-quiet period. For the same reason, do **not** alert on `rustcdc_runtime_delivery_age_ms`: a
-high delivery age with a low poll age is a quiet database, which is `Idle` by design and not
-an incident. It is a diagnostic to read beside the poll age, not a condition.
-
-Route on the cause rather than fanning one page out to everyone:
-
-```text
-# The database invalidated the replication slot — re-snapshot, do not restart.
-rustcdc_runtime_stall_cause{cause="source_position_lost"} == 1
-
-# The database is retaining log — a disk-fill risk on the source, not on this process.
-rustcdc_runtime_stall_cause{cause="unconfirmed_source_position"} == 1
-
-# The slot is lost at the next checkpoint unless the pipeline catches up.
-rustcdc_replication_slot_wal_status{status="unreserved"} == 1
-
-# The poll loop is not turning — this process, or the socket to the source.
-rustcdc_runtime_stall_cause{cause="poll_loop_not_turning"} == 1
-
-# Nothing is acknowledging — the embedder's commit path.
-rustcdc_runtime_stall_cause{cause="consumer_not_acknowledging"} == 1
-
-# The destination keeps refusing the held batch.
-rustcdc_runtime_stall_cause{cause="delivery_failing"} == 1
-```
-
-The series is emitted only while stalled, so its presence is the condition; there is nothing
-to compare against zero when healthy.
-
-Pair it with `rustcdc_runtime_events_skipped_total`: any non-zero value means events were dropped
-by the transform error policy rather than delivered, which is silent data loss unless a
-dead-letter handler is recording them.
-
-**Warning (Alert, No Page):**
-
-| Metric | Threshold | Action |
-|--------|-----------|--------|
-| `rustcdc_runtime_replication_lag_ms` | > 10000 ms | Monitor; lag is growing and may approach retention risk window |
-| `rustcdc_runtime_checkpoint_age_ms` | > 10000 ms | Commit progression is stale; check checkpoint backend and consumer ack flow |
-| `rustcdc_runtime_events_polled_total` | Deviation > 20% from 1h baseline | Throughput anomaly; check source and transform paths |
-
-**Informational (Dashboard Only):**
-
-| Metric | Baseline |
-|--------|----------|
-| `rustcdc_runtime_events_polled_total` | Should be monotonically increasing |
-| `rustcdc_runtime_in_flight_events` | Should remain bounded; sustained growth indicates ack stalls |
-| `rustcdc_runtime_buffer_depth` | Should remain bounded relative to workload |
-
-### Prometheus Example Configuration
+`rustcdc_runtime_replication_lag_ms` is the age of the newest event, so it grows while the source is
+quiet. `rustcdc_runtime_checkpoint_age_ms` does too: a quiet pipeline writes its position at most every 30
+seconds. Never alert on either alone.
 
 ```yaml
 groups:
   - name: rustcdc
-    interval: 30s
     rules:
-      - alert: CdcReplicationLagCritical
-        expr: rustcdc_runtime_replication_lag_ms > 30000  # 30s
-        for: 5m
-        annotations:
-          summary: "rustcdc replication lag critical ({{ $value }} ms)"
-          action: "Check source database; verify checkpoint commits; investigate network/storage"
-
-      - alert: CdcRuntimeStopped
-        expr: rustcdc_runtime_liveness == 0
-        for: 1m
-        annotations:
-          summary: "rustcdc runtime is not live"
-          action: "Check process health, startup logs, and source connectivity"
-
-      - alert: CdcRuntimeStalled
+      - alert: CdcStalled
         expr: rustcdc_runtime_health{verdict="stalled"} == 1
         for: 5m
-        annotations:
-          summary: "rustcdc stalled"
-          action: "Read rustcdc_runtime_stall_cause and route to its owner"
+      - alert: CdcStopped
+        expr: rustcdc_runtime_liveness == 0
+        for: 1m
+      - alert: CdcBehind
+        expr: >
+          rustcdc_runtime_replication_lag_ms > 30000
+          and on (job, instance) rustcdc_runtime_health{verdict="healthy"} == 1
+        for: 5m
 ```
 
----
+### Health verdict: idle vs stalled
+
+`RuntimeAdminSnapshot::health` tells a quiet database from a hung connection, which `state=running` does
+not:
+
+| Verdict | Meaning | Alert? |
+|---|---|---|
+| `Healthy` | Polls return and events arrive | No |
+| `Idle` | Polls return and the source has nothing new | No |
+| `Stalled { cause, reason }` | Progress has stopped | **Yes** |
+| `NotRunning` | Not started, or stopped | Only if unintended |
+
+| `rustcdc_runtime_poll_age_ms` | `rustcdc_runtime_delivery_age_ms` | Verdict |
+|---|---|---|
+| Low | Low | `Healthy` |
+| Low | High | `Idle`: the database is quiet |
+| High | Any | `Stalled`, cause `poll_loop_not_turning` |
+
+`rustcdc_runtime_stall_cause{cause="…"}` exists only while stalled. Route on it:
+
+| `cause` | Act on | First step |
+|---|---|---|
+| `source_position_lost` | Database | The slot was invalidated. [Snapshot again](#forcing-a-re-snapshot); a restart does not help |
+| `unconfirmed_source_position` | Database | It did not accept the checkpointed position and keeps retaining log |
+| `delivery_failing` | Destination | It refuses the current batch. Needs `record_delivery_failure` in your loop |
+| `poll_loop_not_turning` | Your process | A poll hangs or nothing polls. Restart |
+| `consumer_not_acknowledging` | Your process | Your loop stopped calling `commit_ack` |
+
+The causes, their conditions and how to compare two verdicts are in the
+[API guide](@/docs/api.md#health-verdict).
 
 ## Troubleshooting Common Failures
 
-See [troubleshooting.md](@/docs/troubleshooting.md) for detailed diagnosis procedures.
-
-### Quick Diagnosis
-
-```bash
-# 1. Check rustcdc process health
-systemctl status rustcdc
-journalctl -u rustcdc -f  # Live logs
-
-# 2. Check checkpoint state
-ls -lh /var/rustcdc/checkpoint_*.json
-cat /var/rustcdc/checkpoint_postgres.json | jq .
-cat /var/rustcdc/.rustcdc_checkpoint.owner 2>/dev/null || true
-
-# 3. Check source database connectivity
-# PostgreSQL
-psql -h $PG_HOST -U cdc_user -d your_database -c "SELECT 1;"
-
-# MySQL
-mysql --defaults-extra-file=/etc/rustcdc/mysql-client.cnf -h "$MYSQL_HOST" -u cdc_user -e "SELECT 1;"
-
-# SQL Server
-SQLCMDPASSWORD="${SQLCMDPASSWORD:?set from secret manager}" sqlcmd -S "$SQLSERVER_HOST" -U cdc_user -Q "SELECT 1;"
-
-# 4. Check recent errors in logs
-journalctl -u rustcdc -n 50 --no-pager | grep -i "error\|warn"
-
-# 5. Verify metrics are flowing
-curl -s http://localhost:9090/metrics | grep rustcdc_ | head -20
-```
+See [Troubleshooting](@/docs/troubleshooting.md) for diagnosis by symptom.
 
 ### Checkpoint Owner-Lease Conflict
 
@@ -706,242 +203,105 @@ curl -s http://localhost:9090/metrics | grep rustcdc_ | head -20
 checkpoint owner lease conflict for '/var/rustcdc': a running process holds it (HOSTNAME:PID)
 ```
 
-The owner holds an advisory lock beside `.rustcdc_checkpoint.owner` for as long as it runs, and
-the kernel releases it however the process exits. So this error means a process **is** running
-against the directory: find it, and stop it or give each runtime its own directory. A crashed
-owner, a restart with another PID or a replaced container with another hostname is taken over
-on the next start, with a warning naming the previous owner; there is nothing to delete.
+A process is running against this directory: stop it, or give each runtime its own directory. The kernel
+releases the lock when the owner exits, so there is nothing to delete after a crash. On a filesystem that
+refuses locks, the error says so and names the file to delete once you have confirmed that the owner is
+gone.
 
-```bash
-cat /var/rustcdc/.rustcdc_checkpoint.owner   # HOSTNAME:PID of the owner
-```
-
-On a filesystem that refuses locks the error says so instead, and names the file to delete once
-you have confirmed its owner is gone.
-
-> The runtime fences writes against that file: it re-reads it before every durable write and
-> refuses to write if it no longer holds its own token. A filesystem that does not share locks
-> between hosts cannot keep two hosts apart; the fence stops the displaced one at its next write.
-
----
+*Limit:* a filesystem that does not share locks between hosts cannot keep two hosts apart at start. The
+displaced one is stopped at its next checkpoint write.
 
 ## Secret Rotation
 
-### PostgreSQL Credential Rotation
+An embedded source resolves a deferred `SecretString` on every connect, so a new value is used at the next
+reconnect. A literal one needs a restart.
 
-**Procedure (Zero-Downtime):**
+To rotate without a failed login in between, use two accounts:
 
-```bash
-# 1. Create new credential in PostgreSQL (value supplied from secret manager)
-psql -U postgres -d your_database -v new_password="$NEW_CDC_PASSWORD" -c "ALTER ROLE cdc_user WITH PASSWORD :'new_password';"
+1. Create a second account with the same grants. On SQL Server, add it to the CDC role as well.
+2. Point your application's secrets at it and restart. Capture resumes from the checkpoint.
+3. Check for `source_connected` in the log, then remove the old account.
 
-# 2. Update the secret your application reads into `PostgresSourceConfig.password`
-
-# 3. Restart (drains pending events if your wrapper calls drain_and_stop on SIGTERM)
-systemctl restart rustcdc
-
-# 4. Verify new connection is active
-journalctl -u rustcdc -n 10 | grep "source_connected\|connection"
-
-# 5. Old password can now be revoked (after verification)
-psql -U postgres -d your_database -c "ALTER ROLE cdc_user WITH PASSWORD NULL;" # Disable old password
-```
-
-### MySQL Credential Rotation
-
-```bash
-# 1. Create new user with password supplied via secret manager
-mysql --defaults-extra-file=/etc/rustcdc/mysql-admin.cnf -e "CREATE USER 'cdc_user_new'@'%' IDENTIFIED BY '${NEW_CDC_PASSWORD}'; GRANT SELECT, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'cdc_user_new'@'%';"
-
-# 2. Update rustcdc config
-# Update configured secret source for `MysqlSourceConfig.password`
-
-# 3. Restart
-systemctl restart rustcdc
-
-# 4. Verify
-journalctl -u rustcdc -n 10 | grep "source_connected"
-
-# 5. Revoke old user
-mysql --defaults-extra-file=/etc/rustcdc/mysql-admin.cnf -e "DROP USER 'cdc_user'@'%';"
-```
-
----
+With a single account, the old password stops working for new connections as soon as you change it. A
+running stream keeps its connection until it reconnects.
 
 ## Disaster Recovery
 
-### Scenario 0: Forcing a Re-Snapshot
+### Forcing a re-snapshot
 
-Several procedures below end in "re-snapshot the affected tables". This is that procedure.
-It is needed whenever the source can no longer supply the changes the checkpoint needs. The
-connector detects each case and stops with a non-retryable error naming the cause:
+Snapshot again when the source can no longer supply the changes the checkpoint needs. The connector stops
+with a non-retryable error that names the cause:
 
-- PostgreSQL: replication slot dropped or invalidated (`invalidation_reason` non-NULL).
-- MySQL/MariaDB: binlogs purged past the checkpointed GTID position.
-- SQL Server: CDC cleanup purged change rows past the checkpointed LSN (error 313).
+| Source | Cause |
+|---|---|
+| PostgreSQL | The slot was dropped, invalidated or no longer fits the checkpoint |
+| MySQL, MariaDB | The binlogs were purged past the checkpoint |
+| SQL Server | CDC cleanup removed changes past the checkpoint |
 
-**Steps:**
+1. Stop the pipeline and keep a copy of the checkpoint directory.
+2. Remove **both** checkpoint files. `<source>` is `postgres`, `mysql`, `mariadb` or `sqlserver`:
 
-1. **Stop the pipeline.** A running connector re-creates state underneath you.
-
-2. **Remove BOTH checkpoint files for the source.** A stream checkpoint and a snapshot
-   checkpoint coexist, and deleting only the stream one leaves the snapshot checkpoint to
-   be picked up on restart:
    ```bash
    rm -f /var/rustcdc/checkpoint_<source>.json \
          /var/rustcdc/checkpoint_<source>_snapshot.json
    ```
-   `<source>` is `postgres`, `mysql`, `mariadb`, or `sqlserver`. **Note MariaDB writes
-   `checkpoint_mariadb.json`, not `checkpoint_mysql.json`.**
 
-3. **Re-provision source-side capture state** where it was lost:
+3. PostgreSQL: drop the slot if it still exists, and create it again:
+
    ```sql
-   -- PostgreSQL: recreate the slot (add failover for PG17+ multi-node clusters)
+   SELECT pg_drop_replication_slot('rustcdc_slot');
    SELECT pg_create_logical_replication_slot('rustcdc_slot', 'pgoutput');
-   SELECT pg_create_logical_replication_slot('rustcdc_slot', 'pgoutput', false, false, true);
-
-   -- SQL Server: verify the capture instance still exists and the Agent jobs are running
-   SELECT capture_instance, start_lsn FROM cdc.change_tables;
-   EXEC sys.sp_cdc_help_jobs;
    ```
 
-4. **Restart with `snapshot_tables` configured** for the affected tables. The connector
-   performs a fresh snapshot, then hands off to streaming at the snapshot watermark.
+4. Start with a snapshot of every captured table. Without one, the pipeline starts at the current position
+   and skips the gap.
+5. Expect every row again, as `read` events: the destination has to apply them as upserts.
+6. Reconcile deletes. A row deleted during the gap is in neither the snapshot nor the stream, so a mirror
+   keeps it.
 
-5. **Expect duplicates downstream, not gaps.** The re-snapshot re-emits every row of the
-   affected tables. Sinks must be idempotent (upsert on primary key).
+### The source database is unavailable
 
-> **Prevention is retention.** Every trigger above is "the source discarded data before we
-> read it". Size retention against your worst-case downtime:
-> PostgreSQL `max_slot_wal_keep_size` (and monitor `rustcdc_replication_slot_lag_bytes`),
-> MySQL `binlog_expire_logs_seconds`, SQL Server
-> `sys.sp_cdc_change_job @job_type='cleanup', @retention = ...`.
+Nothing has to be done in rustcdc: a running pipeline retries within its `ConnectionRetryPolicy`, and a
+restart continues from the checkpoint. Before you restart, check that the slot, binlog or change tables
+still reach back to it.
 
-### Scenario 1: Source Database Becomes Unavailable
+### A checkpoint file is corrupt
 
-**Recovery Steps:**
+The file carries a SHA-256 checksum, and loading a damaged one fails with *"failed its integrity check"*.
+Restore it from a backup or with `FileCheckpoint::restore_from_record`, or
+[snapshot again](#forcing-a-re-snapshot). A restored older checkpoint replays the events since then, as
+long as the source still has them.
 
-1. **Graceful Shutdown**
+### Shutting down
 
-   ```bash
-   systemctl stop rustcdc
-   ```
+A process that exits without a shutdown call replays its unacknowledged batch on the next start. To avoid
+that, call `CdcRuntime::drain_and_stop()` from your signal handler and **apply the events it returns**: the
+checkpoint is already past them. `force_stop()` returns them without committing, so they replay.
 
-   > **This does not flush anything by itself.** rustcdc ships no binary and installs no
-   > signal handler; a plain `SIGTERM` kills the process with the in-flight batch
-   > uncommitted, which replays on restart (at-least-once — correct, but noisy).
-   >
-   > Flushing is a property of **your** wrapper. To get it, handle the shutdown signal and
-   > call `CdcRuntime::drain_and_stop()`, which polls until the source is exhausted and
-   > commits — and **returns the drained events**, because dropping them after the
-   > checkpoint has advanced past them is unrecoverable. `stop()` refuses to run while
-   > events are in flight; `force_stop()` discards them and logs
-   > `shutdown_mode = "forced"`.
+## Pausing a backfill {#planned-maintenance-schedule}
 
-2. **Verify Last Checkpoint**
-   ```bash
-   cat /var/rustcdc/checkpoint_postgres.json | jq .
-   ```
-
-3. **Source Recovery**
-   - Wait for source database to recover
-   - Verify replication slot still exists (if PostgreSQL)
-   - Verify WAL/binlog is available for resume position
-
-4. **Resume**
-   ```bash
-   systemctl start rustcdc
-   # Will resume from last committed checkpoint
-   ```
-
-### Scenario 2: Checkpoint Corruption
-
-**Diagnosis:**
-```bash
-# Attempt to parse checkpoint
-cat /var/rustcdc/checkpoint_postgres.json | jq . 2>&1
-# If error: checkpoint file is corrupted
-```
-
-**Recovery:**
-
-```bash
-# 1. Stop rustcdc
-systemctl stop rustcdc
-
-# 2. Backup corrupted checkpoint
-cp /var/rustcdc/checkpoint_postgres.json /var/rustcdc/checkpoint_postgres.json.corrupt.$(date +%s)
-
-# 3. Delete ALL checkpoint files for this source family to force a full rescan.
-#    See the note above: a leftover `_snapshot.json` is still a resumable checkpoint.
-rm -f /var/rustcdc/checkpoint_postgres.json \
-      /var/rustcdc/checkpoint_postgres_snapshot.json
-
-# 4. Restart
-systemctl start rustcdc
-
-# WARNING: the restart resumes from the live head, skipping changes since the last durable
-# position, unless snapshot_tables re-reads the tables. Coordinate with downstream systems.
-```
-
-### Scenario 3: Metric Exporter Unavailable
-
-Capture does not depend on metrics export: an unreachable OTel collector does not stop the
-pipeline, and the text exposition from `admin_snapshot()` stays available.
-
----
-
-## Maintenance Windows
-
-### Routine checks {#planned-maintenance-schedule}
-
-- Weekly: checkpoint files readable, replication lag at its steady-state level, no new errors.
-- Monthly: rotate credentials if policy requires; rehearse the disaster-recovery procedure.
-- Quarterly: test failover to a secondary source, if you have one.
-
-### Backfill load during business hours
-
-**Symptom:** an incremental snapshot of a large table is adding read load to a production
-primary at a bad time.
-
-**Do not** stop the pipeline and clear the checkpoint. That stops capture as well, and
-restarting rebuilds the snapshot from wherever the cursors were lost.
-
-**Instead**, pause chunk reading and leave capture running:
+To take read load off the source during an incremental snapshot, pause the chunk reads and leave capture
+running:
 
 ```rust
 # use rustcdc::CdcRuntime;
 # async fn example(runtime: &mut CdcRuntime) -> rustcdc::Result<()> {
-runtime.pause_incremental_snapshot().await?;   // idempotent
+runtime.pause_incremental_snapshot().await?;
+// Later: continues at the chunk it stopped at.
+runtime.resume_incremental_snapshot().await?;
 # Ok(())
 # }
 ```
 
-The change stream is unaffected — replication-slot lag keeps draining, and the checkpoint keeps
-advancing. Resume in the evening with `resume_incremental_snapshot()`, which continues from the
-chunk it stopped at rather than restarting the table.
+The pause survives a restart, so check `admin_snapshot().incremental_snapshot` for a forgotten one.
+`stop_incremental_snapshot()` abandons the snapshot, across restarts too, including tables named in the
+configuration. Request the tables again to start over.
 
-The pause is written into the checkpoint, so a deploy during the paused window does **not**
-silently restart the backfill. That also means a pause left in place is invisible unless you
-look: check `admin_snapshot().incremental_snapshot`, whose `paused` flag and per-table
-`rows_emitted` / `is_complete` are the progress readout. From an admin task that does not hold
-`&mut CdcRuntime`, use `control_handle()` — `RuntimeControl::incremental_snapshot_state()` is
-non-blocking and cannot hang behind a stalled pipeline.
-
-To abandon the backfill entirely, `stop_incremental_snapshot()` discards the cursors and
-returns how many tables still had work. Capture continues, and the stop **survives a restart** —
-including for tables named in the static config — otherwise the next deploy would silently
-restart the whole backfill. Re-request the tables with
-`request_incremental_snapshot()` to start over.
-
-The stop becomes durable with the next checkpoint write, so a crash before then resumes the
-snapshot — stop it again. No checkpoint is forced, because that would let an operator action
-rewrite the stream position.
-
----
+*Limit:* a stop becomes durable with the next checkpoint write. After a crash before that, stop it again.
+From another task, use `control_handle()`.
 
 ## Escalation
 
-A defect in rustcdc itself, above all any risk of data loss, goes to
-[GitHub issues](https://github.com/hupe1980/rustcdc/issues) with the `/status` output and the
-log around the first error.
+Report a defect in rustcdc, above all any risk of data loss, as a
+[GitHub issue](https://github.com/hupe1980/rustcdc/issues) with the output of `admin_snapshot_json()` and
+the log around the first error.

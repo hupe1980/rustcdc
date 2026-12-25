@@ -1,52 +1,6 @@
 use super::*;
 
 impl CdcRuntime {
-    /// Re-open the source stream after a reconnect, preserving the capture mode.
-    ///
-    /// This exists because `start_stream` and `start_incremental_snapshot` return *different
-    /// shapes of stream*, and a reconnect must reproduce the one `start()` chose. An
-    /// incremental snapshot is delivered by a driver that **wraps** the log stream: it owns
-    /// the per-table chunk cursors and reports them through
-    /// [`StreamHandle::incremental_snapshot_state`], which is what puts them in every
-    /// checkpoint record.
-    ///
-    /// Reconnecting with a plain `start_stream` therefore did two damaging things at once, and
-    /// neither was visible:
-    ///
-    /// 1. The snapshot **stopped progressing**. The driver was gone, so no further chunk was
-    ///    ever read and the snapshot never completed.
-    /// 2. Worse, a plain stream reports no snapshot state, so every checkpoint written after
-    ///    the reconnect **erased the progress record**. A later restart then found no snapshot
-    ///    in flight at all — the un-read tables were neither resumed nor reported missing.
-    ///
-    /// Any transient network error during an incremental snapshot reached this path, and a
-    /// snapshot of a large table is a long window. Mirroring `start()`'s choice is the whole
-    /// fix; the resume offset already carries the cursors, so the rebuilt driver picks up
-    /// exactly where the old one left off.
-    async fn resume_stream_after_reconnect(
-        &mut self,
-        resume_from: Option<&dyn Offset>,
-    ) -> Result<Box<dyn crate::source::StreamHandle>> {
-        // Both futures are boxed rather than awaited inline. `poll_event_batch`'s state
-        // machine already holds a lot across await points, and inlining
-        // `start_incremental_snapshot` — which builds a backend, describes every table and
-        // constructs the driver — pushed the composed future past the default 2 MiB test
-        // thread stack and aborted with a stack overflow. Boxing moves each branch's state to
-        // the heap, so the caller's future stays small.
-        //
-        // Cloned first so the `self.source` borrow below does not overlap `self.config`.
-        match self.config.incremental_snapshot.clone() {
-            Some(incremental) => {
-                Box::pin(
-                    self.source
-                        .start_incremental_snapshot(incremental, resume_from),
-                )
-                .await
-            }
-            None => Box::pin(self.source.start_stream(resume_from)).await,
-        }
-    }
-
     /// Poll the next batch of events.
     ///
     /// Returns an **empty batch** when nothing is available within the poll budget —
@@ -59,28 +13,20 @@ impl CdcRuntime {
     ///
     /// # Cancel safety
     ///
-    /// **This future is not cancel-safe. Do not race it in [`tokio::select!`].**
+    /// Dropping this future loses no events: whatever the source had handed over goes back to
+    /// it, by reopening the source from the durable checkpoint on the next poll. That is a
+    /// reconnect, so a [`tokio::select!`] whose other arm keeps winning makes no progress,
+    /// and events already in the runtime's queue can arrive twice unless the idempotency
+    /// guard is configured. `commit_ack` is **not** covered: poll that one to completion.
     ///
-    /// Between the source handing over a batch and the runtime staging it, the events
-    /// exist only inside this future: it awaits the durable schema-history write and the
-    /// transform pipeline before anything reaches the commit barrier. Dropping the future
-    /// in that window discards events that have already left the source's buffer.
-    ///
-    /// Nothing acknowledges them, so the durable checkpoint does not advance and a
-    /// *restart* replays them — but a runtime that keeps polling never sees them again.
-    /// Events added by [`enqueue_event`](CdcRuntime::enqueue_event) have no source to
-    /// replay from at all and are simply lost. The hazard is invisible at the call site,
-    /// because `select!` is the obvious way to add a shutdown signal or a control channel.
-    ///
-    /// Poll it to completion and do other work between polls. It returns within
-    /// `max_poll_wait_ms`, so a shutdown flag checked at the top of the loop costs at most
-    /// that much latency:
+    /// Checking a shutdown flag between polls avoids the reconnect and costs at most
+    /// `max_poll_wait_ms` of latency:
     ///
     /// ```no_run
     /// # use rustcdc::{CdcRuntime, CancellationToken};
     /// # async fn example(runtime: &mut CdcRuntime, shutdown: CancellationToken) -> rustcdc::Result<()> {
     /// while !shutdown.is_cancelled() {
-    ///     let batch = runtime.poll_event_batch().await?;   // never inside select!
+    ///     let batch = runtime.poll_event_batch().await?;
     ///     // …apply and flush…
     ///     runtime.commit_ack(batch.ack_mode()).await?;
     /// }
@@ -137,13 +83,11 @@ impl CdcRuntime {
         // Apply anything an admin task queued through `control_handle()`, and republish
         // live progress for its `&self` readers. Between polls is the only safe point:
         // servicing control operations as a `select!` arm alongside the source poll would
-        // drop events, because this future is not cancel-safe.
+        // cancel it, and a cancelled poll reopens the source.
         self.service_control_commands().await?;
 
         // An interval that ran out while the pipeline was quiet: nothing else would write it.
         self.flush_checkpoint_if_due().await?;
-
-        let metrics = Arc::clone(&self.observability().metrics);
 
         // Retry a source confirmation that failed after a durable commit, BEFORE any
         // new events are polled and passed through the idempotency guard.
@@ -176,323 +120,45 @@ impl CdcRuntime {
         }
 
         if !self.injected_events.is_empty() {
-            let mut chunk = Vec::new();
-            while chunk.len() < self.config.options.max_buffer_size {
-                let Some(event) = self.injected_events.pop_front() else {
-                    break;
-                };
-                chunk.push(event);
-            }
-
-            // Deduplicate source events before transform stages mutate payloads.
-            self.record_schema_change_events(&chunk).await?;
-            let deduplicated = self.filter_idempotent_events(chunk)?;
-            let transformed = self.apply_transforms(deduplicated).await?;
-            self.enqueue_pending_source_events(transformed);
+            // Taken off the queue only once staged: these have no source to be read from again.
+            let chunk: Vec<Event> = self
+                .injected_events
+                .iter()
+                .take(self.config.options.max_buffer_size)
+                .cloned()
+                .collect();
+            let taken = chunk.len();
+            self.stage_source_events(chunk).await?;
+            self.injected_events.drain(..taken);
             return self.flush_pending_source_events();
         }
 
-        self.config.checkpoint.ensure_active()?;
-        if let Some(snapshot) = self.snapshot.as_mut() {
-            let chunk = snapshot
-                .next_chunk(self.config.options.max_buffer_size)
-                .await
-                .inspect_err(|error| metrics.record_error(error, "runtime.poll.snapshot_chunk"))?;
-            if !chunk.is_empty() {
-                // Deduplicate source events before transform stages mutate payloads.
-                self.record_schema_change_events(&chunk).await?;
-                let deduplicated = self.filter_idempotent_events(chunk)?;
-                let transformed = self.apply_transforms(deduplicated).await?;
-                self.enqueue_pending_source_events(transformed);
-                return self.flush_pending_source_events();
-            }
-
-            if !self.handoff_complete {
-                let stream = self.stream.as_mut().ok_or_else(|| {
-                    Error::StateError("snapshot-to-stream handoff requires active stream".into())
-                })?;
-                self.source
-                    .perform_handoff(snapshot.as_mut(), stream.as_mut())
-                    .await
-                    .inspect_err(|error| metrics.record_error(error, "runtime.poll.handoff"))?;
-                self.handoff_complete = true;
-            }
-            self.snapshot = None;
+        let events = self.read_source().await?;
+        if !events.is_empty() {
+            self.stage_source_events(events).await?;
         }
-
-        if self.stream.is_some() {
-            let result = if let Some(policy) = self.config.options.connection_retry {
-                let mut attempt: u32 = 0;
-                let mut delay_ms = policy.initial_delay_ms;
-                loop {
-                    self.config.checkpoint.ensure_active()?;
-                    // If stream is None (reconnect failed on a previous attempt), try to
-                    // reconnect before polling again.
-                    if self.stream.is_none() {
-                        if let Err(_elapsed) = tokio::time::timeout(
-                            tokio::time::Duration::from_secs(30),
-                            self.source.close(),
-                        )
-                        .await
-                        {
-                            tracing::warn!(
-                                target: "rustcdc::core::runtime",
-                                "source close timed out during reconnect; proceeding with reconnect regardless",
-                            );
-                        }
-                        if let Err(connect_error) = self.source.connect().await {
-                            if restart_cannot_help(&connect_error) {
-                                break Err(connect_error);
-                            }
-                            tracing::warn!(
-                                target: "rustcdc::core::runtime",
-                                attempt = attempt + 1,
-                                error = %connect_error.report(),
-                                "source reconnect failed; will retry on next attempt",
-                            );
-                            metrics.record_error(&connect_error, "runtime.poll.stream_reconnect");
-                            let exhausted = policy
-                                .max_retries
-                                .map(|max| attempt >= max)
-                                .unwrap_or(false);
-                            if exhausted {
-                                // Not `SourceError`: that is classified `Transient`,
-                                // so an embedder following the crate's own retry
-                                // guidance would retry a failure whose entire meaning
-                                // is "retrying has already been exhausted".
-                                return Err(crate::core::Error::Unrecoverable(format!(
-                                    "connection retries exhausted after {} attempt(s) during \
-                                     reconnect; the configured ConnectionRetryPolicy has given \
-                                     up. Check source connectivity and credentials, then \
-                                     restart the runtime. Last error is in the preceding \
-                                     warn-level log lines.",
-                                    attempt + 1
-                                ))
-                                .context("resuming the stream after a source disconnect"));
-                            }
-                            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                            delay_ms = (delay_ms.saturating_mul(2)).min(policy.max_delay_ms);
-                            attempt = attempt.saturating_add(1);
-                            continue;
-                        }
-                        // A checkpoint-load *failure* must never be collapsed into
-                        // "no checkpoint exists".  `start_stream(None)` resumes from the
-                        // live head of the log (MySQL `SHOW MASTER STATUS`, SQL Server
-                        // `fn_cdc_get_max_lsn`), so treating a transient checkpoint-store
-                        // error as `None` silently skips every change written since the
-                        // last durable checkpoint.  Fail loud instead: the checkpoint
-                        // store being unreachable is exactly the condition under which we
-                        // must not guess a resume position.
-                        // Resume from everything acknowledged, not from the last write.
-                        self.flush_checkpoint().await?;
-                        let resume_offset =
-                            self.config.checkpoint.load().await.map_err(|error| {
-                                crate::core::Error::CheckpointError(format!(
-                                    "failed loading checkpoint while resuming the stream after \
-                                 reconnect: {error}; refusing to restart the stream from the \
-                                 live log head because that would silently skip all changes \
-                                 since the last durable checkpoint"
-                                ))
-                            })?;
-                        match self
-                            .resume_stream_after_reconnect(resume_offset.as_deref())
-                            .await
-                        {
-                            Ok(new_stream) => {
-                                self.stream = Some(new_stream);
-                                tracing::info!(
-                                    target: "rustcdc::core::runtime",
-                                    "source reconnected; stream resumed from checkpoint",
-                                );
-                            }
-                            Err(start_error) => {
-                                if restart_cannot_help(&start_error) {
-                                    break Err(start_error);
-                                }
-                                tracing::warn!(
-                                    target: "rustcdc::core::runtime",
-                                    attempt = attempt + 1,
-                                    error = %start_error.report(),
-                                    "stream restart after reconnect failed; will retry",
-                                );
-                                metrics.record_error(&start_error, "runtime.poll.stream_reconnect");
-                                let exhausted = policy
-                                    .max_retries
-                                    .map(|max| attempt >= max)
-                                    .unwrap_or(false);
-                                if exhausted {
-                                    // See the equivalent guard above: classifying an
-                                    // exhausted retry budget as retryable is a loop.
-                                    return Err(crate::core::Error::Unrecoverable(format!(
-                                        "stream restart retries exhausted after {} attempt(s); \
-                                         the configured ConnectionRetryPolicy has given up. \
-                                         Check source connectivity and credentials, then \
-                                         restart the runtime.",
-                                        attempt + 1
-                                    ))
-                                    .context(
-                                        "restarting the stream after a recoverable source error",
-                                    ));
-                                }
-                                tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms))
-                                    .await;
-                                delay_ms = (delay_ms.saturating_mul(2)).min(policy.max_delay_ms);
-                                attempt = attempt.saturating_add(1);
-                                continue;
-                            }
-                        }
-                    }
-                    let stream = self.stream.as_mut().ok_or_else(|| {
-                        crate::core::Error::SourceError(
-                            "poll loop entered with no active stream".into(),
-                        )
-                    })?;
-                    self.config.checkpoint.ensure_active()?;
-                    let polled = stream
-                        .next_events(self.config.options.max_poll_wait_ms)
-                        .await;
-                    // Before the match: a recoverable error drops the stream, and the slot
-                    // state it sampled is what an operator needs while it reconnects.
-                    self.capture_slot_state();
-                    match polled {
-                        Ok(events) => break Ok(events),
-                        Err(error) if error.is_recoverable() => {
-                            let exhausted = policy
-                                .max_retries
-                                .map(|max| attempt >= max)
-                                .unwrap_or(false);
-                            if exhausted {
-                                break Err(error);
-                            }
-                            tracing::warn!(
-                                target: "rustcdc::core::runtime",
-                                attempt = attempt + 1,
-                                delay_ms,
-                                error = %error.report(),
-                                "recoverable source error; reconnecting and retrying stream poll",
-                            );
-                            metrics.record_error(&error, "runtime.poll.stream_retry");
-
-                            // Drop the dead stream handle **before** backing off, not after.
-                            // For a source that holds a server-side resource for the life of
-                            // the stream — a PostgreSQL replication slot is held by its
-                            // walsender until the socket closes — the backoff is exactly the
-                            // window the server needs to release it. Sleeping first and then
-                            // closing means the reconnect races the server's own cleanup and
-                            // is refused ("replication slot is active for PID N"), burning an
-                            // attempt on every retry.
-                            //
-                            // Resuming afterwards uses the last durable checkpoint offset, so
-                            // at-least-once delivery is preserved with no data loss.
-                            self.stream = None;
-                            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                            if let Err(_elapsed) = tokio::time::timeout(
-                                tokio::time::Duration::from_secs(30),
-                                self.source.close(),
-                            )
-                            .await
-                            {
-                                tracing::warn!(
-                                    target: "rustcdc::core::runtime",
-                                    "source close timed out during retry reconnect; proceeding with reconnect regardless",
-                                );
-                            }
-                            if let Err(connect_error) = self.source.connect().await {
-                                if restart_cannot_help(&connect_error) {
-                                    break Err(connect_error);
-                                }
-                                tracing::warn!(
-                                    target: "rustcdc::core::runtime",
-                                    attempt = attempt + 1,
-                                    error = %connect_error.report(),
-                                    "source reconnect failed; will retry on next attempt",
-                                );
-                                metrics
-                                    .record_error(&connect_error, "runtime.poll.stream_reconnect");
-                            } else {
-                                // See the equivalent guard above: a checkpoint-load failure
-                                // must never be collapsed into "no checkpoint exists",
-                                // because `start_stream(None)` resumes from the live log
-                                // head and silently skips everything since the last
-                                // durable checkpoint.
-                                self.flush_checkpoint().await?;
-                                let resume_offset =
-                                    self.config.checkpoint.load().await.map_err(|error| {
-                                        crate::core::Error::CheckpointError(format!(
-                                            "failed loading checkpoint while resuming the stream \
-                                             after a recoverable source error: {error}; refusing \
-                                             to restart the stream from the live log head because \
-                                             that would silently skip all changes since the last \
-                                             durable checkpoint"
-                                        ))
-                                    })?;
-                                match self
-                                    .resume_stream_after_reconnect(resume_offset.as_deref())
-                                    .await
-                                {
-                                    Ok(new_stream) => {
-                                        self.stream = Some(new_stream);
-                                        tracing::info!(
-                                            target: "rustcdc::core::runtime",
-                                            attempt = attempt + 1,
-                                            "source reconnected; stream resumed from checkpoint",
-                                        );
-                                    }
-                                    Err(start_error) => {
-                                        if restart_cannot_help(&start_error) {
-                                            break Err(start_error);
-                                        }
-                                        tracing::warn!(
-                                            target: "rustcdc::core::runtime",
-                                            attempt = attempt + 1,
-                                            error = %start_error.report(),
-                                            "stream restart after reconnect failed; will retry",
-                                        );
-                                        metrics.record_error(
-                                            &start_error,
-                                            "runtime.poll.stream_reconnect",
-                                        );
-                                    }
-                                }
-                            }
-
-                            delay_ms = (delay_ms.saturating_mul(2)).min(policy.max_delay_ms);
-                            attempt = attempt.saturating_add(1);
-                        }
-                        Err(error) => break Err(error),
-                    }
-                }
-            } else {
-                self.config.checkpoint.ensure_active()?;
-                let polled = self
-                    .stream
-                    .as_mut()
-                    .ok_or_else(|| {
-                        crate::core::Error::SourceError(
-                            "poll loop entered with no active stream".into(),
-                        )
-                    })?
-                    .next_events(self.config.options.max_poll_wait_ms)
-                    .await;
-                self.capture_slot_state();
-                polled
-            };
-            let events = result
-                .inspect_err(|error| metrics.record_error(error, "runtime.poll.stream_events"))?;
-            if events.is_empty() {
-                return Ok(EventBatch::empty());
-            }
-            // Deduplicate source events before transform stages mutate payloads.
-            // Record any schema changes durably BEFORE the events announcing them are
-            // enqueued, so a consumer can never see a schema change the history lacks.
-            self.record_schema_change_events(&events).await?;
-            let deduplicated = self.filter_idempotent_events(events)?;
-            let transformed = self.apply_transforms(deduplicated).await?;
-            self.enqueue_pending_source_events(transformed);
-            return self.flush_pending_source_events();
+        self.reopen_source = false;
+        let batch = self.flush_pending_source_events()?;
+        if batch.is_empty() {
+            self.checkpoint_quiet_position().await?;
         }
+        Ok(batch)
+    }
 
-        Ok(EventBatch::empty())
+    /// Take events from the source's hands into the delivery queue.
+    ///
+    /// A failure, or a poll dropped in here, leaves nothing that outlasts the events: they are
+    /// read again, so nothing may remember having seen them.
+    async fn stage_source_events(&mut self, events: Vec<Event>) -> Result<()> {
+        // Recorded durably before the events announcing them are queued, so a consumer can
+        // never see a schema change the history lacks.
+        self.record_schema_change_events(&events).await?;
+        // Before transforms, which may change what a duplicate is recognised by.
+        let (events, fingerprints) = self.filter_idempotent_events(events)?;
+        let events = self.apply_transforms(events).await?;
+        self.queued_fingerprints.extend(fingerprints);
+        self.pending_source_events.extend(events);
+        Ok(())
     }
 
     /// Expose the runtime as a batch stream that yields non-empty deliveries.
@@ -533,8 +199,7 @@ impl CdcRuntime {
         // Driven one event at a time, `#[async_trait]` would box a future per stage per
         // event — O(events × stages) heap allocations on the hottest path in the library,
         // to await work that never yields. Batching also lets a stage amortise per-batch
-        // setup, and lets the WASM stage take its instance lock once instead of
-        // `batch.len()` times.
+        // setup.
         //
         // `Halt` is the default, and under it a failure aborts the batch anyway, so there
         // is nothing to attribute per event.
@@ -564,6 +229,12 @@ impl CdcRuntime {
             match self.transform_pipeline.apply(event).await {
                 Ok(Some(event)) => out.push(event),
                 Ok(None) => {}
+                // A stage that is wrong fails on every event of the table: skipping them one
+                // by one would skip the table.
+                Err(error) if matches!(error.root_cause(), Error::ConfigError(_)) => {
+                    self.record_runtime_error("runtime.transform.halt", &error);
+                    return Err(error);
+                }
                 Err(error) => {
                     // The checkpoint will advance past this event, so it is
                     // unrecoverable. Count it — this is the metric the docs
@@ -634,15 +305,21 @@ impl CdcRuntime {
         Ok(())
     }
 
-    fn filter_idempotent_events(&mut self, events: Vec<Event>) -> Result<Vec<Event>> {
+    /// Drop the events already seen or queued. Returns the fingerprints of those left, which
+    /// the guard learns only when the queue they join has been delivered.
+    fn filter_idempotent_events(
+        &mut self,
+        events: Vec<Event>,
+    ) -> Result<(Vec<Event>, Fingerprints)> {
         let Some(guard) = self.idempotency_guard.as_mut() else {
-            return Ok(events);
+            return Ok((events, Fingerprints::default()));
         };
+        let mut fingerprints = Fingerprints::with_capacity(events.len());
 
         let input_len = events.len();
         let mut out = Vec::with_capacity(input_len);
         for event in events {
-            if guard.should_process(&event)? {
+            if guard.is_new(&event, &self.queued_fingerprints, &mut fingerprints)? {
                 out.push(event);
             } else {
                 self.total_events_deduplicated = self.total_events_deduplicated.saturating_add(1);
@@ -677,15 +354,12 @@ impl CdcRuntime {
             self.unconfirmed_stall_polls = 0;
         }
 
-        Ok(out)
-    }
-
-    fn enqueue_pending_source_events(&mut self, events: Vec<Event>) {
-        self.pending_source_events.extend(events);
+        Ok((out, fingerprints))
     }
 
     fn flush_pending_source_events(&mut self) -> Result<EventBatch> {
         if self.pending_source_events.is_empty() {
+            self.record_delivered_fingerprints();
             return Ok(EventBatch::empty());
         }
 
@@ -738,7 +412,18 @@ impl CdcRuntime {
         }
 
         self.trim_to_transaction_boundary(&mut chunk);
-        self.buffer_and_deliver(chunk)
+        let batch = self.buffer_and_deliver(chunk)?;
+        self.record_delivered_fingerprints();
+        Ok(batch)
+    }
+
+    /// Nothing that was read is still queued, so everything read counts as seen.
+    fn record_delivered_fingerprints(&mut self) {
+        if self.pending_source_events.is_empty()
+            && let Some(guard) = self.idempotency_guard.as_mut()
+        {
+            guard.record(std::mem::take(&mut self.queued_fingerprints));
+        }
     }
 
     /// Withhold a trailing partial transaction from `chunk` under
@@ -755,21 +440,18 @@ impl CdcRuntime {
     ///
     /// 1. The last event says so — `event_index + 1 == total_events`. Streaming decoders
     ///    usually cannot fill `total_events` in, so this is the weaker signal.
-    /// 2. A later event belongs to a **different** transaction. Seeing the next
-    ///    transaction begin is how a log-based source proves the previous one is complete.
+    /// 2. The **next** event belongs to a different transaction. Seeing the next transaction
+    ///    begin is how a log-based source proves the previous one is complete.
     ///
-    /// Absence of proof is not proof: an earlier version returned early when the queue
-    /// behind the cut was empty, treating "I have not seen the rest yet" as "there is no
-    /// rest". That made the guarantee hold only for cuts caused by buffer limits — a
-    /// transaction spread across two polls, which is the *common* case for a streaming
-    /// source, was delivered split anyway.
+    /// Absence of proof is not proof: an empty queue behind the cut means the rest has not
+    /// arrived yet, not that there is no rest.
     ///
     /// # Why this cannot wedge
     ///
-    /// Holding back could stall delivery if a transaction never completes. It is bounded
-    /// by `max_buffer_size`: once a single unfinished transaction fills the batch, it is
-    /// delivered split with a WARN naming the transaction. A permanent silent stall is
-    /// strictly worse than the split this policy exists to avoid.
+    /// Holding back could stall delivery if a transaction never completes. It is bounded by
+    /// the batch limits: once a single unfinished transaction fills the batch, by count or by
+    /// bytes, it is delivered split with a WARN naming the transaction. A permanent silent
+    /// stall is strictly worse than the split this policy exists to avoid.
     pub(super) fn trim_to_transaction_boundary(&mut self, chunk: &mut Vec<Event>) {
         if self.config.options.transaction_boundary
             != TransactionBoundaryPolicy::PreserveTransactions
@@ -799,24 +481,20 @@ impl CdcRuntime {
             return;
         }
 
-        // Signal 2: something already queued belongs to a different transaction, which
-        // proves this one ended.
-        let ended = self.pending_source_events.iter().any(|event| {
-            event
-                .transaction
-                .as_ref()
-                .is_none_or(|tx| tx.tx_id != last_tx)
-        });
-        if ended {
-            return;
-        }
-
         let same_tx = |event: &Event| {
             event
                 .transaction
                 .as_ref()
                 .is_some_and(|tx| tx.tx_id == last_tx)
         };
+
+        // Signal 2: the event behind the cut belongs to another transaction. Only the first
+        // one counts: a later transaction further back says nothing about the rest of this
+        // one queued in between.
+        let next_is_same = self.pending_source_events.front().map(same_tx);
+        if next_is_same == Some(false) {
+            return;
+        }
 
         match chunk.iter().rposition(|event| !same_tx(event)) {
             Some(index) => {
@@ -827,16 +505,18 @@ impl CdcRuntime {
             }
             None => {
                 // The whole chunk is one transaction with no end in sight. Hold it back
-                // and wait — unless it already fills the batch, in which case waiting
-                // would be a permanent stall.
-                if chunk.len() >= self.config.options.max_buffer_size {
+                // and wait — unless it already fills the batch (more of it is queued behind a
+                // limit), in which case waiting would be a permanent stall.
+                if next_is_same == Some(true) || chunk.len() >= self.config.options.max_buffer_size
+                {
                     tracing::warn!(
                         target: "rustcdc::core::runtime",
                         tx_id = last_tx,
                         max_buffer_size = self.config.options.max_buffer_size,
+                        max_event_bytes = self.config.options.max_event_bytes,
                         "transaction does not fit in one batch; delivering it split despite \
                          TransactionBoundaryPolicy::PreserveTransactions. Raise \
-                         max_buffer_size above the largest transaction this source produces \
+                         max_buffer_size and max_event_bytes above the largest transaction this source produces \
                          to restore the guarantee.",
                     );
                     return;
@@ -848,61 +528,81 @@ impl CdcRuntime {
         }
     }
 
+    /// Register `events` with the commit barrier and deliver them.
+    ///
+    /// An event that cannot be accepted ends the batch in front of it: it and everything
+    /// behind it return to the queue, so the error is reported at that event for as long as
+    /// it stays, and nothing around it is lost.
     pub(super) fn buffer_and_deliver(&mut self, events: Vec<Event>) -> Result<EventBatch> {
-        for event in events {
-            if self.config.options.validate_events
-                && let Err(error) = event.validate_or_error()
-            {
-                // Validation runs upstream of every sink, so under `Halt` a permanently
-                // invalid event is unreachable by the dead-letter handler *and*
-                // unskippable: the source position cannot advance past an event that was
-                // never accepted, so a restart replays it and stops again. `Quarantine`
-                // is the way out of that loop.
-                if self.config.options.validation_error_policy != ValidationErrorPolicy::Quarantine
-                {
-                    self.record_runtime_error("runtime.validation.halt", &error);
-                    return Err(error);
+        let mut events = events.into_iter();
+        while let Some(event) = events.next() {
+            match self.accept_event(&event) {
+                Ok(true) => self.buffered_events.push_back(event),
+                Ok(false) => {}
+                Err(error) => {
+                    for event in std::iter::once(event).chain(events).rev() {
+                        self.pending_source_events.push_front(event);
+                    }
+                    if self.buffered_events.is_empty() {
+                        return Err(error);
+                    }
+                    break;
                 }
-
-                self.total_events_skipped = self.total_events_skipped.saturating_add(1);
-                self.record_runtime_error("runtime.validation.quarantine", &error);
-                tracing::warn!(
-                    target: "rustcdc::core::runtime",
-                    table = %event.table,
-                    offset = %event.source.offset,
-                    error = %error.report(),
-                    "event failed envelope validation; quarantining and advancing past it",
-                );
-                // Config validation guarantees the handler exists under this policy.
-                if let Some(handler) = self.config.options.dead_letter_handler.as_ref() {
-                    handler(event, error);
-                }
-                continue;
             }
-            if event.snapshot.is_some() {
-                // A snapshot row carries a chunk cursor, not a log position, so it has
-                // no offset of its own. Ask the stream handle for one: during an
-                // incremental snapshot that offset carries the chunk cursors, and
-                // without it a restart re-reads every table from row zero. A bulk
-                // snapshot handle returns `None`, and those rows stay non-persistent —
-                // their progress is persisted by `SnapshotHandle::checkpoint` instead,
-                // and a per-event offset here would clobber it.
-                match self
-                    .stream
-                    .as_ref()
-                    .filter(|_| self.snapshot.is_none())
-                    .and_then(|stream| stream.position_offset())
-                {
-                    Some(offset) => self.commit_barrier.add_boxed_event(offset)?,
-                    None => self.commit_barrier.add_non_persistent_event()?,
-                }
-            } else {
-                let offset = self.build_checkpoint_offset(&event)?;
-                self.commit_barrier.add_event(offset)?;
-            }
-            self.buffered_events.push_back(event);
         }
         Ok(self.deliver_buffered_batch())
+    }
+
+    /// Register one event with the commit barrier. `false` means it was quarantined.
+    fn accept_event(&mut self, event: &Event) -> Result<bool> {
+        if self.config.options.validate_events
+            && let Err(error) = event.validate_or_error()
+        {
+            // Validation runs upstream of every sink, so under `Halt` a permanently invalid
+            // event is unreachable by the dead-letter handler *and* unskippable: the source
+            // position cannot advance past an event that was never accepted. `Quarantine` is
+            // the way out.
+            if self.config.options.validation_error_policy != ValidationErrorPolicy::Quarantine {
+                self.record_runtime_error("runtime.validation.halt", &error);
+                return Err(error);
+            }
+
+            self.total_events_skipped = self.total_events_skipped.saturating_add(1);
+            self.record_runtime_error("runtime.validation.quarantine", &error);
+            tracing::warn!(
+                target: "rustcdc::core::runtime",
+                table = %event.table,
+                offset = %event.source.offset,
+                error = %error.report(),
+                "event failed envelope validation; quarantining and advancing past it",
+            );
+            // Config validation guarantees the handler exists under this policy.
+            if let Some(handler) = self.config.options.dead_letter_handler.as_ref() {
+                handler(event.clone(), error);
+            }
+            return Ok(false);
+        }
+        if event.snapshot.is_some() {
+            // A snapshot row carries a chunk cursor, not a log position, so it has no offset of
+            // its own. Ask the stream handle for one: during an incremental snapshot that
+            // offset carries the chunk cursors, and without it a restart re-reads every table
+            // from row zero. Rows of a bulk snapshot stay non-persistent — their progress is
+            // persisted by `SnapshotHandle::checkpoint`, and a per-event offset here would
+            // clobber it.
+            match self
+                .stream
+                .as_ref()
+                .filter(|_| self.snapshot.is_none())
+                .and_then(|stream| stream.position_offset())
+            {
+                Some(offset) => self.commit_barrier.add_boxed_event(offset)?,
+                None => self.commit_barrier.add_non_persistent_event()?,
+            }
+        } else {
+            let offset = self.build_checkpoint_offset(event)?;
+            self.commit_barrier.add_event(offset)?;
+        }
+        Ok(true)
     }
 
     /// The offset string this event must be checkpointed at.
@@ -930,8 +630,6 @@ impl CdcRuntime {
 
     fn build_checkpoint_offset(&self, event: &Event) -> Result<GenericOffset> {
         let source_type = self
-            .config
-            .source
             .source_type()
             .unwrap_or(event.source.source_name.as_str());
 
@@ -1191,38 +889,25 @@ impl CdcRuntime {
 
     /// Record connector-emitted schema-change events into the durable schema history.
     ///
-    /// The connectors synthesize `Operation::SchemaChange` events directly (PostgreSQL
-    /// from a changed RELATION message, MySQL from a binlog QUERY event, SQL Server
-    /// from a capture-instance metadata refresh) and hand them to the runtime like any
-    /// other event; none of them calls `capture_ddl_statement`, so without this hook the
-    /// schema history would **never be populated in any production path**.
-    ///
-    /// This is the one place every connector's events converge, so recording here
-    /// makes the history real for all of them at a single site. Ordering matters and
-    /// is preserved: the DDL is durably recorded *before* the event that announces it
-    /// is enqueued for delivery, so a consumer can never observe a schema change the
-    /// history does not already contain.
+    /// The connectors synthesize `Operation::SchemaChange` events and hand them to the runtime like
+    /// any other event, so this is the one place where all of them converge. The DDL is durably
+    /// recorded *before* the event that announces it is enqueued for delivery, so a consumer can
+    /// never observe a schema change the history does not already contain.
     ///
     /// Rows record their shape here too, in batch order with the statements; see
     /// [`record_row_shape`](Self::record_row_shape).
     ///
     /// # Why a rejected entry does not stop the pipeline
     ///
-    /// The DDL's identity ([`CapturedDdl::history_identity`]) makes recording idempotent under
-    /// replay — the common case after a crash between the record and the checkpoint
-    /// commit. What remains is a history that genuinely
-    /// cannot accept the statement: an `ALTER TABLE` diff for a table the store has never
-    /// seen, which is what an `InMemorySchemaHistory` looks like after any restart.
+    /// [`CapturedDdl::history_identity`] makes recording idempotent under replay. What remains is
+    /// a history that cannot accept the statement: an `ALTER TABLE` diff for a table the store has
+    /// never seen, as an `InMemorySchemaHistory` after any restart. Propagating that would fail
+    /// identically on every restart. The event is self-describing and still reaches the consumer,
+    /// so the loss is a gap in an auxiliary index: it is logged at ERROR with the remedy, and
+    /// capture continues.
     ///
-    /// Propagating that fails the poll, and it fails identically on every subsequent
-    /// restart because the same event is replayed from the same checkpoint — a
-    /// permanently dead pipeline, recoverable only by hand-editing state. The event
-    /// itself is self-describing and still reaches the consumer, so the loss is a gap
-    /// in an auxiliary index. It is logged at ERROR with the remedy and capture
-    /// continues.
-    ///
-    /// A store that is *broken* rather than merely inconsistent — an I/O failure, a
-    /// lost owner lease — still propagates.
+    /// A store that is *broken* rather than merely inconsistent — an I/O failure, a lost owner
+    /// lease — still propagates.
     pub(crate) async fn record_schema_change_events(&mut self, events: &[Event]) -> Result<()> {
         for event in events {
             if !event.op.is_schema_change() {
@@ -1311,17 +996,4 @@ impl CdcRuntime {
             Some((result, (runtime, token)))
         })
     }
-}
-
-/// Whether a failed reconnect step is one no retry can fix, so the loop returns it now.
-///
-/// Retrying is for conditions that can clear; a slot the source invalidated, missing
-/// credentials or an exhausted budget will not, and retrying them turns a page into a
-/// reconnect loop reported as a poll loop that is not turning. A `ConfigError` stays
-/// retried: a deferred secret that failed to resolve can resolve on the next attempt.
-fn restart_cannot_help(error: &Error) -> bool {
-    error
-        .source_kind()
-        .is_some_and(|kind| !kind.is_recoverable())
-        || matches!(error.root_cause(), Error::Unrecoverable(_))
 }

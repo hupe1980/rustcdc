@@ -1,0 +1,31 @@
+# What the demo's configuration does to a row, checked without starting anything:
+#
+#   rustcdc test demo/tests.toml -c demo/cdc.toml
+
+[[tests]]
+name = "customer e-mail and name never leave as captured"
+
+  [tests.event]
+  table       = "public.customers"
+  op          = "insert"
+  primary_key = ["id"]
+  after       = { id = "1", name = "Alice Example", email = "alice@example.com" }
+
+  [[tests.expect]]
+  sink   = "sink"
+  after  = { id = "1", email = "***@redacted" }
+  masked = ["name", "email"]
+
+[[tests]]
+name = "an order arrives as captured"
+
+  [tests.event]
+  table       = "public.orders"
+  op          = "delete"
+  primary_key = ["id"]
+  before_key  = { id = "7" }
+
+  [[tests.expect]]
+  sink   = "sink"
+  op     = "delete"
+  before = { id = "7" }

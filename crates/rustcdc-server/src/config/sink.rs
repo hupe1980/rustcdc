@@ -211,28 +211,19 @@ impl SnowflakeAuthConfig {
 
 /// Snowflake, via the [Snowpipe Streaming high-performance REST API][api].
 ///
-/// # Why this sink can be exactly-once without a Kafka transaction
+/// # Exactly-once without a Kafka transaction
 ///
-/// Every other destination here is at-least-once unless a Kafka transaction wraps the
-/// batch and the checkpoint together. Snowpipe Streaming is different: a *channel* carries
-/// an **offset token**, Snowflake persists that token when the rows it accompanied are
-/// committed, and reopening the channel returns the last committed one. That is the same
-/// contract this server's checkpoint store provides, enforced on the destination side —
-/// so the sink can tell, after a crash, exactly what Snowflake already has.
+/// A Snowpipe Streaming *channel* carries an **offset token**, which Snowflake persists when the
+/// rows it accompanied are committed and returns when the channel is reopened. So after a crash the
+/// sink can tell what Snowflake already has.
 ///
-/// # The subtlety that makes it correct
+/// `Append Rows` returning `200` does **not** mean the rows are durable, and reopening a channel
+/// *discards uncommitted buffered rows*. `flush()` therefore **waits for the channel's committed
+/// offset token to reach the batch**, bounded by `commit_timeout_ms`, before the checkpoint may
+/// advance.
 ///
-/// `Append Rows` returning `200` does **not** mean the rows are durable; it means Snowflake
-/// buffered them. Reopening a channel *discards uncommitted buffered rows*. A `flush()`
-/// that returned as soon as the append succeeded would therefore let the pipeline advance
-/// its checkpoint past rows that a later reopen silently drops — data loss with a green
-/// pipeline.
-///
-/// So `flush()` appends and then **waits for the channel's committed offset token to reach
-/// the batch**, bounded by `commit_timeout_ms`. That is what makes the checkpoint safe, and
-/// it is why this sink reports `idempotent_delivery_capable = true`.
-///
-/// [api]: https://docs.snowflake.com/en/user-guide/snowpipe-streaming/snowpipe-streaming-high-performance-rest-api
+/// [api]:
+/// https://docs.snowflake.com/en/user-guide/snowpipe-streaming/snowpipe-streaming-high-performance-rest-api
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -408,28 +399,15 @@ impl SnowflakeSinkConfig {
     }
 }
 
-/// Databricks [Zerobus Ingest][zb] — a push-based gRPC service that writes directly into a
-/// Unity Catalog Delta table with no message bus in between.
+/// Databricks [Zerobus Ingest][zb]: a push-based gRPC service that writes directly into a Unity
+/// Catalog Delta table with no message bus in between.
 ///
 /// # What it guarantees, and what it does not
 ///
-/// **`at_least_once`, and deliberately not more.** This is the opposite conclusion from the
-/// Snowflake sink and the difference is worth being precise about, because both services
-/// acknowledge durability and only one of them lets a client *resume*.
-///
-/// Zerobus streams are **ephemeral**. The service definition reserves `last_offset_id` and
-/// documents reopening a stream by `stream_id` as `NOT SUPPORTED`, so after a crash there is
-/// nothing to ask "what did you already commit?" — offsets are meaningful only within the
-/// life of one stream. Snowpipe Streaming's channel offset token *is* that durable
-/// destination-side record, which is what lets the Snowflake sink filter a replayed batch
-/// and claim `effectively_once`. Here, a replayed batch is re-ingested.
-///
-/// What the durability ack *does* buy is the absence of **loss**:
-/// `IngestRecordResponse.durability_ack_up_to_offset` means every record at or below that
-/// offset is durable, so `flush()` waits for it before the pipeline may advance its
-/// checkpoint. That is exactly the guarantee `at_least_once` names — duplicates possible,
-/// loss not — and it is the same bar every sink here except Snowflake and transactional
-/// Kafka meets.
+/// **`at_least_once`.** `flush()` waits until `IngestRecordResponse.durability_ack_up_to_offset`
+/// covers the batch, so no record is lost. A replayed batch is ingested again: Zerobus streams are
+/// **ephemeral**, so after a crash there is no durable offset to ask for, unlike Snowflake's
+/// channel offset token.
 ///
 /// Deduplicate downstream on the primary key plus `source.offset`, or use a `MERGE INTO`.
 ///
@@ -687,7 +665,8 @@ pub struct HttpSinkConfig {
     pub max_retries: u32,
 
     /// Hard wall-clock retry budget per flushed batch in milliseconds.
-    /// Once exceeded, remaining retries/salvage attempts fail closed to prevent retry storms.
+    /// A retry whose wait would exceed it is not made: the flush fails and the pipeline retries
+    /// the batch under its recovery policy.
     #[serde(default = "default_http_batch_retry_time_budget_ms")]
     pub batch_retry_time_budget_ms: u64,
 
@@ -711,9 +690,10 @@ pub struct HttpSinkConfig {
     #[serde(default)]
     pub bearer_token: Option<SecretString>,
 
-    /// Whether to verify peer TLS certificates.
-    #[serde(default = "bool_true")]
-    pub verify_tls: bool,
+    /// PEM file with the private CA that signed the receiver's certificate. Trusted in
+    /// addition to the public ones; read once, at startup.
+    #[serde(default)]
+    pub ca_cert_file: Option<std::path::PathBuf>,
 
     /// Maximum number of idle connections kept alive per host in the reqwest
     /// connection pool.  Increase for high-throughput sinks; reduce for
@@ -721,7 +701,7 @@ pub struct HttpSinkConfig {
     #[serde(default = "default_http_pool_max_idle_per_host")]
     pub pool_max_idle_per_host: usize,
 
-    /// TCP keep-alive interval in seconds.  `null` disables keep-alive probes.
+    /// TCP keep-alive interval in seconds.
     /// Recommended: 30 s on cloud environments where NAT/LB tables expire idle
     /// connections in < 60 s.
     #[serde(default = "default_http_tcp_keepalive_secs")]
@@ -787,18 +767,20 @@ impl HttpSinkConfig {
         if self.url.trim().is_empty() {
             return Err("sink.http.url must not be empty".to_string());
         }
-        if !self.verify_tls {
-            return Err(
-                "sink.http.verify_tls must be true; insecure HTTP TLS bypass is unsupported"
-                    .to_string(),
-            );
-        }
         // The message, not the error's `Display`: the caller wraps it in
         // `ConfigError::Invalid` itself, and relabels `sink.http.` for a named sink.
         crate::config::loader::validate_http_sink_url_policy(&self.url).map_err(|e| match e {
             crate::error::ConfigError::Invalid(message) => message,
             other => other.to_string(),
         })?;
+        if let Some(path) = &self.ca_cert_file
+            && !path.is_file()
+        {
+            return Err(format!(
+                "sink.http.ca_cert_file '{}' does not exist or is not a file",
+                path.display()
+            ));
+        }
         if self.timeout_ms == 0 {
             return Err("sink.http.timeout_ms must be > 0".to_string());
         }
@@ -1006,6 +988,10 @@ pub struct IcebergRestCatalogConfig {
     /// or `header.X-Iceberg-Access-Delegation`. A credential among them (`s3.secret-access-key`)
     /// must be a deferred secret reference.
     #[serde(default)]
+    #[cfg_attr(
+        test,
+        schemars(with = "BTreeMap<String, crate::config::TextOrReference>")
+    )]
     pub properties: BTreeMap<String, SecretString>,
 }
 
@@ -1087,6 +1073,10 @@ pub struct IcebergSinkConfig {
     /// event type: `"order.placed" = { file = "schemas/order-placed.json" }`. Holds each
     /// schema's text once the configuration is loaded.
     #[serde(default)]
+    #[cfg_attr(
+        test,
+        schemars(with = "BTreeMap<String, crate::config::TextOrReference>")
+    )]
     pub json_schemas: BTreeMap<String, String>,
 
     /// Maximum number of events that may accumulate in the in-memory pending
@@ -1513,17 +1503,15 @@ pub enum KafkaSaslMechanism {
     #[default]
     Plain,
     /// Salted challenge-response; the password never crosses the wire.
-    #[serde(alias = "scram-sha-256")]
+    #[serde(rename = "scram_sha_256")]
     ScramSha256,
     /// SCRAM with SHA-512.
-    #[serde(alias = "scram-sha-512")]
+    #[serde(rename = "scram_sha_512")]
     ScramSha512,
     /// OAuth 2 bearer token — either a static `token` or an `[.oidc]` provider that
     /// fetches a fresh one per broker connection.
-    #[serde(alias = "oauth_bearer")]
     OauthBearer,
     /// AWS MSK IAM, signed with SigV4.
-    #[serde(alias = "aws_msk_iam")]
     AwsMskIam,
 }
 
@@ -1965,19 +1953,10 @@ pub enum KafkaRecordHeaders {
     None,
 }
 
-/// Keep offline checks and the producer's byte budget in sync.
+/// Bytes the producer may hold unsent; also the editor schema's bound on `batch_size`.
 pub(crate) const KAFKA_PRODUCER_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
 impl KafkaSinkConfig {
-    pub(crate) fn validate_batch_size(&self) -> Result<(), String> {
-        if !(1..=KAFKA_PRODUCER_BUFFER_BYTES).contains(&self.batch_size) {
-            return Err(format!(
-                "sink.kafka.batch_size must be between 1 and {KAFKA_PRODUCER_BUFFER_BYTES} bytes to fit the producer buffer"
-            ));
-        }
-        Ok(())
-    }
-
     /// Parse [`topic`](Self::topic) into the literal name or template it describes.
     ///
     /// The same parser runs at config validation, at sink construction and at preflight,
@@ -2089,8 +2068,6 @@ impl KafkaSinkConfig {
             return Err("sink.kafka.retry_max_attempts must be > 0".to_string());
         }
 
-        self.validate_batch_size()?;
-
         if self.max_pipelined_sends == 0 {
             return Err(
                 "sink.kafka.max_pipelined_sends must be > 0; use 1 for one broker \
@@ -2105,35 +2082,6 @@ impl KafkaSinkConfig {
                  every outstanding send holds its encoded payload in memory, and a window \
                  this deep already exceeds any useful batch size"
             ));
-        }
-
-        // A level the codec has no concept of is not a preference the producer can
-        // honour — silently dropping it makes the config a lie about what was sent.
-        if let Some(level) = self.compression_level {
-            match self.compression {
-                KafkaCompression::Gzip if !(0..=9).contains(&level) => {
-                    return Err(format!(
-                        "sink.kafka.compression_level {level} is out of range for gzip (0–9)"
-                    ));
-                }
-                KafkaCompression::Zstd if !(1..=22).contains(&level) => {
-                    return Err(format!(
-                        "sink.kafka.compression_level {level} is out of range for zstd (1–22)"
-                    ));
-                }
-                KafkaCompression::None | KafkaCompression::Snappy | KafkaCompression::Lz4 => {
-                    return Err(format!(
-                        "sink.kafka.compression_level is set but compression = \
-                         \"{}\" has no level",
-                        match self.compression {
-                            KafkaCompression::None => "none",
-                            KafkaCompression::Snappy => "snappy",
-                            _ => "lz4",
-                        }
-                    ));
-                }
-                _ => {}
-            }
         }
 
         self.transport.validate(self.security.protocol)?;
@@ -2179,7 +2127,7 @@ impl KafkaSinkConfig {
 
         self.security.validate()?;
 
-        Ok(())
+        crate::sink::validate_kafka_producer(self)
     }
 }
 

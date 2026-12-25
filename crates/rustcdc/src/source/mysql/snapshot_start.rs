@@ -7,61 +7,96 @@ use crate::{
 
 use super::{
     MysqlSnapshot, TableSnapshot,
-    parser::{mysql_qualified_table_name_from_reference, split_table_reference},
+    parser::{mysql_qualified_table_name, split_table_reference},
     state::TableSnapshotState,
+    stream_start::{BinlogStatus, binlog_status},
 };
 
-pub(super) async fn begin_snapshot_and_collect_table_states(
+/// How long the snapshot waits for writers of its tables to finish.
+const LOCK_WAIT_SECS: u32 = 30;
+
+/// Open the snapshot's view and read the binlog coordinate it corresponds to.
+///
+/// The two are separate statements, and a transaction that commits between them is in
+/// neither the view nor the stream. `File`/`Position` also advance before the engine commit,
+/// so reading them first does not help. `locker` therefore holds a read lock on the tables
+/// across both: it waits for transactions that wrote them, prepared XA ones included, and
+/// admits no new ones. Unlike `FLUSH TABLES WITH READ LOCK` it needs no global privilege and
+/// blocks no other table.
+async fn open_view(
     connection: &mut mysql_async::Conn,
-    tables: &[&str],
-    default_database: &str,
-) -> Result<(MysqlSnapshot, Vec<TableSnapshotState>)> {
-    let start_ts = now_millis();
-    connection
-        .query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+    locker: &mut mysql_async::Conn,
+    tables: &[String],
+) -> Result<BinlogStatus> {
+    let locks = tables
+        .iter()
+        .map(|table| format!("{table} READ"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    locker
+        .query_drop(format!("SET SESSION lock_wait_timeout = {LOCK_WAIT_SECS}"))
         .await
         .map_err(|error| {
+            Error::SourceError(format!(
+                "failed to bound the mysql snapshot lock wait: {error}"
+            ))
+        })?;
+    locker
+        .query_drop(format!("LOCK TABLES {locks}"))
+        .await
+        .map_err(|error| {
+            Error::SourceError(format!(
+                "failed to lock the snapshot tables for reading: {error}. The snapshot holds the \
+                 lock only while it opens its view and reads the binlog position. It needs the \
+                 LOCK TABLES privilege on these tables, and gives up after {LOCK_WAIT_SECS} s if \
+                 a transaction that wrote them stays open; a prepared XA transaction does until \
+                 XA COMMIT or XA ROLLBACK (see XA RECOVER)"
+            ))
+        })?;
+
+    // The view needs REPEATABLE READ: at any lower level WITH CONSISTENT SNAPSHOT is ignored.
+    for statement in [
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "START TRANSACTION WITH CONSISTENT SNAPSHOT",
+    ] {
+        connection.query_drop(statement).await.map_err(|error| {
             Error::SourceError(format!(
                 "failed to start mysql snapshot transaction: {error}"
             ))
         })?;
+    }
+    binlog_status(connection).await
+}
 
-    let mut master_row: mysql_async::Row = match connection.query_first("SHOW MASTER STATUS").await
-    {
-        Ok(Some(row)) => row,
-        Ok(None) => {
-            return Err(Error::SourceError(
-                "mysql master status unavailable for snapshot".into(),
-            ));
-        }
-        Err(primary_error) => connection
-            .query_first("SHOW BINARY LOG STATUS")
-            .await
-            .map_err(|fallback_error| {
-                Error::SourceError(format!(
-                    "failed to read mysql binary log status for snapshot (SHOW MASTER STATUS error: {primary_error}; SHOW BINARY LOG STATUS error: {fallback_error})"
-                ))
-            })?
-            .ok_or_else(|| {
-                Error::SourceError("mysql binary log status unavailable for snapshot".into())
-            })?,
-    };
-    let binlog_file: String = master_row.take(0).unwrap_or_default();
-    let binlog_pos_u64: u64 = master_row.take(1).unwrap_or(4);
-    let binlog_pos = u32::try_from(binlog_pos_u64).map_err(|_| {
-        Error::SourceError(format!(
-            "mysql binlog position exceeds u32: {binlog_pos_u64}"
-        ))
-    })?;
-    let gtid: String = connection
-        .query_first("SELECT @@GLOBAL.GTID_EXECUTED")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+/// `locker` is dropped, and its locks with it, before any row is read.
+pub(super) async fn begin_snapshot_and_collect_table_states(
+    connection: &mut mysql_async::Conn,
+    mut locker: mysql_async::Conn,
+    tables: &[&str],
+    default_database: &str,
+) -> Result<(MysqlSnapshot, Vec<TableSnapshotState>)> {
+    let start_ts = now_millis();
+    let qualified = tables
+        .iter()
+        .map(|table| {
+            let (schema, name) = split_table_reference(table)?;
+            Ok(mysql_qualified_table_name(
+                Some(schema.as_deref().unwrap_or(default_database)),
+                &name,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let status = open_view(connection, &mut locker, &qualified).await;
+    // Closing the session releases the lock whatever happened above.
+    let _ = locker.disconnect().await;
+    let BinlogStatus {
+        file: binlog_file,
+        position: binlog_pos,
+        executed_gtids: gtid,
+    } = status?;
 
     let mut states = Vec::with_capacity(tables.len());
-    for table in tables {
+    for (table, table_ref) in tables.iter().zip(&qualified) {
         let (schema_name, table_name) = split_table_reference(table)?;
         let table_schema = schema_name.unwrap_or_else(|| default_database.to_string());
 
@@ -124,7 +159,6 @@ pub(super) async fn begin_snapshot_and_collect_table_states(
             )));
         }
 
-        let table_ref = mysql_qualified_table_name_from_reference(table)?;
         let total_rows_query = format!("SELECT COUNT(*) FROM {table_ref}");
         let total_rows: i64 = connection
             .query_first(&total_rows_query)

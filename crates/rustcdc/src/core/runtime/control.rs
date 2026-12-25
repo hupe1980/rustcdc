@@ -261,9 +261,9 @@ impl CdcRuntime {
     /// Apply every queued control command, and republish live progress.
     ///
     /// Called at the top of each poll. Draining without awaiting the source is deliberate:
-    /// `poll_event_batch` is not cancel-safe, so servicing control operations as a
-    /// `select!` arm alongside it would discard events. Between polls is the only safe
-    /// point, and it is why control latency is bounded by the poll interval.
+    /// a cancelled `poll_event_batch` reopens the source, so servicing control operations as
+    /// a `select!` arm alongside it would reconnect per command. It is why control latency is
+    /// bounded by the poll interval.
     pub(super) async fn service_control_commands(&mut self) -> Result<()> {
         while let Ok(command) = self.control.receiver.try_recv() {
             match command {

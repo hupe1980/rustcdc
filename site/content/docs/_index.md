@@ -1,14 +1,14 @@
 +++
 title = "Documentation"
-description = "Configure rustcdc for PostgreSQL, MySQL, MariaDB or SQL Server. Learn to validate a CDC pipeline, manage checkpoints and embed the Rust library."
+description = "rustcdc documentation: run the CDC server or embed the Rust library, connect PostgreSQL, MySQL, MariaDB or SQL Server, choose a sink and operate it."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"
 +++
 
-rustcdc captures inserts, updates and deletes from PostgreSQL, MySQL, MariaDB and
-SQL Server. Run the **server** with a TOML profile or embed the **Rust library**
-to control delivery yourself. The library also supports Snowflake as a source.
+rustcdc captures inserts, updates and deletes from PostgreSQL, MySQL, MariaDB and SQL Server
+and delivers them as events. Run the **server** with a TOML file, or embed the **Rust library**
+and write the sink yourself. Only the library reads Snowflake.
 
 <figure class="diagram">
 <svg viewBox="0 0 760 190" role="img" aria-labelledby="pipeline-title" class="dg-text">
@@ -56,62 +56,69 @@ to control delivery yourself. The library also supports Snowflake as a source.
 
 | | |
 |---|---|
-| [Getting started](@/docs/getting-started.md) | Run the server against a database in about ten minutes |
+| [Getting started](@/docs/getting-started.md) | Install the server and stream a first change from PostgreSQL |
 | [Embedding the library](@/docs/embedding.md) | Build a pipeline inside your own Rust binary |
-| [Supported versions](@/docs/supported-versions.md) | Which database releases every release is tested against |
-| [Console](@/docs/console.md) | Health, snapshots and activity in the browser, at `/ui` |
-| [Core concepts](@/docs/concepts.md) | The event model, delivery contracts, lifecycle |
-| [Architecture](@/docs/architecture.md) | Capture, the commit barrier and checkpointing — how they fit |
+| [Core concepts](@/docs/concepts.md) | Events, delivery contracts, transforms, state |
+| [Architecture](@/docs/architecture.md) | The commit barrier, snapshots and WAL transports |
 
 ## Connect a source
 
 | | |
 |---|---|
-| [PostgreSQL](@/docs/connectors/postgres.md) | Logical replication, slot lifecycle, TOAST, managed clouds |
-| [MySQL / MariaDB](@/docs/connectors/mysql.md) | Binlog, GTID, schema history, permissions |
+| [PostgreSQL](@/docs/connectors/postgres.md) | Logical replication, slots, TOAST, managed clouds |
+| [MySQL / MariaDB](@/docs/connectors/mysql.md) | Binlog, GTID, grants |
 | [SQL Server](@/docs/connectors/sqlserver.md) | CDC change tables, capture instances, availability groups |
-| [Snowflake](@/docs/snowflake.md) | The `CHANGES` clause, and why Streams are unsafe for an external reader |
+| [Snowflake](@/docs/snowflake.md) | The `CHANGES` clause (library only) |
+| [Supported versions](@/docs/supported-versions.md) | The database and broker releases the suites run against |
 
 ## Configure
 
 | | |
 |---|---|
-| [Server configuration](@/docs/configuration.md) | Every TOML field, with defaults and worked examples |
-| [Iceberg sink](@/docs/iceberg.md) | Typed tables per source, outbox events by JSON Schema, the dead-letter table |
-| [Library options](@/docs/config-reference.md) | Every `RuntimeOptions` field, in terms of the failure it prevents |
-| [Schema evolution](@/docs/schema-evolution.md) | DDL handling, schema history, registry compatibility |
-| [Feature flags](@/docs/feature-policy.md) | What each cargo feature costs and why connectors are opt-in |
+| [Server configuration](@/docs/configuration.md) | Every `cdc.toml` key: sources, sinks, state, dead-letter queue, admin API |
+| [Library options](@/docs/config-reference.md) | Every option of the crate |
+| [Iceberg sink](@/docs/iceberg.md) | Typed tables, outbox events, the dead-letter table |
+| [Schema evolution](@/docs/schema-evolution.md) | What happens when a table changes |
+| [Debezium-compatible JSON](@/docs/debezium-json.md) | The experimental `debezium_json` codec |
+| [Feature flags and scope](@/docs/feature-policy.md) | What is supported and what is left out |
 
 ## Build on it
 
 | | |
 |---|---|
-| [API guide](@/docs/api.md) | The embedding model: lifecycle, acknowledgement, transforms, codecs |
-| [WASM transforms](@/docs/transforms.md) | Your own logic per event, in a WebAssembly sandbox |
+| [API guide](@/docs/api.md) | Runtime lifecycle, acknowledgement, partial payloads, codecs |
+| [Writing a sink](@/docs/adapter-sdk.md) | The `SinkAdapter` trait and its conformance suite |
+| [Writing a source](@/docs/source-sdk.md) | The `Source` trait for a database rustcdc does not ship |
+| [WASM transforms](@/docs/transforms.md) | Your own logic per event, and testing a configuration with `rustcdc test` |
 | [WASM transform SDK](@/docs/wasm-transform-sdk.md) | The guest ABI and its limits |
-| [Sink adapter SDK](@/docs/adapter-sdk.md) | A custom sink, verified against the conformance suite |
+| [WASM conformance](@/docs/wasm-conformance-contract.md) | What a third-party module must pass |
 
 ## Run it
 
 | | |
 |---|---|
-| [Deployment](@/docs/deployment.md) | Kubernetes, health wiring, resource shape |
-| [Operations](@/docs/operations.md) | CLI, probes, metrics, replay |
-| [Performance](@/docs/performance.md) | Measured rows/s and latency, PostgreSQL → Kafka, and how to reproduce it |
-| [Incident runbook](@/docs/runbook.md) | Symptom → diagnosis → resolution, for the server |
-| [Embedded pipelines](@/docs/embedded-operations.md) | Alert thresholds and recovery when you own the process |
-| [Troubleshooting](@/docs/troubleshooting.md) | Organised by symptom |
-| [Security](@/docs/security.md) | Transport defaults, secret handling, known exposure |
+| [Operations](@/docs/operations.md) | Commands, probes, metrics, replay, Kubernetes |
+| [Console](@/docs/console.md) | Health, snapshots and activity in the browser, at `/ui` |
+| [Lineage](@/docs/lineage.md) | OpenLineage events for Marquez, DataHub or OpenMetadata |
+| [Incident runbook](@/docs/runbook.md) | What to do when the server stalls or stops |
+| [Troubleshooting](@/docs/troubleshooting.md) | Errors by symptom |
+| [Security](@/docs/security.md) | TLS, secrets, the sandbox |
+| [Embedded deployment](@/docs/deployment.md) and [operations](@/docs/embedded-operations.md) | When you own the process |
+
+## Evidence
+
+| | |
+|---|---|
+| [Performance](@/docs/performance.md) | Measured throughput and latency, PostgreSQL to Kafka |
+| [Reliability testing](@/docs/reliability-testing.md) | Fault injection, crash suites, conformance |
+| [How defects are prevented](@/docs/engineering.md) | The structural guards in the test suite and their blind spots |
+| [Comparison](@/docs/library-parity-matrix.md) | rustcdc beside Debezium, Supabase `etl`, go-mysql and pglogrepl |
 
 ## What do the delivery guarantees promise?
 
-Both are narrower than the words usually imply:
-
-- **`at_least_once`** — a crash can replay everything delivered since the last durable
-  checkpoint. Slow operations can extend the default one-second interval. Use a stable
-  key to make repeat deliveries safe.
-- **`effectively_once`** — a batch's records and its position commit together: in one
-  Kafka transaction, or as a position the destination records (a Snowflake channel's offset
-  token, a marker in each Iceberg snapshot). It is *not* end-to-end exactly-once in every
-  configuration; [the limits](@/docs/concepts.md#3-delivery-contracts) are next to the
-  guarantee.
+- **`at_least_once`** (default): nothing is lost, and after a crash every event since the last
+  saved position can arrive again. Write with a stable key so that a repeat changes nothing.
+- **`effectively_once`**: a batch and its position commit together, in one Kafka transaction or
+  as a position that Snowflake or Iceberg records. It does not hold for every configuration;
+  the loader refuses the ones it cannot, and [the limits](@/docs/concepts.md#3-delivery-contracts)
+  stand next to the guarantee.

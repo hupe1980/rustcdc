@@ -1,0 +1,11 @@
+{# `ancestors`, `current_title` and `current_url` are set by the including template. The
+   visible trail and partials/breadcrumb_ld.html walk the same list. #}
+<nav class="breadcrumb" aria-label="Breadcrumb">
+  <ol>
+    {% for path in ancestors %}
+      {% set parent = get_section(path=path, metadata_only=true) %}
+      <li><a href="{{ parent.permalink | safe }}">{% if loop.first %}Home{% else %}{{ parent.title }}{% endif %}</a></li>
+    {% endfor %}
+    <li aria-current="page">{{ current_title }}</li>
+  </ol>
+</nav>

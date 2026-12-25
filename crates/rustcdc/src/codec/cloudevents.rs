@@ -14,8 +14,8 @@
 //! |---|---|
 //! | `specversion` | Always `"1.0"` |
 //! | `type` | `"io.rustcdc.change.{op}"` (e.g. `io.rustcdc.change.insert`) |
-//! | `source` | `"/{connector}/{schema_or_dash}/{table}"` |
-//! | `id` | `"{source_name}/{offset}"` |
+//! | `source` | `"/{connector}/{schema_or_dash}/{table}"`, each part percent-encoded |
+//! | `id` | `"{source_name}/{offset}/{tx_id}/{event_index}/{op}"`, or `"{source_name}/{offset}/{sha256}"` outside a transaction |
 //! | `time` | RFC 3339 timestamp from `event.ts` (ms since epoch) |
 //! | `datacontenttype` | `"application/json"` |
 //! | `subject` | `"{schema}.{table}"` or `"{table}"` |
@@ -94,6 +94,20 @@ pub struct CloudEventsEncoder {
     pub source_uri_prefix: Option<String>,
 }
 
+/// Percent-encode one path segment (RFC 3986): everything but the unreserved characters.
+fn uri_segment(name: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 impl CloudEventsEncoder {
     /// Create a new encoder with an optional `source` URI prefix.
     pub fn new(source_uri_prefix: Option<String>) -> Self {
@@ -103,36 +117,36 @@ impl CloudEventsEncoder {
 
 impl EventEncoder for CloudEventsEncoder {
     fn encode(&self, event: &Event) -> Result<EncodedOutput> {
-        let schema_str = event.schema.as_deref().unwrap_or("-");
-
-        // CloudEvents `source` — URI identifying the event producer.
+        // CloudEvents `source` — a URI-reference identifying the event producer. The prefix
+        // is the operator's URI; the rest are names that may hold any character.
+        let schema = uri_segment(event.schema.as_deref().unwrap_or("-"));
+        let table = uri_segment(&event.table);
         let source_uri = match &self.source_uri_prefix {
-            Some(prefix) => format!("{}/{}/{}", prefix, schema_str, event.table),
+            Some(prefix) => format!("{prefix}/{schema}/{table}"),
             None => format!(
-                "/{}/{}/{}",
-                event.source.source_name, schema_str, event.table
+                "/{}/{schema}/{table}",
+                uri_segment(&event.source.source_name)
             ),
         };
 
         // CloudEvents `type` — reverse-DNS prefixed event type.
         let ce_type = format!("io.rustcdc.change.{}", event.op.to_str());
 
-        // CloudEvents `id` — MUST be unique per `source`.
+        // CloudEvents `id` — MUST be unique per `source`, because consumers drop a repeated pair.
+        // The offset alone is not: every row of a multi-row transaction can share it. The
+        // transaction's sequence tells them apart, or the content fingerprint for sources without
+        // one.
         //
-        // The offset alone is not: every row of a multi-row transaction shares one
-        // commit LSN, so `UPDATE users SET tier='gold' WHERE region='EU'` touching 500
-        // rows produced 500 CloudEvents with identical `(source, id)`. Spec-conformant
-        // consumers performing at-most-once dedup on that pair — Knative Eventing,
-        // Azure Event Grid — discard 499 of them, as silent data loss the producer
-        // cannot observe.
-        //
-        // Fold in the transaction sequence when present (the same tiebreaker the
-        // idempotency fingerprint uses, and for the same reason), then the stable
-        // content fingerprint as a last resort for sources that carry neither.
+        // The operation is part of it because a sink delivers a key change as a delete and an
+        // insert that share everything else.
         let id = match &event.transaction {
             Some(tx) => format!(
-                "{}/{}/{}/{}",
-                event.source.source_name, event.source.offset, tx.tx_id, tx.event_index
+                "{}/{}/{}/{}/{}",
+                event.source.source_name,
+                event.source.offset,
+                tx.tx_id,
+                tx.event_index,
+                event.op.to_str()
             ),
             None => match crate::core::fingerprint_event_stable(event) {
                 Ok(fingerprint) => format!(
@@ -346,6 +360,27 @@ mod tests {
         assert_eq!(ids.len(), 500);
     }
 
+    /// A key change is delivered as two events; a consumer that drops a repeated id must
+    /// keep both.
+    #[test]
+    fn the_two_halves_of_a_key_change_have_different_ids() {
+        let mut event = insert_event();
+        event.op = Operation::Update;
+        event.before = crate::core::BeforeImage::full(serde_json::json!({"id": 1}));
+        event.after = Some(serde_json::json!({"id": 2}));
+        event.transaction = Some(TransactionMetadata {
+            tx_id: 7,
+            total_events: Some(1),
+            event_index: 0,
+        });
+        let (delete, insert) = crate::codec::split_key_change(&event).expect("the key changed");
+        let id = |event: &Event| {
+            let bytes = CloudEventsEncoder::default().encode(event).unwrap().bytes;
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"].clone()
+        };
+        assert_ne!(id(&delete), id(&insert));
+    }
+
     /// Sources that carry no transaction metadata must still produce distinct ids for
     /// distinct rows sharing an offset.
     #[test]
@@ -490,6 +525,20 @@ mod tests {
     }
 
     #[test]
+    fn source_is_a_uri_reference_whatever_the_table_is_called() {
+        let mut event = insert_event();
+        event.schema = Some("Größe/2".into());
+        event.table = "order items#1".into();
+        let ce: Value =
+            serde_json::from_slice(&CloudEventsEncoder::default().encode(&event).unwrap().bytes)
+                .unwrap();
+        assert_eq!(
+            ce["source"],
+            "/postgres/Gr%C3%B6%C3%9Fe%2F2/order%20items%231"
+        );
+    }
+
+    #[test]
     fn source_prefix_is_respected() {
         let enc = CloudEventsEncoder::new(Some("urn:cdc:myapp".to_string()));
         let out = enc.encode(&insert_event()).unwrap();
@@ -597,11 +646,8 @@ mod partial_payload_contract_tests {
             .build()
     }
 
-    /// The bug this closes: `before_unavailable_columns` was never written, so a CloudEvents
-    /// consumer got a **weaker contract than a JSON, Avro or Protobuf consumer of the same
-    /// stream** — and could not tell a before-image column absent because it was TOASTed from
-    /// one that was genuinely NULL. That is the distinction the field exists to make, and the
-    /// one a row diff or a compensating write depends on.
+    /// A CloudEvents consumer must be able to tell a before-image column absent because it was
+    /// TOASTed from one that was genuinely NULL, as JSON, Avro and Protobuf consumers can.
     #[test]
     fn the_cloudevents_data_carries_every_partial_payload_field() {
         let event = event_with_holes();

@@ -1,58 +1,42 @@
 +++
 title = "Deploying an embedded pipeline"
-description = "Deploy a pipeline that embeds the rustcdc library: the example container stack, durable checkpoints, backpressure handling, buffer sizing and health probes."
+description = "Deploy an application that embeds the rustcdc library: durable checkpoints, bounded memory, health probes and a container example to start from."
 weight = 90
 +++
 
-To deploy a pipeline that embeds the rustcdc library, persist its checkpoint on durable storage,
-handle `ErrorKind::Backpressure` as flow control, size `max_buffer_size` for your sink, and expose
-`admin_snapshot_json()` to your orchestrator's probes. This page covers each, plus the example
-container stack. For the `rustcdc` server binary and its image, see [Operations](@/docs/operations.md).
+To deploy an application that embeds the rustcdc library, keep its checkpoint on durable storage, size
+`max_buffer_size` for your sink, and publish `admin_snapshot_json()` to your orchestrator's probes. For the
+`rustcdc` server binary and its image, see [Operations](@/docs/operations.md).
 
 ## Run the example container stack {#reference-container-deployment}
 
-`docker/compose.example.yml` starts PostgreSQL with logical replication enabled and the
-`pg_to_stdout` example binary, configured through `CDC_RS_*` variables:
+`docker/compose.example.yml` starts PostgreSQL and the `pg_to_stdout` example, which prints every change:
 
 ```bash
 docker compose -f docker/compose.example.yml up --build
 ```
 
-The example reads `CDC_RS_HOST`, `CDC_RS_PORT`, `CDC_RS_USER`, `CDC_RS_PASSWORD`, `CDC_RS_DB`,
-`CDC_RS_SLOT`, `CDC_RS_PUBLICATION`, `CDC_RS_CREATE_SLOT`, `CDC_RS_SNAPSHOT_TABLES`,
-`CDC_RS_CHECKPOINT_DIR`, `CDC_RS_MAX_BUFFER_SIZE`, `CDC_RS_POLL_WAIT_MS`,
-`CDC_RS_CONN_TIMEOUT_SECS` and `CDC_RS_PLAINTEXT`. They belong to the example, not the library.
+The `CDC_RS_*` variables in that file belong to the example, not to the library.
 
 ## What must be stored durably? {#persistent-storage-requirements}
 
-Persist:
+| Data | If it is lost |
+|---|---|
+| Checkpoint | PostgreSQL continues from the slot. MySQL, MariaDB and SQL Server start at the current position and skip every change since |
+| Schema history | Rows are unaffected, because each carries its shape. Point-in-time schema lookups start over |
 
-- checkpoint storage
-- runtime logs
-- optional schema history storage (backend-dependent)
-
-With ephemeral checkpoint storage a restart does not resume where it stopped.
-
-## Production baseline
-
-1. run with explicit resource limits (CPU/memory)
-2. persist checkpoints on durable storage
-3. configure source credentials via managed secret systems
-4. expose runtime health and metrics endpoints through your control plane
-5. configure restart policy with backoff
-6. validate replay behavior before production cutover
+`FileCheckpoint` takes an exclusive lease on its directory, so run one instance per checkpoint and stop the
+old one before the new one starts (`strategy: Recreate` on Kubernetes).
 
 ## How does backpressure work? {#backpressure-and-slow-consumer-behavior}
 
-rustcdc uses **cooperative flow control**: the internal event buffer grows until it reaches `max_buffer_size`, at which point the runtime **returns an error** rather than accepting more work.
+The runtime holds one unacknowledged batch. Until you call `commit_ack`, `poll_event_batch()` returns that
+batch again and does not read the source, so a slow sink slows capture instead of filling memory. The
+source keeps its log in the meantime: watch
+[its retention](@/docs/embedded-operations.md#metric-alerting-and-monitoring).
 
-### How it works
-
-- `poll_event_batch()` returns events from the internal buffer.
-- `commit_ack(batch.ack_mode())` signals that the consumer has durably processed the acknowledged batch prefix. The runtime advances the checkpoint and frees buffer capacity.
-- If the consumer calls `poll_event_batch()` repeatedly without calling `commit_ack()`, the buffer fills to `max_buffer_size` and the next call returns **`Error::Backpressure`**, whose `ErrorKind` is **`ErrorKind::Backpressure`**.
-
-### Backpressure is not a failure — handle it accordingly
+`Error::Backpressure` means the buffer is full, for example after too many `enqueue_event` calls. It is not
+a failure:
 
 ```rust
 use rustcdc::{CdcRuntime, ErrorKind};
@@ -60,183 +44,87 @@ use rustcdc::{CdcRuntime, ErrorKind};
 # async fn example(runtime: &mut CdcRuntime) -> rustcdc::Result<()> {
 match runtime.poll_event_batch().await {
     Ok(batch) => {
-        // …process, then acknowledge…
+        // …apply and flush, then acknowledge…
         runtime.commit_ack(batch.ack_mode()).await?;
     }
-    Err(error) if error.kind() == ErrorKind::Backpressure => {
-        // Normal flow control. Acknowledge the outstanding batch, then retry the
-        // same call — it will succeed. Do NOT treat this as fatal.
-    }
-    Err(error) if error.is_recoverable() => { /* transient source issue: retry with backoff */ }
-    Err(error) => return Err(error), // genuinely terminal
+    // Acknowledge what is outstanding, then poll again.
+    Err(error) if error.kind() == ErrorKind::Backpressure => {}
+    Err(error) if error.is_recoverable() => { /* retry with backoff */ }
+    Err(error) => return Err(error),
 }
 # Ok(())
 # }
 ```
 
-> **Match on `ErrorKind`, not on message text.** Treating routine buffer pressure as
-> `Terminal` shuts a healthy pipeline down.
-
-### Limiting batch size in bytes
-
-`RuntimeOptions::max_event_bytes` bounds the **serialized size** of a delivered batch, in
-addition to the `max_buffer_size` event count. Set it when the downstream has a hard
-message-size limit (Kafka `max.message.bytes`, SQS 256 KB, and so on).
-
-A single event larger than the whole budget is still delivered on its own, so one oversized
-row cannot stall the pipeline.
-
-### Tuning guidance
-
-| Scenario | Recommendation |
-|----------|---------------|
-| Low-latency sink (in-memory, fast local writes) | Default `max_buffer_size = 10_000` is appropriate. |
-| Slow remote sink (network I/O, batching) | Increase `max_buffer_size` to absorb burst traffic; ensure `commit_ack()` is called promptly after each durable write. |
-| Very slow consumer or bursty source | Combine a large `max_buffer_size` with an external queue (Kafka, SQS) between the runtime and the final sink. |
-| Memory-constrained deployment | Reduce `max_buffer_size` and call `commit_ack()` as frequently as possible to keep the buffer shallow. |
-
-> **Important**: Never call `poll_event_batch()` in a tight loop without also calling `commit_ack()`. The runtime cannot advance the checkpoint or reclaim buffer memory until acknowledgement is received. Monitor `buffer_depth` via `admin_snapshot()` to detect a stalled consumer early.
-
-## Rollout checklist
-
-1. validate source connector permissions in target environment
-2. verify snapshot and streaming behavior in staging
-3. verify checkpoint advancement under steady load
-4. execute restart and failover tests
-5. confirm downstream sink idempotency policy
-
-## MySQL, MariaDB and SQL Server {#non-postgresql-sources}
-
-The runtime pattern is the same; the source config and prerequisites are in
-[Library options](@/docs/config-reference.md) and [Embedded pipelines](@/docs/embedded-operations.md).
-
-At startup the SQL Server connector checks that CDC is enabled on the database
-(`is_cdc_enabled`, by default), that the reader has SELECT on CDC metadata when enabled, and that the
-server is major version 13 (SQL Server 2016) or later; otherwise it fails with
-`Error::SourceError`. The tested releases are on [Supported versions](@/docs/supported-versions.md).
-
-## Related Documentation
-
-- [Embedding the library](@/docs/embedding.md)
-- [Library options](@/docs/config-reference.md)
-- [Embedded pipelines](@/docs/embedded-operations.md)
-- [Troubleshooting](@/docs/troubleshooting.md)
-
----
+| Goal | Setting |
+|---|---|
+| Fewer, larger writes | Raise `max_buffer_size` (10 000 events) |
+| Less memory, smaller replay after a crash | Lower `max_buffer_size` |
+| A destination with a size limit per write | Set `RuntimeOptions::max_event_bytes`. A single larger event is still delivered, alone |
 
 ## How do I expose a health endpoint? {#http-health-and-admin-endpoint}
 
-The library starts no HTTP server. `CdcRuntime` exposes
-`admin_snapshot_json()` which returns a `RuntimeAdminSnapshot` payload as JSON.
-Wire it to any HTTP server of your choice.
-
-**Minimal axum example** (add `axum = "0.8"`, `tokio` and `serde_json` to your Cargo.toml):
+Serve `CdcRuntime::admin_snapshot_json()` from any HTTP server; the library starts none. Publish it from the
+loop: a handler that locks the runtime waits as long as the current poll, up to `max_poll_wait_ms`.
 
 ```rust,ignore
-// `ignore`: axum is not a dependency of this crate, so this block cannot be compiled here.
-use std::sync::Arc;
-use axum::{extract::State, response::IntoResponse, routing::get, Router};
-use rustcdc::{CdcRuntime, RuntimeConfig, RuntimeSourceConfig};
-use rustcdc::checkpoint::InMemoryCheckpoint;
-use rustcdc::schema_history::InMemorySchemaHistory;
+// `ignore`: axum is not a dependency of this crate.
+use std::time::{Duration, Instant};
+use axum::{Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
+use tokio::sync::watch;
 
-type SharedRuntime = Arc<tokio::sync::Mutex<CdcRuntime>>;
+type Status = (Instant, String);
 
-async fn health(State(rt): State<SharedRuntime>) -> impl IntoResponse {
-    let json = match rt.lock().await.admin_snapshot_json() {
-        Ok(payload) => payload,
-        Err(error) => {
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                [("content-type", "application/json")],
-                // `json!` rather than `format!`: an error message containing a quote
-                // or a newline would make hand-built JSON unparseable, and the one
-                // time this branch runs is the one time you need to read it.
-                serde_json::json!({ "error": error.to_string() }).to_string(),
-            );
-        }
+/// 503 once the loop has not turned for a minute, whatever the last snapshot said.
+async fn health(State(status): State<watch::Receiver<Status>>) -> impl IntoResponse {
+    let (at, json) = status.borrow().clone();
+    let code = if at.elapsed() < Duration::from_secs(60) {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     };
-    (axum::http::StatusCode::OK, [("content-type", "application/json")], json)
+    (code, [("content-type", "application/json")], json)
 }
 
-#[tokio::main]
-async fn main() {
-    let checkpoint = InMemoryCheckpoint::default();
-    let schema_history = InMemorySchemaHistory::default();
-    let config = RuntimeConfig::new(RuntimeSourceConfig::Disabled, checkpoint, schema_history);
-    let runtime = CdcRuntime::new(config).expect("runtime config should be valid");
-    let state: SharedRuntime = Arc::new(tokio::sync::Mutex::new(runtime));
+async fn run(mut runtime: rustcdc::CdcRuntime) -> Result<(), Box<dyn std::error::Error>> {
+    runtime.start().await?;
+    let (publish, status) = watch::channel((Instant::now(), runtime.admin_snapshot_json()?));
 
-    let app = Router::new()
-        .route("/health", get(health))
-        .with_state(state.clone());
+    let app = Router::new().route("/health", get(health)).with_state(status);
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
+    tokio::spawn(async move { axum::serve(listener, app).await });
 
-    // Spawn the HTTP server alongside the CDC runtime.
-    tokio::spawn(async move {
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await.unwrap();
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    // Run the CDC runtime loop in the foreground.
-    {
-        state.lock().await.start().await.unwrap();
-        loop {
-            let batch = {
-                let mut runtime = state.lock().await;
-                runtime.poll_event_batch().await.unwrap()
-            };
-            state.lock().await.commit_ack(batch.ack_mode()).await.unwrap();
-        }
+    loop {
+        let batch = runtime.poll_event_batch().await?;
+        // …apply and flush…
+        runtime.commit_ack(batch.ack_mode()).await?;
+        publish.send_replace((Instant::now(), runtime.admin_snapshot_json()?));
     }
 }
 ```
 
-The `/health` endpoint returns a JSON object such as:
+The fields a probe needs (the snapshot has more, all described on
+[`RuntimeAdminSnapshot`](https://docs.rs/rustcdc/latest/rustcdc/core/struct.RuntimeAdminSnapshot.html)):
 
-```json
-{
-    "source_type": "postgres",
-    "state": "running",
-    "readiness": true,
-    "liveness": true,
-    "capabilities": {
-        "snapshot": true,
-        "snapshot_checkpoint_resume": true,
-        "handoff": true,
-        "ddl_capture": true,
-        "heartbeat": true,
-        "tls": true,
-        "schema_introspection": true
-    },
-    "buffer_depth": 0,
-    "in_flight_events": 0,
-    "snapshot_active": false,
-    "incremental_snapshot": {
-        "snapshot_id": "incremental-1716399000000",
-        "paused": false,
-        "tables": [
-            {
-                "table": "public.orders",
-                "pk_cursor": ["918433"],
-                "is_complete": false,
-                "chunks_emitted": 184,
-                "rows_emitted": 918433
-            }
-        ]
-    },
-    "stream_active": true,
-    "handoff_complete": true,
-    "total_events_polled": 42817,
-    "total_events_committed": 42817,
-    "total_events_deduplicated": 0,
-    "started_at_ms": 1716400000000,
-    "last_poll_at_ms": 1716400000421,
-    "last_commit_at_ms": 1716400000440,
-    "checkpoint_age_ms": 12,
-    "replication_lag_ms": 4
-}
-```
+| Field | Use |
+|---|---|
+| `liveness` | `false` once the runtime has stopped |
+| `readiness` | `true` while running with an open source and a position the source accepts |
+| `health` | The [verdict](@/docs/embedded-operations.md#health-verdict-idle-vs-stalled). Alert on `Stalled` |
+| `incremental_snapshot` | Per-table progress of a running snapshot |
 
-Liveness probes should check for a `200` response and `"liveness": true`.
-Readiness probes should additionally assert `"readiness": true` and may enforce
-`"state": "running"` for stricter rollout policies.
+`admin_metrics_prometheus()` renders the metrics for a `/metrics` route the same way.
+
+## Production checklist
+
+1. Resolve credentials with a deferred `SecretString`, not a literal.
+2. Handle `SIGTERM`: stop polling, then call `stop()`.
+3. Restart on failure with a backoff.
+4. Kill the process under load in staging, and check that the sink handles the replayed events.
+5. Alert on the [health verdict](@/docs/embedded-operations.md#recommended-alert-thresholds).
+
+## MySQL, MariaDB and SQL Server {#non-postgresql-sources}
+
+Only the source config and the server settings differ. See the connector pages for
+[MySQL and MariaDB](@/docs/connectors/mysql.md) and [SQL Server](@/docs/connectors/sqlserver.md), and
+[Library options](@/docs/config-reference.md) for the fields.

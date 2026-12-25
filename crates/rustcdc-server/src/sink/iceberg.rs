@@ -51,11 +51,13 @@ mod auth;
 mod dead_letter;
 pub(crate) mod json_schema;
 mod log_table;
+mod swap;
 mod typed;
 
 pub(crate) use dead_letter::Reason;
 use dead_letter::Refusal;
 use json_schema::EventSchema;
+use swap::{SwapError, swap};
 use typed::{Dialect, Row, Value};
 
 /// Snapshot-summary keys this sink writes on every commit.
@@ -122,17 +124,23 @@ impl Kind {
 struct Destination {
     kind: Kind,
     table: Table,
+    /// This writer's newest marker here, as this process last saw it. Any other newest marker
+    /// of this writer means a second writer commits under the same id.
+    marker: Option<Marker>,
+    /// Armed from `marker`; it disarms itself once the replay is past it.
     filter: ResumeFilter,
-    /// The commit id of this writer's newest marker here, as this process last saw it. Any
-    /// other newest marker of this writer means a second writer commits under the same id.
-    last_commit: Option<String>,
     rows: Vec<Row>,
     /// The position of the last buffered row: the marker of the next commit.
     end: Option<Position>,
     /// Dead-letter rows buffered per reason, counted once they are committed.
     reasons: BTreeMap<Reason, u64>,
-    /// Settled before anything else is buffered: the runtime re-sends the batch.
+    /// The commit in progress, from before its first attempt until its outcome is known.
     unconfirmed: Option<Unconfirmed>,
+    /// Commits given up as not landed. One can still arrive, until this writer's next commit
+    /// moves the table on.
+    abandoned: Vec<String>,
+    /// This batch began a commit or a schema change here, so a retry reads the table again.
+    touched: bool,
 }
 
 /// A source column, or a schema property, as the column of a typed table.
@@ -226,8 +234,9 @@ pub struct IcebergSink {
     /// The event log, or the dead-letter table.
     fixed: String,
     destinations: BTreeMap<String, Destination>,
-    /// A commit failed: the next `send` or `flush` re-reads every table's marker first.
-    needs_reconcile: bool,
+    /// A commit started and did not succeed: it failed, or the runtime's timeout dropped it
+    /// mid-await. Nothing is sent until the batch begins again.
+    interrupted: bool,
     pending_rows: usize,
     /// Running byte estimate of the buffered rows, for `cfg.max_pending_bytes`.
     pending_bytes: usize,
@@ -321,7 +330,7 @@ impl IcebergSink {
             names,
             fixed: fixed.clone(),
             destinations: BTreeMap::new(),
-            needs_reconcile: false,
+            interrupted: false,
             pending_rows: 0,
             pending_bytes: 0,
             closed: false,
@@ -392,13 +401,72 @@ impl IcebergSink {
                 kind,
                 table,
                 filter: ResumeFilter::new(marker.as_ref().map(|m| m.position.clone())),
-                last_commit: marker.map(|m| m.commit),
+                marker,
                 rows: Vec::new(),
                 end: None,
                 reasons: BTreeMap::new(),
                 unconfirmed: None,
+                abandoned: Vec::new(),
+                touched: false,
             },
         );
+        Ok(())
+    }
+
+    fn destination(&mut self, name: &str) -> rustcdc::core::Result<&mut Destination> {
+        self.destinations
+            .get_mut(name)
+            .ok_or_else(|| not_loaded(name))
+    }
+
+    /// An attempt at a batch starts. On a retry, drop what is buffered and learn from each
+    /// table the last attempt touched what landed there: its rows are skipped.
+    pub(crate) async fn begin_batch(&mut self) -> rustcdc::core::Result<()> {
+        if !self.counter.begin_batch() {
+            return Ok(());
+        }
+        self.discard_pending();
+        let names: Vec<String> = self.destinations.keys().cloned().collect();
+        for name in names {
+            if self.destination(&name)?.touched {
+                self.reconcile(&name).await?;
+            }
+            let destination = self.destination(&name)?;
+            let landed = destination.marker.as_ref().map(|m| m.position.clone());
+            destination.filter = ResumeFilter::new(landed);
+        }
+        self.interrupted = false;
+        Ok(())
+    }
+
+    pub(crate) fn end_batch(&mut self) {
+        self.counter.end_batch();
+        for destination in self.destinations.values_mut() {
+            destination.touched = false;
+        }
+    }
+
+    fn discard_pending(&mut self) {
+        for destination in self.destinations.values_mut() {
+            destination.rows.clear();
+            destination.end = None;
+            destination.reasons.clear();
+        }
+        self.pending_rows = 0;
+        self.pending_bytes = 0;
+    }
+
+    fn ready(&self) -> rustcdc::core::Result<()> {
+        if self.closed {
+            return Err(RtError::StateError("sink is closed".to_string()));
+        }
+        if self.interrupted {
+            return Err(RtError::StateError(
+                "an iceberg commit was interrupted; the batch must begin again before more is \
+                 sent"
+                    .to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -414,18 +482,8 @@ impl IcebergSink {
         Ok(table)
     }
 
-    pub async fn send_event_json_bytes(
-        &mut self,
-        event: &Event,
-        _event_json: &[u8],
-    ) -> rustcdc::core::Result<()> {
-        if self.closed {
-            return Err(RtError::StateError("sink is closed".to_string()));
-        }
-        // Settled before anything is buffered: the resume filter runs on the way in, and the
-        // runtime is re-sending a batch whose commit may already be in the table.
-        self.reconcile().await?;
-
+    async fn buffer(&mut self, event: &Event) -> rustcdc::core::Result<()> {
+        self.ready()?;
         let checkpoint = self.writer.durable.get();
         let position = self.counter.next(checkpoint, &event.source.offset);
         // Numbered, not written: a typed table's schema follows the rows themselves.
@@ -483,10 +541,7 @@ impl IcebergSink {
             self.commit_pending().await?;
         }
 
-        let destination = self
-            .destinations
-            .get_mut(&name)
-            .ok_or_else(|| not_loaded(&name))?;
+        let destination = self.destination(&name)?;
         destination.rows.push(row);
         destination.end = Some(position);
         if let Some(reason) = reason {
@@ -495,18 +550,6 @@ impl IcebergSink {
         self.pending_rows += 1;
         self.pending_bytes += row_bytes;
         Ok(())
-    }
-
-    /// Decode a serialised event and buffer it through the guarded path.
-    pub async fn send_json_bytes(&mut self, event_json: &[u8]) -> rustcdc::core::Result<()> {
-        if self.closed {
-            return Err(RtError::StateError("sink is closed".to_string()));
-        }
-
-        let event: Event = serde_json::from_slice(event_json).map_err(|e| {
-            RtError::SerializationError(format!("failed to decode event json: {e}"))
-        })?;
-        self.send_event_json_bytes(&event, event_json).await
     }
 
     /// The table `event` goes to and its row there; for a dead-lettered row, why.
@@ -691,28 +734,26 @@ impl IcebergSink {
                 ));
             }
             let tx = action.apply(tx).map_err(map_iceberg_error)?;
-            match tx.commit(self.catalog.as_ref()).await {
+            let table = destination.table.clone();
+            self.destination(name)?.touched = true;
+            match swap(self.catalog.as_ref(), &table, tx).await {
                 Ok(table) => {
                     tracing::info!(
                         table = %table.identifier(),
                         columns = ?missing.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
                         "added source columns to the iceberg table"
                     );
-                    self.destinations
-                        .get_mut(name)
-                        .ok_or_else(|| not_loaded(name))?
-                        .table = table;
+                    self.destination(name)?.table = table;
                 }
-                Err(err) if attempt < self.cfg.max_commit_retries && should_retry_commit(&err) => {
+                Err(SwapError { error, .. })
+                    if attempt < self.cfg.max_commit_retries && should_retry_commit(&error) =>
+                {
                     sleep(Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms.saturating_mul(2)).min(self.cfg.retry_backoff_max_ms);
                     let table = self.load_checked_table(name, Kind::Typed).await?;
-                    self.destinations
-                        .get_mut(name)
-                        .ok_or_else(|| not_loaded(name))?
-                        .table = table;
+                    self.destination(name)?.table = table;
                 }
-                Err(err) => return Err(map_iceberg_error(err)),
+                Err(SwapError { error, .. }) => return Err(map_iceberg_error(error)),
             }
         }
         Err(RtError::StateError(format!(
@@ -724,13 +765,14 @@ impl IcebergSink {
     /// Commit every table with buffered rows, each as one snapshot carrying this writer's
     /// marker.
     ///
-    /// Whatever happens, the buffers are handed over: on success the rows are in their
-    /// tables, and on failure the runtime re-sends the batch, which `reconcile` filters
-    /// against what each table turns out to hold.
+    /// Every await may be the last: the runtime drops this future at its timeout. So nothing
+    /// leaves the sink's own state across one, and `interrupted` is up until all landed.
     async fn commit_pending(&mut self) -> rustcdc::core::Result<()> {
+        self.ready()?;
         if self.pending_rows == 0 {
             return Ok(());
         }
+        self.interrupted = true;
         let commit = uuid::Uuid::new_v4().to_string();
         let names: Vec<String> = self
             .destinations
@@ -738,49 +780,31 @@ impl IcebergSink {
             .filter(|(_, d)| !d.rows.is_empty())
             .map(|(name, _)| name.clone())
             .collect();
-        let mut result = Ok(());
         for name in names {
-            let Some(mut destination) = self.destinations.remove(&name) else {
-                continue;
-            };
-            if result.is_ok() {
-                result = self
-                    .commit_destination(&name, &mut destination, &commit)
-                    .await;
-            }
-            destination.rows.clear();
-            destination.end = None;
-            destination.reasons.clear();
-            self.destinations.insert(name, destination);
+            self.commit_destination(&name, &commit).await?;
         }
-        self.pending_rows = 0;
-        self.pending_bytes = 0;
-        match result {
-            Ok(()) => {
-                self.maybe_expire_snapshots().await;
-                Ok(())
-            }
-            Err(e) => {
-                self.needs_reconcile = true;
-                Err(e)
-            }
-        }
+        self.discard_pending();
+        self.interrupted = false;
+        self.maybe_expire_snapshots().await;
+        Ok(())
     }
 
-    async fn commit_destination(
-        &mut self,
-        name: &str,
-        destination: &mut Destination,
-        commit: &str,
-    ) -> rustcdc::core::Result<()> {
-        let end = destination.end.clone().ok_or_else(|| {
+    async fn commit_destination(&mut self, name: &str, commit: &str) -> rustcdc::core::Result<()> {
+        let destination = self.destination(name)?;
+        destination.touched = true;
+        let kind = destination.kind;
+        let rows = std::mem::take(&mut destination.rows);
+        let snapshot_rows = rows.len();
+        let end = destination.end.take().ok_or_else(|| {
             RtError::StateError("a buffered Iceberg batch has no end position".to_string())
         })?;
         let started_at = Instant::now();
-        let snapshot_rows = destination.rows.len();
-        let write_table = self.load_checked_table(name, destination.kind).await?;
-        let batch = record_batch(&write_table, &destination.rows)?;
+        let write_table = self.load_checked_table(name, kind).await?;
+        let batch = record_batch(&write_table, &rows)?;
+        drop(rows);
         let data_files = write_data_files(&write_table, batch).await?;
+        // Recorded before the first attempt, so a dropped commit is still asked about.
+        self.destination(name)?.unconfirmed = Some(unconfirmed(commit, &data_files));
         let properties = HashMap::from([
             (SUMMARY_WRITER.to_string(), self.writer.id.clone()),
             (SUMMARY_POSITION.to_string(), end.encode()),
@@ -788,38 +812,47 @@ impl IcebergSink {
         ]);
 
         let mut backoff_ms = self.cfg.retry_backoff_ms;
+        // An attempt went out and its outcome is not known.
+        let mut unknown = false;
         for attempt in 1..=self.cfg.max_commit_retries {
-            let table = match self.load_checked_table(name, destination.kind).await {
+            let table = match self.load_checked_table(name, kind).await {
                 Ok(table) => table,
-                // Before the first attempt nothing can have landed; after one, the answer is
-                // the table's, and it could not be read.
-                Err(e) if attempt == 1 => {
-                    self.discard_data_files(&write_table, &data_files).await;
-                    return Err(e);
-                }
                 Err(e) => {
-                    destination.unconfirmed = Some(unconfirmed(commit, &data_files));
+                    if !unknown {
+                        self.discard_data_files(name, &write_table, &data_files)
+                            .await?;
+                    }
                     return Err(e);
                 }
             };
             // An earlier attempt failed after the catalog applied it.
             if attempt > 1 && commit_landed(&table, commit) {
-                self.committed(
-                    destination,
+                return self.committed(
+                    name,
                     table,
                     commit,
+                    end,
                     snapshot_rows,
                     attempt,
                     started_at,
                 );
-                return Ok(());
             }
-            // A marker of this writer that this process did not write. None proves nothing:
+            // A marker of this writer that is not the last one seen. None proves nothing:
             // other writers' commits can expire this writer's snapshots.
             if let Some(newest) = newest_marker(&table, &self.writer.id)?
-                && Some(&newest.commit) != destination.last_commit.as_ref()
+                && Some(&newest.commit)
+                    != self.destination(name)?.marker.as_ref().map(|m| &m.commit)
             {
-                self.discard_data_files(&write_table, &data_files).await;
+                self.discard_data_files(name, &write_table, &data_files)
+                    .await?;
+                if self.destination(name)?.abandoned.contains(&newest.commit) {
+                    return Err(RtError::SourceError(format!(
+                        "iceberg commit {} to '{}', given up as lost, landed late; the batch is \
+                         sent again without the rows it holds",
+                        newest.commit,
+                        table.identifier()
+                    )));
+                }
                 return Err(RtError::StateError(format!(
                     "another writer committed to Iceberg table '{}' under writer id '{}' \
                      (snapshot {}). Two writers sharing one id would skip each other's rows on \
@@ -839,67 +872,72 @@ impl IcebergSink {
                 .apply(tx)
                 .map_err(|e| RtError::StateError(format!("iceberg append action failed: {e}")))?;
 
-            match tx.commit(self.catalog.as_ref()).await {
+            match swap(self.catalog.as_ref(), &table, tx).await {
                 Ok(table) => {
-                    self.committed(
-                        destination,
+                    return self.committed(
+                        name,
                         table,
                         commit,
+                        end,
                         snapshot_rows,
                         attempt,
                         started_at,
                     );
-                    return Ok(());
                 }
-                Err(err) if attempt < self.cfg.max_commit_retries && should_retry_commit(&err) => {
+                Err(SwapError { error, refused })
+                    if attempt < self.cfg.max_commit_retries && should_retry_commit(&error) =>
+                {
+                    unknown |= !refused;
                     tracing::warn!(
                         metric = "rustcdc_iceberg_commit",
                         outcome = "retry",
-                        failure_class = commit_failure_class(&err),
+                        failure_class = commit_failure_class(&error),
                         attempt,
                         max_attempts = self.cfg.max_commit_retries,
                         backoff_ms,
-                        retryable = err.retryable(),
-                        error = %err,
+                        retryable = error.retryable(),
+                        error = %error,
                         "iceberg commit failed, retrying"
                     );
                     sleep(Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms.saturating_mul(2)).min(self.cfg.retry_backoff_max_ms);
                 }
-                Err(err) if commit_definitely_refused(&err) => {
+                // Refused after an unknown attempt proves nothing: that one landing is a reason
+                // to refuse this one.
+                Err(SwapError { error, refused }) if refused && !unknown => {
                     tracing::error!(
                         metric = "rustcdc_iceberg_commit",
                         outcome = "failure",
-                        failure_class = commit_failure_class(&err),
+                        failure_class = commit_failure_class(&error),
                         snapshot_rows,
                         attempt,
                         latency_us = started_at.elapsed().as_micros() as u64,
-                        error = %err,
+                        error = %error,
                         "iceberg commit refused; deleting the data files it would have added"
                     );
-                    self.discard_data_files(&write_table, &data_files).await;
+                    self.discard_data_files(name, &write_table, &data_files)
+                        .await?;
                     return Err(RtError::StateError(format!(
-                        "iceberg commit to '{}' failed after {attempt} attempt(s): {err}",
+                        "iceberg commit to '{}' failed after {attempt} attempt(s): {error}",
                         table.identifier()
                     )));
                 }
-                Err(err) => {
+                Err(SwapError { error, .. }) => {
                     tracing::warn!(
                         metric = "rustcdc_iceberg_commit",
                         outcome = "unknown",
-                        failure_class = commit_failure_class(&err),
+                        failure_class = commit_failure_class(&error),
                         snapshot_rows,
                         attempt,
                         latency_us = started_at.elapsed().as_micros() as u64,
-                        error = %err,
+                        error = %error,
                         "the catalog did not say whether the iceberg commit landed; its files \
                          are kept and the table is asked before the batch is retried"
                     );
-                    destination.unconfirmed = Some(unconfirmed(commit, &data_files));
-                    // Transient: the runtime retries the batch in place, and `reconcile`
+                    // Transient: the runtime retries the batch in place, and `begin_batch`
                     // skips what the table turns out to hold.
                     return Err(RtError::SourceError(format!(
-                        "iceberg commit outcome unknown after {attempt} attempt(s): {err}"
+                        "iceberg commit outcome unknown after {attempt} attempt(s): {error}"
                     )));
                 }
             }
@@ -910,15 +948,17 @@ impl IcebergSink {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)] // one call per outcome of the loop above
     fn committed(
         &mut self,
-        destination: &mut Destination,
+        name: &str,
         table: Table,
         commit: &str,
+        position: Position,
         rows: usize,
         attempt: u32,
         started: Instant,
-    ) {
+    ) -> rustcdc::core::Result<()> {
         tracing::info!(
             metric = "rustcdc_iceberg_commit",
             outcome = "success",
@@ -929,67 +969,68 @@ impl IcebergSink {
             latency_us = started.elapsed().as_micros() as u64,
             "iceberg commit completed"
         );
-        for (reason, count) in &destination.reasons {
+        let destination = self.destination(name)?;
+        let reasons = std::mem::take(&mut destination.reasons);
+        destination.marker = Some(Marker {
+            snapshot_id: table.metadata().current_snapshot_id().unwrap_or_default(),
+            position,
+            commit: commit.to_string(),
+        });
+        destination.unconfirmed = None;
+        // The table moved on, so no earlier commit against its old state can land any more.
+        destination.abandoned.clear();
+        destination.table = table;
+        for (reason, count) in reasons {
             self.dead_letter_rows[reason.index()] += count;
         }
-        destination.last_commit = Some(commit.to_string());
-        destination.table = table;
+        Ok(())
     }
 
-    /// After a failed commit, learn from each table what landed before buffering again.
-    ///
-    /// The runtime re-sends the batch from its last acknowledgement, so the count rewinds to
-    /// the last successful flush, and each table's filter is re-armed from its newest marker
-    /// of this writer: rows a commit put there, early or unconfirmed, are skipped.
-    async fn reconcile(&mut self) -> rustcdc::core::Result<()> {
-        if !self.needs_reconcile {
-            return Ok(());
-        }
-        let names: Vec<String> = self.destinations.keys().cloned().collect();
-        for name in names {
-            let kind = self
-                .destinations
-                .get(&name)
-                .ok_or_else(|| not_loaded(&name))?
-                .kind;
-            let table = self.load_checked_table(&name, kind).await?;
-            let destination = self
-                .destinations
-                .get_mut(&name)
-                .ok_or_else(|| not_loaded(&name))?;
-            if let Some(unconfirmed) = destination.unconfirmed.take() {
-                if commit_landed(&table, &unconfirmed.commit) {
-                    tracing::info!(
-                        commit = %unconfirmed.commit,
-                        table = %table.identifier(),
-                        "the iceberg commit whose outcome was unknown landed; its rows are \
-                         skipped on the retry"
-                    );
-                } else {
-                    self.orphaned_data_files_total
-                        .fetch_add(unconfirmed.files.len() as u64, Ordering::Relaxed);
-                    tracing::warn!(
-                        commit = %unconfirmed.commit,
-                        table = %table.identifier(),
-                        orphaned_paths = ?unconfirmed.files,
-                        "the iceberg commit whose outcome was unknown did not land; its data \
-                         files are referenced by no snapshot and are left for manual cleanup"
-                    );
-                }
+    /// Read `name` again after an interrupted attempt, and settle a commit whose outcome was
+    /// not seen.
+    async fn reconcile(&mut self, name: &str) -> rustcdc::core::Result<()> {
+        let kind = self.destination(name)?.kind;
+        let table = self.load_checked_table(name, kind).await?;
+        let marker = newest_marker(&table, &self.writer.id)?;
+        let destination = self.destination(name)?;
+        let mut orphaned = 0;
+        if let Some(unconfirmed) = destination.unconfirmed.take() {
+            if commit_landed(&table, &unconfirmed.commit) {
+                tracing::info!(
+                    commit = %unconfirmed.commit,
+                    table = %table.identifier(),
+                    "the iceberg commit whose outcome was unknown landed; its rows are \
+                     skipped on the retry"
+                );
+            } else {
+                orphaned = unconfirmed.files.len() as u64;
+                tracing::warn!(
+                    commit = %unconfirmed.commit,
+                    table = %table.identifier(),
+                    orphaned_paths = ?unconfirmed.files,
+                    "the iceberg commit whose outcome was unknown has not landed; its data files \
+                     are left in place. Delete one only after checking that no snapshot \
+                     references it: the commit can still arrive"
+                );
+                destination.abandoned.push(unconfirmed.commit);
             }
-            let marker = newest_marker(&table, &self.writer.id)?;
-            destination.last_commit = marker.as_ref().map(|m| m.commit.clone());
-            destination.filter = ResumeFilter::new(marker.map(|m| m.position));
-            destination.table = table;
         }
-        self.counter.rewind();
-        self.needs_reconcile = false;
+        destination.marker = marker;
+        destination.table = table;
+        destination.touched = false;
+        self.orphaned_data_files_total
+            .fetch_add(orphaned, Ordering::Relaxed);
         Ok(())
     }
 
     /// Best-effort delete of data files no snapshot will reference. Through the table's own
     /// `FileIO`, since a data file's path is a warehouse URI (`s3://…`), not a local path.
-    async fn discard_data_files(&self, table: &Table, data_files: &[DataFile]) {
+    async fn discard_data_files(
+        &mut self,
+        name: &str,
+        table: &Table,
+        data_files: &[DataFile],
+    ) -> rustcdc::core::Result<()> {
         let file_io = table.file_io();
         for path in data_files.iter().map(DataFile::file_path) {
             match file_io.delete(path).await {
@@ -1007,6 +1048,8 @@ impl IcebergSink {
                 }
             }
         }
+        self.destination(name)?.unconfirmed = None;
+        Ok(())
     }
 
     /// Expire old snapshots of every table, at most once per
@@ -1106,34 +1149,40 @@ impl SinkAdapter for IcebergSink {
     }
 
     async fn send(&mut self, event: &Event) -> rustcdc::core::Result<()> {
-        if self.closed {
-            return Err(RtError::StateError("sink is closed".to_string()));
-        }
-
-        self.send_event_json_bytes(event, &[]).await
+        self.buffer(event).await
     }
 
     async fn flush(&mut self) -> rustcdc::core::Result<()> {
-        if self.closed {
-            return Err(RtError::StateError("sink is closed".to_string()));
-        }
-
-        self.reconcile().await?;
-        self.commit_pending().await?;
-        self.counter.flushed();
-        Ok(())
+        self.commit_pending().await
     }
 
     async fn close(&mut self) -> rustcdc::core::Result<()> {
-        if !self.closed {
-            self.commit_pending().await?;
-            self.closed = true;
+        if self.closed {
+            return Ok(());
         }
+        if self.interrupted {
+            tracing::warn!(
+                "closing with an interrupted iceberg commit; its rows are delivered again from \
+                 the checkpoint"
+            );
+            self.discard_pending();
+        } else {
+            self.commit_pending().await?;
+        }
+        self.closed = true;
         Ok(())
     }
 
     fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    async fn begin_batch(&mut self) -> rustcdc::core::Result<()> {
+        IcebergSink::begin_batch(self).await
+    }
+
+    fn end_batch(&mut self) {
+        IcebergSink::end_batch(self);
     }
 
     fn delivery_guarantee(&self) -> rustcdc::sink::SinkDeliveryGuarantee {
@@ -1515,8 +1564,18 @@ async fn write_data_files(
     Ok(data_files)
 }
 
+/// Transient unless the answer is about the table or the request itself: a catalog or object
+/// store that is unreachable or answers 5xx is retried under the recovery policy.
 fn map_iceberg_error(err: iceberg::Error) -> RtError {
-    RtError::StateError(format!("iceberg error: {err}"))
+    let message = format!("iceberg error: {err}");
+    match err.kind() {
+        ErrorKind::DataInvalid
+        | ErrorKind::FeatureUnsupported
+        | ErrorKind::PreconditionFailed
+        | ErrorKind::NamespaceNotFound
+        | ErrorKind::TableNotFound => RtError::StateError(message),
+        _ => RtError::SourceError(message),
+    }
 }
 
 fn commit_failure_class(err: &iceberg::Error) -> &'static str {
@@ -1533,23 +1592,6 @@ fn should_retry_commit(err: &iceberg::Error) -> bool {
     matches!(
         commit_failure_class(err),
         "catalog_commit_conflict" | "retryable_commit_error"
-    )
-}
-
-/// Whether the catalog certainly did not apply the commit.
-///
-/// Anything else — a 500, 502 or 504 ("the commit state is unknown"), a transport error after
-/// the request left — may have landed, and deleting its files would leave a snapshot that
-/// references files that are gone.
-fn commit_definitely_refused(err: &iceberg::Error) -> bool {
-    matches!(
-        err.kind(),
-        ErrorKind::CatalogCommitConflicts
-            | ErrorKind::TableNotFound
-            | ErrorKind::NamespaceNotFound
-            | ErrorKind::DataInvalid
-            | ErrorKind::PreconditionFailed
-            | ErrorKind::FeatureUnsupported
     )
 }
 
@@ -1607,1752 +1649,5 @@ fn commit_landed(table: &Table, commit: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::{BTreeSet, HashMap};
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    use arrow_array::{Array, StringArray};
-    use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-    use iceberg::spec::{FormatVersion, Transform, UnboundPartitionSpec};
-    use iceberg::{Catalog, CatalogBuilder, Error, NamespaceIdent, TableCreation};
-    use tokio::sync::Barrier;
-
-    use super::*;
-    use crate::config::schema::IcebergRestCatalogConfig;
-
-    #[test]
-    fn every_credential_file_io_property_must_be_deferred() {
-        use crate::config::sink::iceberg_property_is_secret;
-        use iceberg::io as p;
-        for key in [
-            p::S3_SECRET_ACCESS_KEY,
-            p::S3_SESSION_TOKEN,
-            p::S3_SSE_KEY,
-            p::GCS_CREDENTIALS_JSON,
-            p::GCS_TOKEN,
-            p::ADLS_CONNECTION_STRING,
-            p::ADLS_ACCOUNT_KEY,
-            p::ADLS_SAS_TOKEN,
-            p::ADLS_CLIENT_SECRET,
-            p::OSS_ACCESS_KEY_SECRET,
-            p::HF_TOKEN,
-            "header.Authorization",
-        ] {
-            assert!(iceberg_property_is_secret(key), "{key} is a credential");
-        }
-        for key in [
-            p::S3_ENDPOINT,
-            p::S3_ACCESS_KEY_ID,
-            p::S3_REGION,
-            p::S3_PATH_STYLE_ACCESS,
-            p::S3_SSE_TYPE,
-            p::ADLS_ACCOUNT_NAME,
-            p::GCS_PROJECT_ID,
-            "header.X-Iceberg-Access-Delegation",
-        ] {
-            assert!(
-                !iceberg_property_is_secret(key),
-                "{key} is not a credential"
-            );
-        }
-    }
-
-    fn event(id: i64, table: &str, ts_ms: u64) -> Event {
-        serde_json::from_value(serde_json::json!({
-            "before": null,
-            "after": { "id": id },
-            "op": "insert",
-            "source": { "source_name": "postgres", "offset": format!("lsn-{id}"), "timestamp": ts_ms },
-            "ts": ts_ms,
-            "schema": "public",
-            "table": table,
-            "primary_key": ["id"],
-            "snapshot": null,
-            "transaction": null,
-            "envelope_version": 1
-        }))
-        .expect("event")
-    }
-
-    fn writer(id: &str) -> Writer {
-        Writer {
-            id: id.to_string(),
-            durable: crate::state::DurableCheckpoint::default(),
-        }
-    }
-
-    /// The event log: the marker and commit tests below run on it; the typed-table tests
-    /// use `typed_cfg`.
-    fn cfg() -> IcebergSinkConfig {
-        IcebergSinkConfig {
-            layout: IcebergLayout::EventLog,
-            table: Some("events".to_string()),
-            max_commit_retries: 10,
-            retry_backoff_ms: 1,
-            retry_backoff_max_ms: 5,
-            ..typed_cfg()
-        }
-    }
-
-    fn typed_cfg() -> IcebergSinkConfig {
-        IcebergSinkConfig {
-            max_commit_retries: 10,
-            retry_backoff_ms: 1,
-            retry_backoff_max_ms: 5,
-            ..IcebergSinkConfig::with_catalog(IcebergCatalogConfig::Rest(
-                IcebergRestCatalogConfig {
-                    uri: "http://unused".to_string(),
-                    warehouse: Some("file:///unused".to_string()),
-                    token: None,
-                    credential: None,
-                    oauth2_server_uri: None,
-                    oauth2_scope: None,
-                    properties: Default::default(),
-                },
-            ))
-        }
-    }
-
-    /// An in-process catalog over a local warehouse: the sink's real write and commit path,
-    /// with no server.
-    async fn catalog(warehouse: &Path) -> Arc<dyn Catalog> {
-        Arc::new(
-            MemoryCatalogBuilder::default()
-                .with_storage_factory(Arc::new(iceberg::io::LocalFsStorageFactory))
-                .load(
-                    "test",
-                    HashMap::from([(
-                        MEMORY_CATALOG_WAREHOUSE.to_string(),
-                        format!("file://{}", warehouse.display()),
-                    )]),
-                )
-                .await
-                .expect("memory catalog"),
-        )
-    }
-
-    /// Create `cdc.events` the way another tool would, before the sink opens.
-    async fn precreate(catalog: &dyn Catalog, edit: impl FnOnce(TableCreation) -> TableCreation) {
-        let ns = NamespaceIdent::new("cdc".to_string());
-        catalog
-            .create_namespace(&ns, HashMap::new())
-            .await
-            .expect("namespace");
-        let creation = TableCreation::builder()
-            .name("events".to_string())
-            .schema(log_table::schema().expect("schema"))
-            .build();
-        catalog
-            .create_table(&ns, edit(creation))
-            .await
-            .expect("create table");
-    }
-
-    async fn write(sink: &mut IcebergSink, events: &[Event]) -> rustcdc::core::Result<()> {
-        for e in events {
-            sink.send(e).await?;
-        }
-        sink.flush().await
-    }
-
-    async fn table(catalog: &dyn Catalog) -> Table {
-        catalog
-            .load_table(&TableIdent::new(
-                NamespaceIdent::new("cdc".into()),
-                "events".into(),
-            ))
-            .await
-            .expect("load")
-    }
-
-    fn parquet_files(root: &Path) -> Vec<PathBuf> {
-        let mut stack = vec![root.to_path_buf()];
-        let mut files = Vec::new();
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|e| e == "parquet") {
-                    files.push(path);
-                }
-            }
-        }
-        files
-    }
-
-    /// Every row the table's current snapshot holds, read through its data files: a scan
-    /// fails when the snapshot references a file that is gone.
-    async fn scan_rows(catalog: &dyn Catalog) -> iceberg::Result<usize> {
-        use futures::TryStreamExt;
-        let table = table(catalog).await;
-        if table.metadata().current_snapshot().is_none() {
-            return Ok(0);
-        }
-        let batches: Vec<RecordBatch> = table
-            .scan()
-            .build()?
-            .to_arrow()
-            .await?
-            .try_collect()
-            .await?;
-        Ok(batches.iter().map(RecordBatch::num_rows).sum())
-    }
-
-    /// A catalog that misbehaves on its next commits: `unknown` of them are applied and then
-    /// answered as a REST catalog answers a 500 (the commit state is unknown), and `refused`
-    /// of them are refused outright, as for a table that is gone.
-    #[derive(Debug)]
-    struct FlakyCatalog {
-        inner: Arc<dyn Catalog>,
-        unknown: AtomicU32,
-        refused: AtomicU32,
-        /// Commits that pass untouched before the others misbehave.
-        pass_first: AtomicU32,
-    }
-
-    fn take(counter: &AtomicU32) -> bool {
-        counter
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-    }
-
-    #[async_trait::async_trait]
-    impl Catalog for FlakyCatalog {
-        async fn list_namespaces(
-            &self,
-            parent: Option<&NamespaceIdent>,
-        ) -> iceberg::Result<Vec<NamespaceIdent>> {
-            self.inner.list_namespaces(parent).await
-        }
-        async fn create_namespace(
-            &self,
-            namespace: &NamespaceIdent,
-            properties: HashMap<String, String>,
-        ) -> iceberg::Result<iceberg::Namespace> {
-            self.inner.create_namespace(namespace, properties).await
-        }
-        async fn get_namespace(
-            &self,
-            namespace: &NamespaceIdent,
-        ) -> iceberg::Result<iceberg::Namespace> {
-            self.inner.get_namespace(namespace).await
-        }
-        async fn namespace_exists(&self, namespace: &NamespaceIdent) -> iceberg::Result<bool> {
-            self.inner.namespace_exists(namespace).await
-        }
-        async fn update_namespace(
-            &self,
-            namespace: &NamespaceIdent,
-            properties: HashMap<String, String>,
-        ) -> iceberg::Result<()> {
-            self.inner.update_namespace(namespace, properties).await
-        }
-        async fn drop_namespace(&self, namespace: &NamespaceIdent) -> iceberg::Result<()> {
-            self.inner.drop_namespace(namespace).await
-        }
-        async fn list_tables(
-            &self,
-            namespace: &NamespaceIdent,
-        ) -> iceberg::Result<Vec<TableIdent>> {
-            self.inner.list_tables(namespace).await
-        }
-        async fn create_table(
-            &self,
-            namespace: &NamespaceIdent,
-            creation: TableCreation,
-        ) -> iceberg::Result<Table> {
-            self.inner.create_table(namespace, creation).await
-        }
-        async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
-            self.inner.load_table(table).await
-        }
-        async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
-            self.inner.drop_table(table).await
-        }
-        async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
-            self.inner.purge_table(table).await
-        }
-        async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
-            self.inner.table_exists(table).await
-        }
-        async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> iceberg::Result<()> {
-            self.inner.rename_table(src, dest).await
-        }
-        async fn register_table(
-            &self,
-            table: &TableIdent,
-            metadata_location: String,
-        ) -> iceberg::Result<Table> {
-            self.inner.register_table(table, metadata_location).await
-        }
-        async fn update_table(&self, commit: iceberg::TableCommit) -> iceberg::Result<Table> {
-            if take(&self.pass_first) {
-                return self.inner.update_table(commit).await;
-            }
-            if take(&self.refused) {
-                return Err(Error::new(
-                    iceberg::ErrorKind::TableNotFound,
-                    "Tried to update a table that does not exist",
-                ));
-            }
-            let table = self.inner.update_table(commit).await?;
-            if take(&self.unknown) {
-                return Err(Error::new(
-                    iceberg::ErrorKind::Unexpected,
-                    "An unknown server-side problem occurred; the commit state is unknown.",
-                ));
-            }
-            Ok(table)
-        }
-    }
-
-    /// The catalog applied the commit and answered 500. The runtime retries the batch.
-    #[tokio::test]
-    async fn a_commit_whose_outcome_is_unknown_keeps_its_files_and_counts_once() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog: Arc<dyn Catalog> = Arc::new(FlakyCatalog {
-            inner: catalog(dir.path()).await,
-            unknown: AtomicU32::new(1),
-            refused: AtomicU32::new(0),
-            pass_first: AtomicU32::new(0),
-        });
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-        let batch = [event(1, "users", 1), event(2, "users", 1)];
-
-        write(&mut sink, &batch)
-            .await
-            .expect_err("the catalog answered with an unknown outcome");
-        write(&mut sink, &batch).await.expect("the retried batch");
-
-        assert_eq!(
-            scan_rows(catalog.as_ref()).await.expect("the table reads"),
-            2
-        );
-    }
-
-    /// The catalog refused the commit: nothing references the files, so they are deleted.
-    #[tokio::test]
-    async fn a_definite_refusal_deletes_the_files() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog: Arc<dyn Catalog> = Arc::new(FlakyCatalog {
-            inner: catalog(dir.path()).await,
-            unknown: AtomicU32::new(0),
-            refused: AtomicU32::new(1),
-            pass_first: AtomicU32::new(0),
-        });
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-
-        let error = write(&mut sink, &[event(1, "users", 1)])
-            .await
-            .expect_err("refused");
-        assert!(!error.is_recoverable(), "{error}");
-        assert!(parquet_files(dir.path()).is_empty());
-    }
-
-    /// The crash this sink is exactly-once against: the batch committed, the checkpoint did
-    /// not move, and the restarted pipeline replays the batch.
-    #[tokio::test]
-    async fn a_restart_after_an_unrecorded_checkpoint_appends_nothing_twice() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let batch: Vec<Event> = (1..=3).map(|id| event(id, "users", 1)).collect();
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-        write(&mut sink, &batch).await.expect("commit");
-        drop(sink);
-
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("restart");
-        let mut replay = batch.clone();
-        replay.push(event(4, "users", 1));
-        write(&mut sink, &replay).await.expect("replay");
-
-        assert_eq!(scan_rows(catalog.as_ref()).await.expect("scan"), 4);
-        assert_eq!(sink.resume_counts(), (3, 0));
-        let metrics = crate::sink::BuiltSink::Iceberg(Box::new(sink)).delivery_metrics();
-        assert_eq!(metrics.rows_skipped_on_resume_total, 3);
-    }
-
-    /// Another pipeline's snapshot says nothing about this one's events.
-    #[tokio::test]
-    async fn another_writers_marker_is_ignored() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let batch = [event(1, "users", 1), event(2, "users", 1)];
-        let mut other = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("other"))
-            .await
-            .expect("open");
-        write(&mut other, &batch).await.expect("other commits");
-
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-        write(&mut sink, &batch)
-            .await
-            .expect("this pipeline commits");
-
-        assert_eq!(scan_rows(catalog.as_ref()).await.expect("scan"), 4);
-    }
-
-    /// The table is ahead of a checkpoint newer than the one resumed from: the checkpoint
-    /// store was restored. No skip is right, so delivery stops.
-    #[tokio::test]
-    async fn a_marker_from_a_newer_checkpoint_stops_delivery() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let ahead = writer("sink");
-        ahead.durable.set(5);
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), ahead)
-            .await
-            .expect("open");
-        write(&mut sink, &[event(1, "users", 1)])
-            .await
-            .expect("commit");
-
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("restart");
-        let error = sink
-            .send(&event(1, "users", 1))
-            .await
-            .expect_err("a restored checkpoint is refused")
-            .to_string();
-        assert!(
-            error.contains("checkpoint 5") && error.contains("checkpoint 0"),
-            "{error}"
-        );
-        assert_eq!(scan_rows(catalog.as_ref()).await.expect("scan"), 1);
-    }
-
-    /// Two sinks under one writer id would skip each other's rows on restart: the second to
-    /// commit is refused instead.
-    #[tokio::test]
-    async fn a_writer_id_shared_with_another_sink_is_refused() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut first = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-        let mut second = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-        write(&mut first, &[event(1, "users", 1)])
-            .await
-            .expect("first commits");
-
-        let error = write(&mut second, &[event(2, "users", 1)])
-            .await
-            .expect_err("the shared id is refused")
-            .to_string();
-        assert!(error.contains("writer_id"), "{error}");
-        assert_eq!(scan_rows(catalog.as_ref()).await.expect("scan"), 1);
-    }
-
-    const DAY_MS: u64 = 86_400_000;
-
-    #[tokio::test]
-    async fn the_catalog_places_the_table_and_a_reopened_sink_appends() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-
-        let pipeline = writer("sink");
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), pipeline.clone())
-            .await
-            .expect("open");
-        write(&mut sink, &[event(1, "users", 1), event(2, "users", 1)])
-            .await
-            .expect("write");
-        drop(sink);
-        // The state backend wrote the checkpoint after the flush.
-        pipeline.durable.set(2);
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), pipeline)
-            .await
-            .expect("reopen");
-        write(&mut sink, &[event(3, "users", 1)])
-            .await
-            .expect("write again");
-
-        let table = table(catalog.as_ref()).await;
-        let warehouse = format!("file://{}", dir.path().display());
-        assert!(
-            table.metadata().location().starts_with(&warehouse),
-            "{} is not under the warehouse",
-            table.metadata().location()
-        );
-        assert_eq!(table.metadata().snapshots().count(), 2);
-        assert_eq!(parquet_files(dir.path()).len(), 2);
-    }
-
-    #[tokio::test]
-    async fn a_second_flush_keeps_the_first_flushs_rows() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-        write(&mut sink, &[event(1, "users", 1), event(2, "users", 1)])
-            .await
-            .expect("first flush");
-        write(&mut sink, &[event(3, "users", 1)])
-            .await
-            .expect("second flush");
-
-        let table = table(catalog.as_ref()).await;
-        let summary = table
-            .metadata()
-            .current_snapshot()
-            .expect("snapshot")
-            .summary();
-        assert_eq!(
-            summary
-                .additional_properties
-                .get("total-records")
-                .map(String::as_str),
-            Some("3")
-        );
-        assert_eq!(parquet_files(dir.path()).len(), 2);
-    }
-
-    #[tokio::test]
-    async fn event_and_source_time_are_timestamps() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-        let schema = table(catalog.as_ref())
-            .await
-            .metadata()
-            .current_schema()
-            .clone();
-        for name in ["event_ts", "source_ts"] {
-            let field = schema.field_by_name(name).expect(name);
-            assert_eq!(field.field_type.to_string(), "timestamptz", "{name}");
-        }
-    }
-
-    #[tokio::test]
-    async fn the_tables_write_properties_reach_the_data_files() {
-        use parquet::file::reader::{FileReader, SerializedFileReader};
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        precreate(catalog.as_ref(), |c| TableCreation {
-            properties: HashMap::from([(
-                "write.parquet.compression-codec".to_string(),
-                "snappy".to_string(),
-            )]),
-            ..c
-        })
-        .await;
-
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog, writer("sink"))
-            .await
-            .expect("open");
-        write(&mut sink, &[event(1, "users", 1)])
-            .await
-            .expect("write");
-
-        let files = parquet_files(dir.path());
-        assert_eq!(files.len(), 1);
-        let reader = SerializedFileReader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
-        let compression = reader.metadata().row_group(0).column(0).compression();
-        assert_eq!(compression, parquet::basic::Compression::SNAPPY);
-    }
-
-    #[tokio::test]
-    async fn table_properties_apply_to_a_table_the_sink_creates() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut cfg = cfg();
-        cfg.table_properties
-            .insert("write.parquet.compression-codec".into(), "gzip".into());
-        IcebergSink::open_with_catalog(&cfg, catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-        let table = table(catalog.as_ref()).await;
-        assert_eq!(
-            table
-                .metadata()
-                .properties()
-                .get("write.parquet.compression-codec")
-                .map(String::as_str),
-            Some("gzip")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_partitioned_table_gets_one_file_per_partition() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let spec = UnboundPartitionSpec::builder()
-            .add_partition_field(3, "table_name", Transform::Identity)
-            .and_then(|b| b.add_partition_field(5, "event_day", Transform::Day))
-            .expect("spec")
-            .build();
-        precreate(catalog.as_ref(), |c| TableCreation {
-            partition_spec: Some(spec),
-            ..c
-        })
-        .await;
-
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-        write(
-            &mut sink,
-            &[
-                event(1, "users", 1),
-                event(2, "orders", 1),
-                event(3, "users", DAY_MS + 1),
-                event(4, "users", 2),
-            ],
-        )
-        .await
-        .expect("write");
-
-        let table = table(catalog.as_ref()).await;
-        let summary = &table
-            .metadata()
-            .current_snapshot()
-            .expect("snapshot")
-            .summary();
-        assert_eq!(
-            summary
-                .additional_properties
-                .get("added-data-files")
-                .map(String::as_str),
-            Some("3")
-        );
-        let partitions: BTreeSet<String> = parquet_files(dir.path())
-            .iter()
-            .map(|f| {
-                let rel = f.parent().unwrap().strip_prefix(dir.path()).unwrap();
-                rel.components()
-                    .rev()
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/")
-            })
-            .collect();
-        assert_eq!(
-            partitions,
-            BTreeSet::from([
-                "table_name=orders/event_day=1970-01-01".to_string(),
-                "table_name=users/event_day=1970-01-01".to_string(),
-                "table_name=users/event_day=1970-01-02".to_string(),
-            ])
-        );
-    }
-
-    #[tokio::test]
-    async fn a_table_with_another_schema_is_refused_by_name() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let ns = NamespaceIdent::new("cdc".to_string());
-        catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
-        let other = iceberg::spec::Schema::builder()
-            .with_fields(vec![Arc::new(iceberg::spec::NestedField::required(
-                1,
-                "id",
-                iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Long),
-            ))])
-            .build()
-            .unwrap();
-        catalog
-            .create_table(
-                &ns,
-                TableCreation::builder()
-                    .name("events".into())
-                    .schema(other)
-                    .build(),
-            )
-            .await
-            .unwrap();
-
-        let err = IcebergSink::open_with_catalog(&cfg(), catalog, writer("sink"))
-            .await
-            .err()
-            .expect("refused");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("cdc.events") && msg.contains("field 1"),
-            "{msg}"
-        );
-        assert!(parquet_files(dir.path()).is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_schema_changed_after_open_is_refused_before_the_commit() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-
-        // Another engine replaces the table, renaming a column, between two of the
-        // sink's commits.
-        let ident = table(catalog.as_ref()).await.identifier().clone();
-        catalog.drop_table(&ident).await.expect("drop");
-        let fields = log_table::schema()
-            .unwrap()
-            .as_struct()
-            .fields()
-            .iter()
-            .map(|f| match f.id {
-                3 => Arc::new(iceberg::spec::NestedField::required(
-                    3,
-                    "tbl",
-                    (*f.field_type).clone(),
-                )),
-                _ => f.clone(),
-            })
-            .collect::<Vec<_>>();
-        let renamed = iceberg::spec::Schema::builder()
-            .with_fields(fields)
-            .build()
-            .unwrap();
-        catalog
-            .create_table(
-                ident.namespace(),
-                TableCreation::builder()
-                    .name("events".into())
-                    .schema(renamed)
-                    .build(),
-            )
-            .await
-            .expect("recreate");
-
-        let err = write(&mut sink, &[event(1, "users", 1)])
-            .await
-            .expect_err("refused");
-        assert!(err.to_string().contains("field 3"), "{err}");
-        assert!(
-            parquet_files(dir.path()).is_empty(),
-            "no data file is left behind"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_encrypted_table_is_refused() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        precreate(catalog.as_ref(), |c| TableCreation {
-            properties: HashMap::from([("encryption.key-id".to_string(), "k1".to_string())]),
-            ..c
-        })
-        .await;
-        let err = IcebergSink::open_with_catalog(&cfg(), catalog, writer("sink"))
-            .await
-            .err()
-            .expect("refused");
-        assert!(err.to_string().contains("encryption.key-id"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn a_v3_table_records_row_lineage() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        precreate(catalog.as_ref(), |c| TableCreation {
-            format_version: FormatVersion::V3,
-            ..c
-        })
-        .await;
-
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-        write(&mut sink, &[event(1, "users", 1), event(2, "users", 1)])
-            .await
-            .expect("first");
-        write(&mut sink, &[event(3, "users", 1)])
-            .await
-            .expect("second");
-
-        let table = table(catalog.as_ref()).await;
-        assert_eq!(table.metadata().next_row_id(), 3);
-        let current = table.metadata().current_snapshot().expect("snapshot");
-        assert_eq!(
-            current.row_range(),
-            Some((2, 1)),
-            "the second batch starts at row 2"
-        );
-    }
-
-    struct WarnCounter(Arc<AtomicU32>);
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCounter {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if *event.metadata().level() == tracing::Level::WARN {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Snapshots left, and warnings logged, after three flushes with expiry keeping only
-    /// the newest.
-    async fn snapshots_after_expiry(gc_enabled: Option<&str>) -> (usize, u32) {
-        use tracing_subscriber::layer::SubscriberExt;
-        let warnings = Arc::new(AtomicU32::new(0));
-        let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::registry().with(WarnCounter(Arc::clone(&warnings))),
-        );
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        precreate(catalog.as_ref(), |c| TableCreation {
-            properties: gc_enabled
-                .map(|v| HashMap::from([("gc.enabled".to_string(), v.to_string())]))
-                .unwrap_or_default(),
-            ..c
-        })
-        .await;
-        let mut cfg = cfg();
-        cfg.snapshot_expiry.enabled = true;
-        cfg.snapshot_expiry.retain_last = 1;
-        cfg.snapshot_expiry.older_than_ms = 1;
-        cfg.snapshot_expiry.interval_ms = 1;
-        let mut sink = IcebergSink::open_with_catalog(&cfg, catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-        for i in 0..3 {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            write(&mut sink, &[event(i, "users", 1)])
-                .await
-                .expect("write");
-            sink.last_snapshot_expiry_ms.store(0, Ordering::Relaxed);
-        }
-        let snapshots = table(catalog.as_ref()).await.metadata().snapshots().count();
-        (snapshots, warnings.load(Ordering::Relaxed))
-    }
-
-    #[tokio::test]
-    async fn expiry_leaves_a_table_with_gc_disabled_alone_and_says_nothing() {
-        assert_eq!(snapshots_after_expiry(None).await, (1, 0), "expiry runs");
-        assert_eq!(snapshots_after_expiry(Some("false")).await, (3, 0));
-    }
-
-    #[tokio::test]
-    async fn concurrent_sinks_commit_through_conflict_retries() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let writers = 4;
-        let barrier = Arc::new(Barrier::new(writers));
-        let mut flushes = Vec::new();
-        for i in 0..writers {
-            let mut sink = IcebergSink::open_with_catalog(
-                &cfg(),
-                catalog.clone(),
-                writer(&format!("writer-{i}")),
-            )
-            .await
-            .expect("open");
-            sink.send(&event(i as i64, "users", 1)).await.expect("send");
-            let barrier = Arc::clone(&barrier);
-            flushes.push(tokio::spawn(async move {
-                barrier.wait().await;
-                sink.flush().await
-            }));
-        }
-        for flush in flushes {
-            flush.await.expect("join").expect("flush");
-        }
-        assert_eq!(
-            table(catalog.as_ref()).await.metadata().snapshots().count(),
-            writers
-        );
-    }
-
-    #[test]
-    fn reserved_table_properties_are_refused_in_config() {
-        let mut cfg = cfg();
-        cfg.table_properties
-            .insert("format-version".into(), "3".into());
-        let err = cfg.validate().expect_err("reserved");
-        assert!(err.contains("format-version"), "{err}");
-    }
-
-    #[test]
-    fn commit_failure_class_maps_conflict_and_retryable_errors() {
-        let conflict = Error::new(ErrorKind::CatalogCommitConflicts, "conflict");
-        assert_eq!(commit_failure_class(&conflict), "catalog_commit_conflict");
-        assert!(should_retry_commit(&conflict));
-        let retryable = Error::new(ErrorKind::Unexpected, "retryable").with_retryable(true);
-        assert_eq!(commit_failure_class(&retryable), "retryable_commit_error");
-        assert!(should_retry_commit(&retryable));
-        let terminal = Error::new(ErrorKind::Unexpected, "terminal");
-        assert_eq!(commit_failure_class(&terminal), "commit_error");
-        assert!(!should_retry_commit(&terminal));
-    }
-
-    /// Every row of the event log holds its event: the table is the record of what
-    /// happened, and a row without the event records nothing a reader can use.
-    #[tokio::test]
-    async fn the_event_log_always_holds_the_event() {
-        use futures::TryStreamExt;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-            .await
-            .expect("open");
-        write(&mut sink, &[event(1, "users", 1)])
-            .await
-            .expect("write");
-        let batches: Vec<RecordBatch> = table(catalog.as_ref())
-            .await
-            .scan()
-            .select(["event_json"])
-            .build()
-            .unwrap()
-            .to_arrow()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        let json = batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        assert!(
-            json.value(0).contains("\"table\":\"users\""),
-            "{}",
-            json.value(0)
-        );
-    }
-
-    // ── Typed tables ────────────────────────────────────────────────────────────────────
-
-    /// An event from `source` whose shape declares `columns` (name, declared type) with key
-    /// `id`.
-    fn shaped(
-        source: &str,
-        table: &str,
-        columns: &[(&str, &str)],
-        op: &str,
-        after: serde_json::Value,
-    ) -> Event {
-        let mut event: Event = serde_json::from_value(serde_json::json!({
-            "before": null,
-            "after": after,
-            "op": op,
-            "source": { "source_name": source, "offset": format!("{table}-{}", after["id"]), "timestamp": 1_000 },
-            "ts": 2_000,
-            "schema": "public",
-            "table": table,
-            "primary_key": ["id"],
-            "snapshot": null,
-            "transaction": null,
-            "envelope_version": 1
-        }))
-        .expect("event");
-        event.shape = rustcdc::core::RowShape::new(
-            "public",
-            table,
-            columns
-                .iter()
-                .map(|(name, ty)| rustcdc::core::ShapeColumn::new(*name, *ty, *name != "id"))
-                .collect(),
-            vec!["id".to_string()],
-        )
-        .map(Arc::new);
-        event
-    }
-
-    const ORDERS: &[(&str, &str)] = &[
-        ("id", "bigint"),
-        ("total", "numeric(12,2)"),
-        ("placed_at", "timestamp with time zone"),
-        ("paid", "boolean"),
-        ("note", "text"),
-        ("bytes", "bytea"),
-    ];
-
-    fn order(id: i64, total: &str) -> Event {
-        shaped(
-            "postgres",
-            "orders",
-            ORDERS,
-            "insert",
-            serde_json::json!({
-                "id": id.to_string(),
-                "total": total,
-                "placed_at": "2026-07-20 10:34:56.789+00",
-                "paid": "t",
-                "note": null,
-                "bytes": "\\xdeadbeef"
-            }),
-        )
-    }
-
-    fn user(id: i64) -> Event {
-        shaped(
-            "postgres",
-            "users",
-            &[("id", "bigint"), ("email", "text")],
-            "insert",
-            serde_json::json!({ "id": id.to_string(), "email": format!("u{id}@example.com") }),
-        )
-    }
-
-    async fn named(catalog: &dyn Catalog, name: &str) -> Table {
-        catalog
-            .load_table(&TableIdent::new(
-                NamespaceIdent::new("cdc".into()),
-                name.into(),
-            ))
-            .await
-            .expect(name)
-    }
-
-    async fn scan(catalog: &dyn Catalog, name: &str) -> Vec<RecordBatch> {
-        use futures::TryStreamExt;
-        let table = named(catalog, name).await;
-        if table.metadata().current_snapshot().is_none() {
-            return Vec::new();
-        }
-        table
-            .scan()
-            .build()
-            .unwrap()
-            .to_arrow()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap()
-    }
-
-    async fn rows_in(catalog: &dyn Catalog, name: &str) -> usize {
-        scan(catalog, name)
-            .await
-            .iter()
-            .map(RecordBatch::num_rows)
-            .sum()
-    }
-
-    fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> &'a T {
-        batch
-            .column_by_name(name)
-            .unwrap_or_else(|| panic!("column {name}"))
-            .as_any()
-            .downcast_ref::<T>()
-            .unwrap_or_else(|| panic!("column {name} type"))
-    }
-
-    /// The dead-letter rows' reasons, in order.
-    async fn dead_letters(catalog: &dyn Catalog) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        for batch in scan(catalog, "dead_letters").await {
-            let reason = column::<StringArray>(&batch, "reason");
-            let detail = column::<StringArray>(&batch, "detail");
-            for i in 0..batch.num_rows() {
-                out.push((reason.value(i).to_string(), detail.value(i).to_string()));
-            }
-        }
-        out
-    }
-
-    async fn open_typed(catalog: &Arc<dyn Catalog>, cfg: &IcebergSinkConfig) -> IcebergSink {
-        IcebergSink::open_with_catalog(cfg, catalog.clone(), writer("sink"))
-            .await
-            .expect("open")
-    }
-
-    #[tokio::test]
-    async fn each_source_table_gets_its_own_typed_table() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = open_typed(&catalog, &typed_cfg()).await;
-        write(&mut sink, &[order(1, "12.30"), user(7), order(2, "0.50")])
-            .await
-            .expect("write");
-        assert_eq!(rows_in(catalog.as_ref(), "public_orders").await, 2);
-        assert_eq!(rows_in(catalog.as_ref(), "public_users").await, 1);
-        assert_eq!(rows_in(catalog.as_ref(), "dead_letters").await, 0);
-    }
-
-    #[tokio::test]
-    async fn postgres_types_land_typed() {
-        use arrow_array::{
-            BooleanArray, Decimal128Array, Int64Array, LargeBinaryArray, TimestampMicrosecondArray,
-        };
-        use arrow_schema::{DataType, TimeUnit};
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = open_typed(&catalog, &typed_cfg()).await;
-        write(&mut sink, &[order(1, "12.30")]).await.expect("write");
-        let batch = &scan(catalog.as_ref(), "public_orders").await[0];
-        let ty = |name: &str| {
-            batch
-                .schema()
-                .field_with_name(name)
-                .unwrap()
-                .data_type()
-                .clone()
-        };
-        assert_eq!(ty("id"), DataType::Int64);
-        assert_eq!(ty("total"), DataType::Decimal128(12, 2));
-        assert_eq!(
-            ty("placed_at"),
-            DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))
-        );
-        assert_eq!(ty("paid"), DataType::Boolean);
-        assert_eq!(ty("note"), DataType::Utf8);
-        assert_eq!(ty("bytes"), DataType::LargeBinary);
-        assert_eq!(column::<Int64Array>(batch, "id").value(0), 1);
-        assert_eq!(column::<Decimal128Array>(batch, "total").value(0), 1230);
-        assert_eq!(
-            column::<TimestampMicrosecondArray>(batch, "placed_at").value(0),
-            1_784_543_696_789_000
-        );
-        assert!(column::<BooleanArray>(batch, "paid").value(0));
-        assert!(column::<StringArray>(batch, "note").is_null(0));
-        assert_eq!(
-            column::<LargeBinaryArray>(batch, "bytes").value(0),
-            [0xde, 0xad, 0xbe, 0xef]
-        );
-        assert_eq!(column::<StringArray>(batch, "_cdc_op").value(0), "insert");
-        assert_eq!(
-            column::<StringArray>(batch, "_cdc_source_table").value(0),
-            "public.orders"
-        );
-    }
-
-    #[tokio::test]
-    async fn mysql_and_sqlserver_types_land_typed() {
-        use arrow_schema::{DataType, TimeUnit};
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = open_typed(&catalog, &typed_cfg()).await;
-        let mysql = shaped(
-            "mysql",
-            "m",
-            &[
-                ("id", "bigint unsigned"),
-                ("stamped", "timestamp(6)"),
-                ("local", "datetime"),
-                ("bin", "varbinary(4)"),
-            ],
-            "insert",
-            serde_json::json!({ "id": "18446744073709551615", "stamped": "2026-07-20T10:34:56.789000Z", "local": "2026-07-20T10:34:56", "bin": "deadbeef" }),
-        );
-        let sqlserver = shaped(
-            "sqlserver",
-            "s",
-            &[
-                ("id", "int"),
-                ("at", "datetimeoffset(7)"),
-                ("amount", "money"),
-                ("flag", "bit"),
-                ("bin", "varbinary(max)"),
-            ],
-            "insert",
-            serde_json::json!({ "id": "1", "at": "2026-07-20T12:34:56.7890000+02:00", "amount": "12.3400", "flag": "true", "bin": "3q2+7w==" }),
-        );
-        write(&mut sink, &[mysql, sqlserver]).await.expect("write");
-        assert_eq!(dead_letters(catalog.as_ref()).await, Vec::new());
-        let ty = |batch: &RecordBatch, name: &str| {
-            batch
-                .schema()
-                .field_with_name(name)
-                .unwrap()
-                .data_type()
-                .clone()
-        };
-        let m = &scan(catalog.as_ref(), "public_m").await[0];
-        assert_eq!(ty(m, "id"), DataType::Decimal128(20, 0));
-        assert_eq!(
-            ty(m, "stamped"),
-            DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))
-        );
-        assert_eq!(
-            ty(m, "local"),
-            DataType::Timestamp(TimeUnit::Microsecond, None)
-        );
-        assert_eq!(ty(m, "bin"), DataType::LargeBinary);
-        let s = &scan(catalog.as_ref(), "public_s").await[0];
-        assert_eq!(ty(s, "id"), DataType::Int32);
-        assert_eq!(ty(s, "amount"), DataType::Decimal128(19, 4));
-        assert_eq!(ty(s, "flag"), DataType::Boolean);
-        assert_eq!(
-            column::<arrow_array::TimestampMicrosecondArray>(s, "at").value(0),
-            1_784_543_696_789_000
-        );
-    }
-
-    #[tokio::test]
-    async fn change_columns_and_identifier_fields_are_declared() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = open_typed(&catalog, &typed_cfg()).await;
-        write(&mut sink, &[order(1, "1.00")]).await.expect("write");
-        let table = named(catalog.as_ref(), "public_orders").await;
-        let schema = table.metadata().current_schema();
-        let names: Vec<&str> = schema
-            .as_struct()
-            .fields()
-            .iter()
-            .map(|f| f.name.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "id",
-                "total",
-                "placed_at",
-                "paid",
-                "note",
-                "bytes",
-                "_cdc_op",
-                "_cdc_ts",
-                "_cdc_source_ts",
-                "_cdc_source_offset",
-                "_cdc_source_table",
-                "_cdc_key_only"
-            ]
-        );
-        let identifiers: Vec<&str> = schema
-            .identifier_field_ids()
-            .map(|id| schema.field_by_id(id).unwrap().name.as_str())
-            .collect();
-        assert_eq!(identifiers, ["id"]);
-        assert!(schema.field_by_name("id").unwrap().required);
-        assert!(!schema.field_by_name("total").unwrap().required);
-    }
-
-    #[tokio::test]
-    async fn a_new_source_column_is_added_as_optional() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = open_typed(&catalog, &typed_cfg()).await;
-        write(&mut sink, &[user(1)]).await.expect("first");
-        let widened = shaped(
-            "postgres",
-            "users",
-            &[("id", "bigint"), ("email", "text"), ("channel", "text")],
-            "insert",
-            serde_json::json!({ "id": "2", "email": "b@example.com", "channel": "web" }),
-        );
-        write(&mut sink, &[widened]).await.expect("second");
-        let table = named(catalog.as_ref(), "public_users").await;
-        let channel = table
-            .metadata()
-            .current_schema()
-            .field_by_name("channel")
-            .cloned()
-            .expect("added");
-        assert!(!channel.required);
-        let mut values: Vec<Option<String>> = scan(catalog.as_ref(), "public_users")
-            .await
-            .iter()
-            .flat_map(|b| {
-                let c = column::<StringArray>(b, "channel");
-                (0..b.num_rows())
-                    .map(|i| (!c.is_null(i)).then(|| c.value(i).to_string()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        values.sort();
-        assert_eq!(values, [None, Some("web".to_string())]);
-    }
-
-    /// One bad row between two good ones: the good ones land, the bad one is dead-lettered
-    /// with its reason and counted, and every event is somewhere.
-    #[tokio::test]
-    async fn a_bad_value_is_dead_lettered_and_counted() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = open_typed(&catalog, &typed_cfg()).await;
-        write(
-            &mut sink,
-            &[
-                order(1, "1.00"),
-                order(2, "1.005"),
-                order(3, "abc"),
-                order(4, "2.00"),
-            ],
-        )
-        .await
-        .expect("write");
-        assert_eq!(rows_in(catalog.as_ref(), "public_orders").await, 2);
-        let letters = dead_letters(catalog.as_ref()).await;
-        assert_eq!(letters.len(), 2, "every event lands somewhere: {letters:?}");
-        assert!(
-            letters
-                .iter()
-                .all(|(reason, detail)| reason == "value_mismatch" && detail.contains("total")),
-            "{letters:?}"
-        );
-        let counted = sink.dead_letter_rows();
-        let at = |reason: Reason| counted[Reason::ALL.iter().position(|r| *r == reason).unwrap()];
-        assert_eq!(at(Reason::ValueMismatch), 2);
-        assert_eq!(counted.iter().sum::<u64>(), 2);
-        // The row holds the event as the sink received it, which is after every transform.
-        let json = column::<StringArray>(
-            &scan(catalog.as_ref(), "dead_letters").await[0],
-            "event_json",
-        )
-        .value(0)
-        .to_string();
-        let held: Event = serde_json::from_str(&json).expect("an event");
-        assert!(
-            [order(2, "1.005"), order(3, "abc")].contains(&held),
-            "{json}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_withheld_column_is_dead_lettered_not_written_null() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = open_typed(&catalog, &typed_cfg()).await;
-        let mut update = user(1);
-        update.op = Operation::Update;
-        update.after = Some(serde_json::json!({ "id": "1" }));
-        update.unavailable_columns = vec!["email".to_string()];
-        let mut key_only = user(1);
-        key_only.op = Operation::Delete;
-        key_only.after = None;
-        key_only.before = BeforeImage::KeyOnly {
-            key: serde_json::json!({ "id": "1" }),
-        };
-        write(&mut sink, &[user(1), update, key_only])
-            .await
-            .expect("write");
-        let letters = dead_letters(catalog.as_ref()).await;
-        assert_eq!(letters.len(), 1, "{letters:?}");
-        assert_eq!(letters[0].0, "unavailable_columns");
-        assert!(letters[0].1.contains("email"), "{letters:?}");
-        let batches = scan(catalog.as_ref(), "public_users").await;
-        let mut key_only_rows = Vec::new();
-        for batch in &batches {
-            let op = column::<StringArray>(batch, "_cdc_op");
-            let flag = column::<arrow_array::BooleanArray>(batch, "_cdc_key_only");
-            let email = column::<StringArray>(batch, "email");
-            for i in 0..batch.num_rows() {
-                key_only_rows.push((op.value(i).to_string(), flag.value(i), email.is_null(i)));
-            }
-        }
-        key_only_rows.sort();
-        assert_eq!(
-            key_only_rows,
-            [
-                ("delete".to_string(), true, true),
-                ("insert".to_string(), false, false)
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_truncate_is_dead_lettered() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = open_typed(&catalog, &typed_cfg()).await;
-        let mut truncate = user(1);
-        truncate.op = Operation::Truncate;
-        truncate.after = None;
-        let mut delete = user(2);
-        delete.op = Operation::Delete;
-        delete.after = None;
-        write(&mut sink, &[truncate, delete]).await.expect("write");
-        let reasons: Vec<String> = dead_letters(catalog.as_ref())
-            .await
-            .into_iter()
-            .map(|(r, _)| r)
-            .collect();
-        assert_eq!(reasons, ["no_row", "no_row"]);
-    }
-
-    /// A DDL event is not a row: the typed table follows the rows that carry the new columns.
-    /// Dead-lettered, every `ALTER TABLE` would fire the dead-letter alert.
-    #[tokio::test]
-    async fn a_schema_change_is_not_a_row_and_is_not_dead_lettered() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = open_typed(&catalog, &typed_cfg()).await;
-        let mut ddl = user(1);
-        ddl.op = Operation::SchemaChange;
-        ddl.after = None;
-        write(&mut sink, &[ddl, user(2)]).await.expect("write");
-        assert!(dead_letters(catalog.as_ref()).await.is_empty());
-        assert_eq!(
-            scan(catalog.as_ref(), "public_users").await[0].num_rows(),
-            1
-        );
-        assert_eq!(sink.dead_letter_rows().iter().sum::<u64>(), 0);
-    }
-
-    /// Another engine retyped a column: the sink never retypes it back, and dead-letters the
-    /// rows that no longer fit, naming both types.
-    #[tokio::test]
-    async fn a_retyped_column_is_dead_lettered_column_conflict() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let ns = NamespaceIdent::new("cdc".to_string());
-        catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
-        let schema = iceberg::spec::Schema::builder()
-            .with_fields(vec![
-                Arc::new(NestedField::required(
-                    1,
-                    "id",
-                    Type::Primitive(PrimitiveType::Long),
-                )),
-                Arc::new(NestedField::optional(
-                    2,
-                    "email",
-                    Type::Primitive(PrimitiveType::Long),
-                )),
-            ])
-            .build()
-            .unwrap();
-        catalog
-            .create_table(
-                &ns,
-                TableCreation::builder()
-                    .name("public_users".into())
-                    .schema(schema)
-                    .build(),
-            )
-            .await
-            .unwrap();
-        let mut sink = open_typed(&catalog, &typed_cfg()).await;
-        write(&mut sink, &[user(1)]).await.expect("write");
-        let letters = dead_letters(catalog.as_ref()).await;
-        assert_eq!(letters.len(), 1);
-        assert_eq!(letters[0].0, "column_conflict");
-        assert!(
-            letters[0].1.contains("email")
-                && letters[0].1.contains("long")
-                && letters[0].1.contains("string"),
-            "{letters:?}"
-        );
-        let email = named(catalog.as_ref(), "public_users")
-            .await
-            .metadata()
-            .current_schema()
-            .field_by_name("email")
-            .cloned()
-            .unwrap();
-        assert_eq!(
-            *email.field_type,
-            Type::Primitive(PrimitiveType::Long),
-            "never retyped"
-        );
-    }
-
-    fn outbox_event(event_type: &str, payload: serde_json::Value) -> Event {
-        serde_json::from_value(serde_json::json!({
-            "before": null,
-            "after": payload,
-            "op": "insert",
-            "source": { "source_name": "postgres", "offset": format!("outbox-{}", payload["aggregate_id"]), "timestamp": 1_000 },
-            "ts": 2_000,
-            "schema": "public",
-            "table": event_type,
-            "primary_key": ["aggregate_id"],
-            "snapshot": null,
-            "transaction": null,
-            "envelope_version": 1
-        }))
-        .expect("event")
-    }
-
-    fn outbox_cfg() -> IcebergSinkConfig {
-        let mut cfg = typed_cfg();
-        cfg.table = Some("${table}".to_string());
-        cfg.json_schemas.insert(
-            "order.placed".to_string(),
-            serde_json::json!({
-                "type": "object",
-                "required": ["amount", "placed_at"],
-                "properties": {
-                    "amount": { "type": "string", "format": "decimal", "multipleOf": 0.01 },
-                    "placed_at": { "type": "string", "format": "date-time" }
-                }
-            })
-            .to_string(),
-        );
-        cfg
-    }
-
-    #[tokio::test]
-    async fn outbox_payload_is_typed_by_its_json_schema() {
-        use arrow_array::{Decimal128Array, TimestampMicrosecondArray};
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = open_typed(&catalog, &outbox_cfg()).await;
-        let placed = outbox_event(
-            "order.placed",
-            serde_json::json!({ "aggregate_id": "order-42", "amount": "99.90", "placed_at": "2026-07-20T12:34:56.789+02:00" }),
-        );
-        let bad = outbox_event(
-            "order.placed",
-            serde_json::json!({ "aggregate_id": "order-43", "amount": "99.90", "placed_at": "2026-07-20T12:34:56.789+02:00", "coupon": "X" }),
-        );
-        write(&mut sink, &[placed, bad]).await.expect("write");
-        let batch = &scan(catalog.as_ref(), "order_placed").await[0];
-        assert_eq!(batch.num_rows(), 1);
-        assert_eq!(column::<Decimal128Array>(batch, "amount").value(0), 9990);
-        assert_eq!(
-            column::<TimestampMicrosecondArray>(batch, "placed_at").value(0),
-            1_784_543_696_789_000
-        );
-        assert_eq!(
-            column::<StringArray>(batch, "aggregate_id").value(0),
-            "order-42"
-        );
-        assert_eq!(
-            column::<StringArray>(batch, "_cdc_source_table").value(0),
-            "public.order.placed"
-        );
-        let schema = named(catalog.as_ref(), "order_placed")
-            .await
-            .metadata()
-            .current_schema()
-            .clone();
-        assert!(schema.field_by_name("amount").unwrap().required);
-        let letters = dead_letters(catalog.as_ref()).await;
-        assert_eq!(letters.len(), 1);
-        assert_eq!(letters[0].0, "unknown_field");
-        assert!(letters[0].1.contains("coupon"), "{letters:?}");
-    }
-
-    /// A key-only delete has no value for a column its JSON Schema requires. Written, the
-    /// row would be NULL in a required column, which no data file can hold.
-    #[tokio::test]
-    async fn a_key_only_row_without_a_required_column_is_dead_lettered() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = open_typed(&catalog, &outbox_cfg()).await;
-        let mut delete = outbox_event(
-            "order.placed",
-            serde_json::json!({ "aggregate_id": "order-42" }),
-        );
-        delete.op = Operation::Delete;
-        delete.before = BeforeImage::KeyOnly {
-            key: delete.after.take().expect("row"),
-        };
-        write(&mut sink, &[delete])
-            .await
-            .expect("the flush must not fail on the row");
-        let letters = dead_letters(catalog.as_ref()).await;
-        assert_eq!(letters.len(), 1, "{letters:?}");
-        assert_eq!(letters[0].0, "missing_required");
-        assert!(letters[0].1.contains("amount"), "{letters:?}");
-    }
-
-    #[tokio::test]
-    async fn an_event_type_without_a_schema_creates_no_table() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut sink = open_typed(&catalog, &outbox_cfg()).await;
-        let unknown = outbox_event(
-            "order.cancelled",
-            serde_json::json!({ "aggregate_id": "order-42" }),
-        );
-        write(&mut sink, &[unknown]).await.expect("write");
-        let letters = dead_letters(catalog.as_ref()).await;
-        assert_eq!(letters.len(), 1);
-        assert_eq!(letters[0].0, "no_shape");
-        let exists = catalog
-            .table_exists(&TableIdent::new(
-                NamespaceIdent::new("cdc".into()),
-                "order_cancelled".into(),
-            ))
-            .await
-            .unwrap();
-        assert!(!exists);
-    }
-
-    /// The first table of a flush committed, the second did not, and the process died
-    /// before the checkpoint moved. The replay skips what each table holds and delivers the
-    /// rest: every row once.
-    #[tokio::test]
-    async fn a_crash_between_two_tables_commits_delivers_the_rest() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let inner = catalog(dir.path()).await;
-        let flaky: Arc<dyn Catalog> = Arc::new(FlakyCatalog {
-            inner: inner.clone(),
-            unknown: AtomicU32::new(0),
-            refused: AtomicU32::new(1),
-            pass_first: AtomicU32::new(1),
-        });
-        let batch = [order(1, "1.00"), user(1), order(2, "2.00"), user(2)];
-        let mut sink = open_typed(&flaky, &typed_cfg()).await;
-        write(&mut sink, &batch)
-            .await
-            .expect_err("the second table's commit fails");
-        drop(sink);
-        assert_eq!(rows_in(inner.as_ref(), "public_orders").await, 2);
-        assert_eq!(rows_in(inner.as_ref(), "public_users").await, 0);
-
-        let mut sink = open_typed(&inner, &typed_cfg()).await;
-        write(&mut sink, &batch).await.expect("replay");
-        assert_eq!(rows_in(inner.as_ref(), "public_orders").await, 2);
-        assert_eq!(rows_in(inner.as_ref(), "public_users").await, 2);
-        assert_eq!(sink.resume_counts(), (2, 0));
-    }
-
-    #[test]
-    fn a_table_name_is_identifier_characters_only() {
-        let template = TopicTemplate::parse("${table}").unwrap();
-        assert_eq!(
-            table_name(&template, Some("public"), "../billing.Invoice"),
-            Ok(("___billing_Invoice".to_string(), true))
-        );
-        let template = TopicTemplate::parse("${schema}_${table}").unwrap();
-        assert_eq!(
-            table_name(&template, Some("public"), "orders"),
-            Ok(("public_orders".to_string(), false))
-        );
-    }
-
-    #[tokio::test]
-    async fn two_tables_that_meet_only_by_rewritten_characters_are_refused() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog = catalog(dir.path()).await;
-        let mut cfg = typed_cfg();
-        cfg.table = Some("${table}".to_string());
-        let mut sink = open_typed(&catalog, &cfg).await;
-        let a = shaped(
-            "postgres",
-            "a.b",
-            &[("id", "bigint")],
-            "insert",
-            serde_json::json!({ "id": "1" }),
-        );
-        let b = shaped(
-            "postgres",
-            "a_b",
-            &[("id", "bigint")],
-            "insert",
-            serde_json::json!({ "id": "2" }),
-        );
-        sink.send(&a).await.expect("first claims a_b");
-        let err = sink.send(&b).await.expect_err("refused");
-        assert!(
-            err.to_string().contains("public.a.b") && err.to_string().contains("public.a_b"),
-            "{err}"
-        );
-    }
-
-    /// A REST catalog whose token endpoint issues one-second tokens and whose namespace
-    /// listing refuses any token older than that.
-    async fn fake_rest_catalog(refuse_credential: bool) -> (String, Arc<AtomicU32>) {
-        use axum::{
-            Json, Router,
-            extract::State,
-            http::{HeaderMap, StatusCode},
-            routing::{get, post},
-        };
-        type Issued = Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>>;
-        let exchanges = Arc::new(AtomicU32::new(0));
-        let issued: Issued = Default::default();
-        let state = (
-            Arc::clone(&exchanges),
-            Arc::clone(&issued),
-            refuse_credential,
-        );
-        let app = Router::new()
-            .route("/v1/config", get(|| async { Json(serde_json::json!({"defaults": {}, "overrides": {}})) }))
-            .route(
-                "/v1/oauth/tokens",
-                post(|State((n, issued, refuse)): State<(Arc<AtomicU32>, Issued, bool)>| async move {
-                    if refuse {
-                        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({
-                            "error": "invalid_client", "error_description": "unknown client"
-                        })));
-                    }
-                    let token = format!("tok-{}", n.fetch_add(1, Ordering::SeqCst) + 1);
-                    issued.lock().unwrap().insert(token.clone(), std::time::Instant::now());
-                    (StatusCode::OK, Json(serde_json::json!({
-                        "access_token": token, "token_type": "bearer", "expires_in": 1
-                    })))
-                }),
-            )
-            .route(
-                "/v1/namespaces",
-                get(|State((_, issued, _)): State<(Arc<AtomicU32>, Issued, bool)>, headers: HeaderMap| async move {
-                    let token = headers
-                        .get("authorization")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.strip_prefix("Bearer "))
-                        .unwrap_or_default()
-                        .to_string();
-                    let fresh = issued
-                        .lock()
-                        .unwrap()
-                        .get(&token)
-                        .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1));
-                    if fresh {
-                        (StatusCode::OK, Json(serde_json::json!({"namespaces": []})))
-                    } else {
-                        (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": {
-                            "message": "token expired", "type": "NotAuthorizedException", "code": 401
-                        }})))
-                    }
-                }),
-            )
-            .with_state(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let uri = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (uri, exchanges)
-    }
-
-    async fn rest_catalog(uri: &str) -> iceberg::Result<iceberg_catalog_rest::RestCatalog> {
-        RestCatalogBuilder::default()
-            .with_auth_manager(auth::RenewingAuthManager::new("client:s3cr3t", None, None))
-            .load(
-                "test",
-                HashMap::from([(REST_CATALOG_PROP_URI.to_string(), uri.to_string())]),
-            )
-            .await
-    }
-
-    #[tokio::test]
-    async fn a_credential_token_is_renewed_before_it_expires() {
-        let (uri, exchanges) = fake_rest_catalog(false).await;
-        let catalog = rest_catalog(&uri).await.expect("catalog");
-        for _ in 0..3 {
-            catalog
-                .list_namespaces(None)
-                .await
-                .expect("an unexpired token");
-            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
-        }
-        assert!(exchanges.load(Ordering::SeqCst) >= 3, "{exchanges:?}");
-    }
-
-    #[tokio::test]
-    async fn a_refused_credential_is_reported_without_the_secret() {
-        let (uri, _) = fake_rest_catalog(true).await;
-        let err = match rest_catalog(&uri).await {
-            Ok(catalog) => catalog.list_namespaces(None).await.expect_err("refused"),
-            Err(e) => e,
-        };
-        let msg = format!("{err:?} {err}");
-        assert!(
-            msg.contains("invalid_client") && msg.contains("/v1/oauth/tokens"),
-            "{msg}"
-        );
-        assert!(!msg.contains("s3cr3t"), "{msg}");
-    }
-}
+#[path = "iceberg_tests.rs"]
+mod tests;

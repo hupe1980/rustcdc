@@ -6,26 +6,7 @@ use crate::{
     source::{helpers::now_millis, schema_catalog::row_shape_from_catalog},
 };
 
-use super::{DEFAULT_SNAPSHOT_CHUNK_SIZE, PostgresSnapshotHandle};
-
-/// Split a configured table name into `(schema, bare_table)`.
-///
-/// Snapshot tables are configured as either `"users"` or `"public.users"`. The event
-/// envelope carries the two separately — `Event::qualified_table_name()` joins them —
-/// so the schema must be stripped from `table` or the name double-qualifies.
-///
-/// Unqualified names default to `public`, matching PostgreSQL's own default
-/// `search_path` and the identity the streaming path derives from pgoutput RELATION
-/// messages. Getting this consistent is what keeps a router pattern matching the same
-/// table across the snapshot→stream transition.
-fn split_qualified_table_name(configured: &str) -> (Option<String>, String) {
-    match configured.split_once('.') {
-        Some((schema, table)) if !schema.is_empty() && !table.is_empty() => {
-            (Some(schema.to_string()), table.to_string())
-        }
-        _ => (Some("public".to_string()), configured.to_string()),
-    }
-}
+use super::{DEFAULT_SNAPSHOT_CHUNK_SIZE, PostgresSnapshotHandle, parse_table_reference};
 
 pub(super) async fn next_postgres_snapshot_chunk(
     handle: &mut PostgresSnapshotHandle,
@@ -62,8 +43,13 @@ pub(super) async fn next_postgres_snapshot_chunk(
 
         // The same identity the streaming path emits: without the key a snapshot row is an
         // unkeyed record that compaction and upserts cannot correlate with later updates, and
-        // without the schema a router for `public.users` receives no snapshot rows.
-        let (schema_name, bare_table) = split_qualified_table_name(&table_name);
+        // without the schema a router for `public.users` receives no snapshot rows. The schema
+        // stays out of the table name, which `Event::qualified_table_name` joins it to.
+        let (schema_name, bare_table) = parse_table_reference(&table_name)?;
+        let offset_key = handle.offset_key.clone();
+        let snapshot_id = handle.snapshot.snapshot_id.clone();
+        let row_offset =
+            |key: &str| offset_key.row_offset(&snapshot_id, &schema_name, &bare_table, key);
         let primary_key = if key_columns.is_empty() {
             None
         } else {
@@ -73,9 +59,8 @@ pub(super) async fn next_postgres_snapshot_chunk(
         // Derived once per table per run from the catalog read at snapshot setup. An offline
         // snapshot has no catalog, and its rows carry no shape rather than an invented one.
         if handle.tables[table_index].shape.is_none() {
-            let schema_for_shape = schema_name.as_deref().unwrap_or("public");
             handle.tables[table_index].shape = row_shape_from_catalog(
-                schema_for_shape,
+                &schema_name,
                 &bare_table,
                 &handle.tables[table_index].catalog_columns,
                 &key_columns,
@@ -91,7 +76,7 @@ pub(super) async fn next_postgres_snapshot_chunk(
                 let table = &mut handle.tables[table_index];
                 while events.len() < requested && table.next_row < table.rows.len() {
                     let row = table.rows[table.next_row].clone();
-                    let offset = format!("{table_name}:offline:{}", table.next_row);
+                    let offset = row_offset(&table.next_row.to_string());
                     table.next_row += 1;
                     table.snapshot.rows_processed += 1;
                     handle.emitted_rows += 1;
@@ -107,7 +92,7 @@ pub(super) async fn next_postgres_snapshot_chunk(
                             timestamp: now_millis(),
                         },
                         ts: now_millis(),
-                        schema: schema_name.clone(),
+                        schema: Some(schema_name.clone()),
                         table: bare_table.clone(),
                         primary_key: primary_key.clone(),
                         snapshot: Some(SnapshotMetadata {
@@ -187,11 +172,11 @@ pub(super) async fn next_postgres_snapshot_chunk(
                     op: Operation::Read,
                     source: SourceMetadata {
                         source_name: handle.source_name.clone(),
-                        offset: format!("{table_name}:{key_cursor}"),
+                        offset: row_offset(&key_cursor),
                         timestamp: now_millis(),
                     },
                     ts: now_millis(),
-                    schema: schema_name.clone(),
+                    schema: Some(schema_name.clone()),
                     table: bare_table.clone(),
                     primary_key: primary_key.clone(),
                     snapshot: Some(SnapshotMetadata {
@@ -223,12 +208,12 @@ pub(super) async fn next_postgres_snapshot_chunk(
                     op: Operation::Read,
                     source: SourceMetadata {
                         source_name: handle.source_name.clone(),
-                        offset: cursor,
+                        offset: row_offset(&cursor),
                         timestamp: now_millis(),
                     },
                     ts: now_millis(),
-                    schema: schema_name.clone(),
-                    table: table.snapshot.table.clone(),
+                    schema: Some(schema_name.clone()),
+                    table: bare_table.clone(),
                     primary_key: primary_key.clone(),
                     snapshot: Some(SnapshotMetadata {
                         snapshot_id: handle.snapshot.snapshot_id.clone(),

@@ -5,6 +5,218 @@ All notable changes to this project are documented here.
 The project is pre-1.0. Minor version bumps may contain breaking changes; each one lists
 what breaks and what to do about it.
 
+## 0.29.0
+
+A release about lost and doubtful data: every path between the source and the destination was
+audited. `rustcdc test` is new: it checks where a row goes and what is masked, without a secret
+or a connection.
+
+### Before you upgrade
+
+1. Finish or stop a blocking snapshot. Its checkpoint is not readable by this version.
+2. Check your profile with `rustcdc validate-config -c cdc.toml`.
+3. Follow the step for your source:
+   - **PostgreSQL**: keep the checkpoint and the slot. A checkpoint past the end of the server's
+     WAL, or older than a slot that had to be created, is now refused. Then
+     [take a new snapshot](https://hupe1980.github.io/rustcdc/docs/embedded-operations/#when-the-checkpoint-and-the-slot-no-longer-fit).
+     A slot that somebody else re-created is still not detected.
+   - **MySQL and MariaDB**: delete `handoff_overlap_drain_budget_ms`, and grant `LOCK TABLES` if
+     you take snapshots. On MariaDB, set `log_bin_compress = OFF`.
+   - **SQL Server**: start from a fresh checkpoint.
+   - **Snowflake source**: start from a fresh checkpoint.
+4. Clear the deduplication store, or accept repeated events across one replay window: the
+   fingerprints contain the schema now, and the ids of snapshot rows change once.
+5. Install the shipped alert rules again.
+
+### Breaking changes: configuration and routing
+
+- **Table patterns** in `when.tables`, `filter.include_tables`, mask rules and the outbox match
+  like `[[pipeline.routes]]`: case-insensitive globs on `schema.table`, where a name without a
+  schema matches in every schema. A pattern that never matched before can match now.
+  `rustcdc test` shows where a row goes.
+- **Masks** that would destroy a key are refused. Use `hmac_sha256`, which keeps equal keys equal.
+  `unwrap` must keep the key columns. `truncate` now also shortens numbers, objects and arrays, as
+  their JSON text; it used to pass them in clear.
+- **A configuration error halts** the pipeline under every `transform_error_policy`, because it
+  fails for every row of the table.
+- **Fail at load** instead of at the first event: `transactional` inside a fan-out, and invalid
+  dead-letter, Snowflake and Zerobus settings.
+- **Kafka SCRAM** is `scram_sha_256` or `scram_sha_512` only.
+- **`RUSTCDC_` variables** for text settings are taken exactly as written.
+- **Commands**: `validate-config --print-json` writes its verdict to standard error. Profiles from
+  `init` read `POSTGRES_PASSWORD`.
+
+### Breaking changes: events
+
+- **Key-changing updates** reach a keyed sink as a delete of the old key and an insert of the new
+  one in every format, not only in Debezium's.
+- **CloudEvents**: `id` ends in the operation when the event belongs to a transaction, and `source`
+  is percent-encoded.
+- **Key-only `before` images** hold the identity columns alone. Columns the source did not send
+  were `null` and are now absent.
+- **Snapshot rows** carry a digest in `source.offset` instead of the key's value. Do not parse it.
+- **DDL events**: a renamed table is a `RENAME_TABLE` event. A statement that names several tables
+  is one event per table.
+- **SQL Server**: changes with one commit LSN are one transaction, so `tx_id`, `event_index`,
+  `total_events` and the offsets of schema events change. Computed columns are no longer captured,
+  because they always arrived as `null`; drop them downstream. A snapshot refuses a key made of
+  computed or CLR columns.
+- **Snowflake source**: an event's offset is `{from}-{to}:{index}/{count}`.
+
+### Breaking changes: the pipeline stops instead of guessing
+
+- **PostgreSQL**: `SchemaMismatch` when the publication stops sending a captured table or an
+  operation, or gains a row filter. Restore it and snapshot what was missed, or restart to accept
+  it.
+- **MySQL and MariaDB**: a two-phase XA transaction on a captured table, text in a character set
+  the connector cannot decode, MariaDB with `log_bin_compress = ON`, and `gtid_mode_enabled` with a
+  checkpoint that holds no GTID set.
+- **HTTP sink**: any 3xx and every 4xx except 413, 422 and 429 halts. Redirects are not followed.
+  413 and 422 isolate the event that was refused, and 429 is retried after `Retry-After`.
+- **Snowflake sink**: a row the service rejects. Correct the table and set a new `channel`.
+- **Iceberg sink** refuses decimals above 15 digits that arrive as JSON numbers, because their
+  digits are already gone. Replayed files carry their own writer name.
+
+### Breaking changes: admin API and alerts
+
+- `signal_id` and `correlation_id` take up to 256 bytes without control characters, and a signal
+  body up to 1 MiB. The checkpoint-age gauge is absent until the first checkpoint.
+- The alerts `ShutdownCompletionErrors` and `RateLimiterContentionHigh` are removed, and `AuthAbuse`
+  is `RUSTCDCAdminRateLimited`. The conditions for checkpoint age, latency, restart recovery,
+  reconciliation, orphaned files, duplicates and a control plane that is down changed.
+
+### Breaking changes: library
+
+- **Sources**: a custom `Source` reports `source_type` for its checkpoint. Its snapshot handle
+  returns `stream_start`, without which a pipeline that stops before the first change starts at the
+  then-current position. `StreamHandle::requeue_events` is removed: cancelling a poll drops what was
+  read ahead and reads it again.
+- **Sinks**: a sink wrapper forwards `begin_batch` and `end_batch`. Code that retries a batch itself
+  calls them. `HttpSinkConfig.verify_tls` is removed; it could only be `true`.
+- **Stores**: a store whose save can still be revoked returns `true` from `awaits_external_commit`;
+  report the commit with `confirm_external_commit`. The file-mode options of `FileCheckpoint` and
+  `SchemaValidator` are removed.
+- **Checkpoints**: `MysqlOffset.binlog_pos` is a `u64`. `validate_checkpoint_progress` accepts a
+  later stream position at an unchanged event count, for the sources whose positions it can compare.
+- **Snapshots**: `IncrementalSnapshotBackend::describe_table` returns
+  `Result<Option<SnapshotTable>>`: `None` for no such table, `Err` for a failed query.
+  `IncrementalSnapshotTableState` gains `reference` and `offset_key`.
+- **WebAssembly**: `memory_limit_mb` is replaced by `max_memory_bytes` and `max_event_bytes`.
+  `WasmTransform::new` is synchronous, `transform` and `shutdown` take `&self`, and `with_module` is
+  removed.
+- **Metrics**: `OTelMetricsCollector` loses `record_events_filtered`, `record_checkpoint_offset`,
+  `record_buffer_size` and `record_snapshot_progress`, which the runtime never called.
+- **Tests**: the `deterministic_replay` harness and the fixture runner and `ConformanceSuite` of
+  `testkit` are removed. They could not find a defect in a connector. Use `testkit::verify_source`
+  and `AdapterConformanceSuite`.
+
+### Editor schema
+
+- Removed: `MysqlSourceConfig.handoff_overlap_drain_budget_ms`,
+  `MariaDbSourceConfig.handoff_overlap_drain_budget_ms`,
+  `SourceConfig.mysql.handoff_overlap_drain_budget_ms`,
+  `SourceConfig.mariadb.handoff_overlap_drain_budget_ms`,
+  `SourceConfig[type=mysql].handoff_overlap_drain_budget_ms`,
+  `SourceConfig[type=mariadb].handoff_overlap_drain_budget_ms`,
+  `SinkConfig[type=http].verify_tls`, `NamedSinkConfig[type=http].verify_tls` and
+  `FanChildConfig[type=http].verify_tls`.
+- Another type for the same valid files: `KafkaSaslMechanism`, `PostgresStateConfig.url`,
+  `RedisStateConfig.url`, `IcebergSinkConfig.json_schemas.*`,
+  `SinkConfig[type=iceberg].json_schemas.*`, `NamedSinkConfig[type=iceberg].json_schemas.*`,
+  `FanChildConfig[type=iceberg].json_schemas.*` and `IcebergRestCatalogConfig.properties.*`.
+
+### Added
+
+- `rustcdc test <FILE> -c cdc.toml` runs example events through the configured transforms and
+  routes and compares what each destination would receive. Exit codes tell a mismatch, an unusable
+  file and an unsupported configuration apart. It reads no secret, opens no connection and never
+  prints a row's value. See
+  [Testing transforms](https://hupe1980.github.io/rustcdc/docs/transforms/#5-testing-transforms).
+- PostgreSQL accepts a role that is a member of `rds_replication` in place of the `REPLICATION`
+  attribute.
+- A custom source that only streams implements four methods, and `testkit::verify_source` checks it
+  through the interruptions a pipeline meets. See
+  [Writing a source](https://hupe1980.github.io/rustcdc/docs/source-sdk/).
+- `ca_cert_file` on the HTTP sink trusts a receiver behind a private CA.
+- `max_event_bytes` limits what one event may hand to a WebAssembly module, apart from the module's
+  memory.
+- `rustcdc doctor` reports MariaDB `log_bin_compress = ON` as `binlog_events_compressed`.
+- Startup reports `when` and `filter` patterns that never matched, beside mask rules.
+
+### Fixed: changes that were lost
+
+- **Every source**
+  - The position from which streaming starts is saved before the first event. Rows written after an
+    idle first run, or after a snapshot of empty tables, were skipped by the next start.
+  - A batch whose transform, validation or poll failed, or whose poll was cancelled, is delivered by
+    a later poll. An unacknowledged batch is delivered again after `stop` and `start` of the same
+    runtime.
+  - A reconnect during a snapshot resumes it, a reconnect after one continues the stream, and
+    polling after the retry budget ran out connects again instead of returning nothing.
+  - A crash between two parts of a snapshot chunk loses neither.
+  - A stream whose tables are quiet, or whose changes are all filtered out, makes its position
+    durable at most every 30 seconds. Before, a purged binlog or CDC cleanup made the next start
+    fail, and a PostgreSQL slot kept its WAL.
+  - Two tables of the same name in different schemas no longer share a deduplication fingerprint.
+  - A schema-history file is read after its lease is taken, not before.
+- **Kafka and Iceberg**
+  - With `effectively_once`, the source is told that a change is safe only after the Kafka
+    transaction that holds its checkpoint has committed.
+  - An Iceberg append is one compare-and-swap that carries its position. A retried commit no longer
+    renumbers what it resumes.
+- **PostgreSQL**
+  - Incremental snapshots: a change that arrived while a chunk was read is delivered before the next
+    chunk, so an old row no longer follows a newer one. Keys of several columns, keys from
+    `USING INDEX`, updates that change the key and a `TRUNCATE` during a chunk are matched correctly.
+    A failed catalog query no longer drops the table, and a table's row filter survives a restart.
+  - Blocking snapshots hand over at the slot's position, read before the snapshot, so a transaction
+    committing at that moment is in one of the two.
+  - With `WalTransport::SqlPeek`, the slot is moved while idle only to a position read before the
+    peek.
+- **MySQL and MariaDB**
+  - After a failover with `gtid_mode_enabled`, the stream asked the new server to start at the old
+    server's binlog file, which was refused or skipped transactions. The request now carries the GTID
+    set alone.
+  - A transaction that ends in a `COMMIT` or `ROLLBACK` statement, or in one-phase XA, was not
+    recognised as ended, so changes to non-transactional tables did not arrive.
+  - A row committed while a snapshot opened could be in neither the snapshot nor the stream. The
+    handoff's deduplication could drop a real change; it is gone.
+  - Resuming a blocking snapshot no longer fails when the number of rows changed.
+  - A stream resumes past the tagged GTIDs of MySQL 8.4. A transaction above 4 GiB no longer wraps
+    the binlog position.
+- **SQL Server**
+  - Resuming a blocking snapshot read only the first rows of a table and skipped its end.
+  - The retention check covers every capture instance, not only the oldest, and schema events are no
+    longer cut off by `max_events_per_poll`.
+- **Snowflake source**: a restart resumes at a window's bound and an interrupted snapshot resumes
+  from its checkpoint.
+
+### Fixed: values and verdicts
+
+- A masked key no longer appears in a snapshot event's source offset.
+- A column the source did not send stays marked as such when a rule copies or renames it.
+- A batch made of whole transactions ends at a transaction boundary.
+- `ConsumerNotAcknowledging` counts from the later of the last commit and the last delivery, so a
+  quiet source is not reported.
+- A WebAssembly guest that trapped is not used again.
+- With `auto_register = false`, the Protobuf encoder no longer tries to register its schemas.
+- `validate-config` applies every producer check the Kafka client makes, without a broker.
+- PostgreSQL: slot lag and state are sampled on a busy stream too. A row above 512 MB no longer
+  stops the stream; the limit is the server's own 1 GB. Transaction ids are compared across their
+  wraparound. A server that does not prove itself at the end of a SCRAM login is refused.
+- MySQL and MariaDB: text is decoded by its column's character set, and snapshot pages compare keys
+  as their own type, so text, binary and date keys are read completely.
+- SQL Server: an unchanged `(max)` value is reported as unavailable instead of `null`, commit times
+  are UTC, and a column whose name contains a dot keeps its value.
+- MySQL and SQL Server DDL is recognised however the statement is spelled.
+- The Snowflake source honours `poll_interval_ms`.
+
+### Dependencies and performance
+
+- `wasmtime` 51.0.2 fixes three published advisories. `krafka` is 0.41 and `tokio-postgres` 0.7.19.
+- A WebAssembly transform call takes 7 to 17 % less time than in 0.28.0 (`cdc_perf`, best of four
+  alternating runs on one machine).
+
 ## 0.28.0
 
 Check your profile with `rustcdc validate-config -c cdc.toml`, then run

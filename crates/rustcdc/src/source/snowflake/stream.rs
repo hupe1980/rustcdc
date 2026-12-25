@@ -1,5 +1,7 @@
 //! The `CHANGES`-window stream handle.
 
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 
 use crate::{
@@ -30,6 +32,48 @@ pub struct SnowflakeStreamHandle {
     /// stream that had already committed anything — turning an orderly stop into a
     /// checkpoint error. Every other connector here carries the same counter.
     events_polled: u64,
+    /// When the next window may open; see [`SnowflakeSourceConfig::poll_interval_ms`].
+    next_poll: Option<Instant>,
+}
+
+/// An event's place in its window, as `source.offset` spells it: `{from}-{to}:{index}/{count}`.
+///
+/// `CHANGES` nets a window as a whole, so the only positions a stream can resume from are the
+/// two bounds, and only the last event of a window ends it.
+struct WindowPlace {
+    from: u64,
+    to: u64,
+    index: usize,
+    count: usize,
+}
+
+impl std::fmt::Display for WindowPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{}:{}/{}", self.from, self.to, self.index, self.count)
+    }
+}
+
+impl WindowPlace {
+    fn parse(offset: &str) -> Option<Self> {
+        let (window, place) = offset.split_once(':')?;
+        let (from, to) = window.split_once('-')?;
+        let (index, count) = place.split_once('/')?;
+        Some(Self {
+            from: from.parse().ok()?,
+            to: to.parse().ok()?,
+            index: index.parse().ok()?,
+            count: count.parse().ok()?,
+        })
+    }
+
+    /// Where a stream resumes once every event through this one is delivered.
+    fn resume_nanos(&self) -> u64 {
+        if self.index + 1 == self.count {
+            self.to
+        } else {
+            self.from
+        }
+    }
 }
 
 impl SnowflakeStreamHandle {
@@ -53,6 +97,7 @@ impl SnowflakeStreamHandle {
             position_nanos: start_nanos,
             tables,
             events_polled: 0,
+            next_poll: None,
         })
     }
 
@@ -82,10 +127,9 @@ impl SnowflakeStreamHandle {
         })
     }
 
-    /// The current window's position, for checkpointing.
-    fn offset(&self) -> SnowflakeOffset {
+    fn offset(&self, nanos: u64) -> SnowflakeOffset {
         SnowflakeOffset::new(
-            self.position_nanos,
+            nanos,
             self.config.database.clone(),
             self.config.schema.clone(),
         )
@@ -94,7 +138,14 @@ impl SnowflakeStreamHandle {
 
 #[async_trait]
 impl StreamHandle for SnowflakeStreamHandle {
-    async fn next_events(&mut self, _timeout_ms: u64) -> Result<Vec<Event>> {
+    async fn next_events(&mut self, timeout_ms: u64) -> Result<Vec<Event>> {
+        if let Some(due) = self.next_poll {
+            let give_up = Instant::now() + Duration::from_millis(timeout_ms);
+            tokio::time::sleep_until(due.min(give_up).into()).await;
+            if due > give_up {
+                return Ok(Vec::new());
+            }
+        }
         let upper = Self::server_now_nanos(self.executor.as_ref()).await?;
 
         // A clock that has not advanced past the last window is not an error — two polls
@@ -147,17 +198,36 @@ impl StreamHandle for SnowflakeStreamHandle {
             }
         }
 
+        let count = events.len();
+        for (index, event) in events.iter_mut().enumerate() {
+            event.source.offset = WindowPlace {
+                from: self.position_nanos,
+                to: upper,
+                index,
+                count,
+            }
+            .to_string();
+        }
         self.position_nanos = upper;
+        self.next_poll = Some(Instant::now() + Duration::from_millis(self.config.poll_interval_ms));
         self.events_polled = self.events_polled.saturating_add(events.len() as u64);
         Ok(events)
     }
 
     async fn save_position(&self, checkpoint: &mut dyn Checkpoint) -> Result<()> {
-        checkpoint.save(&self.offset(), self.events_polled).await
+        checkpoint
+            .save(&self.offset(self.position_nanos), self.events_polled)
+            .await
     }
 
     fn position_offset(&self) -> Option<Box<dyn Offset>> {
-        Some(Box::new(self.offset()))
+        Some(Box::new(self.offset(self.position_nanos)))
+    }
+
+    fn resume_offset_for(&self, event: &Event) -> Option<String> {
+        let place = WindowPlace::parse(&event.source.offset)?;
+        let encoded = self.offset(place.resume_nanos()).encode().ok()?;
+        String::from_utf8(encoded).ok()
     }
 
     async fn confirm_lsn(&mut self, _lsn: u64) -> Result<()> {

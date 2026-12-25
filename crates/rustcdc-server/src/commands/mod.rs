@@ -13,17 +13,19 @@ pub(crate) mod run;
 pub(crate) use run::tests::minimal_config as minimal_config_for_tests;
 mod snapshot;
 pub(crate) mod status;
+mod test;
 mod validate_config;
 mod webhook_keygen;
 
 use std::path::Path;
 
+use crate::config::CONFIG_SCHEMA;
 use crate::{cli::Command, error::AppError};
 
-const CONFIG_SCHEMA: &[u8] = include_bytes!("../../schema/config.json");
-
-pub async fn dispatch(command: Command, config_path: Option<&Path>) -> Result<(), AppError> {
+/// Runs `command` and returns the process's exit code.
+pub async fn dispatch(command: Command, config_path: Option<&Path>) -> Result<i32, AppError> {
     match command {
+        Command::Test(args) => return test::execute(&args, config_path),
         Command::Init(args) => init::execute(args).await,
         Command::ConfigSchema => {
             use std::io::Write;
@@ -42,4 +44,5 @@ pub async fn dispatch(command: Command, config_path: Option<&Path>) -> Result<()
         Command::Snapshot(args) => snapshot::execute(args).await,
         Command::WebhookKeygen(args) => webhook_keygen::execute(args).await,
     }
+    .map(|()| 0)
 }

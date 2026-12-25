@@ -2,10 +2,13 @@
 
 use async_trait::async_trait;
 
-use crate::core::{Error, Event, Result};
+use serde_json::{Map, Value};
+
+use crate::core::{Event, Result};
 
 pub mod field_mapping;
 pub mod filter_projection;
+mod key_guard;
 pub mod mask_hash;
 #[cfg(feature = "outbox")]
 pub mod outbox;
@@ -18,6 +21,7 @@ pub use filter_projection::{
     FilterField, FilterMode, FilterOperator, FilterProjectionConfig, FilterProjectionTransform,
     FilterRule,
 };
+pub use key_guard::KeyGuard;
 pub use mask_hash::{MaskHashConfig, MaskHashTransform, MaskRule};
 #[cfg(feature = "outbox")]
 pub use outbox::{OutboxResult, OutboxTransform};
@@ -25,16 +29,24 @@ pub use route::{RouteConfig, RouteTransform};
 pub use shape_guard::ShapeGuard;
 pub use unwrap::{UnwrapConfig, UnwrapTransform};
 
+/// The object a column holds: a JSON object, or the text of one.
+///
+/// Connectors deliver a `json`/`jsonb` column as its text; an object appears when an earlier
+/// stage or a custom source built one.
+pub fn json_object(value: &Value) -> Option<Map<String, Value>> {
+    match value {
+        Value::Object(object) => Some(object.clone()),
+        Value::String(text) => serde_json::from_str(text).ok(),
+        _ => None,
+    }
+}
+
 // ─── Rule coverage ────────────────────────────────────────────────────────────
 
 /// A configured rule that has never matched anything.
 ///
-/// # Why every pattern-matching transform reports this
-///
-/// Masking, filtering and routing all match by **pattern against a permissive default**,
-/// so a typo, an upstream column rename, or an earlier stage that moved a field disables
-/// a rule *silently*. Nothing errors; the pipeline keeps running and produces plausible
-/// output. What it does instead is the specific harm each transform exists to prevent:
+/// Masking, filtering and routing match by **pattern against a permissive default**, so a typo, an
+/// upstream column rename, or an earlier stage that moved a field disables a rule *silently*:
 ///
 /// | Transform | A rule that never fires means |
 /// |---|---|
@@ -42,14 +54,11 @@ pub use unwrap::{UnwrapConfig, UnwrapTransform};
 /// | [`FilterProjectionTransform`] | rows meant to be excluded are being delivered |
 /// | [`RouteTransform`] | events are going to the **default destination**, not the one configured |
 ///
-/// Failing closed is not the answer — it would refuse to start over a rule for an
-/// optional column, and operators would respond by deleting rules. So each rule carries a
-/// hit counter, the runtime exposes the never-fired ones as
-/// `rustcdc_transform_rules_unmatched`, and the condition becomes an alert rule rather
-/// than a log line someone has to grep for at shutdown.
+/// Failing at startup would also refuse a rule for an optional column. So each rule carries a hit
+/// counter, and the runtime exposes the never-fired ones as `rustcdc_transform_rules_unmatched`.
 ///
-/// Zero hits is only meaningful **after real traffic**. Evaluate against a representative
-/// sample, not at startup.
+/// Zero hits is only meaningful **after real traffic**. Evaluate against a representative sample,
+/// not at startup.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct UnmatchedRule {
@@ -110,23 +119,21 @@ fn warn_on_unmatched_rules(name: &str, unmatched: Vec<UnmatchedRule>) -> usize {
 ///
 /// # Why this is not `async`
 ///
-/// Every transform this crate ships — masking, filtering, projection, field mapping,
-/// routing, unwrapping, outbox — is pure CPU work over an in-memory event. When the trait
-/// was `async`, `#[async_trait]` boxed a future for each of them on **every event**:
-/// O(events × stages) heap allocations on the hottest path in the library, all to await
-/// something that never yields.
+/// Masking, filtering, projection, field mapping, routing, unwrapping and outbox are pure CPU work
+/// over an in-memory event. An `#[async_trait]` method would box a future per stage and event on
+/// the hottest path in the library, to await something that never yields.
 ///
-/// A stage that genuinely must await — a WASM sandbox, a network enrichment lookup —
-/// implements [`AsyncTransform`] instead. [`TransformPipeline`] holds both and pays the
-/// boxing cost only for the stages that need it.
+/// A stage that genuinely must await — a WASM sandbox, a network enrichment lookup — implements
+/// [`AsyncTransform`] instead. [`TransformPipeline`] holds both and pays the boxing cost only for
+/// the stages that need it.
 ///
 /// # What a transform must not do
 ///
-/// **Destroy the message key.** `Event::primary_key` names the key *columns*; the values
-/// live in the row payload. Projecting away, renaming, or re-encrypting a key column
-/// detaches the two, and the event is emitted unkeyed — log compaction stops collapsing
-/// it and upsert consumers start inserting duplicates. The pipeline rejects this rather
-/// than letting it through silently, but a transform should not attempt it.
+/// **Destroy the message key.** `Event::primary_key` names the key *columns*; the values live in
+/// the row payload. Projecting away a key column, or renaming it without renaming it in
+/// `primary_key`, detaches the two, and [`KeyGuard`] refuses the event. A stage that overwrites a
+/// key's *value* with one that no longer identifies the row is not detected;
+/// [`MaskHashTransform`] refuses its own rules that would.
 pub trait Transform: Send + Sync + std::fmt::Debug {
     /// Apply transform in-place; return true to keep event, false to drop it.
     fn apply(&self, event: &mut Event) -> Result<bool>;
@@ -210,8 +217,7 @@ pub trait AsyncTransform: Send + Sync + std::fmt::Debug {
     /// Apply to a whole batch.
     ///
     /// The default awaits [`AsyncTransform::apply`] per event. Override to amortise a
-    /// per-batch cost — a WASM stage, for instance, can acquire its instance lock once for
-    /// the batch instead of once per event.
+    /// per-batch cost, such as one remote lookup for the whole batch.
     async fn apply_batch(&self, events: &mut Vec<Event>) -> Result<()> {
         let mut kept = Vec::with_capacity(events.len());
         for mut event in std::mem::take(events) {
@@ -222,24 +228,6 @@ pub trait AsyncTransform: Send + Sync + std::fmt::Debug {
         *events = kept;
         Ok(())
     }
-}
-
-/// The error text for a stage that detached an event from its declared key.
-///
-/// One function rather than two copies: the batch path and the per-event path raise the
-/// identical condition, and the remedy has to stay true in both places.
-fn key_destroyed_message(stage: &str, event: &Event) -> String {
-    format!(
-        "{stage}: transform removed the event's primary-key values for table '{}'. The \
-         event had a resolvable key before this transform and does not after it, so it \
-         would be emitted unkeyed — breaking log compaction and upsert consumers \
-         downstream. Primary key columns are {:?}. Check whether this transform projects \
-         away, renames, or rewrites a key column; exclude the key columns from it, or set \
-         `Event::primary_key = None` in the transform if the events are genuinely keyless \
-         — declaring keylessness is allowed, silently losing a declared key is not.",
-        event.qualified_table_name(),
-        event.primary_key.as_deref().unwrap_or(&[]),
-    )
 }
 
 /// One stage of a [`TransformPipeline`], sync or async.
@@ -370,7 +358,7 @@ impl TransformPipeline {
             // key" is the right granularity and needs no per-event identity.
             let keyed_tables: std::collections::HashSet<String> = events
                 .iter()
-                .filter(|event| event.op.is_data_change() && event.has_resolvable_key())
+                .filter(|event| KeyGuard::capture(event).is_keyed())
                 .map(Event::qualified_table_name)
                 .collect();
 
@@ -385,16 +373,12 @@ impl TransformPipeline {
             if keyed_tables.is_empty() {
                 continue;
             }
-            if let Some(event) = events.iter().find(|event| {
-                event.op.is_data_change()
-                    && event.declares_key()
-                    && !event.has_resolvable_key()
+            for event in events.iter() {
+                if key_guard::is_detached(event)
                     && keyed_tables.contains(&event.qualified_table_name())
-            }) {
-                return Err(Error::TransformError(key_destroyed_message(
-                    stage.name(),
-                    event,
-                )));
+                {
+                    return Err(key_guard::destroyed(stage.name(), event));
+                }
             }
         }
 
@@ -416,10 +400,7 @@ impl TransformPipeline {
     /// a configuration problem rather than a terminal one. Also fails if a stage left the
     /// event without resolvable primary-key values.
     pub async fn apply(&self, mut event: Event) -> Result<Option<Event>> {
-        // Whether the event had a resolvable message key before any transform ran.
-        // Only meaningful for data-change events; READ/SCHEMA_CHANGE/TRUNCATE carry no
-        // row identity to preserve.
-        let key_before = event.op.is_data_change() && event.has_resolvable_key();
+        let key = KeyGuard::capture(&event);
         let shape = ShapeGuard::capture(&event);
 
         for transform in &self.transforms {
@@ -442,34 +423,7 @@ impl TransformPipeline {
                 return Ok(None);
             }
 
-            // A transform must not silently destroy the message key.
-            //
-            // `Event::primary_key` names the key *columns*; the key *values* are read
-            // out of the row payload. So any transform that removes, renames, or
-            // rewrites a primary-key column detaches the two — `primary_key_values()`
-            // starts returning `None`, `encode_key` yields `None`, and the record is
-            // emitted **unkeyed** with no error and no warning. Downstream, log
-            // compaction stops collapsing the row and upsert consumers start inserting
-            // duplicates, long after the config change that caused it.
-            //
-            // The realistic ways to hit this are all ordinary-looking config:
-            //   * `FilterProjectionConfig::include_columns` that omits the PK (the
-            //     existing guard only fires when the row becomes *empty*),
-            //   * `FieldMappingTransform` renaming a PK column,
-            //   * `MaskRule::Encrypt` on a PK column — a fresh nonce per call gives
-            //     every event for the same row a different key.
-            //
-            // Clearing `Event::primary_key` is the documented escape hatch and must
-            // therefore *not* trip this: a stage that declares the events keyless has
-            // made a deliberate, visible choice, whereas one that leaves `primary_key`
-            // naming columns the payload no longer carries has detached the two by
-            // accident. `declares_key` is what separates the two.
-            if key_before && event.declares_key() && !event.has_resolvable_key() {
-                return Err(Error::TransformError(key_destroyed_message(
-                    transform.name(),
-                    &event,
-                )));
-            }
+            key.check(transform.name(), &event)?;
         }
 
         shape.release(&mut event);

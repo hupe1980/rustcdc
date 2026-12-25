@@ -373,6 +373,7 @@ impl ReplicationStream {
         transport: &TransportConfig,
     ) -> Result<()> {
         let mut scram: Option<ScramExchange> = None;
+        let mut server_verified = false;
 
         loop {
             let message = self.read_backend_message().await?;
@@ -386,7 +387,17 @@ impl ReplicationStream {
             let mut body = message.payload.as_slice();
             let kind = read_i32(&mut body)?;
             match kind {
-                auth_kind::OK => return Ok(()),
+                auth_kind::OK => {
+                    if scram.is_some() && !server_verified {
+                        return Err(Error::SourceError(
+                            "postgres reported SCRAM authentication complete without proving it \
+                             knows the password. This is not the configured server, or something \
+                             between it and this client altered the exchange"
+                                .into(),
+                        ));
+                    }
+                    return Ok(());
+                }
 
                 auth_kind::CLEARTEXT_PASSWORD => {
                     if matches!(transport, TransportConfig::Plaintext) {
@@ -495,6 +506,7 @@ impl ReplicationStream {
                     // Mutual authentication. Skipping this would let an impostor that
                     // cannot verify our proof still complete the handshake.
                     exchange.verify_server_final(server_final)?;
+                    server_verified = true;
                 }
 
                 other => {

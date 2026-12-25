@@ -98,6 +98,8 @@ async fn start_once(image_tag: &str) -> rustcdc::Result<ContainerAsync<GenericIm
         .with_env_var("ACCEPT_EULA", "Y")
         .with_env_var("MSSQL_SA_PASSWORD", SQLSERVER_SA_PASSWORD)
         .with_env_var("MSSQL_PID", "Developer")
+        // Commit times are in the server's zone, and a server on UTC hides a missing conversion.
+        .with_env_var("TZ", "America/New_York")
         .with_startup_timeout(Duration::from_secs(240))
         .start()
         .await

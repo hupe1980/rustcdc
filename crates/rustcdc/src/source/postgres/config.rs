@@ -88,7 +88,7 @@ impl Default for PostgresSourceConfig {
             // Off by default so the connector works against PostgreSQL 16 and earlier.
             failover_slot: false,
             // The protocol logical replication was designed around. `SqlPeek` is the
-            // fallback for environments that cannot grant a replication connection.
+            // fallback where a replication connection cannot be opened, behind a pooler say.
             wal_transport: WalTransport::StreamingReplication,
             reselect_unavailable_columns: false,
             capture_logical_messages: false,

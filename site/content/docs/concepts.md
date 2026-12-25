@@ -1,29 +1,23 @@
 +++
 title = "Core concepts"
-description = "rustcdc core concepts: the change event envelope, pipeline lifecycle, at-least-once and effectively-once delivery, checkpoints, state backends, circuit breaker."
+description = "The ideas behind rustcdc: the change event, at-least-once and effectively-once delivery, transforms, checkpoints, state backends and retry behaviour."
 weight = 20
 +++
 
-rustcdc rests on four ideas the rest of the documentation assumes: the **event envelope**
-every source produces, the **delivery contract** that says what a crash can and cannot do to
-your data, the **checkpoint** that makes restarts resumable, and the **circuit breaker** that
-decides when to stop retrying. Each section states the guarantee first and its limits right
-after.
-
+A rustcdc pipeline reads **events** from a database, optionally **transforms** them, delivers them
+under a **delivery contract**, and saves its position as a **checkpoint** so that a restart
+continues where it stopped.
 
 ## 1. What does a change event look like? {#1-event-model}
 
-Every database change — an `INSERT`, `UPDATE`, `DELETE`, snapshot read, or
-schema change — is represented as a single JSON event. Events are ordered within
-a pipeline and carry enough information for consumers to reconstruct the full
-change history.
+Every insert, update, delete, snapshot row and schema change is one JSON event.
 
 ### Event envelope
 
 ```json
 {
-  "before":  { "id": 42, "status": "pending" },
-  "after":   { "id": 42, "status": "shipped" },
+  "before":  { "id": "42", "status": "pending" },
+  "after":   { "id": "42", "status": "shipped" },
   "op":      "update",
   "source":  { "source_name": "postgres", "offset": "0/1B2C3D4E", "timestamp": 1784583185586 },
   "ts":      1784583185586,
@@ -33,296 +27,217 @@ change history.
   "snapshot": null,
   "transaction": { "tx_id": 3084, "total_events": 1, "event_index": 0 },
   "envelope_version": 1,
-  "before_is_key_only": false
+  "before_is_key_only": false,
+  "shape":   { "id": "3f1c…", "schema": "public", "table": "orders", "columns": [], "primary_key": ["id"] }
 }
 ```
+
+Column values are text: every scalar is a JSON string and SQL `NULL` is `null`, so a `bigint` or
+`numeric` keeps all its digits. `shape` says how to parse them; its `columns` are left out here.
 
 ### Field reference
 
 | Field | Type | Always present | Description |
 |---|---|---|---|
-| `before` | object \| null | no | Row image **before** the change — present for `update` and `delete` when the source is configured for full replica identity |
-| `after` | object \| null | no | Row image **after** the change — present for `insert`, `update`, and `read` |
+| `before` | object \| null | no | Row image before an `update` or `delete`. What it holds [depends on the source](#before-field-availability) |
+| `after` | object \| null | no | Row image after an `insert`, `update` or `read` |
 | `op` | string | yes | `insert` \| `update` \| `delete` \| `read` \| `schema_change` \| `truncate` \| `message` |
-| `source` | object | yes | Source identity and durable position: `source_name`, `offset` (WAL LSN / binlog position — used for checkpointing), `timestamp` (source-side ms since epoch) |
-| `ts` | u64 | yes | Event timestamp — milliseconds since epoch |
-| `schema` | string \| null | no | Source schema (PostgreSQL) or database (MySQL/MSSQL), when the source provides one |
+| `source` | object | yes | `source_name`, `offset` (the position in the source's log), `timestamp` (source time, ms since epoch) |
+| `ts` | u64 | yes | Event time, milliseconds since epoch |
+| `schema` | string \| null | no | Schema (PostgreSQL, SQL Server) or database (MySQL, MariaDB) |
 | `table` | string | yes | Source table name |
 | `primary_key` | string[] \| null | no | Primary-key column names, when available |
-| `snapshot` | object \| null | no | Snapshot metadata present only during an initial table scan |
-| `transaction` | object \| null | no | Transaction metadata (`tx_id`, `total_events`, `event_index`) when the event belongs to a transaction. `total_events` is `null` when the source released the event before it knew the size, as PostgreSQL, MySQL and MariaDB do for a transaction larger than `transaction_buffer_bytes`; the events released at the commit, the transaction's last always among them, carry it |
-| `envelope_version` | u16 | yes | Canonical envelope version for compatibility checks |
-| `before_is_key_only` | bool | yes | `true` when `before` holds only primary-key columns (PostgreSQL `REPLICA IDENTITY DEFAULT`) — `before` is then not a complete row snapshot |
-| `unavailable_columns` | string[] | omitted when empty | Columns that exist on the table but are **absent** from `after` because the source could not supply them (PostgreSQL unchanged-TOAST). Absent ≠ `NULL` — see below |
-| `before_unavailable_columns` | string[] | omitted when empty | Same, for the `before` image. The two sets are tracked separately and are **not** the same: a TOASTed column that *was* modified is present in `after` but absent from `before` |
+| `snapshot` | object \| null | no | Set on snapshot rows |
+| `transaction` | object \| null | no | Transaction metadata (`tx_id`, `total_events`, `event_index`) when the event belongs to a transaction. `total_events` is `null` on events released before the commit, which happens on PostgreSQL, MySQL and MariaDB when a transaction exceeds `transaction_buffer_bytes`. The transaction's last event always carries it |
+| `envelope_version` | u16 | yes | Version of this envelope |
+| `before_is_key_only` | bool | yes | `true` when `before` holds only key columns, as with PostgreSQL `REPLICA IDENTITY DEFAULT` |
+| `unavailable_columns` | string[] | omitted when empty | Columns missing from `after` because the source did not send them. Missing is not `NULL`: [see below](#partial-row-images-unchanged-toast) |
+| `before_unavailable_columns` | string[] | omitted when empty | The same for `before`. The two lists can differ |
+| `shape` | object \| null | no | The table's columns, types and primary key for this row ([schema evolution](@/docs/schema-evolution.md#every-row-carries-its-shape)) |
 
 ### Operation types
 
 | `op` | Source | Description |
 |---|---|---|
-| `insert` | WAL / binlog | A new row was inserted |
-| `update` | WAL / binlog | An existing row was updated |
+| `insert` | WAL / binlog | A row was inserted |
+| `update` | WAL / binlog | A row was updated |
 | `delete` | WAL / binlog | A row was deleted |
-| `read` | snapshot | Row captured during initial snapshot; logically equivalent to `insert` for consumers |
-| `schema_change` | DDL log, or capture metadata | Captured DDL: `CREATE_TABLE`/`ALTER_TABLE`/`DROP_TABLE` report a change to a table. Rows do not depend on these events: each carries its own `shape`. See [Schema Evolution](@/docs/schema-evolution.md#every-row-carries-its-shape) |
-| `truncate` | WAL / binlog | PostgreSQL, MySQL and MariaDB report table truncation. SQL Server rejects TRUNCATE on CDC-enabled tables. |
-| `message` | WAL | A logical decoding message the application wrote with `pg_logical_emit_message()` — the table-free transactional outbox. PostgreSQL only, and opt-in via [`capture_logical_messages`](@/docs/config-reference.md#capture-logical-messages). `table` is the synthetic `<prefix>__messages`; `before` is always absent |
+| `read` | snapshot | An existing row read by a snapshot. Treat it as an upsert |
+| `schema_change` | DDL log, or capture metadata | A table was created, altered, dropped or renamed. Rows do not depend on these events: each carries its `shape` |
+| `truncate` | WAL / binlog | A table was truncated. SQL Server rejects `TRUNCATE` on a captured table |
+| `message` | WAL | A message written with `pg_logical_emit_message()`. PostgreSQL only, enabled by [`capture_logical_messages`](@/docs/config-reference.md#capture-logical-messages). `table` is `<prefix>__messages` |
 
 ### `before` field availability
 
-The `before` field requires full row images at the source:
-
-- **PostgreSQL** — `REPLICA IDENTITY FULL` on the table, or `USING INDEX` for a unique key. The default (`DEFAULT`) only includes primary key columns in `before` (the event then carries `before_is_key_only: true`).
-- **MySQL / MariaDB** — `binlog_row_image = FULL` in `my.cnf`.
-- **SQL Server** — full before-image is always available because CDC captures both old and new values.
+- **PostgreSQL**: the whole old row with `REPLICA IDENTITY FULL`. The default sends only the key
+  columns, and only for deletes and for updates that change the key.
+- **MySQL / MariaDB**: the whole old row. `binlog_row_image = FULL` is required.
+- **SQL Server**: the whole old row, except an old `text`, `ntext` or `image` value the change table
+  does not hold; it is listed in `before_unavailable_columns`.
 
 ### Partial row images (unchanged TOAST)
 
-PostgreSQL omits large values (roughly > 8 KB: `text`, `bytea`, `jsonb`) from the WAL
-record when an `UPDATE` does not modify them. The value cannot be recovered — reading it
-back out-of-band would race concurrent writes — so the event ships without those columns
-and lists their names in `unavailable_columns` (for `after`) and
-`before_unavailable_columns` (for `before`).
+PostgreSQL leaves a large value (roughly over 8 KB) out of its log when an `UPDATE` does not
+change it. rustcdc then leaves the column out of the event and names it in `unavailable_columns`
+or `before_unavailable_columns`.
 
-> **This is the classic CDC corruption footgun.** An absent column is *not* `NULL`.
-> A consumer that upserts full rows from `after` will write `NULL` (or the column
-> default) over a value that never changed. Consumers must exclude the listed columns
-> from the write — in SQL terms, `UPDATE … SET <present columns> WHERE <key>`, never an
-> upsert built from the full column list.
->
-> Under `REPLICA IDENTITY FULL` the hole does not reach you. pgoutput still marks the
-> unmodified column as unchanged in the new tuple, but the old tuple carries its value, and an
-> unmodified column's new value is its old one — so the connector completes `after` from the
-> same WAL record and the column is not listed. Under `DEFAULT` and `USING INDEX` there is no
-> old value to copy, and the column stays listed.
+> [!WARNING]
+> A column that is missing is not `NULL`. A consumer that writes whole rows from `after` would
+> erase a value that never changed. Write only the columns that are present:
+> `UPDATE … SET <present columns> WHERE <key>`.
 
-The two lists are tracked per image and are never merged: a TOASTed column that *was*
-modified arrives present in `after` and absent from `before`. Embedders consuming
-events in Rust should prefer `Event::row_write()`, which folds the
-availability lists and primary key into a single `Replace | Merge | Delete | Truncate |
-None` decision so the corrupting write is not expressible.
+- With `REPLICA IDENTITY FULL` the value is in the old row, so rustcdc completes `after` and lists
+  nothing.
+- `reselect_unavailable_columns` reads the value from the table by key. It is the value at that
+  moment, not at the change, and it stays missing when the row is gone by then.
+- In Rust, `Event::row_write()` returns `Replace`, `Merge`, `Delete`, `Truncate` or `None`, so a
+  partial row cannot be mistaken for a full one.
+- Iceberg's typed tables send a partial row to the dead-letter table. Its event log adds a
+  `has_complete_after_image` column.
 
-Within `rustcdc-server`, sinks forward the full envelope (the lists travel with the
-event), the Iceberg event log additionally materializes a `has_complete_after_image` column
-for cheap data-quality queries and Iceberg's typed tables dead-letter a partial row rather than
-write NULL for what the source withheld, and transforms that add or rename payload columns
-automatically reconcile the lists (see [Transforms](@/docs/transforms.md)).
+### Updates that change the primary key
 
+An `UPDATE` that changes a primary-key value is one event: `before` holds the old key and `after`
+the new one. The Kafka and HTTP sinks deliver it as a delete of the old key followed by an insert
+of the new one, in every format, so a compacted topic does not keep the old row. With
+`tombstones_on_delete` a tombstone follows the delete.
+
+The two keys may be on different partitions, so a consumer can see the insert before the delete.
+The key counts as changed only when `before` holds every key column: PostgreSQL sends the old key
+whenever it changes, and so do MySQL and MariaDB with full row images. Iceberg, Snowflake, stdout
+and file sinks record the one update event as it was captured.
 
 ## 2. How does an event move through the pipeline? {#2-pipeline-lifecycle}
 
-```
-┌─────────────┐    ┌─────────────┐    ┌───────────────┐    ┌──────────┐
-│  Source DB  │───▶│   Capture   │───▶│   Transform   │───▶│  Router  │
-└─────────────┘    └─────────────┘    └───────────────┘    └────┬─────┘
-                                                                  │
-                         ┌────────────────────────────────────────┘
-                         ▼
-                   ┌──────────┐    ┌───────────────────┐
-                   │   Sink   │───▶│  State backend    │
-                   └──────────┘    │ (checkpoint +     │
-                                   │  schema history)  │
-                                   └───────────────────┘
-```
+1. **Capture** reads PostgreSQL through a replication slot, MySQL and MariaDB as a replica of the
+   binlog, and SQL Server by polling its CDC tables.
+2. **Transform** applies [rules or a WASM module](#4-transform-pipeline) to each event.
+3. **Route** matches `schema.table` against `[[pipeline.routes]]`, top to bottom. The first match
+   names the sink. Without a match the event goes to `[sink]`.
+4. **Sink** delivers the batch.
+5. **Checkpoint** saves the position in the [state backend](#5-state-backends), and only then tells
+   the source that it may discard its log.
 
-### 1. Capture
-
-Reads from the source database change stream:
-
-- **PostgreSQL** — connects to a logical replication slot; receives events via the `pgoutput` plugin
-- **MySQL / MariaDB** — acts as a replica and reads the binlog
-- **SQL Server** — polls the SQL Server CDC change tables
-
-The capture layer translates native change records into the rustcdc event envelope described above.
-
-### 2. Transform
-
-Optional processing applied to each event before delivery. Two modes:
-
-- **Native rules** — declared in TOML, compiled into the binary
-- **WASM module** — arbitrary logic compiled to `.wasm`; runs in a bounded sandbox
-
-See the [transform pipeline section](#4-transform-pipeline) for details.
-
-### 3. Router
-
-Matches each event's `(schema, table)` against the `[[pipeline.routes]]` configuration and
-selects a named sink. Routes are evaluated top-to-bottom; the first match wins.
-If no route matches, the event is delivered to the default sink (`[sink]`).
-
-### 4. Sink
-
-Delivers batches to the target system. The sink:
-
-- Buffers events until `runtime.sink_flush_interval_events` or the sink's own batching knobs (e.g. HTTP `batch_max_delay_ms`) say to flush
-- Applies the configured delivery contract (see below)
-- Records the source offset in the state backend after successful delivery
-
-### 5. Checkpoint
-
-After a batch is delivered, rustcdc advances the checkpoint in the state backend. On
-restart, capture resumes from that checkpoint: no events are missed, and the duplicates are
-bounded as the [delivery contract](#3-delivery-contracts) states.
-
+A restart continues from the checkpoint. What can repeat depends on the
+[delivery contract](#3-delivery-contracts).
 
 ## 3. What does each delivery contract guarantee? {#3-delivery-contracts}
 
-The delivery contract controls exactly **when** the checkpoint advances relative
-to sink delivery. Set at the top level of `cdc.toml`:
+The contract says when the checkpoint moves relative to delivery. Set it at the top of `cdc.toml`:
 
 ```toml
 delivery_contract = "at_least_once"   # default
 ```
 
+| | `at_least_once` | `effectively_once` |
+|---|---|---|
+| Lost events | none | none |
+| Repeated events after a crash | every event since the last saved checkpoint | none that the destination committed |
+| Checkpoint | saved after delivery | commits together with the batch |
+| Sinks | all | transactional Kafka, Snowflake, Iceberg |
+
 ### `at_least_once` (default)
 
-| Property | Value |
-|---|---|
-| Checkpoint advances | **after** successful delivery |
-| Duplicates after a crash | Everything delivered since the last durable checkpoint can replay |
-| Data gaps | impossible |
-| Compatible sinks | all |
-
-By default the runtime checks whether a second has elapsed or 100,000 events have
-accumulated. These thresholds trigger a write at a checkpoint opportunity. A slow sink,
-large batch or delayed store can extend the replay window. The runtime confirms a source
-position only after persistence. A successful shutdown flushes pending progress.
-Use an idempotent destination. Set `checkpoint_interval_ms = 0` to persist each
-acknowledged batch, at a throughput cost.
+The checkpoint is saved about every second or every 100,000 events. A slow sink, a large batch or
+a slow state store can make the interval longer, and a clean shutdown saves it. Write to the
+destination by key so that a repeat changes nothing. `checkpoint_interval_ms = 0` saves after
+every batch and costs throughput.
 
 ### `effectively_once`
 
-| Property | Value |
-|---|---|
-| Batch atomicity at the sink | **guaranteed** — all of a batch commits, or none |
-| Duplicates during steady-state retries | impossible |
-| Duplicates after a crash | impossible on PostgreSQL, MySQL and MariaDB, including for a transaction delivered across several batches: the checkpoint inside it records how much was delivered. On SQL Server a transaction delivered in several batches (`transaction_boundary = "split"`, or larger than `max_buffer_size` under either policy) replays from its start, so its batches already committed arrive twice |
-| Data gaps | impossible |
-| Compatible sinks | Kafka (transactional), Snowflake, or Iceberg |
+A batch and its position commit together, so after a crash the destination holds both or neither.
+There are two ways:
 
-Two mechanisms reach this contract, and a pipeline may use either.
+- **A Kafka transaction.** Set `sink.type = "kafka"`, `sink.delivery_mode = "transactional"`, a
+  `sink.transactional_id` that no other pipeline uses, and `state.offset.backend = "kafka_topic"`
+  on the sink's own cluster.
+- **A position at the destination.** A Snowflake channel's offset token or a marker in each Iceberg
+  snapshot records the last committed event. After a crash the sink skips what the destination
+  already has. Any state backend works. See [Snowflake](@/docs/configuration.md#snowflake-type-snowflake)
+  and [Iceberg](@/docs/configuration.md#apache-iceberg).
 
-**A Kafka transaction** — the records and the checkpoint commit together:
+The loader refuses a configuration that cannot keep the contract, and names the sink:
 
-- `sink.type = "kafka"` with `sink.delivery_mode = "transactional"`
-- a unique `sink.transactional_id` per pipeline
-- `state.offset.backend = "kafka_topic"`, on the **same** Kafka cluster as the sink
-
-**A position recorded at the destination** — `sink.type = "snowflake"` (the channel's offset
-token) or `sink.type = "iceberg"` (a marker in each snapshot's summary), which need no Kafka at
-all and place no requirement on the state backend. Each commit names its last row as "the `n`th
-event after durable checkpoint `K`", so after a crash the sink skips exactly the rows the
-destination committed past the checkpoint, and nothing after an ordinary restart. See
-[the Snowflake sink](@/docs/configuration.md#snowflake-type-snowflake) and
-[the Iceberg sink](@/docs/configuration.md#apache-iceberg).
-
-Whichever mechanism you use, the contract is a property of the **whole pipeline**, so the
-loader also requires:
-
-- **every routed sink to carry it** — `[sink]` and every `[[sinks]]` entry a
-  `[[pipeline.routes]]` rule names. One sink that cannot honour the contract loses the
-  guarantee for every event routed to it;
-- **at most one transactional Kafka sink.** Two are two transactions, and the checkpoint
-  can be written inside at most one of them;
-- **no fan-out sink**, even when every child is a transactional Kafka sink — a transaction
-  cannot span the children.
-
-The loader rejects any other combination rather than accepting it and degrading, and names
-the sink at fault — see
-[why the state backend is not optional](#why-the-checkpoint-has-to-live-in-kafka).
+- every sink that a route can reach must support it;
+- at most one sink may be transactional Kafka, because the checkpoint fits in one transaction;
+- a fan-out sink is not allowed, because a transaction cannot span its children.
 
 #### How does a Kafka transaction carry the checkpoint? {#how-it-works}
 
-Each batch is one Kafka transaction, and the checkpoint is a record *inside* it:
+rustcdc writes the batch's records and the checkpoint record in one transaction and commits once.
+A crash before the commit discards both, and the batch is read again from the source.
 
-1. begin the transaction
-2. deliver the batch's records
-3. write the checkpoint record — into the **same** transaction
-4. commit
+#### Why does the checkpoint have to live in Kafka? {#why-the-checkpoint-has-to-live-in-kafka}
 
-One `commit_transaction` makes the data and its position durable together. A crash before
-step 4 discards both, so the batch replays from the previous position; a crash after it keeps
-both, so the batch is not replayed. Neither survives without the other.
+The source position is not a Kafka consumer offset, so it can only join the transaction as a
+record on the same cluster. Any other store would commit separately, and a crash between the two
+commits would repeat the batch. If state and sink are on different clusters, use `at_least_once`.
 
-A delivery failure aborts the transaction, so a `read_committed` consumer never sees a
-partial batch.
+#### Limits {#what-you-still-need-to-know}
 
-#### Why the checkpoint has to live in Kafka
-
-The source position is a WAL LSN or a binlog coordinate, not a Kafka consumer offset, so
-`sendOffsetsToTransaction` — the mechanism a Kafka-to-Kafka pipeline would use — does not
-apply. The only way to make the position atomic with the data is to write it as an
-ordinary record in the same transaction, and that requires it to live on the same cluster,
-produced by the same producer.
-
-Any other state backend is a second durability domain: a crash between the two commits
-would replay the batch. The loader rejects that combination.
-
-> [!NOTE]
-> The checkpoint topic must be a compacted topic on the sink's own cluster. If your sink
-> cluster and your state cluster differ, use `at_least_once` with Kafka, or an Iceberg or
-> Snowflake sink.
-
-#### Limits of a Kafka transaction {#what-you-still-need-to-know}
-
-- **Ordering across a restart.** Exactly-once does not mean the pipeline cannot pause. A
-  crash mid-batch replays that batch from the source; the records are produced again under
-  a new producer epoch, but the aborted transaction means no consumer ever saw the first
-  attempt.
-- **Consumers must read `read_committed`.** A `read_uncommitted` consumer sees aborted
-  records, and no producer-side guarantee can prevent that.
-- **The reconciliation marker still runs.** It is written before delivery and cleared after
-  the commit, and a marker surviving a restart tells you the crash landed mid-batch. It is
-  purely diagnostic — the transaction, not the marker, is what protects the data.
-
+- Kafka consumers must read with `isolation.level = read_committed`. Others see aborted records.
+- Snowflake and Iceberg skip by counting events after the checkpoint, so transforms must drop the
+  same events on a replay.
+- The contract ends at the destination. What a consumer does with an event is its own concern.
 
 ## 4. How do transforms change events? {#4-transform-pipeline}
 
-Transforms modify events before they reach the sink. Every matching rule is applied, in order.
+Transforms change or drop events before they reach the sink. Rules run in order, and every
+matching rule applies.
 
 ### Native rules
 
-Declared as `[[pipeline.transforms]]` in TOML. Each rule has an optional
-`when` predicate (table / schema / op filter) and one or more `actions`.
-
-**Available actions:**
+A `[[pipeline.transforms]]` rule has an optional `when` condition and one or more actions.
 
 | Action | Purpose |
 |---|---|
 | `filter` | Drop events that don't match `include_ops` / `include_tables` / `include_schemas`, or whose operation is in `exclude_ops` |
-| `unwrap` | Replace `after` with `after[field]` |
-| `flatten` | Merge keys from `after[field]` into `after` (with optional `prefix`) |
+| `unwrap` | Replace the row with the object in `field` |
+| `flatten` | Merge the keys of the object in `field` into the row (with optional `prefix`) |
 | `route` | Rewrite the event's routing `schema` and/or `table` |
 | `metadata_projection` | Copy source metadata into `after[target_field]` |
-| `key_shaping` | Materialise a deterministic key from `primary_key` or `fingerprint` into `after[target_field]` |
+| `key_shaping` | Write a deterministic key from `primary_key` or `fingerprint` into `after[target_field]` |
 | `mask` | Redact, truncate, SHA-256, keyed HMAC-SHA256, or AES-256-GCM encrypt/decrypt fields by dotted path |
 | `field_mapping` | Copy / rename / set / remove fields, optionally `strict` |
-| `outbox` | Unwrap the transactional-outbox pattern into the domain event it carries |
+| `outbox` | Turn an outbox row into the event it carries |
+
+`unwrap` and `flatten` read a JSON object or the text of one, which is how connectors deliver a
+`json`/`jsonb` column. They rewrite `after`, and a full `before` image that has the field. On an
+insert, update or snapshot row, a missing field or one that is not an object is a transform error.
+
+**Events without a row.** A delete or truncate has no `after`, so `metadata_projection` and
+`key_shaping` leave it unchanged, and so do `unwrap` and `flatten` when the field is not there: a
+delete whose `before` is key-only passes. Schema changes and logical messages pass too. When the
+source could not supply the field (`unavailable_columns`), `flatten` keeps it listed as
+unavailable and `unwrap` leaves the row as it is.
+
+**The key survives.** An action that removes a `primary_key` column from the row is a transform
+error naming the rule and action, as is a mask that would leave rows indistinguishable.
+`unwrap` therefore needs a document that holds the key columns; `flatten` keeps the row's own.
+Renaming a key column with `field_mapping` renames the key with it. The check is that the key
+columns are present, not that their values are unchanged: a literal `set` on a key column, or a
+WASM module that rewrites one, is not detected.
 
 **`when` predicate fields:**
 
 | Field | Type | Example |
 |---|---|---|
-| `tables` | string[] | `["public.orders", "public.cust*"]` (glob) |
-| `schemas` | string[] | `["public", "billing"]` |
+| `tables` | string[] | `["public.orders", "public.cust*"]` — case-insensitive glob on `schema.table`, as in a route; `orders` matches in any schema |
+| `schemas` | string[] | `["public", "billing"]` — whole names, ignoring case |
 | `ops` | string[] | `["insert", "update"]` |
 
-An empty `when` block matches every event.
+An empty `when` matches every event. `rustcdc_transform_rules_unmatched` reports `when`,
+`filter` and mask entries that never matched. An operation that is not an [operation type](#operation-types) is refused
+at load.
 
-Operation names in `when.ops`, `include_ops` and `exclude_ops` are checked when the
-configuration loads. They ignore case, and must be one of the values listed under
-[operation types](#operation-types); any other name is a configuration error, not a rule that
-never matches.
-
-**Example — redact a column and add metadata:**
+Mask a column and add metadata:
 
 ```toml
 [[pipeline.transforms]]
 name = "redact-email"
 
   [pipeline.transforms.when]
-  tables = ["public.customers"]
-  ops    = ["insert", "update", "read"]
+  tables = ["public.customers"]   # no `ops`: a delete carries the old row, email included
 
   [[pipeline.transforms.actions]]
   type = "mask"
@@ -341,20 +256,8 @@ name = "add-meta"
 
 ### WASM transforms
 
-A WebAssembly module expresses what native rules cannot. Any language with a
-`wasm32-unknown-unknown` target works: Rust, AssemblyScript, TinyGo and others.
-
-**When to use WASM over native rules:**
-
-| Use case | Native rules | WASM |
-|---|---|---|
-| Drop / filter events | ✅ | ✅ |
-| Redact / rename fields | ✅ | ✅ |
-| Keyed pseudonymisation (HMAC) / field encryption (AES-GCM) | ✅ | ✅ |
-| Transactional-outbox unwrapping | ✅ | ✅ |
-| Arbitrary enrichment logic | ❌ | ✅ |
-| External data lookups (in-memory cache) | ❌ | ✅ |
-| Complex routing decisions | ❌ | ✅ |
+For logic the rules cannot express, such as computed fields, compile a module for
+`wasm32-unknown-unknown` from Rust, AssemblyScript or another language:
 
 ```toml
 [pipeline.transform_runtime]
@@ -365,120 +268,68 @@ mode = "wasm"
   timeout_ms         = 50
   max_memory_bytes   = 8388608   # 8 MiB
   instance_pool_size = 4
-
-  # Optional: cooperative yield (fuel budget before yielding)
-  fuel_yield_interval = 10000
 ```
 
-The module must export:
+It exports `transform(ptr: i32, len: i32) -> i64`, receives the event as JSON and returns a new
+event or 0 to drop it. See [WASM transforms](@/docs/transforms.md).
 
-```
-transform(ptr: i32, len: i32) -> i64
-```
+`rustcdc test` checks the rules and routes against example events without a database
+([testing transforms](@/docs/transforms.md#5-testing-transforms)). It does not run modules.
 
-- Input: JSON event bytes at `ptr`/`len`
-- Output: `0` to drop the event, or `(out_ptr << 32) | out_len` to emit a modified event
-- See [Writing WASM transforms](@/docs/transforms.md) for the full ABI contract and authoring guide
-
-**Transform error policy:**
+### What happens when a transform fails?
 
 ```toml
 [runtime]
 transform_error_policy = "halt"   # halt (default) | dead_letter
 ```
 
-- `halt` — pipeline stops on transform error (safe default; prevents silent data loss)
-- `dead_letter` — records the row's table, source offset and error in `[dlq]` (required),
-  without the row, and continues
-
+- `halt` stops the pipeline.
+- `dead_letter` records the row's table, source offset and error in `[dlq]` (required),
+  without the row, and continues. A rule that is itself wrong, such as a mask that would
+  destroy a key column, still stops the pipeline: it fails on every row of the table.
 
 ## 5. Where is state stored? {#5-state-backends}
 
-rustcdc persists two things in the state backend:
+The state backend holds two things:
 
-| Item | Purpose |
+- **Checkpoint**: the last saved source position, from which a restart resumes.
+- **Schema history**: the versions of each captured table's definition.
+
+| Backend | Use it for |
 |---|---|
-| **Checkpoint** | Last confirmed source offset (WAL LSN / binlog position). Used to resume after a restart. |
-| **Schema history** | Historical DDL snapshots. Needed by MySQL/MariaDB to reconstruct event schemas after restarts. |
+| `local_fs` | One host. The default |
+| `kafka_topic` | Several hosts. A compacted topic; required for `effectively_once` with Kafka |
+| `postgresql` | Several hosts. One primary, with a lease that fences out a second writer |
+| `redis` | Several hosts. One durable primary, with the same lease |
 
-### Backends at a glance
+A new Kafka, PostgreSQL or Redis checkpoint needs `rustcdc init-state` once.
 
-| Backend | HA | Notes |
-|---|---|---|
-| `local_fs` | no | Default. Simple files under a configurable directory. |
-| `kafka_topic` | yes | Compacted Kafka topic. Suitable for Kubernetes. |
-| `postgresql` | yes | Stores state in a dedicated PostgreSQL table. |
-| `redis` | yes | Fast; suitable for low-latency pipelines. |
-
-### Migrating between backends
-
-Use `rustcdc migrate-state` to move state without restarting from scratch:
-
-```bash
-rustcdc migrate-state \
-  --source-backend local_fs \
-  --source-dir /var/lib/rustcdc/old \
-  --target-dir /var/lib/rustcdc/new \
-  --output migration-report.json
-```
-
-See the [operations guide](@/docs/operations.md#6-migrate-state) for the full procedure.
-
+`rustcdc migrate-state` copies file or Kafka state into a new directory
+([procedure](@/docs/operations.md#6-migrate-state)).
 
 ## 6. When does rustcdc stop retrying? {#6-circuit-breaker}
 
-When the source database becomes intermittently unavailable, rustcdc enters
-exponential backoff and opens a circuit breaker:
+A failed poll or delivery that may succeed later is retried with exponential backoff. After too
+many failures in a row the circuit breaker opens, waits and tries once more. When that keeps
+failing, the pipeline enters the `Error` state and `/livez` returns 503, so an orchestrator can
+restart it.
 
-```
-          ┌────────────┐   consecutive errors ≥ threshold
-          │   Closed   │──────────────────────────────────▶│
-          │ (running)  │                                    │
-          └────────────┘                              ┌─────▼──────┐
-               ▲                                      │    Open    │
-               │   probe succeeds                     │ (cooldown) │
-               │                                      └─────┬──────┘
-          ┌────┴────────┐ probe fails (max cycles)          │
-          │  Half-open  │◀──────────────────────────────────┘
-          │  (probing)  │
-          └─────────────┘
-                │ max_open_cycles exceeded
-                ▼
-           Error state → /livez → 503 → Kubernetes restart
-```
-
-**Key parameters** (all under `[runtime]`):
-
-| Parameter | Default | Description |
+| `[runtime]` key | Default | Meaning |
 |---|---|---|
-| `recoverable_error_breaker_consecutive_threshold` | `10` | Errors before opening |
-| `recoverable_error_breaker_cooldown_ms` | `30000` | Cooldown before probing |
-| `recoverable_error_breaker_max_open_cycles` | `3` | Open cycles before escalating to Error state |
-| `recoverable_error_backoff_initial_ms` | `100` | Initial retry backoff |
-| `recoverable_error_backoff_max_ms` | `5000` | Maximum retry backoff |
+| `recoverable_error_backoff_initial_ms` | `100` | First wait |
+| `recoverable_error_backoff_max_ms` | `5000` | Longest wait |
+| `recoverable_error_breaker_consecutive_threshold` | `10` | Failures before the breaker opens |
+| `recoverable_error_breaker_cooldown_ms` | `30000` | Wait before the next try |
+| `recoverable_error_breaker_max_open_cycles` | `3` | Openings before the `Error` state |
 
-After `max_open_cycles` open cycles, the pipeline transitions to `Error` state.
-`/livez` returns 503, triggering a container restart in Kubernetes.
+A retry sends the same batch again. Under `at_least_once` that can repeat events. Under
+`effectively_once` the failed attempt is discarded.
 
-**These parameters govern both halves of the pipeline.** Source poll failures and sink
-delivery failures share one policy and one breaker, so a few-second broker leader election is a
-retry, not a process exit and a replay from the last checkpoint.
+These failures are not retried, because a retry cannot succeed:
 
-A sink retry re-delivers the **same batch**. Under `at_least_once` that is duplication,
-which the contract permits; under `effectively_once` the aborted transaction discards
-the partial batch, so a `read_committed` consumer sees only the successful attempt.
+- an event larger than `runtime.max_event_bytes`;
+- a configuration error;
+- a source error that needs an operator, such as a refused login, a dropped or invalidated slot or
+  a schema mismatch ([error classification](@/docs/api.md#which-errors-does-the-runtime-retry)).
 
-Two classes of failure are deliberately **not** retried:
-
-* **Events over `runtime.max_event_bytes`.** The same event is the same size on every
-  attempt, so retrying is a loop that never makes progress and never reaches the events
-  behind it.
-* **Configuration errors.** Deterministic by nature.
-* **Source errors an operator must fix**: a refused login (`AuthFailed`), a dropped slot or
-  publication (`SlotNotFound`), an invalidated slot or a schema mismatch. PostgreSQL errors are
-  classified by their SQLSTATE; see [error classification](@/docs/api.md#which-errors-does-the-runtime-retry).
-
-A failure from a sink **flush** is classified the same way as one from a send. When
-several routed sinks fail one flush, the router reports them together under the most
-severe kind among them: a transient broker error is retried, and one terminal failure
-makes the whole flush terminal.
+When several sinks fail in one flush, the most severe failure decides.

@@ -29,7 +29,7 @@ pub(crate) fn dead_letter_reasons() -> impl Iterator<Item = &'static str> {
 }
 pub(crate) use kafka::enforce_durable_confirmation;
 pub use kafka::{KafkaSink, KafkaTransactionHandle};
-pub(crate) use kafka::{TopicWrite, kafka_builder};
+pub(crate) use kafka::{TopicWrite, kafka_builder, validate_kafka_producer};
 pub use rustcdc::sink::{FanOutChild, FanOutSinkAdapter as FanOutSink, FileJsonlSink, StdoutSink};
 pub use snowflake::SnowflakeSink;
 pub use zerobus::ZerobusSink;
@@ -830,6 +830,14 @@ impl SinkAdapter for SinkBinding {
         self.transport.transactional_checkpoint_barrier_capable()
     }
 
+    async fn begin_batch(&mut self) -> rustcdc::core::Result<()> {
+        self.transport.begin_batch().await
+    }
+
+    fn end_batch(&mut self) {
+        self.transport.end_batch();
+    }
+
     async fn begin_checkpoint_barrier(&mut self) -> rustcdc::core::Result<()> {
         self.transport.begin_checkpoint_barrier().await
     }
@@ -1254,6 +1262,33 @@ impl BuiltSink {
         match self {
             BuiltSink::Kafka(sink) => sink.transaction_handle(),
             _ => None,
+        }
+    }
+
+    pub async fn begin_batch(&mut self) -> rustcdc::core::Result<()> {
+        match self {
+            // At-least-once transports with nothing to reconcile.
+            BuiltSink::Stdout(_)
+            | BuiltSink::FileJsonl(_)
+            | BuiltSink::Kafka(_)
+            | BuiltSink::Zerobus(_) => Ok(()),
+            BuiltSink::Http(sink) => sink.begin_batch().await,
+            BuiltSink::Iceberg(sink) => sink.begin_batch().await,
+            BuiltSink::Snowflake(sink) => sink.begin_batch().await,
+            BuiltSink::Fan(sink, _) => Box::pin(sink.begin_batch()).await,
+        }
+    }
+
+    pub fn end_batch(&mut self) {
+        match self {
+            BuiltSink::Stdout(_)
+            | BuiltSink::FileJsonl(_)
+            | BuiltSink::Kafka(_)
+            | BuiltSink::Zerobus(_) => {}
+            BuiltSink::Http(sink) => sink.end_batch(),
+            BuiltSink::Iceberg(sink) => sink.end_batch(),
+            BuiltSink::Snowflake(sink) => sink.end_batch(),
+            BuiltSink::Fan(sink, _) => sink.end_batch(),
         }
     }
 

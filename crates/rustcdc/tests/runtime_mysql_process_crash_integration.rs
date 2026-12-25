@@ -344,7 +344,7 @@ async fn run_mysql_process_kill_replay_scenario(
         .await
         .map_err(|error| rustcdc::Error::SourceError(rustcdc::render_error_chain(&error)))?;
     let baseline_file: String = status.try_get(0).unwrap_or_default();
-    let baseline_pos: u32 = status.try_get::<u64, _>(1).unwrap_or(4) as u32;
+    let baseline_pos: u64 = status.try_get(1).unwrap_or(4);
     let baseline_gtid: String = sqlx::query_scalar("SELECT @@GLOBAL.GTID_EXECUTED")
         .fetch_optional(&admin_pool)
         .await

@@ -91,7 +91,9 @@ impl CdcRuntime {
             .trace_checkpoint_barrier("flushing");
 
         let durable_now = self.checkpoint_due(count as u64);
-        let mut held = self.deferred.save.take();
+        // A copy, so a commit dropped part-way leaves the deferred write owed: confirming a
+        // position to the source without it would release changes nothing durable covers.
+        let mut held = self.deferred.save.clone();
         let mut cadence = Cadence {
             store: &mut *self.config.checkpoint,
             held: &mut held,
@@ -226,28 +228,60 @@ impl CdcRuntime {
     /// confirmation failures for the caller's policy; a write failure keeps the position
     /// deferred and is the error.
     async fn flush_deferred(&mut self) -> Result<Vec<(&'static str, Error)>> {
-        if let Some((offset, committed)) = self.deferred.save.take()
-            && let Err(error) = self
-                .config
+        if let Some((offset, committed)) = self.deferred.save.clone() {
+            self.config
                 .checkpoint
                 .save(offset.as_ref(), committed)
                 .await
-        {
-            self.record_runtime_error("runtime.commit.checkpoint", &error);
-            self.deferred.save = Some((offset, committed));
-            return Err(error);
+                .inspect_err(|error| {
+                    self.record_runtime_error("runtime.commit.checkpoint", error);
+                })?;
+            self.deferred.save = None;
         }
         self.deferred.events = 0;
         self.deferred.last_durable_at = tokio::time::Instant::now();
-        self.last_checkpoint_saved_at_ms = Some(now_millis());
         self.config.checkpoint.ensure_active()?;
         let lsn = self.deferred.confirmation_lsn.take();
+        if self.config.checkpoint.awaits_external_commit() {
+            // A later position supersedes one that is still waiting.
+            self.awaiting_external_commit = lsn.or(self.awaiting_external_commit);
+            return Ok(Vec::new());
+        }
+        self.last_checkpoint_saved_at_ms = Some(now_millis());
         Ok(self.confirm_durable_position(lsn).await)
+    }
+
+    /// The transaction the last checkpoint was written into has committed.
+    ///
+    /// Only for a store whose
+    /// [`awaits_external_commit`](crate::checkpoint::Checkpoint::awaits_external_commit)
+    /// returns `true` — one that writes the checkpoint into the sink's own transaction, so
+    /// that both become durable together. Until this is called the source is not told that it
+    /// may discard what the checkpoint covers. Call it after the commit succeeded, and not
+    /// at all if the transaction was aborted: the source then keeps the changes, and a
+    /// restart reads them again. A no-op for every other store.
+    ///
+    /// # Errors
+    ///
+    /// As [`commit_ack`](Self::commit_ack), when the source cannot be told and
+    /// [`PostCommitSourceConfirmPolicy::FailFast`] is configured.
+    pub async fn confirm_external_commit(&mut self) -> Result<()> {
+        if !self.config.checkpoint.awaits_external_commit() {
+            return Ok(());
+        }
+        self.config.checkpoint.external_commit_succeeded().await?;
+        self.last_checkpoint_saved_at_ms = Some(now_millis());
+        let lsn = self.awaiting_external_commit.take();
+        let failures = self.confirm_durable_position(lsn).await;
+        self.apply_post_commit_policy(failures, 0)
     }
 
     /// Tell the source a position that is now durable here. Never called for one that is
     /// not: the source may discard what lies before it.
-    async fn confirm_durable_position(&mut self, lsn: Option<u64>) -> Vec<(&'static str, Error)> {
+    pub(super) async fn confirm_durable_position(
+        &mut self,
+        lsn: Option<u64>,
+    ) -> Vec<(&'static str, Error)> {
         let mut failures = Vec::new();
         if let Some(lsn) = lsn
             && let Some(stream) = self.stream.as_mut()
@@ -275,7 +309,7 @@ impl CdcRuntime {
         failures
     }
 
-    fn apply_post_commit_policy(
+    pub(super) fn apply_post_commit_policy(
         &self,
         post_commit_failures: Vec<(&'static str, Error)>,
         count: usize,
@@ -337,18 +371,17 @@ impl CdcRuntime {
 
         // Two kinds of snapshot reach this point, and only one needs a write here.
         //
-        // A **bulk** snapshot persists its progress through connector-native state, so its
-        // handle must checkpoint explicitly — and a missing handle with snapshot rows pending
-        // is a genuine state error worth refusing.
+        // A **bulk** snapshot persists its progress through connector-native state, so its handle
+        // must checkpoint explicitly — and a missing handle with snapshot rows pending is a genuine
+        // state error worth refusing.
         //
-        // An **incremental** snapshot has no handle at all: `start()` leaves `self.snapshot`
-        // as `None` because the driver *is* the stream. Its chunk cursors ride inside the
-        // stream's own offset (see `buffer_and_deliver`, which uses `add_boxed_event` for
-        // snapshot rows), so the commit barrier already writes them in the same atomic record
-        // as the stream position. Demanding a handle for both meant the **first commit of any
-        // incremental-snapshot row failed**, which made `with_incremental_snapshot`
-        // unusable through `CdcRuntime` — the feature worked only when driving the
-        // `StreamHandle` directly, which is what its tests did.
+        // The handle's cursor stands behind the last chunk it returned. A chunk delivered in parts
+        // may only be recorded with the last of them; a crash before that reads the whole chunk
+        // again.
+        //
+        // An **incremental** snapshot has no handle: the driver *is* the stream. Its chunk cursors
+        // ride inside the stream's own offset (see `buffer_and_deliver`), so the commit barrier
+        // already writes them in the same atomic record as the stream position.
         if self.snapshot.is_none() {
             if self.config.incremental_snapshot.is_some() {
                 return Ok(None);
@@ -358,6 +391,11 @@ impl CdcRuntime {
             );
             self.record_runtime_error("runtime.commit.snapshot_checkpoint_missing", &error);
             return Err(error);
+        }
+
+        let undelivered = self.pending_source_events.len() + self.buffered_events.len();
+        if undelivered > 0 || count < self.commit_barrier.pending_count() {
+            return Ok(None);
         }
 
         Ok(Some(
@@ -449,5 +487,13 @@ impl Checkpoint for Cadence<'_> {
 
     async fn get_committed_count(&self) -> Result<u64> {
         self.store.get_committed_count().await
+    }
+
+    fn awaits_external_commit(&self) -> bool {
+        self.store.awaits_external_commit()
+    }
+
+    async fn external_commit_succeeded(&mut self) -> Result<()> {
+        self.store.external_commit_succeeded().await
     }
 }

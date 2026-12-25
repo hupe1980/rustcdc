@@ -32,16 +32,9 @@ async fn file_checkpoint_survives_checkpoint_store_restart() {
 
 /// An incremental snapshot must resume at its chunk boundary, not from row zero.
 ///
-/// This is the end-to-end shape of the defect that made a restart re-read every
-/// configured table in full: the chunk cursors lived only in memory, so the
-/// checkpoint carried the stream position and nothing else. A restart then began
-/// each table again at row zero — an uncontrolled duplicate flood proportional to
-/// the dataset rather than to the crash window, repeating on every restart until a
-/// snapshot happened to finish inside one process lifetime.
-///
-/// The assertion that matters is the *round trip through a real durable checkpoint*:
-/// atomic write, fsync, checksum, reload, decode. A unit test on the state struct
-/// would not have caught a cursor that never reached the file.
+/// The assertion that matters is the *round trip through a real durable checkpoint*: atomic write,
+/// fsync, checksum, reload, decode. A unit test on the state struct would not catch a cursor that
+/// never reached the file.
 #[tokio::test]
 async fn incremental_snapshot_cursors_survive_a_checkpoint_round_trip() {
     use rustcdc::source::{
@@ -65,6 +58,7 @@ async fn incremental_snapshot_cursors_survive_a_checkpoint_round_trip() {
                 chunks_emitted: 10,
                 rows_emitted: 50_000,
                 condition: None,
+                ..Default::default()
             },
             IncrementalSnapshotTableState {
                 table: "public.orders".to_string(),
@@ -73,6 +67,7 @@ async fn incremental_snapshot_cursors_survive_a_checkpoint_round_trip() {
                 chunks_emitted: 3,
                 rows_emitted: 12_000,
                 condition: None,
+                ..Default::default()
             },
         ],
     };

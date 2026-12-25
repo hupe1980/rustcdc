@@ -98,6 +98,7 @@ pub struct RedisStateConfig {
     ///
     /// The URL may embed credentials; it is stored as a `SecretString` so it
     /// is redacted from logs and config-dump endpoints.
+    #[cfg_attr(test, schemars(with = "crate::config::TextOrReference"))]
     pub url: SecretString,
 
     /// Optional username for ACL authentication.
@@ -175,6 +176,7 @@ pub struct PostgresStateConfig {
     /// it is stored as a `SecretString` so it is redacted from logs and
     /// config-dump endpoints.  Use an env-var reference
     /// (`{ env = "POSTGRES_STATE_URL" }`) instead of an inline value.
+    #[cfg_attr(test, schemars(with = "crate::config::TextOrReference"))]
     pub url: SecretString,
 
     /// Bound namespace in the fixed checkpoint table.

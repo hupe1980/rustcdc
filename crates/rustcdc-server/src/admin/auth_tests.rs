@@ -138,6 +138,7 @@ fn read_auth_requires_matching_bearer_when_token_configured() {
         notification_kafka: None,
         signal_action_tx: AdminState::dormant_signal_action_tx(),
         runtime_control: Arc::new(std::sync::OnceLock::new()),
+        checkpoint_age_source: Arc::new(std::sync::OnceLock::new()),
         signal_inflight: Arc::new(DashMap::new()),
         signal_terminal_budget: std::time::Duration::from_secs(30),
         // No state directory in a hand-built state: these tests exercise the auth layer,
@@ -280,6 +281,7 @@ fn write_scope_fails_closed_when_only_read_tokens_are_configured() {
         notification_kafka: None,
         signal_action_tx: AdminState::dormant_signal_action_tx(),
         runtime_control: Arc::new(std::sync::OnceLock::new()),
+        checkpoint_age_source: Arc::new(std::sync::OnceLock::new()),
         signal_inflight: Arc::new(DashMap::new()),
         signal_terminal_budget: std::time::Duration::from_secs(30),
         // No state directory in a hand-built state: these tests exercise the auth layer,
@@ -411,6 +413,7 @@ fn read_scope_fails_closed_when_no_read_tokens_are_configured() {
         notification_kafka: None,
         signal_action_tx: AdminState::dormant_signal_action_tx(),
         runtime_control: Arc::new(std::sync::OnceLock::new()),
+        checkpoint_age_source: Arc::new(std::sync::OnceLock::new()),
         signal_inflight: Arc::new(DashMap::new()),
         signal_terminal_budget: std::time::Duration::from_secs(30),
         // No state directory in a hand-built state: these tests exercise the auth layer,
@@ -550,6 +553,7 @@ fn token_lifecycle_enforces_expiry_and_revocation() {
         notification_kafka: None,
         signal_action_tx: AdminState::dormant_signal_action_tx(),
         runtime_control: Arc::new(std::sync::OnceLock::new()),
+        checkpoint_age_source: Arc::new(std::sync::OnceLock::new()),
         signal_inflight: Arc::new(DashMap::new()),
         signal_terminal_budget: std::time::Duration::from_secs(30),
         // No state directory in a hand-built state: these tests exercise the auth layer,
@@ -709,6 +713,7 @@ fn stale_manifest_policy_blocks_authorization() {
         notification_kafka: None,
         signal_action_tx: AdminState::dormant_signal_action_tx(),
         runtime_control: Arc::new(std::sync::OnceLock::new()),
+        checkpoint_age_source: Arc::new(std::sync::OnceLock::new()),
         signal_inflight: Arc::new(DashMap::new()),
         signal_terminal_budget: std::time::Duration::from_secs(30),
         // No state directory in a hand-built state: these tests exercise the auth layer,
@@ -870,6 +875,52 @@ fn manifest_refresh_failure_keeps_cached_tokens_until_staleness_threshold() {
     );
 }
 
+/// Staleness is about the last successful check, not about the file's last change: a
+/// manifest nobody rotates must not lock the admin API out.
+#[test]
+fn an_unchanged_manifest_that_still_verifies_stays_fresh() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("admin-token-manifest.json");
+    let key = SigningKey::from_bytes(&[0x51; 32]);
+    write_signed_manifest(
+        &path,
+        &key,
+        vec![auth_token_manifest("ops", "token", &["read", "write"])],
+    );
+    let trusted_keys = vec![key.verifying_key()];
+    let (read_tokens, write_tokens) =
+        load_auth_tokens_from_manifest(&path, &trusted_keys).expect("initial manifest load");
+    let mut state = AuthState {
+        read_tokens,
+        write_tokens,
+        source: AuthSource::Manifest {
+            path: path.clone(),
+            trusted_public_keys: trusted_keys,
+            refresh_interval: Duration::ZERO,
+            max_staleness: Some(Duration::from_secs(120)),
+        },
+        manifest_version: 1,
+        manifest_reload_ok: true,
+        manifest_stale_blocked: false,
+        last_reload_at: Some(SystemTime::now() - Duration::from_secs(121)),
+        last_reload_error: None,
+        last_observed_mtime: file_modified_time(&path).expect("stat manifest"),
+        last_refresh_attempt: None,
+        revoked_token_hits_total: 0,
+    };
+
+    state.maybe_refresh_manifest();
+    assert!(!state.manifest_stale_blocked, "the file was just verified");
+    assert_eq!(state.manifest_version, 1, "nothing changed");
+
+    // The guard still fires: once the file is gone, nothing renews the freshness.
+    std::fs::remove_file(&path).expect("remove");
+    state.last_reload_at = Some(SystemTime::now() - Duration::from_secs(121));
+    state.maybe_refresh_manifest();
+    assert!(!state.manifest_reload_ok);
+    assert!(state.manifest_stale_blocked);
+}
+
 #[test]
 fn manifest_refresh_failure_blocks_when_staleness_budget_is_exceeded() {
     let mut state = AuthState {
@@ -1019,6 +1070,7 @@ fn readyz_auth_mode_can_allow_loopback_unauthenticated_probes() {
         notification_kafka: None,
         signal_action_tx: AdminState::dormant_signal_action_tx(),
         runtime_control: Arc::new(std::sync::OnceLock::new()),
+        checkpoint_age_source: Arc::new(std::sync::OnceLock::new()),
         signal_inflight: Arc::new(DashMap::new()),
         signal_terminal_budget: std::time::Duration::from_secs(30),
         // No state directory in a hand-built state: these tests exercise the auth layer,

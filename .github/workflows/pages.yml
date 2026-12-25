@@ -13,10 +13,9 @@ on:
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
+# The deploy job alone may publish; the build runs third-party code.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # Let a running deploy finish rather than cancelling it: a cancelled deploy can leave
 # the published site on a half-uploaded artifact.
@@ -30,6 +29,9 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read   # configure-pages reads the site's base URL
     steps:
       - uses: actions/checkout@v4
       - name: install zola
@@ -50,6 +52,9 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

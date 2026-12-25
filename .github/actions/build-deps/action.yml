@@ -17,16 +17,8 @@ runs:
         PACKAGES: ${{ inputs.packages }}
       run: |
         set -euo pipefail
-        # `apt-get update` fails the whole step when any *one* configured repository is
-        # unhealthy, and the hosted runner image registers third-party repositories —
-        # Google Chrome and Microsoft — that nothing in this workflow installs from. On
-        # 2026-09-09 a bad publish on Google's CDN (a hash-sum mismatch on
-        # `dl.google.com/linux/chrome-stable`) failed the Clippy job, having fetched every
-        # Ubuntu index it actually needed without trouble.
-        #
-        # Every package this repository installs comes from Ubuntu's archive, so dropping
-        # the lists we never read puts that class of outage out of reach rather than
-        # leaving CI to be re-run until someone else's mirror recovers.
+        # `apt-get update` fails when any one configured repository is unhealthy, and the
+        # hosted image registers third-party ones that nothing here installs from.
         sudo rm -f /etc/apt/sources.list.d/google-chrome.* \
                    /etc/apt/sources.list.d/microsoft-prod.*
         sudo apt-get update

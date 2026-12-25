@@ -1,33 +1,16 @@
 //! The Snowflake sink's contract, driven against a fake of the Snowpipe Streaming API.
 //!
-//! Deliberately **not** named `integration_*`: it needs no container, no account and no
-//! environment variable, and it runs on every `cargo test`. The `integration_*` suites are
-//! the ones that manage a real dependency and are pinned to the CI matrix by
-//! `tests/architecture.rs`; calling this one of them would misdescribe what it proves.
-//!
-//! # Why a fake rather than an account-gated suite
-//!
-//! A Snowflake sink cannot be exercised against the real service without an account, and
-//! this project has just spent a round establishing that an env-gated test nobody runs is
-//! worse than no test — it reports success. So the properties that make this sink *correct*
-//! are asserted against a local fake instead, and they run on every `cargo test`.
-//!
-//! That is not a consolation prize. Snowpipe Streaming is a plain HTTP API with a documented
-//! error vocabulary, and every claim this sink makes is a claim about **how it reacts to
-//! that API**:
+//! Not named `integration_*`: it needs no container, account or environment variable, and runs on
+//! every `cargo test`. A fake can do on demand what a real account cannot:
 //!
 //! * a `200` from `Append Rows` is *not* durability, so `flush` must keep waiting;
-//! * a commit that never lands must fail the flush, or the pipeline checkpoints past rows a
-//!   channel reopen would discard;
+//! * a commit that never lands must fail the flush, or the pipeline checkpoints past rows a channel
+//!   reopen would discard;
 //! * `STALE_CONTINUATION_TOKEN_SEQUENCER` must reopen the channel rather than fail;
 //! * a channel reopened with a committed offset token must skip the replayed rows.
 //!
-//! A fake can be made to do all four on demand. A real account cannot — you cannot ask
-//! Snowflake to withhold a commit, and the stale-sequencer path needs a second writer.
-//!
-//! What the fake cannot prove is that the request shapes match the real service. That is
-//! covered by pinning them here against the published reference, and it is the gap a live
-//! suite would close — recorded in the coverage table rather than glossed over.
+//! What the fake cannot prove is that the request shapes match the real service. They are pinned
+//! here against the published reference.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -63,6 +46,19 @@ struct FakeState {
     never_commit: bool,
     /// Reported by the next status poll.
     rows_error_count: u64,
+    /// The end offset of the last append with a rejected row.
+    last_error_offset_upper_bound: Option<String>,
+    /// Rejects the rows of the next append, whose offset still commits: Snowflake's
+    /// `ON_ERROR = CONTINUE`.
+    reject_next_append: bool,
+    /// Appends after this many stay buffered: accepted, not committed.
+    withhold_after_appends: Option<usize>,
+    /// The first append commits only once a second one arrives.
+    land_late: bool,
+    /// Accepted appends that have not committed; a reopen discards them.
+    buffered: Vec<(String, Option<String>)>,
+    /// What the table holds: one NDJSON line per committed row.
+    table: Vec<String>,
     open_calls: u32,
     token_exchanges: u32,
     /// What the sink put in `Authorization` when exchanging its credential.
@@ -111,6 +107,7 @@ async fn open_channel(
 ) -> impl IntoResponse {
     let mut fake = lock(&state);
     fake.open_calls += 1;
+    fake.buffered.clear();
     // A reopen mints a fresh continuation token — that is what makes the old one stale.
     fake.continuation = format!("continuation-{}", fake.open_calls);
     let committed = fake.committed_offset_token.clone();
@@ -128,7 +125,8 @@ async fn open_channel(
                 "last_committed_offset_token": committed,
                 "rows_inserted": 0,
                 "rows_parsed": 0,
-                "rows_error_count": 0,
+                "rows_error_count": fake.rows_error_count,
+                "last_error_offset_upper_bound": fake.last_error_offset_upper_bound,
             }
         })),
     )
@@ -140,6 +138,15 @@ struct AppendQuery {
     continuation_token: String,
     #[serde(rename = "endOffsetToken")]
     end_offset_token: Option<String>,
+}
+
+fn commit_buffered(fake: &mut FakeState) {
+    for (body, end) in std::mem::take(&mut fake.buffered) {
+        fake.table.extend(body.lines().map(str::to_string));
+        if end.is_some() {
+            fake.committed_offset_token = end;
+        }
+    }
 }
 
 async fn append_rows(
@@ -170,7 +177,18 @@ async fn append_rows(
         );
     }
 
-    fake.appends.push(body);
+    if fake.land_late {
+        commit_buffered(&mut fake);
+    }
+    fake.appends.push(body.clone());
+    if std::mem::take(&mut fake.reject_next_append) {
+        fake.rows_error_count += body.lines().count() as u64;
+        fake.last_error_offset_upper_bound = query.end_offset_token.clone();
+        fake.buffered
+            .push((String::new(), query.end_offset_token.clone()));
+    } else {
+        fake.buffered.push((body, query.end_offset_token.clone()));
+    }
     if let Some(end) = query.end_offset_token.clone() {
         fake.append_end_offsets.push(end);
     }
@@ -204,9 +222,12 @@ async fn bulk_channel_status(
     // durability wait a real wait rather than an assertion about an already-true value.
     if !fake.never_commit
         && fake.polls >= fake.commit_after_polls
-        && let Some(end) = fake.append_end_offsets.last().cloned()
+        && fake
+            .withhold_after_appends
+            .is_none_or(|limit| fake.appends.len() <= limit)
+        && (!fake.land_late || fake.appends.len() > 1)
     {
-        fake.committed_offset_token = Some(end);
+        commit_buffered(&mut fake);
     }
 
     let channel = body["channel_names"][0]
@@ -215,6 +236,7 @@ async fn bulk_channel_status(
         .to_string();
     let committed = fake.committed_offset_token.clone();
     let rows_error_count = fake.rows_error_count;
+    let last_error_offset_upper_bound = fake.last_error_offset_upper_bound.clone();
 
     (
         StatusCode::OK,
@@ -226,6 +248,7 @@ async fn bulk_channel_status(
                     "rows_inserted": 0,
                     "rows_parsed": 0,
                     "rows_error_count": rows_error_count,
+                    "last_error_offset_upper_bound": last_error_offset_upper_bound,
                     "last_error_message": if rows_error_count > 0 {
                         serde_json::Value::String("column TS is not a TIMESTAMP".to_string())
                     } else {
@@ -336,6 +359,52 @@ fn token(checkpoint: u64, index: u64, id: u64) -> String {
     format!("{checkpoint}:{index}:{digest}")
 }
 
+/// The source offsets of the rows the table holds, in commit order.
+fn table_offsets(state: &Shared) -> Vec<String> {
+    lock(state)
+        .table
+        .iter()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).expect("json row");
+            row["source"]["offset"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+fn offsets(ids: std::ops::RangeInclusive<u64>) -> Vec<String> {
+    ids.map(|id| format!("0/{id:04X}")).collect()
+}
+
+/// One attempt at a batch, the way the run loop makes it.
+async fn deliver(
+    router: &mut rustcdc_server::pipeline::router::TableRouter,
+    events: &[Event],
+    flush_interval: usize,
+    flush_timeout_ms: u64,
+) -> Result<(), rustcdc_server::error::AppError> {
+    let transforms = rustcdc_server::pipeline::transform::TransformPipeline::from_config(
+        Default::default(),
+        Vec::new(),
+    )
+    .expect("pipeline");
+    rustcdc_server::runtime::batch::process_batch_events(
+        router,
+        events.to_vec(),
+        &transforms,
+        1,
+        flush_interval,
+        16,
+        5_000,
+        flush_timeout_ms,
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
 fn rows_appended(state: &Shared) -> usize {
     lock(state)
         .appends
@@ -437,12 +506,12 @@ async fn a_commit_that_never_lands_fails_the_flush_rather_than_advancing() {
 async fn server_side_row_errors_fail_the_flush() {
     let state: Shared = Arc::new(Mutex::new(FakeState {
         never_commit: true,
-        rows_error_count: 2,
         ..Default::default()
     }));
     let addr = start_fake(Arc::clone(&state)).await;
     let mut router = build_router(addr).await;
     router.preflight_check().await.expect("preflight");
+    lock(&state).rows_error_count = 2;
 
     router.send(&event(1)).await.expect("send");
     let error = router.flush().await.expect_err("row errors must fail");
@@ -647,57 +716,197 @@ async fn a_stale_append_of_a_batch_already_committed_is_not_repeated() {
     assert_eq!(rows_appended(&state), 0, "Snowflake already had the batch");
 }
 
-/// **The duplicate this sink very nearly shipped.**
+/// **A batch of several flushes, retried.**
 ///
-/// `runtime.sink_flush_timeout_ms` defaults to 60 s and `commit_timeout_ms` defaulted to the
-/// same, so the runtime's `tokio::time::timeout` would usually win the race and **drop the
-/// `flush` future mid-wait**. The buffer had already been taken and appended; the run loop
-/// then retried the whole batch; the resume filter was long since disarmed — and the rows
-/// went to Snowflake twice. In the one sink that advertises `effectively_once`.
-///
-/// This drives that sequence exactly: append, abandon the wait, then re-send the same
-/// events as the run loop does. The rows must not be appended a second time.
+/// The first flush of the batch committed, the second was abandoned by the runtime's own
+/// `sink_flush_timeout_ms`, and the run loop re-sends the whole batch. No row may land twice,
+/// and the channel's token must still count the events the source has: one that counts more
+/// makes the next replay skip events Snowflake never got.
 #[tokio::test]
-async fn a_retry_after_an_abandoned_commit_wait_does_not_append_twice() {
+async fn a_retried_batch_of_several_flushes_lands_once_and_a_replay_loses_nothing() {
     let state: Shared = Arc::new(Mutex::new(FakeState {
-        // Withhold the commit long enough that the caller gives up on the wait…
-        commit_after_polls: u32::MAX,
+        withhold_after_appends: Some(1),
         ..Default::default()
     }));
     let addr = start_fake(Arc::clone(&state)).await;
     let mut router = build_router(addr).await;
     router.preflight_check().await.expect("preflight");
+    let batch: Vec<Event> = (1..=4).map(event).collect();
 
-    for id in 0..3 {
-        router.send(&event(id)).await.expect("send");
-    }
-    // …and abandon the flush the way the runtime's own timeout does: by dropping it.
-    let abandoned = tokio::time::timeout(Duration::from_millis(200), router.flush()).await;
-    assert!(abandoned.is_err(), "the flush must still have been waiting");
-
-    assert_eq!(lock(&state).appends.len(), 1, "one append so far");
-
-    // Snowflake did commit after all — the wait was simply abandoned too early.
-    {
-        let mut fake = lock(&state);
-        fake.committed_offset_token = Some(token(0, 3, 2));
-        fake.commit_after_polls = 0;
-    }
-
-    // The run loop retries the whole batch.
-    for id in 0..3 {
-        router.send(&event(id)).await.expect("send");
-    }
-    router.flush().await.expect("the retry must succeed");
-
-    let fake = lock(&state);
+    let error = deliver(&mut router, &batch, 2, 200)
+        .await
+        .expect_err("the second flush is abandoned");
+    assert!(error.is_recoverable(), "{error}");
+    lock(&state).withhold_after_appends = None;
+    deliver(&mut router, &batch, 2, 5_000).await.expect("retry");
+    assert_eq!(table_offsets(&state), offsets(1..=4));
     assert_eq!(
-        fake.appends.len(),
-        1,
-        "the retry must append nothing: all three rows were already committed, and \
-         re-appending them is the duplicate this reconciliation exists to prevent.\n{:?}",
-        fake.appends
+        lock(&state).committed_offset_token,
+        Some(token(0, 4, 4)),
+        "four events after checkpoint 0, not more"
     );
+
+    // Killed before the checkpoint moved: the replay starts at checkpoint 0 and brings more.
+    let mut restarted = build_router(addr).await;
+    restarted.preflight_check().await.expect("preflight");
+    let replay: Vec<Event> = (1..=6).map(event).collect();
+    deliver(&mut restarted, &replay, 2, 5_000)
+        .await
+        .expect("replay");
+    assert_eq!(table_offsets(&state), offsets(1..=6));
+}
+
+/// **An append whose commit is merely late.**
+///
+/// The commit wait was abandoned and the rows are still in flight. Asking the channel what
+/// it committed answers "nothing yet"; re-appending on that answer lands both copies. Only a
+/// reopen settles it, because it discards what has not committed.
+#[tokio::test]
+async fn a_commit_that_lands_after_the_retry_began_is_not_doubled() {
+    let state: Shared = Arc::new(Mutex::new(FakeState {
+        withhold_after_appends: Some(0),
+        land_late: true,
+        ..Default::default()
+    }));
+    let addr = start_fake(Arc::clone(&state)).await;
+    let mut router = build_router(addr).await;
+    router.preflight_check().await.expect("preflight");
+    let batch: Vec<Event> = (1..=3).map(event).collect();
+
+    deliver(&mut router, &batch, 100, 200)
+        .await
+        .expect_err("the commit wait is abandoned");
+    lock(&state).withhold_after_appends = None;
+    deliver(&mut router, &batch, 100, 5_000)
+        .await
+        .expect("retry");
+    assert_eq!(table_offsets(&state), offsets(1..=3));
+}
+
+/// Fails its first event, then accepts everything.
+struct FailsOnce(bool);
+
+impl rustcdc::sink::SinkAdapter for FailsOnce {
+    async fn send(&mut self, _event: &Event) -> rustcdc::core::Result<()> {
+        if std::mem::replace(&mut self.0, true) {
+            return Ok(());
+        }
+        Err(rustcdc::core::Error::SourceError("connection reset".into()))
+    }
+    async fn flush(&mut self) -> rustcdc::core::Result<()> {
+        Ok(())
+    }
+    async fn close(&mut self) -> rustcdc::core::Result<()> {
+        Ok(())
+    }
+    fn name(&self) -> &str {
+        "fails-once"
+    }
+}
+
+/// **Another route's failure retries this sink's rows too.**
+///
+/// The channel is healthy and hears of no error, committed rows and buffered rows alike.
+#[tokio::test]
+async fn a_batch_retried_because_another_route_failed_lands_once() {
+    for flush_interval in [1, 100] {
+        let state: Shared = Arc::new(Mutex::new(FakeState::default()));
+        let addr = start_fake(Arc::clone(&state)).await;
+        let binding = rustcdc_server::sink::build_binding(
+            &sink_config(addr),
+            &rustcdc_server::sink::SinkBuildContext::new(1 << 20),
+        )
+        .await
+        .expect("snowflake binding");
+        let mut router = rustcdc_server::pipeline::router::TableRouter::builder("router")
+            .default(rustcdc::sink::BoxedSink::new(binding))
+            .route(
+                "public.audit",
+                rustcdc::sink::BoxedSink::new(FailsOnce(false)),
+            )
+            .build()
+            .expect("router");
+        router.preflight_check().await.expect("preflight");
+        let mut audit = event(9);
+        audit.table = "audit".to_string();
+        let batch = [event(1), event(2), audit, event(3)];
+
+        deliver(&mut router, &batch, flush_interval, 5_000)
+            .await
+            .expect_err("the audit route fails");
+        deliver(&mut router, &batch, flush_interval, 5_000)
+            .await
+            .expect("retry");
+        assert_eq!(
+            table_offsets(&state),
+            offsets(1..=3),
+            "flush interval {flush_interval}"
+        );
+        assert_eq!(
+            lock(&state).committed_offset_token,
+            Some(token(0, 3, 3)),
+            "flush interval {flush_interval}"
+        );
+    }
+}
+
+/// **A rejected row is not a delivered row.**
+///
+/// Snowflake's committed offset token moves past rows it rejected. Reading the token alone
+/// checkpoints past them; retrying skips them, because the token covers them. So the sink
+/// stops, and a restart whose replay would skip them stops too.
+#[tokio::test]
+async fn a_row_snowflake_rejected_stops_delivery_and_stays_stopped_after_a_restart() {
+    let state: Shared = Arc::new(Mutex::new(FakeState {
+        reject_next_append: true,
+        ..Default::default()
+    }));
+    let addr = start_fake(Arc::clone(&state)).await;
+    let durable = DurableCheckpoint::default();
+    let mut router = build_router_at(addr, &durable).await;
+    router.preflight_check().await.expect("preflight");
+
+    let error = deliver(&mut router, &[event(1)], 100, 5_000)
+        .await
+        .expect_err("a rejected row must not count as delivered");
+    assert!(!error.is_recoverable(), "a retry would skip it: {error}");
+    assert!(error.to_string().contains("row error"), "{error}");
+
+    let mut restarted = build_router_at(addr, &durable).await;
+    restarted.preflight_check().await.expect("preflight");
+    let error = deliver(&mut restarted, &[event(1), event(2)], 100, 5_000)
+        .await
+        .expect_err("the replay would skip the rejected row");
+    assert!(error.to_string().contains("rejected"), "{error}");
+
+    // Once the checkpoint is past them they are history, not a reason to stop.
+    durable.set(1);
+    let mut later = build_router_at(addr, &durable).await;
+    later.preflight_check().await.expect("preflight");
+    deliver(&mut later, &[event(2)], 100, 5_000)
+        .await
+        .expect("rows after the checkpoint");
+}
+
+/// An oversized row is that row's fault: with a dead-letter queue it is recorded and the
+/// pipeline goes on.
+#[tokio::test]
+async fn an_oversized_event_is_dead_letterable() {
+    let state: Shared = Arc::new(Mutex::new(FakeState::default()));
+    let addr = start_fake(Arc::clone(&state)).await;
+    let binding = rustcdc_server::sink::build_binding(
+        &sink_config(addr),
+        &rustcdc_server::sink::SinkBuildContext::new(64),
+    )
+    .await
+    .expect("snowflake binding");
+    let mut router = rustcdc_server::pipeline::router::single(binding);
+    router.preflight_check().await.expect("preflight");
+
+    let error = deliver(&mut router, &[event(1)], 100, 5_000)
+        .await
+        .expect_err("over the limit");
+    assert!(error.is_dead_letterable(), "{error:?}");
 }
 
 /// The body must be NDJSON: one JSON text per line, each terminated by `\n`.
@@ -754,12 +963,10 @@ async fn closing_flushes_but_leaves_the_channel_intact() {
 
 /// **The credential must travel in `Authorization`, labelled.**
 ///
-/// This one was very nearly shipped wrong. The Snowpipe Streaming reference lists only
-/// `grant_type` and `scope` in the token-exchange *body*, and an earlier draft put the JWT
-/// there as an `assertion=` parameter — where Snowflake ignores it. The credential goes in
-/// the `Authorization` header, and the `X-Snowflake-Authorization-Token-Type` header names
-/// what kind it is; omit that and Snowflake assumes `OAUTH` and rejects a key-pair JWT with
-/// an error about the wrong thing.
+/// The Snowpipe Streaming reference lists only `grant_type` and `scope` in the token-exchange
+/// *body*; a JWT there as an `assertion=` parameter is ignored. The
+/// `X-Snowflake-Authorization-Token-Type` header names what kind it is; omit that and Snowflake
+/// assumes `OAUTH` and rejects a key-pair JWT with an error about the wrong thing.
 #[tokio::test]
 async fn the_credential_is_sent_as_a_labelled_authorization_header() {
     let state: Shared = Arc::new(Mutex::new(FakeState::default()));

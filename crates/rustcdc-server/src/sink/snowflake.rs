@@ -11,8 +11,8 @@
 //!
 //! `Append Rows` returning `200` means Snowflake *buffered* the rows, and reopening a
 //! channel **discards uncommitted buffered rows**. A flush that returned on the append would
-//! let the pipeline checkpoint past rows that vanish on the next restart. So `flush` appends
-//! and then waits for `last_committed_offset_token` to reach the batch, bounded by
+//! let the pipeline checkpoint past rows that vanish on the next restart. So a full buffer is
+//! only appended, and `flush` waits for `last_committed_offset_token` to reach the batch, bounded by
 //! `commit_timeout_ms` — which the loader keeps below `runtime.sink_flush_timeout_ms`, or
 //! the runtime cancels the wait after the rows are sent.
 //!
@@ -101,6 +101,9 @@ struct ChannelStatus {
     rows_error_count: u64,
     #[serde(default)]
     last_error_message: Option<String>,
+    /// The end offset token of the last append with a rejected row.
+    #[serde(default)]
+    last_error_offset_upper_bound: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,14 +154,17 @@ pub struct SnowflakeSink {
     /// `endOffsetToken`.
     pending: Vec<u8>,
     pending_rows: usize,
-    pending_end_offset: Option<String>,
-    pending_since: Option<Instant>,
-    /// End offset of an append whose commit this process never saw confirmed.
-    ///
-    /// Set before the wait, so a `flush` future dropped by the runtime's own
-    /// `sink_flush_timeout_ms` still leaves the marker — without which that cancellation
-    /// produced duplicate rows on the retry.
-    unconfirmed_end_offset: Option<String>,
+    pending_end: Option<Position>,
+    /// The last accepted append, while its commit has not been seen.
+    uncommitted: Option<Position>,
+    /// An append or commit wait started and did not succeed: it failed, or the runtime's
+    /// timeout dropped it mid-await. What Snowflake holds is unknown until a retry reopens the
+    /// channel, so nothing is sent before one.
+    interrupted: bool,
+    /// The channel's count of rejected rows, as of the last open.
+    rows_rejected: Option<u64>,
+    /// The end of the last append Snowflake rejected rows of.
+    last_rejected: Option<Position>,
     accounting: SnowflakeAccounting,
     closed: bool,
 }
@@ -177,6 +183,8 @@ impl SnowflakeSink {
             // `https_only` follows the configured scheme, and the loader has already refused
             // plaintext for anything but loopback — so this cannot be relaxed by config.
             .https_only(is_https)
+            // A followed redirect re-sends the credential or drops the rows.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(config.request_timeout_ms))
             .build()
             .map_err(|e| {
@@ -204,9 +212,11 @@ impl SnowflakeSink {
             durable,
             pending: Vec::new(),
             pending_rows: 0,
-            pending_end_offset: None,
-            pending_since: None,
-            unconfirmed_end_offset: None,
+            pending_end: None,
+            uncommitted: None,
+            interrupted: false,
+            rows_rejected: None,
+            last_rejected: None,
             accounting: SnowflakeAccounting::default(),
             closed: false,
         })
@@ -457,7 +467,15 @@ impl SnowflakeSink {
             "Snowflake channel opened"
         );
 
+        self.last_rejected = opened
+            .channel_status
+            .last_error_offset_upper_bound
+            .as_deref()
+            .and_then(Position::parse);
+        self.refuse_rejected_rows(&opened.channel_status)?;
+        self.rows_rejected = Some(opened.channel_status.rows_error_count);
         self.continuation_token = Some(opened.next_continuation_token);
+        self.uncommitted = None;
         self.resume.arm(self.parse_committed(committed)?);
         self.accounting.channel_reopens += 1;
         Ok(())
@@ -532,12 +550,24 @@ impl SnowflakeSink {
             return Err(RtError::StateError("Snowflake sink is closed".to_string()));
         }
 
-        // An append this process never saw confirmed must be reconciled *before* anything
-        // is buffered, because the resume filter runs on the way in. Reconciling at flush
-        // time would be too late: the rows would already be queued for a second append.
-        self.reconcile_unconfirmed_append().await?;
+        self.refuse_while_interrupted()?;
 
         let checkpoint = self.durable.get();
+        // The replay from this checkpoint covers rows the table does not hold, and the offset
+        // token covers them too: resuming would skip them for good.
+        if let Some(rejected) = &self.last_rejected
+            && rejected.checkpoint >= checkpoint
+        {
+            return Err(RtError::StateError(format!(
+                "Snowflake rejected rows this pipeline appended to channel '{}' up to offset \
+                 token '{}', after its checkpoint {checkpoint}. The channel counts them as \
+                 delivered, so resuming on it would skip them. Correct the table or pipe, then \
+                 point sink.snowflake.channel at a new channel to deliver them again.",
+                self.config.channel,
+                rejected.encode(),
+            )));
+        }
+
         let position = match self
             .resume
             .admit(checkpoint, &event.source.offset, "snowflake")
@@ -567,86 +597,92 @@ impl SnowflakeSink {
         // Enforced here, on the bytes that go on the wire, rather than by `SinkBinding` on a
         // second rendering made only to be measured. Exact and free — the row already
         // exists.
-        if row.len() > self.max_event_bytes {
-            return Err(RtError::ConfigError(format!(
-                "encoded event payload size {} exceeds runtime.max_event_bytes {}",
-                row.len(),
-                self.max_event_bytes
-            )));
-        }
+        super::enforce_size_limit(row.len(), self.max_event_bytes)?;
 
-        // Flush *before* adding the row that would breach the limit, not after: the API
+        // Append *before* adding the row that would breach the limit, not after: the API
         // rejects an over-sized body outright, and one 4 MiB event cannot be split.
         if !self.pending.is_empty() && self.pending.len() + row.len() > self.config.batch_max_bytes
         {
-            self.flush_pending().await?;
+            self.append_pending().await?;
         }
 
         self.pending.extend_from_slice(&row);
         self.pending_rows += 1;
-        self.pending_end_offset = Some(position.encode());
-        self.pending_since.get_or_insert_with(Instant::now);
+        self.pending_end = Some(position);
 
         if self.pending_rows >= self.config.batch_max_rows
             || self.pending.len() >= self.config.batch_max_bytes
         {
-            self.flush_pending().await?;
+            self.append_pending().await?;
         }
         Ok(())
     }
 
-    /// Re-arm the resume filter from the committed offset token after an unconfirmed append.
+    /// An attempt at a batch starts.
     ///
-    /// Reached when `await_commit` failed, or when the whole `flush` future was dropped by
-    /// the runtime's timeout so no error path ran. Either way the batch is retried, and
-    /// asking Snowflake is the only way to know what landed.
-    async fn reconcile_unconfirmed_append(&mut self) -> Result<(), RtError> {
-        let Some(end_offset) = self.unconfirmed_end_offset.clone() else {
+    /// On a retry the channel is reopened: only that discards what an earlier attempt appended
+    /// and Snowflake has not committed. Asking for the status instead would answer "nothing
+    /// yet" for a commit that is merely late, and the re-sent rows would land beside it.
+    pub(crate) async fn begin_batch(&mut self) -> Result<(), RtError> {
+        if self.resume.begin_batch() {
+            self.discard_pending();
+            self.open_channel().await?;
+            self.interrupted = false;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn end_batch(&mut self) {
+        self.resume.end_batch();
+    }
+
+    fn discard_pending(&mut self) {
+        self.pending.clear();
+        self.pending_rows = 0;
+        self.pending_end = None;
+    }
+
+    fn refuse_while_interrupted(&self) -> Result<(), RtError> {
+        if self.interrupted {
+            return Err(RtError::StateError(
+                "a Snowflake append or commit was interrupted; the batch must begin again before \
+                 more is sent"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Append what is buffered, then wait until Snowflake committed everything appended.
+    pub(crate) async fn flush(&mut self) -> Result<(), RtError> {
+        self.append_pending().await?;
+        let Some(end) = self.uncommitted.clone() else {
             return Ok(());
         };
-
-        let status = self.channel_status().await?;
-        let committed = status.last_committed_offset_token.clone();
-        tracing::warn!(
-            channel = %self.config.channel,
-            appended_through = %end_offset,
-            committed = committed.as_deref().unwrap_or("<none>"),
-            "reconciling a Snowflake append whose commit was never confirmed; rows already \
-             committed will be skipped on the retry rather than appended twice"
-        );
-        self.resume.arm(self.parse_committed(committed)?);
-        // The runtime re-sends the batch from its last acknowledgement, which is at or before
-        // the last successful flush.
-        self.resume.rewind();
-        self.unconfirmed_end_offset = None;
+        self.interrupted = true;
+        self.await_commit(&end).await?;
+        self.uncommitted = None;
+        self.interrupted = false;
         Ok(())
     }
 
-    /// The runtime's flush: append what is buffered, wait for the commit, and remember where
-    /// that left the count.
-    pub(crate) async fn flush(&mut self) -> Result<(), RtError> {
-        self.flush_pending().await?;
-        self.resume.flushed();
+    /// Append the buffer without waiting for its commit.
+    async fn append_pending(&mut self) -> Result<(), RtError> {
+        self.refuse_while_interrupted()?;
+        let Some(end) = self.pending_end.clone() else {
+            return Ok(());
+        };
+        // Up before the first await, so a call the runtime's timeout drops leaves it up.
+        self.interrupted = true;
+        self.append(&end).await?;
+        self.discard_pending();
+        self.interrupted = false;
         Ok(())
     }
 
-    /// Append the buffer and wait for Snowflake to commit it.
-    pub(crate) async fn flush_pending(&mut self) -> Result<(), RtError> {
-        // An unconfirmed append with nothing buffered still has to be settled — `close()`
-        // and the periodic flush tick both land here with an empty buffer.
-        if self.pending.is_empty() {
-            return self.reconcile_unconfirmed_append().await;
-        }
-        let end_offset = self.pending_end_offset.clone().ok_or_else(|| {
-            RtError::StateError("a buffered Snowflake batch has no end offset token".to_string())
-        })?;
-
+    async fn append(&mut self, end: &Position) -> Result<(), RtError> {
         let body = std::mem::take(&mut self.pending);
-        let rows = self.pending_rows;
-        self.pending_rows = 0;
-        self.pending_since = None;
-
-        let end_token = Position::parse(&end_offset);
+        let end_offset = end.encode();
         let mut attempt = 0u32;
         loop {
             match self.append_once(&body, &end_offset).await {
@@ -658,13 +694,20 @@ impl SnowflakeSink {
                         channel = %self.config.channel,
                         "Snowflake continuation token went stale; reopening the channel"
                     );
+                    let earlier = self.uncommitted.take();
                     self.open_channel().await?;
-                    if let (Some(committed), Some(end)) =
-                        (self.resume.committed(), end_token.as_ref())
-                        && committed.covers(end)
-                    {
+                    let committed = self.resume.committed();
+                    let holds = |end: &Position| committed.is_some_and(|c| c.covers(end));
+                    if holds(end) {
                         self.resume.disarm();
                         return Ok(());
+                    }
+                    if earlier.is_some_and(|earlier| !holds(&earlier)) {
+                        return Err(RtError::SourceError(format!(
+                            "Snowflake channel '{}' was reopened with rows of this batch appended \
+                             and not committed, which discards them; the batch must be sent again",
+                            self.config.channel
+                        )));
                     }
                     self.accounting.retries += 1;
                     attempt += 1;
@@ -690,11 +733,8 @@ impl SnowflakeSink {
         }
 
         self.accounting.append_requests += 1;
-        self.accounting.rows_appended += rows as u64;
-        // Set *before* the wait, so a dropped future still leaves the marker behind.
-        self.unconfirmed_end_offset = Some(end_offset.clone());
-        self.await_commit(&end_offset).await?;
-        self.unconfirmed_end_offset = None;
+        self.accounting.rows_appended += self.pending_rows as u64;
+        self.uncommitted = Some(end.clone());
         Ok(())
     }
 
@@ -759,11 +799,30 @@ impl SnowflakeSink {
         )))
     }
 
-    /// Block until the channel's committed offset token reaches `end_offset`.
+    /// Fail when Snowflake rejected rows since the channel was opened.
+    ///
+    /// Terminal: the channel's offset token covers the rejected rows, so a retry would skip
+    /// them and report success.
+    fn refuse_rejected_rows(&self, status: &ChannelStatus) -> Result<(), RtError> {
+        match self.rows_rejected {
+            Some(before) if status.rows_error_count > before => Err(RtError::StateError(format!(
+                "Snowflake channel '{}' reported {} row error(s) — last: {}. The rows are not \
+                     in the table, and the channel counts them as delivered. Correct the table or \
+                     pipe, then point sink.snowflake.channel at a new channel to deliver them \
+                     again.",
+                self.config.channel,
+                status.rows_error_count - before,
+                status.last_error_message.as_deref().unwrap_or("<none>")
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Block until the channel's committed offset token reaches `end`.
     ///
     /// This is the whole durability contract. Returning early would let the pipeline
     /// checkpoint past rows that a channel reopen discards.
-    async fn await_commit(&mut self, end_offset: &str) -> Result<(), RtError> {
+    async fn await_commit(&mut self, end: &Position) -> Result<(), RtError> {
         let deadline = Instant::now() + Duration::from_millis(self.config.commit_timeout_ms);
         let started = Instant::now();
         let poll = Duration::from_millis(self.config.commit_poll_ms);
@@ -771,29 +830,24 @@ impl SnowflakeSink {
 
         loop {
             let status = self.channel_status().await?;
-            if status.last_committed_offset_token.as_deref() == Some(end_offset) {
+            // Before the token: it moves past rows Snowflake rejected.
+            self.refuse_rejected_rows(&status)?;
+            if status
+                .last_committed_offset_token
+                .as_deref()
+                .and_then(Position::parse)
+                .is_some_and(|committed| committed.covers(end))
+            {
                 self.accounting.commit_wait_ms_total += started.elapsed().as_millis() as u64;
                 return Ok(());
             }
 
-            if status.rows_error_count > 0 {
-                // Rows Snowflake could not parse are dropped on its side. Reporting success
-                // here would advance the checkpoint past events that reached no table.
-                return Err(RtError::SourceError(format!(
-                    "Snowflake channel '{}' reported {} row error(s) — last: {}. The rows were \
-                     rejected server-side and are not in the table, so this flush is a \
-                     failure rather than a partial success.",
-                    self.config.channel,
-                    status.rows_error_count,
-                    status.last_error_message.as_deref().unwrap_or("<none>")
-                )));
-            }
-
             if Instant::now() >= deadline {
                 return Err(RtError::TimeoutError(format!(
-                    "Snowflake did not commit up to offset token '{end_offset}' on channel '{}' \
+                    "Snowflake did not commit up to offset token '{}' on channel '{}' \
                      within {} ms (last committed: {}). Failing the flush rather than letting \
                      the checkpoint advance past rows a channel reopen would discard.",
+                    end.encode(),
                     self.config.channel,
                     self.config.commit_timeout_ms,
                     status
@@ -852,7 +906,16 @@ impl SnowflakeSink {
         if self.closed {
             return Ok(());
         }
-        self.flush_pending().await?;
+        if self.interrupted {
+            tracing::warn!(
+                channel = %self.config.channel,
+                "closing with an interrupted Snowflake append; its rows are delivered again from \
+                 the checkpoint"
+            );
+            self.discard_pending();
+        } else {
+            self.flush().await?;
+        }
         // The channel is deliberately **not** dropped: its offset token is the durable
         // record of what this pipeline has delivered, and dropping the channel deletes it.
         // A restart would then re-deliver everything the checkpoint had not yet covered.
@@ -1090,30 +1153,18 @@ mod tests {
     }
 
     /// The JWT must carry the claims Snowflake matches on, in the case it matches in.
-    #[test]
-    fn the_jwt_carries_an_uppercased_qualified_username_and_the_fingerprint() {
+    #[tokio::test]
+    async fn the_jwt_carries_an_uppercased_qualified_username_and_the_fingerprint() {
         use base64::Engine as _;
 
         const TEST_KEY: &str = include_str!("../../tests/fixtures/snowflake_test_key.pem");
-        let sink = super::SnowflakeSink {
-            client: reqwest::Client::new(),
-            config: super::test_support::config("https://acct.snowflakecomputing.com"),
-            auth: super::test_support::key_pair_auth(),
-            max_event_bytes: 1 << 20,
-            scheme: "https",
-            host: "acct.snowflakecomputing.com".to_string(),
-            scoped_token: None,
-            continuation_token: None,
-            resume: crate::sink::resume::Resume::default(),
-            durable: crate::state::DurableCheckpoint::default(),
-            pending: Vec::new(),
-            pending_rows: 0,
-            pending_end_offset: None,
-            pending_since: None,
-            unconfirmed_end_offset: None,
-            accounting: Default::default(),
-            closed: false,
-        };
+        let sink = super::SnowflakeSink::new(
+            &super::test_support::config("https://acct.snowflakecomputing.com"),
+            1 << 20,
+            crate::state::DurableCheckpoint::default(),
+        )
+        .await
+        .expect("sink");
 
         let jwt = sink.mint_jwt().expect("the JWT must sign");
         let payload = jwt.split('.').nth(1).expect("a JWT has three parts");
@@ -1143,33 +1194,21 @@ mod tests {
     /// backend added a second `untrusted` to the graph — so it is verified here rather than
     /// assumed. A JWT Snowflake cannot verify fails with "JWT token is invalid", which names
     /// nothing.
-    #[test]
-    fn the_jwt_signature_verifies_against_the_public_key() {
+    #[tokio::test]
+    async fn the_jwt_signature_verifies_against_the_public_key() {
         use base64::Engine as _;
         use rsa::pkcs1v15::{Signature, VerifyingKey};
         use rsa::pkcs8::DecodePrivateKey as _;
         use rsa::signature::Verifier as _;
 
         const TEST_KEY: &str = include_str!("../../tests/fixtures/snowflake_test_key.pem");
-        let sink = super::SnowflakeSink {
-            client: reqwest::Client::new(),
-            config: super::test_support::config("https://acct.snowflakecomputing.com"),
-            auth: super::test_support::key_pair_auth(),
-            max_event_bytes: 1 << 20,
-            scheme: "https",
-            host: "acct.snowflakecomputing.com".to_string(),
-            scoped_token: None,
-            continuation_token: None,
-            resume: crate::sink::resume::Resume::default(),
-            durable: crate::state::DurableCheckpoint::default(),
-            pending: Vec::new(),
-            pending_rows: 0,
-            pending_end_offset: None,
-            pending_since: None,
-            unconfirmed_end_offset: None,
-            accounting: Default::default(),
-            closed: false,
-        };
+        let sink = super::SnowflakeSink::new(
+            &super::test_support::config("https://acct.snowflakecomputing.com"),
+            1 << 20,
+            crate::state::DurableCheckpoint::default(),
+        )
+        .await
+        .expect("sink");
 
         let jwt = sink.mint_jwt().expect("sign");
         let (signing_input, encoded_signature) =

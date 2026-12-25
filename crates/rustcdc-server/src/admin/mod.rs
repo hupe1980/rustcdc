@@ -196,11 +196,8 @@ pub struct AdminStateData {
     pub notification_channel_emit_failures_total: HashMap<String, u64>,
     pub audit_entries_total: u64,
     pub audit_recent_entries: Vec<AuditTrailEntry>,
-    /// Signal actions that panicked and were recovered.
-    ///
-    /// Non-zero means a bug was hit *and* survived. It must be visible: the alternative is
-    /// inferring it from `signal_actions_without_terminal_total`, which fires 30 s later
-    /// and names a different thing.
+    /// Signal actions that panicked and were recovered. Counted because the only other trace,
+    /// `signal_actions_without_terminal_total`, moves 30 s later and names a different thing.
     pub signal_worker_panics_total: u64,
     /// Ed25519 signing key loaded from `CDC_AUDIT_SIGNING_KEY_HEX` at startup.
     #[serde(skip)]
@@ -335,7 +332,6 @@ struct SignalActionEnvelope {
 enum SignalIngressSource {
     File,
     Kafka,
-    Source,
 }
 
 impl AdminStateData {
@@ -371,7 +367,6 @@ impl SignalIngressSource {
         match self {
             Self::File => "file",
             Self::Kafka => "kafka",
-            Self::Source => "source",
         }
     }
 
@@ -379,7 +374,6 @@ impl SignalIngressSource {
         match self {
             Self::File => "signal_ingress_file",
             Self::Kafka => "signal_ingress_kafka",
-            Self::Source => "signal_ingress_source",
         }
     }
 
@@ -387,7 +381,6 @@ impl SignalIngressSource {
         match self {
             Self::File => "signal-ingress-file",
             Self::Kafka => "signal-ingress-kafka",
-            Self::Source => "signal-ingress-source",
         }
     }
 }
@@ -562,6 +555,8 @@ pub struct AdminState {
     /// bridge. `RuntimeControl` is that bridge, defined upstream where the invariants
     /// live rather than hand-built here out of a request type and a oneshot reply.
     runtime_control: Arc<std::sync::OnceLock<rustcdc::core::RuntimeControl>>,
+    /// Read at every scrape: a stalled pipeline commits no batch that could refresh the age.
+    checkpoint_age_source: Arc<std::sync::OnceLock<crate::state::CheckpointAgeSource>>,
     signal_inflight: Arc<DashMap<(String, String), ()>>,
     /// How long the Kafka ingress loop waits for a dispatched signal to reach a terminal
     /// state before holding the offset.
@@ -781,6 +776,7 @@ impl AdminState {
             notification_kafka,
             signal_action_tx,
             runtime_control: Arc::new(std::sync::OnceLock::new()),
+            checkpoint_age_source: Arc::new(std::sync::OnceLock::new()),
             signal_inflight: Arc::new(DashMap::new()),
             signal_terminal_budget: Duration::from_secs(SIGNAL_TERMINAL_TIMEOUT_SECONDS as u64),
             signal_ledger,
@@ -1257,12 +1253,6 @@ impl AdminState {
             .await;
     }
 
-    pub async fn process_source_signal_ingress_payload(&self, payload: &[u8]) -> bool {
-        self.process_signal_ingress_payload(payload, SignalIngressSource::Source)
-            .await
-            .is_some()
-    }
-
     async fn process_signal_ingress_record(
         &self,
         record: SignalIngressRecord,
@@ -1297,11 +1287,25 @@ impl AdminState {
             }
         };
 
-        let signal_id =
-            normalize_optional_id(record.signal_id.as_deref()).unwrap_or_else(generated_signal_id);
-        let correlation_id = normalize_optional_id(record.correlation_id.as_deref())
-            .unwrap_or_else(|| signal_id.clone());
-        let traceparent = normalize_optional_id(record.traceparent.as_deref());
+        let (signal_id, correlation_id) = match validate_signal_ids(
+            record.signal_id.as_deref(),
+            record.correlation_id.as_deref(),
+        ) {
+            Ok(ids) => ids,
+            Err(error) => {
+                self.record_signal_ingress_validation_rejection().await;
+                tracing::warn!(
+                    target: "rustcdc_audit",
+                    action = "signal_ingress_rejected",
+                    reason = "invalid_id",
+                    ingress_channel = source.channel_label(),
+                    error = %error,
+                    "ignoring ingress record with an unusable id"
+                );
+                return None;
+            }
+        };
+        let traceparent = normalize_traceparent(record.traceparent.as_deref());
         let conditions =
             match validate_signal_conditions(record.action_type, &tables, record.conditions) {
                 Ok(conditions) => conditions,
@@ -1460,11 +1464,8 @@ impl AdminState {
 
     /// Durably mark an ingress record as decided, before its offset is committed.
     ///
-    /// A write failure is logged and not propagated. The ledger makes redelivery *safe*;
-    /// it is not what makes delivery happen, and refusing to commit because a dedup cache
-    /// could not be written would stall the channel over a recoverable condition. The cost
-    /// of the failure is a possible duplicate after a crash, which is the behaviour this
-    /// channel had unconditionally before the ledger existed.
+    /// A write failure is logged and not propagated: the cost is a possible duplicate after a
+    /// crash, and refusing to commit would stall the channel over a recoverable condition.
     fn mark_signal_ingress_processed(&self, key: &str) {
         let Some(ledger) = self.signal_ledger.as_ref() else {
             return;
@@ -1576,11 +1577,9 @@ impl AdminState {
 
     /// Build the rustcdc request and hand it to the runtime.
     ///
-    /// The per-request conditions override the configured `table_conditions` for the same
-    /// table; a table with no override keeps its configured filter. That merge happens
-    /// inside rustcdc, in one place, which is the fix for the defect where a runtime
-    /// request ran unfiltered and a restart then adopted the same table *with* the filter
-    /// — producing a table whose rows corresponded to no single predicate.
+    /// The per-request conditions override the configured `table_conditions` for the same table; a
+    /// table with no override keeps its configured filter. rustcdc does that merge, so a request
+    /// and a restart cannot disagree about a table's filter.
     async fn dispatch_incremental_snapshot(
         &self,
         tables: Vec<String>,
@@ -1909,14 +1908,6 @@ impl AdminState {
     }
 
     fn persist_audit_entry(&self, entry: &AuditTrailEntry) {
-        // Every audit append funnels through here, which makes it the one place that sees
-        // a notification the instant it exists. `/notifications/stream` subscribes to this
-        // broadcast; without it the endpoint could only ever re-read the ring buffer.
-        if let Some(notification) = notification_from_audit_entry(entry) {
-            // `send` fails only when there are no subscribers, which is the normal case.
-            let _ = self.notification_broadcast.send(notification);
-        }
-
         let Some(audit_log) = &self.audit_log else {
             return;
         };
@@ -2192,6 +2183,7 @@ impl AdminState {
     /// what lets `the_metrics_exposition_declares_each_family_once` stand on the real
     /// output rather than on a reconstruction of it that could drift from the handler.
     pub(crate) async fn metrics_exposition(&self) -> String {
+        self.refresh_checkpoint_age().await;
         let snapshot_prom = snapshot_progress_prometheus(self.incremental_snapshot_progress());
         let data = self.data.read().await;
         let prom = runtime_metrics_prometheus(&data);
@@ -2565,7 +2557,7 @@ impl AdminState {
         actor_source_ip: Option<String>,
         actor_token_id: Option<String>,
     ) -> (AuditTrailEntry, bool) {
-        let detail = serde_json::json!({
+        let detail = bounded_lifecycle_detail(serde_json::json!({
             "signal_id": signal_id,
             "correlation_id": correlation_id,
             "action_type": action_type.as_str(),
@@ -2573,24 +2565,26 @@ impl AdminState {
             "message": message,
             "traceparent": traceparent,
             "additional_data": additional_data,
-        })
-        .to_string();
+        }));
 
-        let entry = {
+        let (entry, notification) = {
             let mut data = self.data.write().await;
-            append_audit_entry(
+            let entry = append_audit_entry(
                 &mut data,
                 lifecycle_action,
                 result,
                 &detail,
                 actor_source_ip,
                 actor_token_id,
-            )
+            );
+            let notification = notification_from_audit_entry(&entry, data.started_at);
+            (entry, notification)
         };
 
         self.persist_audit_entry(&entry);
-        let notification_emitted = if let Some(notification) = notification_from_audit_entry(&entry)
-        {
+        let notification_emitted = if let Some(notification) = notification {
+            // `send` fails only when `/notifications/stream` has no subscriber.
+            let _ = self.notification_broadcast.send(notification.clone());
             self.publish_non_admin_notification(&notification).await
         } else {
             true
@@ -2958,6 +2952,7 @@ fn slo_reasons(data: &AdminStateData) -> Vec<String> {
 
     if let Some(age) = data.checkpoint_age_seconds
         && age > 300.0
+        && data.health_verdict.as_deref() != Some("idle")
     {
         reasons.push(format!("checkpoint age {age:.3}s exceeds 300s threshold"));
     }
@@ -3281,6 +3276,7 @@ async fn status_authed(
     }
 
     let start = std::time::Instant::now();
+    admin.refresh_checkpoint_age().await;
     let snapshot_progress = admin.incremental_snapshot_progress();
     let data = admin.data.read().await;
     let snapshot = serde_json::json!({
@@ -3519,6 +3515,8 @@ mod auth_tests;
 mod metrics_tests;
 #[cfg(test)]
 mod probe_tests;
+#[cfg(test)]
+mod signal_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

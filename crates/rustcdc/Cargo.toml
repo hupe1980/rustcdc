@@ -12,11 +12,6 @@ documentation = "https://docs.rs/rustcdc"
 readme       = "README.md"
 keywords     = ["cdc", "change-data-capture", "postgres", "mysql", "replication"]
 categories   = ["database", "asynchronous"]
-# `site/` is a repository-level asset one level above this package, so `cargo package`
-# cannot collect it — and does not need to. The Markdown doctests that read it are
-# `#[cfg(doctest)]` and additionally gated on `rustcdc_markdown_doctests`, which
-# `build.rs` sets only when the files are actually present. In-tree they run; from a
-# published `.crate` the module does not exist.
 
 [lints]
 workspace = true
@@ -24,10 +19,9 @@ workspace = true
 [features]
 # Derive connector input schemas for the server editor tooling.
 config-schema = ["dep:schemars"]
-# Default production profile: PostgreSQL source with TLS. Lean by design — no JIT runtime in the
-# default binary. Add --features wasm explicitly if WASM transforms are needed.
+# PostgreSQL source with TLS.
 default = ["postgres", "tls"]
-# Enable PostgreSQL-specific source implementations.
+# PostgreSQL source.
 #
 # Two clients: `tokio-postgres` for ordinary SQL, and rustcdc's own replication client
 # (`source::postgres::wire`) for the WAL stream, because `tokio-postgres` exposes no
@@ -41,69 +35,47 @@ postgres = [
     "dep:tempfile",
     "tls",
 ]
-# Enable MySQL-specific source implementations.
-mysql = ["dep:mysql_async", "dep:mysql_common", "mysql_async/rustls-tls", "mysql_async/aws-lc-rs", "tls"]
-# Enable MariaDB CDC support. Uses the MySQL binlog connector under the hood;
-# MariaDB-specific protocol differences (GTID format, system variable names,
-# capability flags) are handled transparently by the shared connector code.
+# MySQL source.
+mysql = ["dep:mysql_async", "dep:mysql_common", "dep:encoding_rs", "mysql_async/rustls-tls", "mysql_async/aws-lc-rs", "tls"]
+# MariaDB source, on the MySQL binlog connector.
 mariadb = ["mysql"]
-# Enable SQL Server-specific source implementations.
-#
-# tiberius 0.13 is on rustls 0.23 with the aws-lc-rs provider, the same stack as the rest
-# of the crate.
+# SQL Server source, through its CDC tables.
 sqlserver = ["dep:tiberius", "tls"]
-# Enable TLS-related transport support for source connectors.
+# TLS for source connections: rustls with aws-lc-rs.
 tls = ["dep:rustls", "dep:rustls-native-certs", "dep:tokio-rustls"]
-# Enable WASM-based transform execution (wasmtime + wasmparser). Required for
-# loading `.wasm` modules as event transforms. Safe to disable when WASM
-# transforms are not used to reduce the binary size significantly.
+# WebAssembly modules as event transforms. Links wasmtime's compiler.
 wasm = ["dep:wasmtime", "dep:wasmparser"]
-# Enable the Snowflake source, reading changes through the `CHANGES` clause.
-#
-# Adds **no dependencies**. Snowflake speaks neither the PostgreSQL nor the MySQL wire
-# protocol, so the transport (HTTPS + key-pair JWT, or your existing driver) is a trait the
-# embedder implements — `source::snowflake::SnowflakeQueryExecutor`. What this crate supplies
-# is the part that is testable without a live account and the part that is easy to get wrong:
-# statement construction, window arithmetic, collapsing Snowflake's delete/insert update
-# pairs, and a time-travel-consistent initial load.
+# Snowflake source, reading changes through the `CHANGES` clause. Adds no dependencies: the
+# transport (HTTPS with a key-pair JWT, or an existing driver) is a trait the embedder
+# implements, `source::snowflake::SnowflakeQueryExecutor`.
 snowflake = []
-# Enable outbox helpers and transforms.
+# The transactional-outbox transform.
 outbox = []
-# Enable encryption-oriented transforms and helpers.
+# Field encryption (AES-256-GCM) and keyed hashing in transforms.
 encryption = ["dep:aes-gcm", "dep:base64", "dep:hkdf", "dep:hmac"]
-# Enable metrics and instrumentation integrations.
+# OpenTelemetry metrics and traces over OTLP.
 metrics = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
-# Enable fault-injection and chaos-testing primitives (FaultInjectingSource, FaultInjectingCheckpoint,
-# CrashSimulationValidator, DataLossValidator). Must NOT be enabled in production builds.
+# Fault injection and the adapter conformance suite, for tests. A release build with it on
+# does not compile.
 test-harnesses = []
-# Enable CloudEvents 1.0 structured JSON encoding (no additional dependencies).
+# CloudEvents 1.0 structured JSON encoding.
 cloudevents = []
-# Enable the experimental Debezium-compatible JSON codec for PostgreSQL rows. Outside the 1.0
+# The experimental Debezium-compatible JSON codec for PostgreSQL rows. Outside the 1.0
 # compatibility promise: it tracks another project's format.
 debezium-json = ["dep:base64"]
-# Enable Protocol Buffer binary encoding via prost.
+# Protocol Buffers encoding.
 protobuf = ["dep:prost"]
-# Enable Apache Avro binary encoding via apache-avro.
+# Apache Avro encoding.
 avro = ["dep:apache-avro"]
-# Enable Confluent Schema Registry integration (Avro, JSON Schema wire framing, schema registration/lookup,
-# subject naming strategies). Delegates HTTP, caching, and wire format to the `schemreg` crate.
+# Confluent Schema Registry: Avro, JSON Schema and Protobuf framing, registration and subject
+# naming. HTTP, caching and the wire format are the `schemreg` crate's.
 schemreg = ["dep:schemreg", "schemreg/confluent", "schemreg/json", "schemreg/protobuf", "dep:apache-avro", "dep:bytes", "dep:prost-reflect", "avro", "protobuf", "dep:protox", "dep:prost"]
-# Enable the Apicurio Registry v3 native REST API as a schema-registry backend.
-#
-# Apicurio also exposes a Confluent-compatible endpoint that the `schemreg` feature can
-# already talk to; this uses the native v3 API instead, which exposes artifact groups and
-# richer metadata that the compatibility shim flattens away.
+# Apicurio Registry through its native v3 API, which keeps the artifact groups its
+# Confluent-compatible endpoint (reachable with `schemreg` alone) flattens away.
 apicurio = ["schemreg", "schemreg/apicurio"]
-# Enable the AWS Glue Schema Registry as a backend.
-#
-# Glue uses its own 18-byte wire header (not the Confluent 5-byte one) and identifies
-# schemas by UUID rather than by integer id, so it is a distinct encode/decode path rather
-# than a drop-in registry swap: `GlueAvroEncoder` / `GlueAvroDecoder`, not the Confluent
-# pair. Pulls in the AWS SDK.
-#
-# EVIDENCE: Glue has no self-hostable implementation, so this is the one registry backend
-# with no live-service test. Everything rustcdc owns is covered against an in-memory fake;
-# the AWS transport itself belongs to `schemreg`. See site/content/docs/api.md.
+# AWS Glue Schema Registry, with its own 18-byte header and UUID schema ids: use
+# `GlueAvroEncoder` / `GlueAvroDecoder`. Pulls in the AWS SDK. The one registry backend with no
+# live-service test, because Glue cannot be self-hosted; it is tested against an in-memory fake.
 glue = ["schemreg", "schemreg/glue"]
 
 [dependencies]
@@ -116,16 +88,14 @@ async-trait = "0.1.92"
 ahash = { version = "0.8.11", features = ["serde"] }
 futures-util = "0.3.31"
 serde = { version = "1.0.228", features = ["derive"] }
-# `raw_value`: SQL Server returns row payloads as `FOR JSON PATH` text, and every value has
-# to be re-emitted in its exact source form. Parsing into `Value` first would route a
-# `DECIMAL(38,4)` through `f64` and silently round it. `RawValue` hands back the original
-# token text, so the conversion is lossless.
-# `float_roundtrip`: floats parse to the nearest double. Feature unification turns it on
-# whenever any dependency asks (schemreg's jsonschema does, so does the server's lineage
-# client), which made this crate parse floats one way or the other depending on which
-# features a build enabled. Enabled here, it is one behaviour everywhere.
+# `raw_value`: SQL Server rows arrive as `FOR JSON PATH` text, and parsing them into `Value`
+# would round a `DECIMAL(38,4)` through `f64`.
+# `float_roundtrip`: floats parse to the nearest double. Some dependencies turn it on, so
+# without it here the parsing would depend on which features a build enables.
 serde_json = { version = "1.0.145", features = ["raw_value", "float_roundtrip"] }
 sha2 = { workspace = true }
+# The random key behind snapshot row offsets; in the tree already through ahash and rustls.
+getrandom = "0.4"
 thiserror = "2.0.17"
 tokio = { version = "1.48.0", features = ["macros", "net", "rt", "signal", "sync", "time", "fs", "io-util"] }
 tracing = "0.1.41"
@@ -134,7 +104,7 @@ wasmparser = { version = "0.263", optional = true }
 # Sets the workspace MSRV; see `[workspace.package].rust-version`. Core modules only: the
 # component model, GC, threads and stack switching are off because a transform needs none of
 # them and they carried most of wasmtime's 2026 advisories. `cache` would add an MPL-2.0 crate.
-wasmtime = { version = "51.0.1", optional = true, default-features = false, features = ["async", "cranelift", "parallel-compilation", "runtime", "std"] }
+wasmtime = { version = "51.0.2", optional = true, default-features = false, features = ["async", "cranelift", "parallel-compilation", "runtime", "std"] }
 aes-gcm = { version = "0.11", optional = true }
 base64 = { workspace = true, optional = true }
 hkdf = { version = "0.13", optional = true }
@@ -149,6 +119,7 @@ tokio-postgres-rustls = { version = "0.14", optional = true }
 zeroize = { version = "1", features = ["alloc"] }
 mysql_async = { version = "0.37", default-features = false, features = ["minimal", "binlog"], optional = true }
 mysql_common = { version = "0.37", default-features = false, features = ["binlog"], optional = true }
+encoding_rs = { version = "0.8", optional = true }
 tiberius = { version = "0.13.0", default-features = false, features = ["tds73", "tokio", "rustls"], optional = true }
 tokio-util = { version = "0.7.16", features = ["compat"] }
 rustls = { version = "0.23.19", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
@@ -161,16 +132,14 @@ bytes = { workspace = true, optional = true }
 schemreg = { version = "0.12.0", default-features = false, features = ["confluent", "json"], optional = true }
 
 [build-dependencies]
-# Pure-Rust protobuf compiler: builds the descriptor set for Confluent Protobuf framing
-# without requiring `protoc` on the building machine.
+# Builds the descriptor set for Confluent Protobuf framing without `protoc`.
 protox = { version = "0.10", optional = true }
 prost = { version = "0.14", optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true, default-features = true }
-# Validates real events against the published `EVENT_JSON_SCHEMA`. Pinned to the same
-# version `schemreg` validates with, so the test agrees with the encoder rather than with
-# a second implementation's reading of the spec.
+# Validates events against the published `EVENT_JSON_SCHEMA`, on the version `schemreg`
+# validates with.
 jsonschema = { version = "0.66", default-features = false }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "mysql", "json"] }
 tempfile = "3.23.0"
@@ -187,9 +156,7 @@ name = "quality_perf"
 harness = false
 
 [[bench]]
-# End-to-end runtime throughput. Deliberately free of `required-features`: the whole point
-# is a number for the default build, and gating it behind a connector would mean the one
-# benchmark an operator quotes is the one most builds cannot run.
+# No `required-features`: the default build must be able to run it.
 name = "runtime_throughput"
 harness = false
 

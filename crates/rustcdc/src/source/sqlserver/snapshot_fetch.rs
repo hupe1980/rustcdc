@@ -6,8 +6,9 @@ use tokio::sync::Mutex;
 use crate::core::{Error, Result};
 
 use super::{
-    SqlClient, TableSnapshotState, build_snapshot_fetch_sql, qualified_table_name,
-    sqlserver_json_value_to_param,
+    SqlClient, TableSnapshotState,
+    parser::{build_snapshot_fetch_sql, decode_cursor, decode_row_json},
+    qualified_table_name,
 };
 
 #[async_trait]
@@ -58,60 +59,15 @@ impl SqlServerSnapshotRowFetcher for LiveSqlServerSnapshotRowFetcher {
         let mut client = self.client.lock().await;
         let table_ref = qualified_table_name(&table.schema, &table.table);
 
-        let mut cursor_params = Vec::new();
-        let has_cursor = if let Some(raw_cursor) = cursor {
-            let parsed_cursor: Vec<serde_json::Value> = match serde_json::from_str::<
-                serde_json::Value,
-            >(raw_cursor)
-            .map_err(|error| {
-                Error::CheckpointError(format!(
-                    "sqlserver snapshot cursor decode failed for table '{}.{}': {error}",
-                    table.schema, table.table
-                ))
-            })? {
-                serde_json::Value::Array(values) => values,
-                serde_json::Value::Object(values) => table
-                    .primary_key_columns
-                    .iter()
-                    .map(|column| {
-                        values
-                            .get(column)
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null)
-                    })
-                    .collect(),
-                _ => {
-                    return Err(Error::CheckpointError(format!(
-                        "sqlserver snapshot cursor decode failed for table '{}.{}': expected JSON array or object",
-                        table.schema, table.table
-                    )));
-                }
-            };
-            if parsed_cursor.len() != table.primary_key_columns.len() {
-                return Err(Error::CheckpointError(format!(
-                    "sqlserver snapshot cursor width mismatch for table '{}.{}'",
-                    table.schema, table.table
-                )));
-            }
-
-            cursor_params = parsed_cursor
-                .iter()
-                .map(sqlserver_json_value_to_param)
-                .collect::<Result<Vec<_>>>()?;
-
-            true
-        } else {
-            false
-        };
-
-        let limit_param_index = cursor_params.len() + 1;
-
+        let cursor = cursor
+            .map(|cursor| decode_cursor(cursor, table.keys.len()))
+            .transpose()?;
         let sql = build_snapshot_fetch_sql(
             &table_ref,
-            &table.primary_key_columns,
+            &table.keys,
             &table.column_names,
-            limit_param_index,
-            has_cursor,
+            cursor.is_some(),
+            None,
         );
 
         let limit_value = i64::try_from(limit).map_err(|_| {
@@ -121,8 +77,8 @@ impl SqlServerSnapshotRowFetcher for LiveSqlServerSnapshotRowFetcher {
         })?;
 
         let mut query = tiberius::Query::new(sql);
-        for param in &cursor_params {
-            param.bind(&mut query);
+        for value in cursor.into_iter().flatten() {
+            query.bind(value);
         }
         query.bind(limit_value);
 
@@ -164,13 +120,12 @@ impl SqlServerSnapshotRowFetcher for LiveSqlServerSnapshotRowFetcher {
                         table.schema, table.table
                     ))
                 })?;
-            let parsed_row =
-                super::parser::decode_row_json_as_text(&row_json).map_err(|error| {
-                    Error::SerializationError(format!(
-                        "sqlserver snapshot JSON parse failed for table '{}.{}': {error}",
-                        table.schema, table.table
-                    ))
-                })?;
+            let parsed_row = decode_row_json(&row_json, &table.column_names).map_err(|error| {
+                Error::SerializationError(format!(
+                    "sqlserver snapshot JSON parse failed for table '{}.{}': {error}",
+                    table.schema, table.table
+                ))
+            })?;
             decoded.push((cursor_json, parsed_row));
         }
 

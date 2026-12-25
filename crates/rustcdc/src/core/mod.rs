@@ -1,6 +1,7 @@
 //! Core event, error, offset, observability, and runtime primitives.
 
-pub(crate) mod durability;
+#[doc(hidden)]
+pub mod durability;
 mod error;
 mod event;
 pub(crate) mod glob;
@@ -26,6 +27,7 @@ pub use event::{
     BeforeImage, EVENT_ENVELOPE_VERSION, Event, EventBuilder, NoRowWrite, Operation, RowWrite,
     SnapshotMetadata, SourceMetadata, TransactionMetadata, ValidationError, ValidationErrors,
 };
+pub(crate) use idempotency::Fingerprints;
 pub use idempotency::{
     EventIdempotencyGuard, fingerprint_event_stable, fingerprint_event_transient,
 };

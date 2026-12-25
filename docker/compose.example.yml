@@ -1,7 +1,7 @@
 # The **library** example stack: PostgreSQL plus the `pg_to_stdout` example binary.
 #
 # This is not the product. For the server, use `demo/compose.yml`, which runs the
-# actual `rustcdc` binary against a seeded database with a Kafka sink.
+# `rustcdc` binary against a seeded database.
 #
 #   docker compose -f docker/compose.example.yml up --build
 #

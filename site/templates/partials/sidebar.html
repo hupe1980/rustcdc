@@ -11,7 +11,7 @@
 
   <nav class="sidebar-nav" aria-label="Documentation">
     <a class="sidebar-home{% if current_path == '/docs/' %} is-active{% endif %}"
-       href="{{ get_url(path='/docs/') }}">Overview</a>
+       href="{{ get_url(path='/docs/', trailing_slash=true) }}">Overview</a>
 
     {% for group in config.extra.nav %}
       <div class="sidebar-group">
@@ -19,7 +19,7 @@
         <ul>
           {% for item in group.pages %}
             <li>
-              <a href="{{ get_url(path=item.path) }}"
+              <a href="{{ get_url(path=item.path, trailing_slash=true) }}"
                  {% if current_path == item.path %}class="is-active" aria-current="page"{% endif %}>
                 {{ item.title }}
               </a>

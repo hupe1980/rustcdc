@@ -16,6 +16,7 @@ pub(super) struct TableSnapshotState {
     pub(super) schema: String,
     pub(super) table: String,
     pub(super) primary_key_columns: Vec<String>,
+    pub(super) keys: Vec<super::KeyColumn>,
     pub(super) column_names: Vec<String>,
     /// The table's declared columns, read alongside the names at snapshot start.
     ///
@@ -31,6 +32,8 @@ pub(super) struct TableSnapshotState {
 pub(super) struct SqlServerSnapshotCheckpointState {
     pub(super) snapshot_id: String,
     pub(super) lsn_start: [u8; 10],
+    /// The secret behind this snapshot's row offsets. Never published.
+    pub(super) offset_key: crate::source::SnapshotOffsetKey,
     pub(super) current_table: usize,
     pub(super) next_chunk_index: u32,
     pub(super) tables: Vec<TableSnapshot>,

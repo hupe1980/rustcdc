@@ -13,6 +13,7 @@ pub(super) async fn checkpoint_sqlserver_snapshot(
     let payload = SqlServerSnapshotCheckpointState {
         snapshot_id: handle.snapshot.snapshot_id.clone(),
         lsn_start: handle.snapshot.lsn_start,
+        offset_key: handle.offset_key.clone(),
         current_table: handle.current_table,
         next_chunk_index: handle.next_chunk_index,
         tables: handle
@@ -28,18 +29,7 @@ pub(super) async fn checkpoint_sqlserver_snapshot(
 pub(super) async fn finish_sqlserver_snapshot(
     handle: &mut SqlServerSnapshotHandle,
 ) -> Result<crate::source::SnapshotEnd> {
-    let processed: u64 = handle
-        .tables
-        .iter()
-        .map(|table| table.snapshot.rows_processed)
-        .sum();
-    if processed != handle.emitted_rows {
-        return Err(Error::SourceError(format!(
-            "sqlserver snapshot consistency check failed: emitted_rows={} rows_processed={processed}",
-            handle.emitted_rows
-        )));
-    }
-    if processed != handle.total_expected_rows() {
+    if !handle.is_complete() {
         return Err(Error::SourceError(
             "sqlserver snapshot consistency check failed: not all rows were emitted".into(),
         ));
@@ -52,14 +42,7 @@ pub(super) async fn finish_sqlserver_snapshot(
             )
         })?;
         let mut client = client.lock().await;
-        client
-            .execute("COMMIT TRANSACTION", &[])
-            .await
-            .map_err(|error| {
-                Error::SourceError(format!(
-                    "sqlserver snapshot transaction commit failed: {error}"
-                ))
-            })?;
+        super::query::run_batch(&mut client, "COMMIT TRANSACTION").await?;
         handle.transaction_open = false;
     }
 

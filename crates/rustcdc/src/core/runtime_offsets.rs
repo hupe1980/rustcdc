@@ -22,7 +22,7 @@ pub(super) fn parse_postgres_lsn(value: &str) -> Result<u64> {
 }
 
 #[cfg(feature = "mysql")]
-pub(super) fn parse_mysql_stream_offset(value: &str) -> Result<(String, u32, String)> {
+pub(super) fn parse_mysql_stream_offset(value: &str) -> Result<(String, u64, String)> {
     let (file, rest) = value.split_once(':').ok_or_else(|| {
         Error::CheckpointError(format!(
             "invalid mysql offset '{value}'; expected <binlog_file>:<binlog_pos>[#gtid=<gtid>]"
@@ -31,7 +31,7 @@ pub(super) fn parse_mysql_stream_offset(value: &str) -> Result<(String, u32, Str
 
     let (position_part, gtid) = rest.split_once("#gtid=").unwrap_or((rest, ""));
 
-    let binlog_pos = position_part.parse::<u32>().map_err(|error| {
+    let binlog_pos = position_part.parse::<u64>().map_err(|error| {
         Error::CheckpointError(format!(
             "invalid mysql binlog position in '{value}': {error}"
         ))

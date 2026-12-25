@@ -10,27 +10,16 @@
 // — which is the argument for enforcing it rather than leaving it aspirational.
 #![deny(missing_docs)]
 
-/// Compiles every Rust code block in the published Markdown documentation.
+/// Compiles every Rust code block in the README and the documentation site's guides, so a published
+/// sample cannot drift from the crate.
 ///
-/// Documentation drift is not a cosmetic problem for a library: a sample that no
-/// longer compiles is a support ticket, and one that compiles but describes a
-/// superseded contract is worse. Rustdoc examples on public items were already
-/// doctested; the Markdown under `docs/` and the README were not, so they could rot
-/// silently — and did.
+/// Gated on `cfg(doctest)` so the text is never embedded into the crate's own rendered
+/// documentation, and on `rustcdc_markdown_doctests`, which `build.rs` sets only when the files are
+/// present: `site/` is not part of the published `.crate`.
 ///
-/// Gated on `cfg(doctest)` so the text is never embedded into the crate's own
-/// rendered documentation; only the code blocks are compiled and run. It is *also* gated
-/// on `rustcdc_markdown_doctests`, which `build.rs` sets only when the files are present:
-/// `site/` sits above this crate and is not part of the published `.crate`, and a cfg
-/// that tracks reality is better than an `include_str!` that can point at nothing.
-///
-/// The pages live under `site/content/docs/` and are published by Zola to the project
-/// site. Compiling them here is what keeps the published site and the crate in step.
-///
-/// Blocks that genuinely cannot run in a doctest (they need a live database, or show
-/// a fragment rather than a program) must be marked `ignore` with a one-line reason,
-/// or `no_run` when they should still be type-checked. An unmarked block that fails
-/// to compile is a real defect in the documentation.
+/// Blocks that genuinely cannot run in a doctest (they need a live database, or show a fragment
+/// rather than a program) must be marked `ignore` with a one-line reason, or `no_run` when they
+/// should still be type-checked.
 #[cfg(all(doctest, rustcdc_markdown_doctests))]
 mod markdown_doctests {
     #[doc = include_str!("../README.md")]
@@ -47,6 +36,10 @@ mod markdown_doctests {
 
     #[doc = include_str!("../../../site/content/docs/adapter-sdk.md")]
     mod adapter_sdk {}
+
+    #[cfg(feature = "test-harnesses")]
+    #[doc = include_str!("../../../site/content/docs/source-sdk.md")]
+    mod source_sdk {}
 
     #[doc = include_str!("../../../site/content/docs/schema-evolution.md")]
     mod schema_evolution {}
@@ -79,8 +72,6 @@ pub mod checkpoint;
 pub mod codec;
 pub mod core;
 pub mod ddl_capture;
-/// Replay a captured event stream deterministically, and diff it against a golden record.
-pub mod deterministic_replay;
 #[cfg(feature = "test-harnesses")]
 pub mod fault_injection;
 #[cfg(feature = "outbox")]
@@ -147,10 +138,10 @@ pub use crate::source::snowflake::{
 pub use crate::source::{
     BracketPosition, ChunkRow, ConnectorCapabilities, DatabaseAuthMode, HandoffResult,
     IncrementalSnapshotBackend, IncrementalSnapshotDriver, IncrementalSnapshotState,
-    IncrementalSnapshotTableState, SnapshotCheckpointHelper, SnapshotEnd, SnapshotProgress,
-    SnapshotProgressTracker, SnapshotRequest, SnapshotTable, SnapshotTrackerConfig,
-    SnapshotTrackerReport, SnapshotValidationResult, SnapshotValidator, TableProgress,
-    incremental_snapshot_state_from_offset,
+    IncrementalSnapshotTableState, SnapshotCheckpointHelper, SnapshotEnd, SnapshotOffsetKey,
+    SnapshotProgress, SnapshotProgressTracker, SnapshotRequest, SnapshotTable,
+    SnapshotTrackerConfig, SnapshotTrackerReport, SnapshotValidationResult, SnapshotValidator,
+    TableProgress, incremental_snapshot_state_from_offset,
 };
 #[cfg(feature = "mariadb")]
 pub use crate::source::{
@@ -165,16 +156,17 @@ pub use crate::source::{PostgresConnection, PostgresOrigin, PostgresSourceConfig
 pub use crate::source::{SqlServerConnection, SqlServerSourceConfig};
 pub use crate::transform::{
     AsyncTransform, FieldMappingConfig, FieldMappingTransform, FilterField, FilterMode,
-    FilterOperator, FilterProjectionConfig, FilterProjectionTransform, FilterRule, MaskHashConfig,
-    MaskHashTransform, MaskRule, RouteConfig, RouteTransform, ShapeGuard, Transform,
-    TransformPipeline, UnmatchedRule, UnwrapConfig, UnwrapTransform,
+    FilterOperator, FilterProjectionConfig, FilterProjectionTransform, FilterRule, KeyGuard,
+    MaskHashConfig, MaskHashTransform, MaskRule, RouteConfig, RouteTransform, ShapeGuard,
+    Transform, TransformPipeline, UnmatchedRule, UnwrapConfig, UnwrapTransform,
 };
 #[cfg(feature = "outbox")]
 pub use crate::transform::{OutboxResult, OutboxTransform};
 #[cfg(feature = "wasm")]
 pub use crate::wasm::{
-    DEFAULT_WASM_MEMORY_LIMIT_MB, DEFAULT_WASM_TIMEOUT_MS, TransformResult as WasmTransformResult,
-    WasmConfig, WasmModule, WasmRuntime, WasmRuntimeMetrics, WasmTransform,
+    DEFAULT_WASM_MAX_EVENT_BYTES, DEFAULT_WASM_MAX_MEMORY_BYTES, DEFAULT_WASM_TIMEOUT_MS,
+    TransformResult as WasmTransformResult, WasmConfig, WasmRuntime, WasmRuntimeMetrics,
+    WasmTransform,
 };
 
 #[cfg(feature = "avro")]

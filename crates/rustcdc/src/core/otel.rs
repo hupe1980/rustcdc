@@ -112,7 +112,6 @@ struct MetricsSdk {
 #[derive(Clone)]
 struct MetricsInstruments {
     events_processed: Counter<u64>,
-    events_filtered: Counter<u64>,
     errors: Counter<u64>,
     checkpoint_committed: Counter<u64>,
     replication_lag_ms: Gauge<u64>,
@@ -120,9 +119,6 @@ struct MetricsInstruments {
     /// Replication slot WAL lag in bytes (`pg_current_wal_lsn - confirmed_flush_lsn`).
     /// Updated by the idle-advance path; `0` when no idle advance has occurred yet.
     replication_slot_lag_bytes: Gauge<u64>,
-    checkpoint_offset: Gauge<u64>,
-    buffer_size: Gauge<u64>,
-    snapshot_progress: Gauge<u64>,
     event_processing_duration: Histogram<u64>,
     checkpoint_commit_duration: Histogram<u64>,
 }
@@ -199,10 +195,6 @@ impl OTelMetricsCollector {
                 .u64_counter("rustcdc.runtime.events_polled")
                 .with_description("Processed CDC events")
                 .build(),
-            events_filtered: meter
-                .u64_counter("rustcdc.runtime.events_filtered")
-                .with_description("Filtered CDC events")
-                .build(),
             errors: meter
                 .u64_counter("rustcdc.runtime.errors")
                 .with_description("CDC processing errors")
@@ -226,18 +218,6 @@ impl OTelMetricsCollector {
                      Non-zero during idle periods indicates healthy idle-advance; \
                      monotonically growing indicates a stalled slot.",
                 )
-                .build(),
-            checkpoint_offset: meter
-                .u64_gauge("rustcdc.runtime.checkpoint_offset")
-                .with_description("Checkpoint offset surrogate value")
-                .build(),
-            buffer_size: meter
-                .u64_gauge("rustcdc.runtime.buffer_depth")
-                .with_description("In-flight event buffer size")
-                .build(),
-            snapshot_progress: meter
-                .u64_gauge("rustcdc.runtime.snapshot_progress_percent")
-                .with_description("Snapshot progress percentage")
                 .build(),
             event_processing_duration: meter
                 .u64_histogram("rustcdc.runtime.event_processing_duration_ms")
@@ -331,21 +311,6 @@ impl OTelMetricsCollector {
         }
     }
 
-    /// Record `count` events dropped by the transform pipeline.
-    pub fn record_events_filtered(&self, count: u64) {
-        if let Ok(mut state) = self.state.lock() {
-            let entry = state
-                .counters
-                .entry("rustcdc.runtime.events_filtered".to_string())
-                .or_insert((0, HashMap::new()));
-            entry.0 = entry.0.saturating_add(count);
-
-            if let Some(sdk) = &self.sdk {
-                sdk.instruments.events_filtered.add(count, &[]);
-            }
-        }
-    }
-
     /// Record the current replication lag in milliseconds.
     ///
     /// On MySQL and MariaDB this is derived from a binlog timestamp with **one-second**
@@ -379,24 +344,6 @@ impl OTelMetricsCollector {
                 sdk.instruments
                     .replication_slot_lag_bytes
                     .record(lag_bytes, &[]);
-            }
-        }
-    }
-
-    /// Record the current checkpoint offset.
-    ///
-    /// Offsets are connector-specific strings, so this is exported as a numeric gauge
-    /// only when it parses as one; otherwise it is retained for `export_metrics()`.
-    pub fn record_checkpoint_offset(&self, offset: &str) {
-        if let Ok(mut state) = self.state.lock() {
-            let surrogate = offset.len() as u64;
-            state.gauges.insert(
-                "rustcdc.runtime.checkpoint_offset".to_string(),
-                surrogate as f64,
-            );
-
-            if let Some(sdk) = &self.sdk {
-                sdk.instruments.checkpoint_offset.record(surrogate, &[]);
             }
         }
     }
@@ -435,33 +382,6 @@ impl OTelMetricsCollector {
                 sdk.instruments
                     .checkpoint_commit_duration
                     .record(duration_ms, &[]);
-            }
-        }
-    }
-
-    /// Record the current in-flight event buffer depth.
-    pub fn record_buffer_size(&self, size: u64) {
-        if let Ok(mut state) = self.state.lock() {
-            state
-                .gauges
-                .insert("rustcdc.runtime.buffer_depth".to_string(), size as f64);
-
-            if let Some(sdk) = &self.sdk {
-                sdk.instruments.buffer_size.record(size, &[]);
-            }
-        }
-    }
-
-    /// Record snapshot completion as a percentage.
-    pub fn record_snapshot_progress(&self, percent: u64) {
-        if let Ok(mut state) = self.state.lock() {
-            state.gauges.insert(
-                "rustcdc.runtime.snapshot_progress_percent".to_string(),
-                percent as f64,
-            );
-
-            if let Some(sdk) = &self.sdk {
-                sdk.instruments.snapshot_progress.record(percent, &[]);
             }
         }
     }
@@ -1142,13 +1062,8 @@ mod tests {
         let collector = OTelMetricsCollector::new("cdc-service", "1.0.0", "test");
         collector.record_events_processed(Operation::Insert, 10);
         collector.record_events_processed(Operation::Update, 5);
-        collector.record_events_filtered(2);
         let report = collector.export_metrics().unwrap();
         assert_eq!(report.total_events_processed(), 15);
-        assert_eq!(
-            report.get_counter("rustcdc.runtime.events_filtered"),
-            Some(2)
-        );
     }
 
     #[test]
@@ -1167,20 +1082,10 @@ mod tests {
     fn test_otel_metrics_gauges() {
         let collector = OTelMetricsCollector::new("cdc-service", "1.0.0", "test");
         collector.record_replication_lag_gauge_ms(1_000);
-        collector.record_buffer_size(500);
-        collector.record_snapshot_progress(75);
         let report = collector.export_metrics().unwrap();
         assert_eq!(
             report.get_gauge("rustcdc.runtime.replication_lag_ms"),
             Some(1_000.0)
-        );
-        assert_eq!(
-            report.get_gauge("rustcdc.runtime.buffer_depth"),
-            Some(500.0)
-        );
-        assert_eq!(
-            report.get_gauge("rustcdc.runtime.snapshot_progress_percent"),
-            Some(75.0)
         );
     }
 

@@ -170,6 +170,14 @@ impl Property {
             Accepts::Decimal(scale) => {
                 let digits = match json {
                     J::String(s) => s.clone(),
+                    // A JSON number with a fraction has been read as a double, which keeps 15
+                    // decimal digits; past those it may no longer be the number that was sent.
+                    J::Number(n) if n.as_f64().is_some_and(|f| n.is_f64() && !exact(f)) => {
+                        return Err(format!(
+                            "{n} has more digits than a JSON number carries exactly; send a \
+                             decimal as a string"
+                        ));
+                    }
                     J::Number(n) => n.to_string(),
                     _ => return Err(mismatch()),
                 };
@@ -205,6 +213,13 @@ impl Property {
             Accepts::Json(_) => Err(mismatch()),
         }
     }
+}
+
+/// Whether `number` is short enough to be the decimal it was written as.
+fn exact(number: f64) -> bool {
+    let text = format!("{number:e}");
+    let digits = text.split('e').next().unwrap_or_default();
+    number.abs() < 1e15 && digits.bytes().filter(u8::is_ascii_digit).count() <= 15
 }
 
 impl Accepts {
@@ -394,6 +409,11 @@ mod tests {
         let value = |name, json| schema.property(name).expect("declared").value(&json);
         assert_eq!(value("amount", json!("12.30")), Ok(Value::Decimal(1230)));
         assert_eq!(value("amount", json!(12.3)), Ok(Value::Decimal(1230)));
+        assert!(
+            value("amount", json!(123456789012345678.25)).is_err(),
+            "the double nearest it is another number"
+        );
+        assert!(value("amount", json!(100000000000000001.5)).is_err());
         assert!(value("amount", json!("1.005")).is_err(), "never rounded");
         assert!(value("amount", json!("abc")).is_err());
         assert_eq!(

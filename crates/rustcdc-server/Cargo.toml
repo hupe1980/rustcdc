@@ -7,8 +7,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-# The binary ships as a container image, not on crates.io. The library in `crates/rustcdc`
-# is the published artefact.
+# Ships as a container image and Homebrew binaries; the library is what crates.io carries.
 publish = false
 description = "Change data capture (CDC) server: streams PostgreSQL, MySQL, MariaDB and SQL Server changes to Kafka, Iceberg, Snowflake, Databricks, HTTP or files"
 readme      = "README.md"
@@ -22,11 +21,6 @@ workspace = true
 name = "rustcdc"
 path = "src/main.rs"
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Features
-# ─────────────────────────────────────────────────────────────────────────────
-#
 # Connectors are opt-in (default: postgres), so a build links and gets audited for only the
 # drivers it uses. The image builds `--all-features`. A config naming an uncompiled connector
 # is rejected at load with the feature to rebuild with (`reject_uncompiled_source_driver`).
@@ -37,8 +31,7 @@ default = ["postgres", "ui"]
 # Without a built bundle the route serves a page saying how to build it.
 ui = []
 
-# PostgreSQL logical replication. The default, and the only connector most deployments
-# need. Adds no TLS stack of its own beyond rustls 0.23, which is already present.
+# PostgreSQL logical replication.
 postgres = ["rustcdc/postgres"]
 
 # MySQL and MariaDB binlog. One feature, because MariaDB's connector is a thin layer over
@@ -46,15 +39,12 @@ postgres = ["rustcdc/postgres"]
 # offer a build that cannot exist.
 mysql = ["rustcdc/mysql", "rustcdc/mariadb"]
 
-# SQL Server CDC. Adds the `tiberius` driver; a deployment that does not capture SQL
-# Server should not link a database driver it never uses.
+# SQL Server CDC. Adds the `tiberius` driver.
 sqlserver = ["rustcdc/sqlserver"]
 
 [dependencies]
-# `default-features = false` so that `rustcdc/postgres` — which is in rustcdc's own
-# default set — arrives through *our* `postgres` feature and nowhere else. Without it,
-# `--no-default-features` here would still drag the PostgreSQL connector in, and the
-# feature split would be decorative.
+# The workspace entry turns the library's defaults off, so that `rustcdc/postgres` arrives
+# only through the `postgres` feature above.
 rustcdc = { workspace = true, features = [
     "tls",
     "metrics",
@@ -92,10 +82,6 @@ axum-server = { version = "0.9", features = ["tls-rustls"] }
 tower-http = { version = "0.6", features = ["trace", "timeout", "catch-panic"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rustls = "0.23"
-# PEM parsing comes from rustls-pki-types, not the unmaintained `rustls-pemfile`
-# (RUSTSEC-2025-0134) — `PemObject` is the same implementation that crate's final
-# release wrapped, and it keeps one PEM parser in the tree alongside the library's.
-rustls-pki-types = { version = "1", features = ["std"] }
 url = "2"
 
 # Observability
@@ -140,26 +126,24 @@ redis = { version = "1", default-features = false, features = ["tokio-rustls-com
 # One crypto backend for the process (aws-lc-rs, matching main.rs), and `zstd` because
 # krafka encodes zstd only behind that feature — without it a documented `compression =
 # "zstd"` fails validation at startup. Gzip, Snappy and LZ4 are always compiled in.
-krafka = { version = "0.40.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "aws-msk"] }
+krafka = { version = "0.41.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "aws-msk"] }
 # OpenLineage events for `[lineage]`: the typed model and the client's bounded, drop-not-block
 # delivery queue. Only the client; no server, console or CLI.
 rustlineage = { version = "0.2.0", default-features = false, features = ["client"] }
 
-# AWS credential chain. Not optional: `iceberg-catalog-s3tables` pulls it unconditionally
-# and the SQS dead-letter target needs it by name.
+# AWS credential chain, for the SQS dead-letter target; `iceberg-catalog-s3tables` pulls it
+# in any case.
 #
 # No `rustls` feature on this or the other AWS SDK crates: that name selects
 # `legacy-rustls-ring` (rustls 0.21), a second TLS stack the architecture guard rejects.
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest"] }
 aws-sdk-glue = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 
-# Snowflake key-pair JWT via `rsa` (RS256, see `mint_jwt`); no extra crypto stack. `rsa` is
-# needed anyway for the `RSA_PUBLIC_KEY_FP` fingerprint.
+# Snowflake key-pair JWT (RS256, see `mint_jwt`) and its public-key fingerprint.
 rsa = { version = "0.9", features = ["sha2", "pkcs5"] }
 base64 = { workspace = true }
 
-# Amazon SQS dead-letter target. `aws-config` is already unconditional, so this costs one
-# thin SDK client rather than the AWS runtime.
+# Amazon SQS dead-letter target.
 aws-sdk-sqs = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 
 iceberg = "0.11.0"
@@ -172,20 +156,17 @@ arrow-array = "58"
 arrow-schema = "58"
 parquet = "58"
 
-# Storage abstraction, pinned to the same major as iceberg-storage-opendal
-# so the state backends and the Iceberg sink share one opendal in the graph.
+# The same version line as iceberg-storage-opendal, so the state backends and the Iceberg
+# sink share one opendal.
 opendal = { version = "0.58", features = ["services-fs", "services-s3", "services-gcs", "services-azblob", "services-redis", "services-postgresql"] }
 # Databricks Zerobus Ingest — protocol, OAuth, back-pressure and stream recovery are all
 # upstream; `src/sink/zerobus.rs` owns only the durability decision.
 #
-# `testing` is on in the *normal* dependency because it gates `no_tls()` and
-# `NoAuthHeadersProvider`, which `tests/zerobus_contract.rs` needs to drive the sink through
-# its production path. Gating it behind a cargo feature of our own would make that suite
-# silently skip. Exposure is bounded by validation instead: the loader refuses `no_auth` and
-# plaintext for anything but loopback.
+# `testing` gates `no_tls()` and `NoAuthHeadersProvider`, which `tests/zerobus_contract.rs`
+# needs to drive the sink through its production path. The loader bounds the exposure: it
+# refuses `no_auth` and plaintext for anything but loopback.
 databricks-zerobus-ingest-sdk = { version = "2.6", default-features = false, features = ["testing"] }
-# Already in the graph via the OTLP exporter and the Zerobus SDK. Named directly so the sink
-# classifies a `tonic::Code` rather than matching error prose.
+# Lets the Zerobus sink classify a `tonic::Code` rather than match error prose.
 tonic = { version = "0.14", default-features = false }
 
 [[bench]]
@@ -199,12 +180,11 @@ harness = false
 [dev-dependencies]
 schemars = "1.2"
 jsonschema = { version = "0.66", default-features = false }
-# Drives the real axum router in-process, so the security suite probes the same
-# middleware, extractors and handlers a network client would hit — not a
-# hand-called function that skips the layers where a bypass would live.
+# Drives the real axum router in-process, so the security suite crosses the layers a network
+# client would.
 tower = { version = "0.5", features = ["util"] }
-# `default-features = false` drops the unmaintained `plotters` tree that cargo-deny flags;
-# the HTML report is not what CI consumes. `async_tokio` for `benches/throughput.rs`.
+# No default features: they pull the `plotters` tree for an HTML report nothing reads.
+# `async_tokio` for `benches/throughput.rs`.
 criterion = { workspace = true, default-features = false, features = ["cargo_bench_support", "async_tokio"] }
 tempfile = "3"
 # A private CA and a server certificate for the HTTPS identity provider and registry the
@@ -213,8 +193,8 @@ tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 time = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util", "process", "test-util"] }
-# test-harnesses: rustcdc's `testkit::AdapterConformanceSuite`, so the sinks are
-# checked against the library's own adapter contract instead of a local restatement.
+# test-harnesses: `testkit::AdapterConformanceSuite`, which checks the sinks against the
+# library's own adapter contract.
 rustcdc = { workspace = true, features = ["test-harnesses", "config-schema"] }
 wat = "1"
 # The Zerobus contract fake is a real tonic server; `tokio-stream` adapts the listener and
@@ -222,6 +202,6 @@ wat = "1"
 tokio-stream = { version = "0.1", features = ["net"] }
 # test-broker: krafka's in-process fake Kafka broker — real protocol round-trips
 # in unit tests without Docker.
-krafka = { version = "0.40.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "aws-msk", "test-broker"] }
+krafka = { version = "0.41.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "aws-msk", "test-broker"] }
 # `testing`: a recording client that checks each event against the official OpenLineage schemas.
 rustlineage = { version = "0.2.0", default-features = false, features = ["client", "testing"] }

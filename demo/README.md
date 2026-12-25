@@ -4,6 +4,8 @@ Stream PostgreSQL changes to your terminal in under two minutes — no Rust tool
 
 The demo reads admin tokens through `{ env = "…" }` references. With a matching local server build, run `rustcdc config-schema > rustcdc.schema.json` and point Taplo at the file to check `cdc.toml` without starting Docker.
 
+[`tests.toml`](tests.toml) states what the demo's masking does to a customer row. With the same build, `rustcdc test demo/tests.toml -c demo/cdc.toml` checks it without Docker or a key.
+
 ## Prerequisites
 
 - [Docker Engine ≥ 23](https://docs.docker.com/engine/install/) with Compose v2

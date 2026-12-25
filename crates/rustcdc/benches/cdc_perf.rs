@@ -383,18 +383,7 @@ fn bench_wasm_transform_pass_through(c: &mut Criterion) {
         .build()
         .expect("build tokio runtime");
 
-    let mut runtime = rt.block_on(async {
-        let mut r = WasmRuntime::new_with_config(WasmConfig {
-            module_path: wasm_file.path().to_path_buf(),
-            timeout_ms: 50,
-            memory_limit_mb: 16,
-            instance_pool_size: 1,
-            fuel_async_yield_interval: None,
-        })
-        .expect("create wasm runtime");
-        r.init().await.expect("init wasm runtime");
-        r
-    });
+    let runtime = wasm_runtime(wasm_file.path());
 
     let event = build_event(1);
 
@@ -423,6 +412,17 @@ fn bench_wasm_transform_pass_through(c: &mut Criterion) {
     let _ = wasm_file;
 }
 
+/// These measure what a call costs, not where the budget ends. The budget is elapsed time,
+/// so on a busy machine a guest the scheduler parks for 50 ms would end the whole run.
+fn wasm_runtime(module: &std::path::Path) -> WasmRuntime {
+    WasmRuntime::new_with_config(WasmConfig {
+        module_path: module.to_path_buf(),
+        timeout_ms: 60_000,
+        ..WasmConfig::default()
+    })
+    .expect("create wasm runtime")
+}
+
 /// Benchmark the WASM filter-all transform (every event is dropped).
 /// Measures the fast-path overhead of a WASM transform that returns None.
 fn bench_wasm_transform_filter_all(c: &mut Criterion) {
@@ -434,18 +434,7 @@ fn bench_wasm_transform_filter_all(c: &mut Criterion) {
         .build()
         .expect("build tokio runtime");
 
-    let mut runtime = rt.block_on(async {
-        let mut r = WasmRuntime::new_with_config(WasmConfig {
-            module_path: wasm_file.path().to_path_buf(),
-            timeout_ms: 50,
-            memory_limit_mb: 16,
-            instance_pool_size: 1,
-            fuel_async_yield_interval: None,
-        })
-        .expect("create wasm runtime");
-        r.init().await.expect("init wasm runtime");
-        r
-    });
+    let runtime = wasm_runtime(wasm_file.path());
 
     let event = build_event(1);
 

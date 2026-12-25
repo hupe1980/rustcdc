@@ -1,98 +1,51 @@
 # Documentation site
 
-The published documentation at <https://hupe1980.github.io/rustcdc>, built with
-[Zola](https://www.getzola.org).
-
-One site covers both halves of the repository: `/docs/` is the **server**, `/library/` is
-the **`rustcdc` crate** you embed — one search index, one navigation tree, and
-cross-references that resolve at build time.
-
-> [!IMPORTANT]
-> **Zola 0.23 removed shortcodes and made every content file a Tera template.**
-> `config.toml` therefore sets `skip_content_templating = ["**/*.md"]`, which turns that
-> pass off for all content. Do not remove it: without it, any code sample containing
-> `{{` — a Rust `format!` escape, a Prometheus annotation, a Helm value, a Vue snippet —
-> fails the build with a template error in a file that contains no template. Upstream
-> considers this intended (getzola/zola#3263, closed "not going to happen by default").
->
-> The practical consequence for writers: **Tera syntax does nothing in these pages.**
-> There are no shortcodes, `{% raw %}` is not needed and would render literally, and a
-> value that must stay in step with the code (the MSRV, say) is written as a literal and
-> checked by `crates/rustcdc-server/tests/architecture.rs` rather than interpolated.
+The source of <https://hupe1980.github.io/rustcdc>, built with [Zola](https://www.getzola.org).
+CI pins the version in `.github/workflows/pages.yml`.
 
 ```bash
 zola --root site serve    # http://127.0.0.1:1111, live reload
 zola --root site build    # output in site/public/
-zola --root site check    # also validates external links
+zola --root site check    # also checks external links
 ```
-
-## Layout
 
 | Path | What it is |
 |---|---|
-| `config.toml` | Site config, including `base_url`, the release version and the sidebar navigation |
-| `content/_index.md` | The landing page's code sample; the rest of that page is `templates/index.html` |
-| `content/docs/` | Server documentation — the operator-facing pages |
-| `content/library/` | `rustcdc` crate documentation, also embedded into rustdoc by `src/lib.rs` |
-| `templates/` | Tera templates |
-| `sass/main.scss` | The whole stylesheet — no framework, no webfont |
-| `static/` | Scripts, icons, the Open Graph image, `robots.txt` |
+| `config.toml` | `base_url`, the release version, the FAQ and the sidebar menu |
+| `content/_index.md` | The landing page's configuration sample; the rest is `templates/index.html` |
+| `content/docs/` | Every guide, for the server and the library |
+| `templates/` | Tera templates. `partials/head.html` holds the SEO tags; each page type emits its JSON-LD |
+| `sass/main.scss` | The stylesheet |
+| `static/` | Scripts, icons, the Open Graph image, `robots.txt`, `llms.txt` |
 
 ## Writing a page
 
-Front matter drives navigation and search, so all three fields matter:
-
 ```toml
 +++
-title = "Page title"          # <h1>, sidebar label, <title>, breadcrumb
-description = "One sentence."  # meta description, the lede under the h1, search result
-weight = 30                    # sidebar order and the prev/next pager
+title = "Page title"           # the h1, breadcrumb and <title>
+description = "One sentence."  # 120-160 characters: meta description, lede and search result
+weight = 30                    # previous/next order
 +++
 ```
 
-Do **not** start the body with an `# H1` or a table of contents. The template renders the
-title, the description and a generated TOC; adding them by hand produces a duplicate
-heading and a second TOC that goes stale.
+- Start with text that answers the title. The template renders the h1, the description and the
+  table of contents.
+- Link with `[text](@/docs/concepts.md#3-delivery-contracts)`. A page or heading that does not
+  exist fails the build. Zola's anchors differ from GitHub's: `[sink.codec]` becomes `sink-codec`.
+- Add the page to `[[extra.nav]]` in `config.toml`, to `content/docs/_index.md` and to
+  `static/llms.txt`. The policy gate fails when the menu and the files disagree.
+- Tera syntax does nothing in content: `skip_content_templating` is on, because code samples
+  contain `{{`.
 
-Link between pages with Zola's internal syntax, never a bare relative path:
+## Code samples are tested
 
-```markdown
-See [delivery contracts](@/docs/concepts.md#3-delivery-contracts).
-See [the API guide](@/docs/api.md).
-```
+- `crates/rustcdc/src/lib.rs` includes the library pages, so `cargo test -p rustcdc --doc
+  --all-features` compiles their Rust blocks. Mark a block that cannot compile `ignore` and say
+  why. A new page with Rust blocks needs an `include_str!` line there.
+- `crates/rustcdc-server/tests/config_schema.rs` checks every TOML block against the
+  configuration schema.
 
-`@/…md` links are resolved at build time, so a renamed page or a heading that no longer
-exists **fails the build** instead of shipping a dead link. That check is the reason the
-build is the CI gate.
+## Changing the address
 
-Anchors come from Zola's slugifier, which is not identical to GitHub's — `[sink.codec]`
-becomes `sink-codec`, not `sinkcodec`. If you are unsure, build once and grep the
-generated HTML for the `id`.
-
-## Adding a page to the sidebar
-
-Add it to `[[extra.nav]]` in `config.toml`. The order there is editorial rather than
-alphabetical, which is why it is not derived from the filesystem.
-
-## Changing where the site is served
-
-Set `base_url` in `config.toml` and the `Sitemap:` line in `static/robots.txt`. Both are
-absolute, and canonical URLs, Open Graph tags and the sitemap are all built from the
-first. For a custom domain, also add `static/CNAME`.
-
-## The library pages are compiled, not just published
-
-`crates/rustcdc/src/lib.rs` embeds `content/library/*.md` with `include_str!`, so every
-Rust code block on those pages is compiled by `cargo test --doc`. A sample that stops
-compiling fails the build rather than rotting quietly on the site.
-
-Two consequences when editing under `content/library/`:
-
-- A Rust block that cannot compile here needs ` ```rust,ignore ` and a comment saying why.
-- The files cannot move without updating `crates/rustcdc/src/lib.rs`.
-
-The module is gated on `rustcdc_markdown_doctests`, a cfg `crates/rustcdc/build.rs` sets
-only when these files are present. `site/` lives above the crate, so `cargo package`
-cannot collect it — in the repository the guides are compiled and run, and from a
-published `.crate` the module does not exist rather than failing to expand an
-`include_str!` on a path that cannot be there.
+Set `base_url` in `config.toml`, the `Sitemap:` line in `static/robots.txt` and the links in
+`static/llms.txt`. A custom domain also needs `static/CNAME`.
