@@ -212,7 +212,7 @@ impl SqlServerSourceConfig {
             // SQL Server can return all zeroes when the caller lacks access.
             floors_known &= row
                 .try_get::<&str, _>(3)?
-                .and_then(super::parser::lsn_hex_to_bytes_opt)
+                .and_then(|hex| super::parser::lsn_hex_to_bytes(hex).ok())
                 .is_some_and(|lsn| lsn != [0; 10]);
             selected += 1;
             observe(schema, table);

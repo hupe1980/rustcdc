@@ -1280,51 +1280,6 @@ kafka_topic = { brokers = "localhost:9092", topic = "cdc-state", min_replication
 }
 
 #[test]
-fn rejects_http_sink_with_verify_tls_disabled() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let config_path: PathBuf = dir.path().join("cdc.toml");
-
-    std::fs::write(
-        &config_path,
-        r#"
-api_version = "v1alpha1"
-
-[source.postgres]
-host = "localhost"
-port = 5432
-user = "cdc_user"
-password = { env = "CDC_TEST_SOURCE_PASSWORD" }
-database = "mydb"
-replication_slot_name = "cdc_slot"
-publication_name = "cdc_pub"
-conn_timeout_secs = 10
-stream_poll_interval_ms = 100
-max_events_per_poll = 1000
-table_include_list = []
-table_exclude_list = []
-
-[source.postgres.transport]
-mode = "plaintext"
-
-[sink]
-type = "http"
-url = "http://127.0.0.1:8081/events"
-verify_tls = false
-
-[state]
-dir = "/tmp/cdc-state"
-"#,
-    )
-    .expect("write config");
-
-    let err = load(&config_path).expect_err("expected invalid insecure http sink config");
-    assert!(
-        err.to_string()
-            .contains("sink.http.verify_tls must be true")
-    );
-}
-
-#[test]
 fn rejects_http_sink_with_non_https_non_loopback_url() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path: PathBuf = dir.path().join("cdc.toml");
@@ -1354,7 +1309,6 @@ mode = "plaintext"
 [sink]
 type = "http"
 url = "http://example.com/events"
-verify_tls = true
 
 [state]
 dir = "/tmp/cdc-state"
@@ -1881,7 +1835,7 @@ dir = "/tmp/cdc-state"
         )
     };
 
-    // Equal timeouts — the shape that shipped, and the one that races.
+    // Equal timeouts race too.
     std::fs::write(&config_path, toml(60_000, 60_000)).expect("write config");
     let err = load(&config_path).expect_err("an equal pair must be refused");
     assert!(
@@ -2034,13 +1988,9 @@ delivery_mode = "transactional"
 transactional_id = "cdc-eos-1"
 "#;
 
-/// A `[[sinks]]` entry is a destination, so the contract has to hold there too.
-///
-/// The defect: `validate_delivery_contract` read `config.sink` and nothing else, so this
-/// document loaded. A `[[pipeline.routes]]` entry then sent real change events to a
-/// `file_jsonl` sink that has neither a transaction nor a destination-side offset token,
-/// under a contract promising both — the guarantee was lost for every routed event, and
-/// nothing said so at startup or afterwards.
+/// A `[[sinks]]` entry is a destination, so the contract has to hold there too: a
+/// `[[pipeline.routes]]` entry sends it real change events, and `file_jsonl` has neither a
+/// transaction nor a destination-side offset token.
 #[test]
 fn effectively_once_rejects_a_routed_named_sink_that_cannot_honour_it() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -125,10 +125,12 @@ pub(crate) struct Counter {
     base: Option<u64>,
     /// Events received since `base`: the index of the last one.
     received: u64,
-    /// `received` when the runtime's last `flush` succeeded. A batch the runtime retries is
-    /// re-sent from at or before here, so resuming the count from it can only overcount —
-    /// which skips fewer rows, never one the destination lacks.
-    received_at_flush: u64,
+    /// `received` before the open batch's first event. A retry re-sends the batch from there:
+    /// counting on from anywhere later numbers an event too high, and a destination that
+    /// commits that number makes the next replay skip an event it never got.
+    batch_start: u64,
+    /// A batch has begun and not ended.
+    in_batch: bool,
 }
 
 impl Counter {
@@ -141,21 +143,25 @@ impl Counter {
         if self.base != Some(checkpoint) {
             self.base = Some(checkpoint);
             self.received = 0;
-            self.received_at_flush = 0;
+            self.batch_start = 0;
         }
         self.received += 1;
         Position::new(checkpoint, self.received, source_offset)
     }
 
-    /// The runtime's flush succeeded: a retried batch starts after here.
-    pub(crate) fn flushed(&mut self) {
-        self.received_at_flush = self.received;
+    /// An attempt at a batch starts. `true` when it repeats one that never ended.
+    pub(crate) fn begin_batch(&mut self) -> bool {
+        if self.in_batch {
+            self.received = self.batch_start;
+        } else {
+            self.batch_start = self.received;
+        }
+        std::mem::replace(&mut self.in_batch, true)
     }
 
-    /// The runtime re-sends the batch from its last acknowledgement, which is at or before
-    /// the last successful flush.
-    pub(crate) fn rewind(&mut self) {
-        self.received = self.received_at_flush;
+    /// The batch was delivered; it will not be sent again.
+    pub(crate) fn end_batch(&mut self) {
+        self.in_batch = false;
     }
 }
 
@@ -257,12 +263,13 @@ impl Resume {
         }
     }
 
-    pub(crate) fn flushed(&mut self) {
-        self.counter.flushed();
+    /// See [`Counter::begin_batch`].
+    pub(crate) fn begin_batch(&mut self) -> bool {
+        self.counter.begin_batch()
     }
 
-    pub(crate) fn rewind(&mut self) {
-        self.counter.rewind();
+    pub(crate) fn end_batch(&mut self) {
+        self.counter.end_batch();
     }
 }
 
@@ -338,17 +345,37 @@ mod tests {
         }
     }
 
-    /// A batch retried after a failed flush is numbered from the last successful flush, so
-    /// the same event gets the same position.
+    /// A retried batch is numbered from its first event, however far the attempt before got,
+    /// so the same event keeps the same position.
     #[test]
-    fn a_rewound_batch_is_numbered_as_before() {
+    fn a_retried_batch_is_numbered_as_before() {
         let mut resume = Resume::default();
-        let first = resume.admit(5, "0/1", "test").expect("admit");
-        resume.flushed();
+        assert!(!resume.begin_batch());
+        resume.admit(5, "0/1", "test").expect("admit");
+        resume.end_batch();
+
+        assert!(!resume.begin_batch(), "a new batch is no retry");
         let second = resume.admit(5, "0/2", "test").expect("admit");
-        resume.rewind();
-        assert_eq!(resume.admit(5, "0/2", "test").expect("admit"), second);
-        assert_ne!(first, second);
+        let third = resume.admit(5, "0/3", "test").expect("admit");
+        assert!(resume.begin_batch());
+        assert_eq!(resume.admit(5, "0/2", "test"), Ok(second));
+        assert_eq!(resume.admit(5, "0/3", "test"), Ok(third));
+    }
+
+    /// The checkpoint moved between batches: the retry counts from the new one.
+    #[test]
+    fn a_batch_retried_after_the_checkpoint_moved_counts_from_the_new_checkpoint() {
+        let mut resume = Resume::default();
+        resume.begin_batch();
+        resume.admit(5, "0/1", "test").expect("admit");
+        resume.end_batch();
+        for _ in 0..2 {
+            resume.begin_batch();
+            assert_eq!(
+                resume.admit(6, "0/2", "test"),
+                Ok(Decision::Deliver(Position::new(6, 1, "0/2")))
+            );
+        }
     }
 
     /// Skips and boundary mismatches are counted where they are decided.

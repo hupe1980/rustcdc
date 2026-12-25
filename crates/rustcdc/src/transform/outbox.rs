@@ -35,7 +35,8 @@ const AGGREGATE_ID: &str = "aggregate_id";
 pub struct OutboxTransform {
     /// When `false`, every event passes through untouched.
     pub enabled: bool,
-    /// Table in which outbox rows are written.
+    /// Table in which outbox rows are written: `outbox_events`, `public.outbox_events` or a
+    /// glob, matched like every other table pattern.
     pub outbox_table: String,
 }
 
@@ -54,7 +55,9 @@ impl OutboxTransform {
     ///
     /// Returns an error if the row is missing the columns the outbox pattern requires.
     pub fn apply_outbox(&self, event: &mut Event) -> Result<OutboxResult> {
-        if !self.enabled || event.table != self.outbox_table {
+        if !self.enabled
+            || !crate::core::glob::table_matches(&self.outbox_table, &event.qualified_table_name())
+        {
             return Ok(OutboxResult::NotOutboxEvent);
         }
 
@@ -86,28 +89,14 @@ impl OutboxTransform {
             .ok_or_else(|| Error::TransformError("event_type must be a string".into()))?
             .to_string();
 
-        let payload = match after
+        let payload = after
             .get("payload")
-            .ok_or_else(|| Error::TransformError("missing payload in outbox event".into()))?
-        {
-            Value::Object(object) => object.clone(),
-            // A `text` payload column holding a JSON document, common where the outbox
-            // was created before `jsonb`.
-            Value::String(text) => match serde_json::from_str(text) {
-                Ok(Value::Object(object)) => object,
-                _ => {
-                    return Err(Error::TransformError(
-                        "outbox payload is text that does not hold a JSON object".into(),
-                    ));
-                }
-            },
-            _ => {
-                return Err(Error::TransformError(
-                    "outbox payload must be a JSON object, or text holding one".into(),
-                ));
-            }
-        };
-        let payload = Value::Object(payload);
+            .ok_or_else(|| Error::TransformError("missing payload in outbox event".into()))?;
+        let payload = Value::Object(super::json_object(payload).ok_or_else(|| {
+            Error::TransformError(
+                "outbox payload must be a JSON object, or text holding one".into(),
+            )
+        })?);
 
         Ok(OutboxResult::IsOutboxEvent {
             aggregate_id,

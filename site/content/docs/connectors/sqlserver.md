@@ -1,139 +1,117 @@
 +++
 title = "SQL Server connector"
-description = "Capture SQL Server changes with rustcdc from CDC change tables: setup, capture instances, retention cleanup, Azure SQL, RDS and Always On."
+description = "Capture SQL Server changes with rustcdc from CDC change tables: setup, grants, capture instances, retention cleanup, RDS, Always On and common errors."
 weight = 53
 +++
 
-rustcdc captures SQL Server changes by polling the change tables of SQL Server's built-in
-**CDC feature** and turning each row into a rustcdc event. It needs CDC enabled on the database
-and each table, SQL Server Agent running, and a user that can read the `cdc` schema — no plugins
-or server extensions. Tested on SQL Server 2017, 2019, 2022 and 2025
-([Supported versions](@/docs/supported-versions.md)).
+rustcdc captures SQL Server changes by polling the change tables of the built-in CDC feature. It needs CDC
+enabled on the database and on each table, SQL Server Agent running, and a user that can read the CDC
+metadata. No plugin is needed.
 
 
 ## 1. Overview
 
-SQL Server CDC copies row-level changes from the transaction log into one **change table** per
-tracked source table. The connector polls these tables and converts their rows into the
-rustcdc event envelope.
-
 ### What is captured
 
-| Change type | Captured | Notes |
+| Change | Captured | Notes |
 |---|---|---|
-| `INSERT` | yes | Full `after` row |
-| `UPDATE` | yes | Full `before` + `after` |
-| `DELETE` | yes | Full `before` |
-| DDL changes | partial | Column additions captured; column drops may require re-enabling CDC on the table |
-| Column types | yes | Every row carries its table's declared columns in `shape` — see [Declared column types](#declared-column-types) |
-| `TRUNCATE` | Unsupported | SQL Server rejects TRUNCATE TABLE on CDC-enabled tables |
+| `INSERT`, `UPDATE`, `DELETE` | yes | Full old and new rows; see [large values](#large-values) |
+| Column types | yes | In every row's `shape`; see [declared column types](#declared-column-types) |
+| New columns | after a new capture instance | See [changing a captured table](#changing-a-captured-table) |
+| Computed columns | no | SQL Server records them as `NULL` |
+| `TRUNCATE` | no | SQL Server refuses it on CDC-enabled tables |
 
 ### Minimum requirements
 
 | Requirement | Value |
 |---|---|
-| SQL Server version | 2016 (13.x) or later is accepted; 2017–2025 are tested. Earlier versions are refused at startup |
-| Edition | Use a CDC-capable edition such as Enterprise, Developer or Standard |
-| SQL Server Agent | must be running (drives the CDC cleanup and capture jobs) |
-| User privilege | SELECT on CDC metadata, source tables and change functions, plus any configured gating role |
+| Version | 2017, 2019, 2022 and 2025 are tested. 2016 is accepted but not tested; earlier versions are refused at startup |
+| Edition | One with CDC: Enterprise, Standard or Developer |
+| SQL Server Agent | Running; it executes the capture and cleanup jobs |
+| Privileges | `SELECT` on the CDC metadata, the source tables and the change functions |
+| Capture instance names | ASCII letters, digits and underscores |
+| Primary key | On every table you snapshot |
 
 
 ## 2. How the connector works
 
-### Change tables
+### Initial snapshot
 
-When CDC is enabled on a table, SQL Server creates a corresponding change table
-in the `cdc` schema (e.g., `cdc.dbo_orders_CT`). The table has one row for every
-captured change, with columns:
+Tables named in `snapshot_tables` are read in primary-key order, and capture continues from the LSN at which
+the scan began. Changes the capture job had not processed by then arrive again from the stream.
 
-| Column | Description |
-|---|---|
-| `__$start_lsn` | Log Sequence Number of the committed transaction |
-| `__$end_lsn` | Always `NULL` (reserved) |
-| `__$seqval` | Sequence within a transaction |
-| `__$operation` | `1` = delete, `2` = insert, `3` = before-update, `4` = after-update |
-| `__$update_mask` | Bitmask of changed columns |
-| _all source columns_ | Actual column values |
+For a scan at one point in time, allow snapshot isolation:
 
-### Declared column types
+```sql
+ALTER DATABASE mydb SET ALLOW_SNAPSHOT_ISOLATION ON;
+```
 
-Column values are text, so a consumer needs the types to decode them. Every row carries its
-table's `shape` — declared types, nullability and key. Stream rows take it from the capture
-instance they were read through, so a new capture instance brings a new shape; snapshot rows
-take it from the catalogue read at snapshot start. See
-[Schema Evolution](@/docs/schema-evolution.md#every-row-carries-its-shape).
-
-Types come from `sys.columns`, reached through the capture instance, so lengths, precision
-and scale survive: `decimal(12,4)`, `nvarchar(255)`, `datetime2(3)`. An alias type or UDT
-reports its own name. `cdc.captured_columns` alone carries only the base type name, which is
-why it is not the source.
-
-Ensure the reader can see the source table metadata.
-
-### How values are written
-
-A row carries every captured column. A NULL is written as `null` in the snapshot and in the
-stream alike; a missing key would read as a column that was not captured.
-
-### Changing a captured table
-
-A capture instance records the columns it was created with, so a new column needs a new
-instance. SQL Server allows two per table; the procedure is:
-
-1. `ALTER TABLE` the source table.
-2. `sp_cdc_enable_table` with a new `@capture_instance` name.
-3. Once the connector has picked it up, `sp_cdc_disable_table` the old instance.
-
-While both exist, both record every change. The connector reads the older instance up to the
-newer one's first LSN and the newer from there, so each change arrives once, carrying the shape
-of the instance current when it was written. The table gets an `ALTER_TABLE` schema event, not
-a `DROP_TABLE` and `CREATE_TABLE`. Instances with the same first LSN go to the one created
-later.
-
-**Limit.** A captured column whose source column has been dropped reports
-`data_type = "unknown"` rather than being omitted — omitting it would describe a table the
-change rows do not match.
+Without it the connector logs a warning and reads each page at `READ COMMITTED`, so later rows can be newer
+than earlier ones; the stream then brings every row up to date. A key column that is computed or of a CLR type
+such as `hierarchyid` is refused.
 
 ### Polling
 
-The connector periodically polls each change table using
-`cdc.fn_cdc_get_all_changes_<capture_instance>()`. On each poll:
+Every `stream_poll_interval_ms` (5000 by default) the connector reads new changes of all capture instances in
+commit order. An event's latency is the wait for SQL Server's capture job plus the wait for the next poll. The
+checkpoint moves only after the sink has acknowledged the changes.
 
-1. Reads changes since the last confirmed LSN
-2. Converts them into rustcdc events
-3. Delivers them to the sink
-4. Advances the checkpoint to the highest LSN the sink acknowledged
+### Transactions
 
-The polling interval is `stream_poll_interval_ms` (default 5000 ms).
+Changes with the same commit LSN are one transaction across all captured tables. `source.offset` is
+`{commit LSN}:{sequence}:{operation}`. A restart in the middle of a transaction continues after the last
+checkpointed change.
 
-### Initial snapshot
+**Limit:** changes to one row within a transaction arrive in the order of `__$seqval`, which may differ from the
+order of the statements.
 
-On first run, the connector:
+### Declared column types
 
-1. Records the current maximum LSN from `sys.fn_cdc_get_max_lsn()`
-2. Scans all tracked tables and emits `read` events
-3. Sets the checkpoint to the LSN recorded in step 1
-4. Begins polling for changes from that LSN
+Column values are text, and every row carries its table's column types, nullability and key in `shape`; see
+[schema evolution](@/docs/schema-evolution.md#every-row-carries-its-shape). Lengths, precision and scale are
+kept, as in `decimal(12,4)`. Alias types and UDTs report their own name.
+
+### How values are written
+
+A `NULL` is written as `null`, in snapshot and stream. `source.timestamp` is the commit time in UTC.
+
+**Limit:** SQL Server stores the commit time in local time without a zone. In a zone with daylight saving time,
+a change committed before the clocks moved and read afterwards is off by the difference.
+
+### Large values
+
+| Column | `before` of an `UPDATE` | `before` of a `DELETE` |
+|---|---|---|
+| `varchar(max)`, `nvarchar(max)`, `varbinary(max)`, `xml` | The old value | The old value |
+| `text`, `ntext`, `image` | The old value if unchanged, else listed in `before_unavailable_columns` | Listed in `before_unavailable_columns` |
+
+### Changing a captured table
+
+A capture instance keeps the columns it was created with. SQL Server allows two per table, so add a column
+without a gap like this:
+
+1. `ALTER TABLE` the source table.
+2. Run `sp_cdc_enable_table` with a new `@capture_instance` name, and grant the reader `SELECT` on its change
+   function.
+3. When events carry the new column, disable the old instance with `sp_cdc_disable_table`.
+
+While both exist, the connector switches from the old to the new one without duplicates. The change arrives as
+an `ALTER_TABLE` schema event.
+
+A captured column that was dropped from the source table is reported with `data_type = "unknown"`.
 
 
 ## 3. Setting up SQL Server
 
 ### Step 1 — enable SQL Server Agent
 
-SQL Server CDC requires the SQL Server Agent service to run the capture and
-cleanup jobs. Start it if not already running:
-
 ```sql
--- Check Agent status
-SELECT name, status_desc FROM sys.dm_server_services WHERE servicename LIKE 'SQL Server Agent%';
+SELECT servicename, status_desc FROM sys.dm_server_services
+WHERE servicename LIKE 'SQL Server Agent%';
 ```
 
-On Windows:
-```
-Services → SQL Server Agent → Start
-```
+On Windows start the service. On Linux:
 
-On Linux (SQL Server on Linux):
 ```bash
 sudo /opt/mssql/bin/mssql-conf set sqlagent.enabled true
 sudo systemctl restart mssql-server
@@ -144,88 +122,63 @@ sudo systemctl restart mssql-server
 ```sql
 USE mydb;
 GO
-
 EXEC sys.sp_cdc_enable_db;
 GO
-
--- Verify:
 SELECT name, is_cdc_enabled FROM sys.databases WHERE name = 'mydb';
 ```
 
 ### Step 3 — enable CDC on each table
 
 ```sql
-USE mydb;
-GO
-
 EXEC sys.sp_cdc_enable_table
-    @source_schema = N'dbo',
-    @source_name   = N'orders',
-    @role_name     = NULL,           -- NULL = no gating role; restrict via user grants instead
-    @supports_net_changes = 1;       -- enables net-changes queries (optional)
-GO
-
--- Repeat for each table:
+    @source_schema = N'dbo', @source_name = N'orders', @role_name = NULL;
 EXEC sys.sp_cdc_enable_table
-    @source_schema = N'dbo',
-    @source_name   = N'customers',
-    @role_name     = NULL;
+    @source_schema = N'dbo', @source_name = N'customers', @role_name = NULL;
 GO
-
--- Verify:
-SELECT s.name AS schema_name, t.name AS table_name, t.is_tracked_by_cdc
-FROM sys.tables t
-JOIN sys.schemas s ON t.schema_id = s.schema_id
-WHERE t.is_tracked_by_cdc = 1;
 ```
+
+`@role_name = NULL` creates no gating role, so access is controlled by the grants below.
 
 ### Step 4 — create a CDC user
 
 ```sql
--- Create login and user
 CREATE LOGIN cdc_user WITH PASSWORD = '<provision-from-secret-manager>';
-CREATE USER  cdc_user FOR LOGIN cdc_user;
+GO
+USE mydb;
+GO
+CREATE USER cdc_user FOR LOGIN cdc_user;
 
-GRANT SELECT ON cdc.change_tables TO cdc_user;
+GRANT SELECT ON cdc.change_tables    TO cdc_user;
 GRANT SELECT ON cdc.captured_columns TO cdc_user;
-GRANT SELECT ON cdc.index_columns TO cdc_user;
--- Repeat for each selected table and each active capture instance.
+GRANT SELECT ON cdc.index_columns    TO cdc_user;
+
+-- for every captured table and every capture instance
 GRANT SELECT ON dbo.orders TO cdc_user;
 GRANT SELECT ON cdc.fn_cdc_get_all_changes_dbo_orders TO cdc_user;
 GRANT SELECT ON dbo.customers TO cdc_user;
 GRANT SELECT ON cdc.fn_cdc_get_all_changes_dbo_customers TO cdc_user;
--- If the capture instance uses a gating role, add the reader to it.
+
+-- only if the capture instance has a gating role
 -- ALTER ROLE cdc_role ADD MEMBER cdc_user;
 ```
-
-The reader must also see source table metadata for the active capture catalog.
-If a source name is hidden, the connector cannot decide whether a filter excludes it.
-Review metadata visibility with the database administrator before starting.
 
 ### Step 5 — configure `cdc.toml`
 
 ```toml
 api_version = "v1"
+
 [source.sqlserver]
 host     = "localhost"
 port     = 1433
 user     = "cdc_user"
 password = { env = "MSSQL_PASSWORD" }
 database = "mydb"
-
-cdc_enabled             = true
-conn_timeout_secs       = 15
 stream_poll_interval_ms = 500
-max_events_per_poll     = 1000
-prereq_pool_size        = 4
-
-# "schema.table" names or globs ("dbo.*"), case-insensitive
 table_include_list = ["dbo.orders", "dbo.customers"]
-table_exclude_list = []
 
 [source.sqlserver.transport]
-mode = "tls"                          # SQL Server negotiates TLS by default
-# For a private CA, set ca_cert_path to its PEM file.
+mode = "tls"
+# ca_cert_path = "/etc/ssl/ca.pem"   # for a private CA
 
 [sink]
 type = "stdout"
@@ -237,78 +190,50 @@ dir = "./state"
 ### Step 6 — run
 
 ```bash
-# Supply MSSQL_PASSWORD through your secret manager.
-rustcdc validate-config -c cdc.toml
-rustcdc run --config-file cdc.toml
-# (Kafka, PostgreSQL and Redis checkpoints need a one-time `rustcdc init-state` first)
+rustcdc doctor pipeline -c cdc.toml
+rustcdc run -c cdc.toml
 ```
+
+[`doctor pipeline`](@/docs/operations.md#doctor-sqlserver) checks CDC, grants and capture instances. Kafka,
+PostgreSQL and Redis state needs `rustcdc init-state` once before the first run.
 
 
 ## 4. Cloud databases
 
 ### Azure SQL Database
 
-[Azure SQL Database CDC](https://learn.microsoft.com/en-us/azure/azure-sql/database/change-data-capture-overview)
-uses a scheduler on vCore or DTU S3 and higher. CDC availability alone does not establish
-connector support. Engines reporting major version 12 fail the connector version check.
-
-Enable CDC the same way as on-premises:
-
-```sql
-EXEC sys.sp_cdc_enable_db;
-EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'orders', @role_name = NULL;
-```
-
-
-**Connection string:** use the Azure SQL fully qualified domain name as `host`:
-```toml
-host = "myserver.database.windows.net"
-port = 1433
-```
-
-**Authentication:** rustcdc supports SQL authentication (username and password). Azure AD
-(Entra ID) authentication is not supported.
+**Not supported.** Azure SQL Database reports engine version 12, and the connector requires 13 or later. For
+other Azure offerings check `SELECT SERVERPROPERTY('ProductMajorVersion');`. Only SQL authentication is
+supported, not Entra ID.
 
 ### Amazon RDS for SQL Server
 
-CDC is available on RDS SQL Server Enterprise and Standard editions. Enable it via
-RDS-specific stored procedures:
+Enable CDC on the database with the RDS procedure, then continue with step 3. AWS manages the Agent:
 
 ```sql
 EXEC msdb.dbo.rds_cdc_enable_db 'mydb';
 ```
 
-Then enable per-table CDC using the standard `sp_cdc_enable_table` procedure.
-
-> **Note:** on RDS, the SQL Server Agent jobs are managed by AWS. You do not need
-> to start them manually.
-
 
 ## 5. Supported topologies
 
-### Standalone instance
-
-Standard setup. One connector per database.
-
 ### Always On Availability Groups
 
-Use the availability group listener and route to the writable primary.
-CDC tables travel with the database. SQL Server Agent jobs are local to the instance.
-After failover, [check the capture and cleanup jobs](https://learn.microsoft.com/en-us/sql/database-engine/availability-groups/windows/replicate-track-change-data-capture-always-on-availability)
-on the new primary. Verify progress and retention against the last durable LSN before resuming.
+Connect to the availability group listener, routed to the writable primary. The change tables move with the
+database, but the Agent jobs do not: after a failover
+[check the capture and cleanup jobs](https://learn.microsoft.com/en-us/sql/database-engine/availability-groups/windows/replicate-track-change-data-capture-always-on-availability)
+on the new primary.
 
 ### Multiple pipelines against the same database
 
-Each pipeline must use distinct `table_include_list` entries or distinct CDC
-capture instances. Two connectors polling the same change table with the same LSN
-will produce duplicate events.
+Pipelines do not affect each other: each reads the change tables from its own checkpoint. Two pipelines that
+capture the same table deliver its events twice.
 
 
 ## 6. Configuration reference
 
 ```toml
 [source.sqlserver]
-
 # Connection
 host     = "localhost"
 port     = 1433
@@ -326,7 +251,6 @@ stream_poll_interval_ms = 500
 max_events_per_poll     = 1000
 prereq_pool_size        = 4        # metadata connection pool size
 
-
 # Table filtering ("schema.table" names or globs; include takes precedence)
 table_include_list = ["dbo.orders", "dbo.customers"]
 table_exclude_list = []
@@ -336,103 +260,72 @@ table_exclude_list = []
 mode = "tls"
 # ca_cert_path               = "/etc/ssl/ca.pem"   # custom CA; system store if absent
 # allow_invalid_certificates = false               # dev/test only (self-signed certs)
-
 ```
 
 ### Field details
 
 | Field | Default | Description |
 |---|---|---|
-| `host` / `user` / `password` / `database` | — | Connection parameters; `password` accepts `{ env = "VAR" }` or `{ file = "path" }` |
+| `host`, `user`, `password`, `database` | required | Connection. `password` is `{ env = "VAR" }` or `{ file = "path" }` |
 | `port` | `1433` | Server port |
-| `instance_name` | none | Named SQL Server instance (`host\instance`) |
-| `conn_timeout_secs` | `30` | TCP connection timeout in seconds |
-| `cdc_enabled` | `true` | Verify database-level CDC is enabled at connect time |
-| `stream_poll_interval_ms` | `5000` | Milliseconds between change table polls |
-| `max_events_per_poll` | `10000` | Maximum rows fetched per poll per capture instance |
-| `prereq_pool_size` | `4` | Number of concurrent metadata connections |
-| `table_include_list` | empty (= all CDC-enabled) | `schema.table` names or [globs](@/docs/config-reference.md#table-filter-patterns); takes precedence over the exclude list |
-| `table_exclude_list` | empty | `schema.table` names or [globs](@/docs/config-reference.md#table-filter-patterns) to suppress; ignored when the include list is non-empty |
+| `instance_name` | none | Named instance (`host\instance`) |
+| `conn_timeout_secs` | `30` | Connection timeout |
+| `cdc_enabled` | `true` | Check when connecting that CDC is enabled on the database |
+| `stream_poll_interval_ms` | `5000` | Time between polls |
+| `max_events_per_poll` | `10000` | Rows per poll and capture instance |
+| `prereq_pool_size` | `4` | Concurrent metadata connections |
+| `table_include_list` | empty (all CDC-enabled) | `schema.table` names or [patterns](@/docs/config-reference.md#table-filter-patterns); takes precedence over the exclude list |
+| `table_exclude_list` | empty | Ignored when the include list is set |
 
 
 ## 7. Monitoring
 
-| Metric | Type | Description |
-|---|---|---|
-| `rustcdc_runtime_health{verdict=…}` | gauge (one-hot) | `healthy` \| `idle` \| `stalled` \| `not_running` — alert on `stalled` |
-| `rustcdc_runtime_stall_cause{cause=…}` | gauge | Present only while stalled: `unconfirmed_source_position` \| `poll_loop_not_turning` \| `consumer_not_acknowledging`. Route the page on this |
-| `rustcdc_runtime_poll_age_ms` | gauge | Milliseconds since the last poll returned, empty batches included — the poll loop's own liveness |
-| `rustcdc_runtime_delivery_age_ms` | gauge | Milliseconds since events last arrived. High on its own just means the source is quiet — do not alert on it |
-| `rustcdc_source_consecutive_poll_errors` | gauge | CDC polling errors since last success |
-| `rustcdc_runtime_checkpoint_age_ms` | gauge | Age of last durable checkpoint (milliseconds) |
-| `rustcdc_runtime_events_committed_total` | counter | Total events acknowledged and checkpointed |
+Alert on `rustcdc_runtime_health{verdict="stalled"}` and route by `rustcdc_runtime_stall_cause`:
+`unconfirmed_source_position`, `poll_loop_not_turning`, `consumer_not_acknowledging` or `delivery_failing`.
+`rustcdc_source_consecutive_poll_errors` counts polling errors. All metrics and thresholds are in
+[operations](@/docs/operations.md#key-metrics-to-watch).
+
+A stopped capture job looks like a quiet database (`idle`), so monitor the SQL Server Agent jobs on the server.
 
 
 ## 8. Behavior when things go wrong
 
 ### CDC not enabled on table
 
-**Symptom:** connector starts but no events appear for a specific table, or
-startup fails with a message about a missing capture instance.
-
-**Resolution:**
-```sql
-USE mydb;
-EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'orders', @role_name = NULL;
-```
+**Symptom:** no events for a table, or a startup error about a missing capture instance. Enable CDC on the
+table as in step 3 and grant access as in step 4.
 
 ### CDC cleanup has removed old LSNs
 
-**Symptom:** connector fails or skips events because the stored LSN is older than
-the oldest available LSN in the change tables.
+**Symptom:** the connector stops with an error that names a table and says that CDC cleanup removed changes the
+stream has not read.
 
-**Cause:** the SQL Server CDC cleanup job has purged old change table rows, and
-the connector's checkpoint points to a LSN that no longer exists.
+The pipeline was down for longer than the CDC retention (3 days by default), or the capture instance was
+disabled and enabled again. The changes in between are lost to the stream:
 
-**Resolution:** the stored LSN is unrecoverable — re-snapshot. Remove the checkpoint state (for `local_fs`: delete the `checkpoint/`
-directory under `state.dir`; for `kafka_topic`: re-seed with
-`rustcdc init-state --config-file cdc.toml --force`), then start with
-`snapshot_tables` configured so the tables are re-read before streaming.
+1. Raise the retention above your longest downtime:
 
-To prevent this, adjust the CDC retention period:
-```sql
-EXEC sys.sp_cdc_change_job
-    @job_type = N'cleanup',
-    @retention = 14400;   -- 14400 minutes = 10 days (default: 4320 = 3 days)
-```
+   ```sql
+   EXEC sys.sp_cdc_change_job @job_type = N'cleanup', @retention = 14400;   -- minutes; 10 days
+   ```
+2. Clear the checkpoint: for `local_fs` delete `checkpoint/` under `state.dir`; for `kafka_topic` run
+   `rustcdc init-state --config-file cdc.toml --force`.
+3. Start with `snapshot_tables` set, and reconcile deletes in the destination.
 
-### CDC disabled and re-enabled under the same capture instance
-
-**Symptom:** after `sp_cdc_disable_table` and `sp_cdc_enable_table` for a captured table, the
-connector stops with the same "no longer retained" error as above.
-
-**Cause:** changes made while CDC was off were never captured, and the new instance's history
-starts after the checkpoint. Continuing would hide that gap, so the connector stops.
-
-**Resolution:** change a captured table with a second capture instance instead — see
-[Changing a captured table](#changing-a-captured-table). If CDC was already disabled and
-re-enabled, re-snapshot as above.
+**Limit:** a pipeline that was first started before SQL Server had captured any change, and was stopped within
+about 30 seconds, has no position to check. Changes cleaned up while it is down are missed without this error.
 
 ### SQL Server Agent not running
 
-**Symptom:** CDC change tables exist but contain no rows even though the source
-table is being modified.
-
-**Cause:** the SQL Server Agent (which runs the CDC capture job) is stopped.
-
-**Resolution:** start SQL Server Agent (see [Step 1](#step-1-enable-sql-server-agent)).
+**Symptom:** the source table changes but its change table stays empty. Start the Agent (see
+[step 1](#step-1-enable-sql-server-agent)).
 
 ### TLS certificate errors in dev environments
 
-**Symptom:** connection fails with a TLS certificate error in a local or
-containerised environment (self-signed server certificate).
+SQL Server uses a self-signed certificate by default. Set `ca_cert_path` to your CA, or, for development only:
 
-**Resolution:** for development only:
 ```toml
 [source.sqlserver.transport]
 mode = "tls"
 allow_invalid_certificates = true
 ```
-
-Do not set this in production — provide the CA instead via
-`transport.ca_cert_path`.

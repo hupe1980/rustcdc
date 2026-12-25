@@ -105,11 +105,8 @@ pub enum ErrorKind {
     /// [`commit_ack`](crate::CdcRuntime::commit_ack) on the outstanding batch; the
     /// same call will then succeed.
     ///
-    /// It is a distinct kind because the alternative misleads: backpressure used to
-    /// surface as [`Error::StateError`] and therefore as [`ErrorKind::Terminal`],
-    /// documented as *"a permanent problem that retrying will not resolve"*. An
-    /// embedder following that guidance shuts the pipeline down on entirely routine
-    /// flow control.
+    /// It is a distinct kind so that an embedder does not treat routine flow control as
+    /// [`ErrorKind::Terminal`] and shut the pipeline down.
     ///
     /// Covers [`Error::Backpressure`].
     Backpressure,

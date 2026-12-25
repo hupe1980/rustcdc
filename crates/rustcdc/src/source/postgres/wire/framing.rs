@@ -29,10 +29,11 @@ pub(super) const SSL_REQUEST_CODE: i32 = 80_877_103;
 
 /// Upper bound on a single backend message, as a guard against a desynchronised stream.
 ///
-/// PostgreSQL's own limit on a message is 1 GB. A frame larger than this means the reader
-/// has lost sync and is interpreting payload bytes as a length; allocating on that is how
-/// a protocol bug becomes an out-of-memory abort. `wal_sender` never emits anything close.
-const MAX_MESSAGE_LEN: usize = 512 * 1024 * 1024;
+/// PostgreSQL builds a message in one allocation, which it caps at 1 GB. A larger length means
+/// the reader has lost sync and is interpreting payload bytes as one; allocating on that is how
+/// a protocol bug becomes an out-of-memory abort. Nothing lower is safe: a row of any size the
+/// server can send must be read, and a `bytea` doubles in its text form.
+const MAX_MESSAGE_LEN: usize = 1 << 30;
 
 /// A backend message, tag plus payload.
 #[derive(Debug, Clone)]
@@ -407,6 +408,17 @@ mod tests {
             .await
             .expect_err("must reject");
         assert!(error.to_string().contains("impossible length"));
+    }
+
+    /// 900 MB is a row the server can send; twice the whole limit is not.
+    #[test]
+    fn a_message_of_any_size_the_server_can_build_is_awaited() {
+        let mut reader = MessageReader::new();
+        reader.buffer.push(b'd');
+        reader
+            .buffer
+            .extend_from_slice(&900_000_000_i32.to_be_bytes());
+        assert!(reader.try_decode().expect("a legal length").is_none());
     }
 
     #[tokio::test]

@@ -1,30 +1,11 @@
 //! The admin API's machine-readable contract, served at `GET /openapi.json`.
 //!
-//! # Why this is generated rather than a file in the repo
+//! Built here, beside the handlers, rather than kept as a file:
+//! `tests/architecture.rs::every_admin_route_appears_in_the_openapi_document` fails when a route is
+//! added without a path here. Plain `serde_json::json!` needs no derive dependency.
 //!
-//! The control plane is a product surface — ten endpoints, two token scopes, a signal
-//! vocabulary, an SSE stream. Prose alone lets no consumer generate a client, and nothing
-//! checks that it still matches the router.
-//!
-//! A hand-written `openapi.yaml` beside the source would have the same problem one commit
-//! later. So the document is built here, in the same crate as the handlers, and
-//! `tests/architecture.rs::every_admin_route_appears_in_the_openapi_document` fails the
-//! build if a route is added to the router without a path here. That check is the reason
-//! this is worth having: a spec nobody verifies is a spec that lies.
-//!
-//! # Why hand-built JSON rather than a derive macro
-//!
-//! `utoipa` and friends generate this from annotations, which is less code and one more
-//! dependency tree on a binary that already links two TLS stacks under `--all-features`.
-//! The whole document is ~400 lines of `serde_json::json!`, it needs no build step, and
-//! the drift risk it would otherwise carry is covered by the architecture test.
-//!
-//! # Scope
-//!
-//! OpenAPI 3.1. Response bodies are described at the level a client generator needs —
-//! shapes and required fields — rather than exhaustively: `/status` alone carries several
-//! dozen fields whose names are already asserted by the handler tests, and duplicating them
-//! here would create a second thing to keep in step for no gain.
+//! OpenAPI 3.1. Response bodies are described at the level a client generator needs, shapes and
+//! required fields; the handler tests assert the full field set.
 
 use serde_json::{Value, json};
 
@@ -563,6 +544,7 @@ pub(crate) fn document(version: &str) -> Value {
                         "400": { "description": "Malformed payload, unknown field, or a filter that could never apply." },
                         "401": { "$ref": "#/components/responses/Unauthorized" },
                         "409": { "description": "This signal id and action are already in flight or terminal." },
+                        "413": { "description": "The body exceeds 1 MiB, the limit of every signal channel." },
                         "503": { "description": "The pipeline cannot service this action — e.g. no incremental snapshot configured." }
                     }
                 }
@@ -856,6 +838,7 @@ mod tests {
             state: "COMPLETED".into(),
             traceparent: None,
             detail: serde_json::json!({ "message": "m" }),
+            run: jiff::Timestamp::now(),
         })
         .unwrap();
         let sent: Vec<&str> = sent

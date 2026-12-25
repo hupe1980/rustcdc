@@ -37,7 +37,6 @@ pub struct DeliveryAccounting {
     pub terminal_status_other: u64,
     pub terminal_error_timeout: u64,
     pub terminal_error_other: u64,
-    pub dropped: u64,
     pub dlq_written: u64,
 }
 
@@ -67,7 +66,59 @@ pub struct HttpSink {
     pending: Vec<Vec<u8>>,
     pending_bytes: u64,
     pending_since: Option<std::time::Instant>,
+    /// Send every event as a request of its own until the batch ends: the receiver rejected
+    /// a request holding several, and only a request of one says which event it rejects.
+    isolate: bool,
+    /// A batch has begun and not ended.
+    in_batch: bool,
     closed: bool,
+}
+
+/// Why a request was given up.
+#[derive(Debug)]
+enum Failure {
+    /// The receiver rejected what the request holds, not its sender or its address.
+    Rejected(reqwest::StatusCode),
+    Other(RtError),
+}
+
+/// Whether `status` is about the request's content: too large, or not processable. A 400 is
+/// not: receivers answer it for a wrong path, header or signature as well, and quarantining
+/// on it would drain the stream into the dead-letter queue.
+fn rejects_content(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 413 | 422)
+}
+
+/// The delay `Retry-After` asks for: seconds, or a date.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let at = jiff::fmt::rfc2822::parse(value).ok()?.timestamp();
+    Some(Duration::try_from(at.duration_since(jiff::Timestamp::now())).unwrap_or_default())
+}
+
+/// The certificates in `ca_cert_file`. A file without one is an error: every request would
+/// fail with an untrusted issuer, and say nothing about the file.
+fn private_ca(config: &HttpSinkConfig) -> rustcdc::core::Result<Vec<reqwest::Certificate>> {
+    let Some(path) = &config.ca_cert_file else {
+        return Ok(Vec::new());
+    };
+    let invalid = |why: String| {
+        RtError::ConfigError(format!("sink.http.ca_cert_file '{}' {why}", path.display()))
+    };
+    let pem = std::fs::read(path).map_err(|e| invalid(format!("cannot be read: {e}")))?;
+    let certificates = reqwest::Certificate::from_pem_bundle(&pem)
+        .map_err(|e| invalid(format!("is not PEM: {e}")))?;
+    if certificates.is_empty() {
+        return Err(invalid("holds no certificate".to_string()));
+    }
+    Ok(certificates)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -78,11 +129,6 @@ enum DeliveryPhase {
 
 impl HttpSink {
     pub fn new(config: &HttpSinkConfig) -> rustcdc::core::Result<Self> {
-        if !config.verify_tls {
-            return Err(RtError::ConfigError(
-                "sink.http.verify_tls must be true; insecure TLS bypass is unsupported".to_string(),
-            ));
-        }
         validate_http_sink_url_policy(&config.url)
             .map_err(|e| RtError::ConfigError(e.to_string()))?;
         if !config.backoff_multiplier.is_finite() {
@@ -103,9 +149,15 @@ impl HttpSink {
             // Allow http:// only for loopback (validated above by url_policy);
             // enforce https_only for all other endpoints as defence-in-depth.
             .https_only(is_https)
+            // A followed 301, 302 or 303 turns the POST into a GET without its body, and the
+            // target's 200 would read as delivery.
+            .redirect(reqwest::redirect::Policy::none())
             // explicit connection-pool tuning.
             .pool_max_idle_per_host(config.pool_max_idle_per_host);
 
+        for certificate in private_ca(config)? {
+            builder = builder.add_root_certificate(certificate);
+        }
         if let Some(secs) = config.tcp_keepalive_secs {
             builder = builder.tcp_keepalive(Duration::from_secs(secs));
         }
@@ -144,12 +196,8 @@ impl HttpSink {
                         &signing.previous_keys,
                     )
                     .map_err(RtError::ConfigError)?;
-                    // The public key is logged because it is the one thing an operator
-                    // needs and the configuration does not contain: `signing.key` holds
-                    // the private seed, and until this line existed there was no way to
-                    // get the `whpk_` half out of a running pipeline at all. It is not a
-                    // secret — handing it to the receiver is the entire point of choosing
-                    // the asymmetric scheme.
+                    // The public key is logged because an operator needs it for the receiver and
+                    // the configuration holds only the private seed. It is not a secret.
                     match signer.public_key() {
                         Some(public) => tracing::info!(
                             public_key = %public,
@@ -173,12 +221,10 @@ impl HttpSink {
             pending: Vec::new(),
             pending_bytes: 0,
             pending_since: None,
+            isolate: false,
+            in_batch: false,
             closed: false,
         })
-    }
-
-    fn retry_budget_exhausted(&self, batch_start: std::time::Instant) -> bool {
-        batch_start.elapsed() > self.batch_retry_time_budget
     }
 
     /// Validate HTTP endpoint connectivity before the pipeline starts by
@@ -216,7 +262,7 @@ impl HttpSink {
                     tracing::warn!(
                         url = %self.url,
                         status = %status,
-                        "sink preflight: HTTP endpoint returned a client-error status; \
+                        "sink preflight: HTTP endpoint answered with an unexpected status; \
                          check that the URL path is correct (pipeline will still start)"
                     );
                 }
@@ -237,7 +283,17 @@ impl HttpSink {
         }
     }
 
+    /// The exponential backoff before retry `attempt`, spread by a fifth either way so
+    /// pipelines that failed together do not return together.
     fn next_backoff(&self, attempt: u32) -> Duration {
+        Duration::from_millis(crate::runtime::recovery::with_recoverable_error_jitter_ms(
+            self.base_backoff(attempt).as_millis() as u64,
+            0.2,
+            crate::runtime::recovery::jitter_seed(),
+        ))
+    }
+
+    fn base_backoff(&self, attempt: u32) -> Duration {
         let base_ms = self.backoff_initial.as_millis() as f64;
         let scaled = base_ms * self.backoff_multiplier.powi(attempt as i32);
         if !scaled.is_finite() {
@@ -309,29 +365,7 @@ impl HttpSink {
             self.accounting.http_batch_size_bucket_counts[last].saturating_add(1);
     }
 
-    async fn fail_delivery(
-        &mut self,
-        payloads: &[Vec<u8>],
-        message: String,
-    ) -> rustcdc::core::Result<()> {
-        self.accounting.terminal = self
-            .accounting
-            .terminal
-            .saturating_add(payloads.len() as u64);
-        // Quarantine is a pipeline concern now (`[dlq]`), not a per-sink one: every sink
-        // needs it, and whether an event is permanently undeliverable is decided by the
-        // error classification rather than by the transport. This sink reports the
-        // failure; the batch path decides whether to dead-letter or halt.
-        self.accounting.dropped = self
-            .accounting
-            .dropped
-            .saturating_add(payloads.len() as u64);
-        Err(RtError::SourceError(format!(
-            "HTTP sink delivery failed after retries: {message}"
-        )))
-    }
-
-    async fn send_once(&self, payload: bytes::Bytes) -> rustcdc::core::Result<reqwest::StatusCode> {
+    async fn send_once(&self, payload: bytes::Bytes) -> rustcdc::core::Result<reqwest::Response> {
         // Derived from the payload, so it is identical on every attempt at the same batch
         // — which is exactly what makes it usable as the receiver's deduplication key, and
         // what Standard Webhooks requires of `webhook-id`: "it remains the same no matter
@@ -380,102 +414,74 @@ impl HttpSink {
             req = req.bearer_auth(token);
         }
 
-        let resp = req.send().await.map_err(|e| {
+        req.send().await.map_err(|e| {
             if e.is_timeout() {
                 RtError::TimeoutError(format!("HTTP sink timeout: {e}"))
             } else {
                 RtError::SourceError(format!("HTTP sink request failed: {e}"))
             }
-        })?;
-
-        Ok(resp.status())
+        })
     }
 
     async fn send_once_counted(
         &mut self,
         payload: bytes::Bytes,
-    ) -> rustcdc::core::Result<reqwest::StatusCode> {
+    ) -> rustcdc::core::Result<reqwest::Response> {
         self.accounting.http_requests_total = self.accounting.http_requests_total.saturating_add(1);
         self.send_once(payload).await
     }
 
-    async fn deliver_payload_with_retry(
+    async fn deliver_with_retry(
         &mut self,
         payload: bytes::Bytes,
-        accepted_events: usize,
         batch_start: std::time::Instant,
-    ) -> Result<(), String> {
-        for attempt in 0..=self.max_retries {
-            if self.retry_budget_exhausted(batch_start) {
-                return Err(format!(
-                    "batch retry time budget exceeded ({:?})",
-                    self.batch_retry_time_budget
-                ));
-            }
-
+    ) -> Result<(), Failure> {
+        let mut attempt = 0;
+        loop {
             // `bytes::Bytes::clone` is a cheap reference-count bump — no heap copy per attempt.
-            match self.send_once_counted(payload.clone()).await {
-                Ok(status) if status.is_success() => {
-                    self.accounting.accepted = self
-                        .accounting
-                        .accepted
-                        .saturating_add(accepted_events as u64);
-                    return Ok(());
-                }
-                Ok(status) if Self::is_retryable_status(status) => {
-                    // Classified on **every** observation, including the last one.
-                    //
-                    // Inside the `attempt < max_retries` branch, the attempt that actually
-                    // fails the batch — the most useful one to an operator — would never be
-                    // counted, and with `max_retries = 0` `retryable_status_5xx_total`
-                    // would stay at zero no matter how many 503s the endpoint returned.
+            //
+            // Every observation is classified, the give-up attempt included: it is the one an
+            // operator needs, and with `max_retries = 0` the only one.
+            let (error, wait) = match self.send_once_counted(payload.clone()).await {
+                Ok(response) if response.status().is_success() => return Ok(()),
+                Ok(response) if Self::is_retryable_status(response.status()) => {
+                    let status = response.status();
                     self.classify_status(status, DeliveryPhase::Retryable);
-                    if attempt < self.max_retries {
-                        self.accounting.retried += 1;
-                        let backoff = self.next_backoff(attempt);
-                        if self.retry_budget_exhausted(batch_start) {
-                            return Err(format!(
-                                "batch retry time budget exceeded ({:?})",
-                                self.batch_retry_time_budget
-                            ));
-                        }
-                        self.observe_retry_delay(backoff);
-                        tokio::time::sleep(backoff).await;
-                        continue;
-                    }
-                    return Err(format!("retryable HTTP status {}", status.as_u16()));
+                    (
+                        RtError::SourceError(format!("HTTP sink got {status}")),
+                        retry_after(response.headers()),
+                    )
                 }
-                Ok(status) => {
+                Ok(response) => {
+                    let status = response.status();
                     self.classify_status(status, DeliveryPhase::Terminal);
-                    return Err(format!("terminal HTTP status {}", status.as_u16()));
+                    return Err(if rejects_content(status) {
+                        Failure::Rejected(status)
+                    } else {
+                        Failure::Other(RtError::Unrecoverable(refusal(&response)))
+                    });
                 }
                 Err(e) if e.is_recoverable() => {
-                    // Same reasoning as the retryable-status arm above: the give-up
-                    // attempt is an observation and must be counted.
                     self.classify_error(&e, DeliveryPhase::Retryable);
-                    if attempt < self.max_retries {
-                        self.accounting.retried += 1;
-                        let backoff = self.next_backoff(attempt);
-                        if self.retry_budget_exhausted(batch_start) {
-                            return Err(format!(
-                                "batch retry time budget exceeded ({:?})",
-                                self.batch_retry_time_budget
-                            ));
-                        }
-                        self.observe_retry_delay(backoff);
-                        tokio::time::sleep(backoff).await;
-                        continue;
-                    }
-                    return Err(e.to_string());
+                    (e, None)
                 }
                 Err(e) => {
                     self.classify_error(&e, DeliveryPhase::Terminal);
-                    return Err(e.to_string());
+                    return Err(Failure::Other(e));
                 }
+            };
+            let wait = wait.unwrap_or_default().max(self.next_backoff(attempt));
+            // A wait past the budget is left to the runtime, which holds the batch.
+            if attempt >= self.max_retries
+                || batch_start.elapsed() + wait > self.batch_retry_time_budget
+            {
+                return Err(Failure::Other(error));
             }
+            attempt += 1;
+            self.accounting.retried += 1;
+            self.observe_retry_delay(wait);
+            tokio::time::sleep(wait).await;
         }
-
-        Err("unexpected HTTP sink retry-loop exit".to_string())
     }
 
     fn observe_retry_delay(&mut self, delay: Duration) {
@@ -554,77 +560,54 @@ impl HttpSink {
         // Convert to `bytes::Bytes` once — all retry attempts share the same allocation
         // via reference-count bumps rather than heap copies.
         let payload = bytes::Bytes::from(Self::build_http_batch_payload(payloads));
-        if let Err(message) = self
-            .deliver_payload_with_retry(payload, payloads.len(), batch_start)
-            .await
-        {
-            // Salvage terminal batch failures by retrying per-event payloads.
-            if payloads.len() > 1 {
-                let mut unsalvageable = Vec::new();
-                let mut last_error = message;
-                for single_payload in payloads {
-                    if self.retry_budget_exhausted(batch_start) {
-                        tracing::warn!(
-                            "batch salvage exceeded time budget ({:?}); aborting remaining events",
-                            self.batch_retry_time_budget
-                        );
-                        unsalvageable.push(single_payload.clone());
-                        continue;
-                    }
-
-                    let sp = bytes::Bytes::from(single_payload.clone());
-                    if let Err(error) = self.deliver_payload_with_retry(sp, 1, batch_start).await {
-                        last_error = error;
-                        unsalvageable.push(single_payload.clone());
-                    }
-                }
-
-                if unsalvageable.is_empty() {
-                    self.observe_batch_retry_duration(batch_start.elapsed());
-                    return Ok(());
-                }
-
-                self.observe_batch_retry_duration(batch_start.elapsed());
-                return self
-                    .fail_delivery(
-                        &unsalvageable,
-                        format!(
-                            "batch salvage left {} unsent events: {}",
-                            unsalvageable.len(),
-                            last_error
-                        ),
-                    )
-                    .await;
-            }
-
-            self.observe_batch_retry_duration(batch_start.elapsed());
-            return self.fail_delivery(payloads, message).await;
-        }
-
+        let outcome = self.deliver_with_retry(payload, batch_start).await;
         self.observe_batch_retry_duration(batch_start.elapsed());
-
-        Ok(())
+        let events = payloads.len() as u64;
+        let failure = match outcome {
+            Ok(()) => {
+                self.accounting.accepted = self.accounting.accepted.saturating_add(events);
+                return Ok(());
+            }
+            Err(failure) => failure,
+        };
+        self.accounting.terminal = self.accounting.terminal.saturating_add(events);
+        Err(match failure {
+            // During that event's own `send`, so the error is that event's.
+            Failure::Rejected(status) if self.isolate => {
+                RtError::ValidationError(vec![format!("the HTTP receiver answered {status}")])
+            }
+            Failure::Rejected(status) => {
+                self.isolate = true;
+                RtError::SourceError(format!(
+                    "the HTTP receiver answered {status} to {events} event(s); sending the batch \
+                     again one event per request to find which it rejects"
+                ))
+            }
+            Failure::Other(error) => error,
+        })
     }
 
     async fn flush_pending(&mut self) -> rustcdc::core::Result<()> {
         if self.pending.is_empty() {
-            self.pending_since = None;
-            self.pending_bytes = 0;
-            self.accounting.http_pending_bytes_current = 0;
             return Ok(());
         }
 
         let oldest_event_age_ms = self
             .pending_since
-            .map(|started| started.elapsed().as_micros() as u64)
+            .map(|started| started.elapsed().as_millis() as u64)
             .unwrap_or(0);
         self.accounting.http_batch_oldest_event_age_ms_last = oldest_event_age_ms;
 
         let payloads = std::mem::take(&mut self.pending);
+        self.discard_pending();
+        self.send_batch_payload(&payloads).await
+    }
+
+    fn discard_pending(&mut self) {
+        self.pending.clear();
         self.pending_bytes = 0;
         self.accounting.http_pending_bytes_current = 0;
         self.pending_since = None;
-        self.send_batch_payload(&payloads).await
     }
 
     fn should_flush_pending_by_delay(&self) -> bool {
@@ -635,10 +618,10 @@ impl HttpSink {
     async fn enqueue_and_maybe_flush(&mut self, payload: Vec<u8>) -> rustcdc::core::Result<()> {
         let payload_len = payload.len() as u64;
         if payload_len > self.max_pending_bytes {
-            return Err(RtError::StateError(format!(
+            return Err(RtError::ValidationError(vec![format!(
                 "HTTP sink event payload {} bytes exceeds sink.http.max_pending_bytes {}",
                 payload_len, self.max_pending_bytes
-            )));
+            )]));
         }
 
         if self.pending_bytes.saturating_add(payload_len) > self.max_pending_bytes {
@@ -656,7 +639,10 @@ impl HttpSink {
         }
         self.pending.push(payload);
 
-        if self.pending.len() >= self.batch_max_events || self.should_flush_pending_by_delay() {
+        if self.isolate
+            || self.pending.len() >= self.batch_max_events
+            || self.should_flush_pending_by_delay()
+        {
             self.flush_pending().await?;
         }
 
@@ -709,6 +695,26 @@ impl HttpSink {
     }
 }
 
+/// What a status no retry changes says about the configuration.
+fn refusal(response: &reqwest::Response) -> String {
+    let status = response.status();
+    if status.is_redirection() {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("<no Location>");
+        return format!(
+            "the HTTP endpoint answered {status} with a redirect to '{location}', which is not \
+             followed; set sink.http.url to the final address"
+        );
+    }
+    format!(
+        "the HTTP endpoint refused the request with {status}; check sink.http.url, its \
+         credentials and headers. A receiver that rejects an event for its content answers 422"
+    )
+}
+
 fn build_http_idempotency_key(payload: &[u8]) -> String {
     let digest = sha2::Sha256::digest(payload);
     format!("cdc-http-{}", hex::encode(digest))
@@ -738,7 +744,6 @@ impl SinkAdapter for HttpSink {
             accepted = accounting.accepted,
             retried = accounting.retried,
             terminal = accounting.terminal,
-            dropped = accounting.dropped,
             "http sink delivery accounting"
         );
         Ok(())
@@ -746,6 +751,19 @@ impl SinkAdapter for HttpSink {
 
     fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    async fn begin_batch(&mut self) -> rustcdc::core::Result<()> {
+        if std::mem::replace(&mut self.in_batch, true) {
+            // The same events come again; what is still buffered would go out twice.
+            self.discard_pending();
+        }
+        Ok(())
+    }
+
+    fn end_batch(&mut self) {
+        self.in_batch = false;
+        self.isolate = false;
     }
 
     fn flush_tick_interval(&self) -> Option<std::time::Duration> {
@@ -846,6 +864,205 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// Answers each request with the next of `responses` (raw head lines after the version),
+    /// then `200 OK`, and records what it was sent.
+    async fn respond(responses: Vec<&'static str>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        tokio::spawn(async move {
+            let mut responses = responses.into_iter();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 64 * 1024];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                seen.lock()
+                    .expect("requests")
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let head = responses.next().unwrap_or("200 OK");
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        (format!("http://{addr}/events"), requests)
+    }
+
+    fn config(url: &str, overrides: serde_json::Value) -> HttpSinkConfig {
+        let mut config = json!({
+            "url": url,
+            "batch_max_delay_ms": 60_000,
+            "backoff_initial_ms": 1,
+            "backoff_max_ms": 1,
+            "max_retries": 0,
+        });
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(overrides.as_object().unwrap().clone());
+        serde_json::from_value(config).expect("http config")
+    }
+
+    fn numbered(id: u64) -> Event {
+        Event::builder("users", Operation::Insert)
+            .after(json!({"id": id}))
+            .source(SourceMetadata::new("postgres", format!("0/{id}"), id))
+            .ts(1)
+            .schema("public")
+            .primary_key(["id"])
+            .build()
+    }
+
+    /// The batch loop's path: a router over this sink, an optional dead-letter file, and
+    /// the retry the run loop makes for every recoverable error.
+    async fn run(
+        cfg: &HttpSinkConfig,
+        events: Vec<Event>,
+        dlq: Option<&std::path::Path>,
+    ) -> (Result<(), crate::error::AppError>, u32) {
+        let binding = crate::sink::build_binding(
+            &crate::config::schema::SinkConfig::Http(cfg.clone()),
+            &crate::sink::SinkBuildContext::new(1 << 20),
+        )
+        .await
+        .expect("binding");
+        let mut router = crate::pipeline::router::single(binding);
+        let dlq = match dlq {
+            Some(path) => crate::dlq::DeadLetterQueue::build(
+                &serde_json::from_value(json!({
+                    "enabled": true, "type": "file", "path": path
+                }))
+                .expect("dlq config"),
+            )
+            .await
+            .expect("dlq")
+            .map(tokio::sync::Mutex::new),
+            None => None,
+        };
+        let transforms = crate::pipeline::transform::TransformPipeline::from_config(
+            Default::default(),
+            Vec::new(),
+        )
+        .expect("pipeline");
+        let mut retries = 0;
+        loop {
+            let result = crate::runtime::batch::process_batch_events(
+                &mut router,
+                events.clone(),
+                &transforms,
+                1,
+                100,
+                16,
+                5_000,
+                5_000,
+                dlq.as_ref(),
+            )
+            .await;
+            match result {
+                Err(error) if error.is_recoverable() && retries < 5 => retries += 1,
+                other => return (other.map(|_| ()), retries),
+            }
+        }
+    }
+
+    /// Following a redirect turns the POST into a GET without a body, and the target's 200
+    /// would read as delivery.
+    #[tokio::test]
+    async fn a_redirect_is_refused_not_followed() {
+        for status in ["301 Moved", "302 Found", "307 Temporary", "308 Permanent"] {
+            let head: &'static str = format!("{status}\r\nLocation: /login").leak();
+            let (url, requests) = respond(vec![head]).await;
+            let (result, _) = run(&config(&url, json!({})), vec![numbered(1)], None).await;
+            let error = result.expect_err(status).to_string();
+            assert!(error.contains("redirect"), "{status}: {error}");
+            assert_eq!(requests.lock().unwrap().len(), 1, "{status}");
+        }
+    }
+
+    /// The receiver refuses one event of three for what it holds. That event is recorded,
+    /// the others are delivered, and every body is the array a receiver parses.
+    #[tokio::test]
+    async fn an_event_the_receiver_rejects_is_dead_lettered_and_the_rest_delivered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dlq = dir.path().join("dlq.jsonl");
+        let (url, requests) =
+            respond(vec!["422 Unprocessable", "200 OK", "422 Unprocessable"]).await;
+        let (result, _) = run(
+            &config(&url, json!({})),
+            vec![numbered(1), numbered(2), numbered(3)],
+            Some(&dlq),
+        )
+        .await;
+        result.expect("the batch goes through");
+
+        let records = std::fs::read_to_string(&dlq).expect("dlq file");
+        assert_eq!(records.lines().count(), 1, "{records}");
+        assert!(records.contains("\"0/2\""), "{records}");
+        let requests = requests.lock().unwrap();
+        let bodies: Vec<serde_json::Value> = requests
+            .iter()
+            .map(|req| serde_json::from_str(request_body(req)).expect("json body"))
+            .collect();
+        assert!(bodies.iter().all(|body| body.is_array()), "{bodies:?}");
+        assert_eq!(bodies.len(), 4, "the batch, then each event alone");
+    }
+
+    /// Without a dead-letter queue a rejected event stops the pipeline, after the one retry
+    /// that names it.
+    #[tokio::test]
+    async fn a_rejected_event_without_a_dead_letter_queue_halts() {
+        let (url, requests) = respond(vec!["422 Unprocessable"; 50]).await;
+        let (result, retries) = run(&config(&url, json!({})), vec![numbered(1)], None).await;
+        let error = result.expect_err("halts");
+        assert!(error.is_dead_letterable(), "{error}");
+        assert_eq!((retries, requests.lock().unwrap().len()), (1, 2));
+    }
+
+    /// A refused credential or a wrong path is not the event's fault: with a dead-letter
+    /// queue configured, quarantining would drain the stream into it.
+    #[tokio::test]
+    async fn an_endpoint_that_refuses_the_sender_halts_and_dead_letters_nothing() {
+        for status in ["401 Unauthorized", "403 Forbidden", "404 Not Found"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dlq = dir.path().join("dlq.jsonl");
+            let (url, requests) = respond(vec![status; 50]).await;
+            let (result, retries) = run(
+                &config(&url, json!({})),
+                vec![numbered(1), numbered(2)],
+                Some(&dlq),
+            )
+            .await;
+            let error = result.expect_err(status);
+            assert!(!error.is_recoverable(), "{status}: {error}");
+            assert!(!dlq.exists(), "{status}");
+            assert_eq!(
+                (retries, requests.lock().unwrap().len()),
+                (0, 1),
+                "{status}"
+            );
+        }
+    }
+
+    /// `Retry-After` says when the receiver will take the next request.
+    #[tokio::test]
+    async fn retry_after_is_honoured() {
+        let (url, _) = respond(vec!["429 Too Many\r\nRetry-After: 1"]).await;
+        let started = std::time::Instant::now();
+        let (result, _) = run(
+            &config(&url, json!({ "max_retries": 1 })),
+            vec![numbered(1)],
+            None,
+        )
+        .await;
+        result.expect("delivered on the retry");
+        assert!(started.elapsed() >= Duration::from_secs(1));
+    }
+
     #[tokio::test]
     async fn retries_and_succeeds() {
         let statuses = Arc::new(Mutex::new(vec![500, 502, 200]));
@@ -865,7 +1082,7 @@ mod tests {
             backoff_multiplier: 2.0,
             headers: std::collections::HashMap::new(),
             bearer_token: None,
-            verify_tls: true,
+            ca_cert_file: None,
             pool_max_idle_per_host: 10,
             pool_idle_timeout_secs: None,
             tcp_keepalive_secs: None,
@@ -940,7 +1157,7 @@ mod tests {
             backoff_multiplier: 2.0,
             headers: std::collections::HashMap::new(),
             bearer_token: None,
-            verify_tls: true,
+            ca_cert_file: None,
             pool_max_idle_per_host: 10,
             pool_idle_timeout_secs: None,
             tcp_keepalive_secs: None,
@@ -1117,7 +1334,7 @@ mod tests {
             backoff_multiplier: 2.0,
             headers: std::collections::HashMap::new(),
             bearer_token: None,
-            verify_tls: true,
+            ca_cert_file: None,
             pool_max_idle_per_host: 10,
             pool_idle_timeout_secs: None,
             tcp_keepalive_secs: None,
@@ -1167,7 +1384,7 @@ mod tests {
             backoff_multiplier: 2.0,
             headers: std::collections::HashMap::new(),
             bearer_token: None,
-            verify_tls: true,
+            ca_cert_file: None,
             pool_max_idle_per_host: 10,
             pool_idle_timeout_secs: None,
             tcp_keepalive_secs: None,
@@ -1198,6 +1415,10 @@ mod tests {
             sink.accounting().http_batch_oldest_event_age_ms_last >= 10,
             "expected oldest pending age to be recorded on flush"
         );
+        assert!(
+            sink.accounting().http_batch_oldest_event_age_ms_last < 5_000,
+            "milliseconds, not microseconds"
+        );
         assert_eq!(sink.accounting().http_pending_bytes_current, 0);
         assert!(
             sink.accounting().http_pending_bytes_high_watermark > 0,
@@ -1224,7 +1445,7 @@ mod tests {
             backoff_multiplier: 2.0,
             headers: std::collections::HashMap::new(),
             bearer_token: None,
-            verify_tls: true,
+            ca_cert_file: None,
             pool_max_idle_per_host: 10,
             pool_idle_timeout_secs: None,
             tcp_keepalive_secs: None,
@@ -1243,53 +1464,6 @@ mod tests {
         );
         assert_eq!(sink.accounting().http_pending_bytes_current, 0);
         assert_eq!(sink.accounting().http_pending_bytes_high_watermark, 0);
-    }
-
-    #[tokio::test]
-    async fn salvages_terminal_batch_failure_via_per_event_retries() {
-        let statuses = Arc::new(Mutex::new(vec![400, 200, 200]));
-        let captures = Arc::new(Mutex::new(Vec::new()));
-        let url = spawn_http_server(statuses, captures.clone()).await;
-
-        let cfg = HttpSinkConfig {
-            url,
-            timeout_ms: 1000,
-            batch_max_events: 2,
-            batch_max_delay_ms: 60_000,
-            max_pending_bytes: 1024 * 1024,
-            max_retries: 0,
-            batch_retry_time_budget_ms: 30_000,
-            backoff_initial_ms: 1,
-            backoff_max_ms: 1,
-            backoff_multiplier: 2.0,
-            headers: std::collections::HashMap::new(),
-            bearer_token: None,
-            verify_tls: true,
-            pool_max_idle_per_host: 10,
-            pool_idle_timeout_secs: None,
-            tcp_keepalive_secs: None,
-            codec: None,
-            signing: None,
-        };
-
-        let mut sink = HttpSink::new(&cfg).expect("sink");
-        sink.send(&sample_event())
-            .await
-            .expect("first event should enqueue");
-        sink.send(&sample_event())
-            .await
-            .expect("second event should salvage after batch failure");
-
-        let requests = captures.lock().expect("captures lock");
-        assert_eq!(requests.len(), 3);
-        for req in requests.iter() {
-            assert!(
-                extract_header(req, "idempotency-key").is_some(),
-                "all batch/salvage requests must include Idempotency-Key"
-            );
-        }
-        assert_eq!(sink.accounting().accepted, 2);
-        assert_eq!(sink.accounting().terminal, 0);
     }
 
     #[tokio::test]
@@ -1315,7 +1489,7 @@ mod tests {
             bearer_token: Some(SecretString::from_callback("http-test-token", || {
                 Ok("top-secret-token".to_string())
             })),
-            verify_tls: true,
+            ca_cert_file: None,
             pool_max_idle_per_host: 10,
             pool_idle_timeout_secs: None,
             tcp_keepalive_secs: None,
@@ -1337,36 +1511,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_insecure_tls_bypass() {
-        let cfg = HttpSinkConfig {
-            url: "http://127.0.0.1:8080".to_string(),
-            timeout_ms: 1000,
-            batch_max_events: 64,
-            batch_max_delay_ms: 10,
-            max_pending_bytes: 1024 * 1024,
-            max_retries: 0,
-            batch_retry_time_budget_ms: 30_000,
-            backoff_initial_ms: 1,
-            backoff_max_ms: 1,
-            backoff_multiplier: 2.0,
-            headers: std::collections::HashMap::new(),
-            bearer_token: None,
-            verify_tls: false,
-            pool_max_idle_per_host: 10,
-            pool_idle_timeout_secs: None,
-            tcp_keepalive_secs: None,
-            codec: None,
-            signing: None,
-        };
-
-        let err = match HttpSink::new(&cfg) {
-            Ok(_) => panic!("insecure TLS bypass must be rejected"),
-            Err(err) => err,
-        };
-        assert!(err.to_string().contains("verify_tls must be true"));
-    }
-
-    #[test]
     fn rejects_non_loopback_http_endpoint_even_when_tls_is_enabled() {
         let cfg = HttpSinkConfig {
             url: "http://example.com/events".to_string(),
@@ -1381,7 +1525,7 @@ mod tests {
             backoff_multiplier: 2.0,
             headers: std::collections::HashMap::new(),
             bearer_token: None,
-            verify_tls: true,
+            ca_cert_file: None,
             pool_max_idle_per_host: 10,
             pool_idle_timeout_secs: None,
             tcp_keepalive_secs: None,
@@ -1411,7 +1555,7 @@ mod tests {
             backoff_multiplier: 1.5,
             headers: std::collections::HashMap::new(),
             bearer_token: None,
-            verify_tls: true,
+            ca_cert_file: None,
             pool_max_idle_per_host: 10,
             pool_idle_timeout_secs: None,
             tcp_keepalive_secs: None,
@@ -1420,7 +1564,7 @@ mod tests {
         };
 
         let sink = HttpSink::new(&cfg).expect("sink");
-        assert_eq!(sink.next_backoff(1), Duration::from_millis(2));
+        assert_eq!(sink.base_backoff(1), Duration::from_millis(2));
     }
 
     #[test]
@@ -1438,7 +1582,7 @@ mod tests {
             backoff_multiplier: f64::NAN,
             headers: std::collections::HashMap::new(),
             bearer_token: None,
-            verify_tls: true,
+            ca_cert_file: None,
             pool_max_idle_per_host: 10,
             pool_idle_timeout_secs: None,
             tcp_keepalive_secs: None,

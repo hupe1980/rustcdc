@@ -1,49 +1,38 @@
 //! Snowflake source over the `CHANGES` clause.
 //!
-//! # What this connector is, and what it deliberately is not
+//! # Why not a Snowflake stream
 //!
-//! Snowflake exposes two change-tracking mechanisms. This connector uses the one an
-//! external consumer can read **safely**, and it is not the one named "stream".
+//! A Snowflake *stream* advances its offset only when it is consumed inside a **DML transaction**.
+//! An external reader would have to write to the source account, and that write commits *before*
+//! rustcdc's checkpoint is durable: a crash in between loses the changes.
 //!
-//! A Snowflake *stream* advances its offset only when it is consumed inside a **DML
-//! transaction**. An external reader would therefore have to write to the source account to
-//! make progress, and — worse — that write commits *before* rustcdc's checkpoint is
-//! durable. A crash in between loses the changes permanently: they are gone from the stream
-//! and were never in the checkpoint. That is at-most-once, silently, which is the opposite
-//! of what this crate guarantees.
-//!
-//! The `CHANGES` clause has no server-side cursor at all. The caller supplies both ends of
-//! the interval, so the durable position lives in the [`Checkpoint`](crate::checkpoint) with
-//! every other connector's, the source is never written to, and a crash replays the window —
-//! at-least-once, the crate's normal contract.
+//! The `CHANGES` clause has no server-side cursor. The caller supplies both ends of the interval,
+//! so the durable position lives in the [`Checkpoint`](crate::checkpoint) with every other
+//! connector's, the source is never written to, and a crash replays the window — at-least-once, the
+//! crate's normal contract.
 //!
 //! # You supply the transport
 //!
-//! Snowflake speaks neither the PostgreSQL nor the MySQL wire protocol. Reaching it means
-//! HTTPS plus RSA key-pair JWT signing (or OAuth), which is a dependency tree this crate
-//! does not carry and — with no self-hostable Snowflake — could never test in CI. So the
-//! transport is a trait you implement, in the same shape every other connector here uses
-//! internally: [`SnowflakeQueryExecutor`] runs a statement and hands back text.
+//! Reaching Snowflake means HTTPS plus RSA key-pair JWT signing (or OAuth), a dependency tree this
+//! crate does not carry. The transport is a trait you implement:
+//! [`SnowflakeQueryExecutor`] runs a statement and hands back text.
 //!
-//! Everything above that line is this crate's job and is unit-tested: statement
-//! construction and identifier quoting, the window arithmetic, collapsing Snowflake's
-//! delete/insert update pairs back into one `Operation::Update`, the text-valued event
-//! contract, retention-failure classification, and a time-travel-consistent initial load.
+//! This crate supplies statement construction and identifier quoting, the window arithmetic,
+//! collapsing Snowflake's delete/insert update pairs back into one `Operation::Update`,
+//! retention-failure classification, and a time-travel-consistent initial load.
 //!
 //! # What the event stream can and cannot carry
 //!
 //! `CHANGES` reports the **net effect** of an interval, not a log:
 //!
-//! * A row inserted and then deleted inside one window does not appear at all, and a row
-//!   updated three times yields one event. Intermediate versions are unrecoverable.
-//! * There is no transaction id and no commit grouping, so `Event::transaction` is always
-//!   `None`.
-//! * Rows within a window have no source order. Events are emitted sorted by
-//!   `METADATA$ROW_ID` so two reads of one window are byte-identical, but that order is
-//!   this connector's, not Snowflake's.
+//! * A row inserted and then deleted inside one window does not appear at all, and a row updated
+//!   three times yields one event. Intermediate versions are unrecoverable.
+//! * There is no transaction id and no commit grouping, so `Event::transaction` is always `None`.
+//! * Rows within a window have no source order. Events are emitted sorted by `METADATA$ROW_ID` so
+//!   two reads of one window are byte-identical, but that order is this connector's, not
+//!   Snowflake's.
 //!
-//! Shrinking the poll interval shrinks the window and therefore how much collapsing
-//! happens — at the cost of warehouse credits, which is the real tuning trade here.
+//! A shorter poll interval collapses less, at the cost of warehouse credits.
 //!
 //! ```
 //! use rustcdc::source::snowflake::{SnowflakeSourceConfig, SnowflakeSource};
@@ -78,42 +67,27 @@ pub use stream::SnowflakeStreamHandle;
 
 /// Runs a statement against Snowflake and returns its result set.
 ///
-/// # Why this is a trait rather than a built-in HTTP client
-///
-/// Snowflake has no wire protocol this crate could speak and no self-hostable
-/// implementation to test against. Shipping an HTTPS + JWT client would add a dependency
-/// tree to a crate whose default build has no HTTP client at all, and every line of it
-/// would be unverifiable in CI — in a repository where every other connector's correctness
-/// claims are pinned against a real server in a container. The transport is the part you
-/// can test against your own account; the CDC semantics are the part this crate tests.
+/// A trait rather than a built-in HTTP client, because no self-hostable Snowflake exists to test
+/// one against. The transport is the part you can test against your own account.
 ///
 /// # Contract
 ///
-/// * Return the statement's result set **unchanged** — same columns, same order, one entry
-///   per row. Do not reorder, filter or re-type.
-/// * Return every value as **text**, exactly as Snowflake rendered it, and `None` for SQL
-///   `NULL`. The REST API already does this. Parsing a `NUMBER(38,4)` into a float on the
-///   way through would lose precision the rest of this crate goes to some length to keep.
-/// * Statements are read-only `SELECT`s. A correct implementation needs no write grant, and
-///   giving it one removes the property that makes this connector safe.
-/// * **Refresh your own credentials.** Every authentication method Snowflake offers a service
-///   user is short-lived — a key-pair JWT lasts at most an hour, WIF attestations and OAuth
-///   tokens less — and nothing will ever hand this object a fresh one: unlike the database
-///   connectors, which re-resolve a `SecretString` on each reconnect, an executor is
-///   constructed once and lives for the process. `query` takes `&self`, so cache the token
-///   behind a lock and mint a new one before expiry. Signing once at construction works in
-///   testing and starts returning `401` an hour into production.
+/// * Return the statement's result set **unchanged** — same columns, same order, one entry per row.
+///   Do not reorder, filter or re-type.
+/// * Return every value as **text**, exactly as Snowflake rendered it, and `None` for SQL `NULL`.
+///   Parsing a `NUMBER(38,4)` into a float on the way through would lose precision.
+/// * Statements are read-only `SELECT`s. A correct implementation needs no write grant.
+/// * **Refresh your own credentials.** Every authentication method Snowflake offers a service user
+///   is short-lived — a key-pair JWT lasts at most an hour — and an executor is constructed once
+///   and lives for the process. `query` takes `&self`, so cache the token behind a lock and mint a
+///   new one before expiry.
 ///
-/// Because the executor owns the session, every method Snowflake supports works here —
-/// key-pair (with or without an encrypted private key), workload identity federation on AWS,
-/// Entra ID, GCP, OIDC/Kubernetes or SPIFFE, OAuth, and programmatic access tokens. None of
-/// them appears in [`SnowflakeSourceConfig`], which is deliberate: Snowflake is retiring
-/// single-factor passwords, and a connector holding no credential type cannot fall behind
-/// that roadmap.
+/// Because the executor owns the session, every method Snowflake supports works here: key-pair,
+/// workload identity federation, OAuth, and programmatic access tokens.
 ///
 /// The Snowflake SQL REST API (`POST /api/v2/statements`) returns exactly this shape:
-/// `resultSetMetaData.rowType[].name` are the columns and `data` is an array of arrays of
-/// nullable strings.
+/// `resultSetMetaData.rowType[].name` are the columns and `data` is an array of arrays of nullable
+/// strings.
 #[async_trait]
 pub trait SnowflakeQueryExecutor: Send + Sync + std::fmt::Debug {
     /// Execute `statement` and return its result set.
@@ -311,7 +285,7 @@ fn classify_window_error(table: &str, from_nanos: u64, error: Error) -> Error {
         || text.contains("data is not available")
         || text.contains("beyond the retention");
     if out_of_retention {
-        return Error::SourceError(format!(
+        return Error::Unrecoverable(format!(
             "snowflake refused a change window on '{table}' starting at {from_nanos}ns \
              because that point is outside the table's time-travel retention: {error}. The \
              changes between the checkpoint and now are no longer readable — this is data \
@@ -364,13 +338,9 @@ impl SnowflakeSource {
             snapshot_pin_nanos: None,
         })
     }
-}
 
-#[async_trait]
-impl Source for SnowflakeSource {
-    async fn start_snapshot(&mut self, tables: &[&str]) -> Result<Box<dyn SnapshotHandle>> {
-        let at_nanos = SnowflakeStreamHandle::server_now_nanos(self.executor.as_ref()).await?;
-
+    /// The tables a snapshot request names, or every selected one when it names none.
+    fn snapshot_tables(&self, tables: &[&str]) -> Result<Vec<String>> {
         // An explicit table list still passes through the include/exclude lists: the
         // filters bound what may leave the database, and a snapshot request is not an
         // exemption from that.
@@ -381,33 +351,67 @@ impl Source for SnowflakeSource {
         // nothing — and here it is worse than usual, because "snapshot completed" is the
         // signal a backfill is finished.
         let selected = self.config.selected_tables();
-        let requested: Vec<String> = if tables.is_empty() {
-            selected
-        } else {
-            let (kept, dropped): (Vec<String>, Vec<String>) = tables
-                .iter()
-                .map(|table| (*table).to_string())
-                .partition(|table| selected.contains(table));
-            if !dropped.is_empty() {
-                return Err(Error::ConfigError(format!(
-                    "snowflake snapshot requested for {dropped:?}, which {} not available: a                      table must be listed in SnowflakeSourceConfig::tables and survive the                      include/exclude lists. Configured and selectable: {selected:?}. Names                      are compared as written — Snowflake folds an unquoted identifier to                      upper case, so 'orders' and 'ORDERS' are different entries here.",
-                    if dropped.len() == 1 { "is" } else { "are" }
-                )));
-            }
-            kept
-        };
+        if tables.is_empty() {
+            return Ok(selected);
+        }
+        let (kept, dropped): (Vec<String>, Vec<String>) = tables
+            .iter()
+            .map(|table| (*table).to_string())
+            .partition(|table| selected.contains(table));
+        if !dropped.is_empty() {
+            return Err(Error::ConfigError(format!(
+                "snowflake snapshot requested for {dropped:?}, which {} not available: a \
+                     table must be listed in SnowflakeSourceConfig::tables and survive the \
+                     include/exclude lists. Configured and selectable: {selected:?}. Names \
+                     are compared as written — Snowflake folds an unquoted identifier to \
+                     upper case, so 'orders' and 'ORDERS' are different entries here.",
+                if dropped.len() == 1 { "is" } else { "are" }
+            )));
+        }
+        Ok(kept)
+    }
 
-        let handle = SnowflakeSnapshotHandle::new(
+    fn snapshot_handle(
+        &self,
+        at_nanos: u64,
+        tables: Vec<String>,
+    ) -> Result<SnowflakeSnapshotHandle> {
+        SnowflakeSnapshotHandle::new(
             self.config.clone(),
             Arc::clone(&self.executor),
             at_nanos,
-            requested,
-        )?;
-        // Remember the pin so `start_stream` opens exactly where the snapshot's consistent
-        // view ends. This is what removes the overlap window the other connectors need a
-        // watermark bracket to close.
+            tables,
+        )
+    }
+
+    /// Remember the instant, so a stream started without a position opens exactly there.
+    fn pinned(&mut self, handle: SnowflakeSnapshotHandle) -> Box<dyn SnapshotHandle> {
         self.snapshot_pin_nanos = Some(handle.at_nanos());
-        Ok(Box::new(handle))
+        Box::new(handle)
+    }
+}
+
+#[async_trait]
+impl Source for SnowflakeSource {
+    async fn start_snapshot(&mut self, tables: &[&str]) -> Result<Box<dyn SnapshotHandle>> {
+        let tables = self.snapshot_tables(tables)?;
+        let at_nanos = SnowflakeStreamHandle::server_now_nanos(self.executor.as_ref()).await?;
+        let handle = self.snapshot_handle(at_nanos, tables)?;
+        Ok(self.pinned(handle))
+    }
+
+    async fn start_snapshot_from_checkpoint(
+        &mut self,
+        tables: &[&str],
+        resume_from: Option<&dyn Offset>,
+    ) -> Result<Box<dyn SnapshotHandle>> {
+        let Some(checkpoint) = resume_from else {
+            return self.start_snapshot(tables).await;
+        };
+        let tables = self.snapshot_tables(tables)?;
+        // The checkpoint brings the instant with it.
+        let handle = self.snapshot_handle(0, tables)?.resume(checkpoint)?;
+        Ok(self.pinned(handle))
     }
 
     async fn start_stream(
@@ -459,6 +463,7 @@ impl Source for SnowflakeSource {
         // and no gap to lose changes in. Every other connector in this crate needs a
         // watermark bracket here because a chunk `SELECT` and a log position refer to
         // different moments; Snowflake's time travel makes them the same moment.
+        self.snapshot_pin_nanos = None;
         Ok(HandoffResult::default())
     }
 
@@ -468,6 +473,9 @@ impl Source for SnowflakeSource {
 
     fn capabilities(&self) -> ConnectorCapabilities {
         ConnectorCapabilities::none()
+            .with_snapshot(true)
+            .with_snapshot_checkpoint_resume(true)
+            .with_handoff(true)
             .with_tls(true)
             .with_schema_introspection(false)
     }

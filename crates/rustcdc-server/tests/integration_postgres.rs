@@ -129,20 +129,9 @@ fn start_postgres() {
 
     // ── Wait for the *real* server, not the one initdb starts ────────────────
     //
-    // The `postgres` image's entrypoint runs initdb, starts a **temporary** server to
-    // apply initialisation, then shuts it down and starts the real one. That temporary
-    // server is deliberately started with `listen_addresses=''`, so it accepts only the
-    // Unix socket.
-    //
-    // `pg_isready -U postgres -d cdc` with no host therefore uses the socket and can
-    // succeed against the temporary server — after which the socket disappears for the
-    // restart. This suite's `provision_schema()` then failed with *"connection to server
-    // on socket ... failed: No such file or directory"*, one run in four, and the
-    // resulting panic pointed at whichever test drew the short straw.
-    //
-    // Probing over **TCP** is what distinguishes the two: only the real server listens
-    // there. Two consecutive successes, because the first TCP accept can still land in
-    // the window before the server finishes coming up.
+    // During initdb the image runs a temporary server that listens only on the Unix socket, so
+    // `pg_isready` without a host can succeed and the socket then disappears. Only the real
+    // server listens on TCP. Two successes, because the first can still land before it is ready.
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut consecutive = 0;
     while Instant::now() < deadline {

@@ -1,133 +1,39 @@
 +++
 title = "Schema evolution"
-description = "How rustcdc handles a table change: DDL capture, schema-change events, the schema history store, and the column shape every row event carries."
+description = "Follow table changes with rustcdc: read the column names and types each row carries, react to schema-change events, and keep a versioned schema history."
 weight = 50
 +++
 
-When a source table changes, rustcdc emits a schema-change event for the captured DDL
-statement, records the new table definition in a versioned schema history, and keeps
-delivering rows: every row event carries its table's columns, declared types, nullability and
-primary key as its `shape`, so a consumer can read each row without any other event.
-DDL parsing lives in `rustcdc::ddl_capture`; versioned storage in `rustcdc::schema_history`.
+When a source table changes, rustcdc keeps delivering rows, and every row event carries its table's
+columns, declared types, nullability and primary key as its `shape`. A consumer can read each row without
+any other event. rustcdc also emits an event for the DDL statement and records the new definition in a
+versioned schema history.
 
 ## How is DDL captured?
 
-### Dialects
+| Source | What is reported |
+|---|---|
+| MySQL, MariaDB | `CREATE`, `ALTER`, `DROP` and `RENAME TABLE`, with the statement's text, inside the transaction metadata it ran in. One event per table |
+| SQL Server | Changes of the table's capture instances, as `CREATE_TABLE`, `ALTER_TABLE` or `DROP_TABLE` |
+| PostgreSQL | A change to a table's columns, as `ALTER_TABLE`, when its next row arrives. Creating or dropping a table is not reported |
 
-- PostgreSQL (`DdlDialect::Postgres`)
-- MySQL and MariaDB (`DdlDialect::Mysql`)
-- SQL Server (`DdlDialect::SqlServer`)
-
-### Operations
-
-- `CREATE TABLE`
-- `ALTER TABLE`
-- `DROP TABLE`
-
-### Core types
-
-- `CapturedDdl`
-- `ParsedDdlStatement`
-- `DdlOperation`
-- `SchemaDiff` and `SchemaDiffOperation`
-- `MysqlDdlExtractor`, `PostgresDdlExtractor`, `SqlServerDdlExtractor`
-
-### From statement to event
-
-1. Extract source DDL from connector message format.
-2. Parse dialect-specific statement into a normalized representation.
-3. Build `CapturedDdl` with operation, schema, table, statement, and optional `result_schema`/`schema_diff`.
-4. Convert to canonical CDC event (`Operation::SchemaChange`) when needed.
-
-## How is schema history stored?
-
-### The `SchemaHistory` trait
-
-`SchemaHistory` defines the storage contract:
-
-- `record_ddl(ddl_id, ddl)` to append a schema mutation and return its version
-- `get_schema_at_version` and `get_schema_at_timestamp` for point-in-time lookup
-- `latest_schema` for current view
-- `apply_retention` to prune old versions using explicit retention policy
-
-#### `record_ddl` is idempotent on `ddl_id`
-
-`ddl_id` is a stable identity for the entry, and a redelivered DDL returns the version it was
-already assigned rather than appending a second one. Pass an empty string to opt out.
-
-The runtime chooses it by kind:
-
-| Entry | Identity | Why |
-|---|---|---|
-| A captured statement (`CREATE_TABLE`, `ALTER_TABLE`, `DROP_TABLE`) | the source log position | A table altered A → B → A has three entries, and the third is not the first |
-| A row's shape | `shape:<schema>.<table>:<offset of that row>` | Per occurrence, so A → B → A records A again; stable under replay |
-
-The runtime records a schema change *before* it enqueues the event announcing it, so a crash
-between the record and the checkpoint commit replays the DDL on restart. Without the identity
-check, a replayed `ADD COLUMN` would fail against a schema that already has the column, on
-every restart from that checkpoint.
-
-A custom `SchemaHistory` implementation must honour the same contract.
-
-#### Row shapes enter the history from the rows
-
-A table that never undergoes DDL is in the history through its rows. The runtime records a
-row's [shape](#every-row-carries-its-shape) when it differs from the table's latest entry: it
-caches the id it last recorded per table, and on a miss — a fresh process — compares with
-`latest_schema`, so a restart records nothing for an unchanged table. A statement for the
-table clears the cache, and the next row is compared with the history again.
-
-Any error while recording a row's shape stops the pipeline with `Error::Unrecoverable`: the
-batch was already taken from the source, so a retried poll would read past it. A restart
-redelivers it from the checkpoint. `FileSchemaHistory` rolls its in-memory state back when
-persisting fails, so a retried record is written rather than answered from memory.
-
-#### A rejected entry does not stop capture
-
-If the history genuinely cannot accept a statement — an `ALTER TABLE` diff for a table the
-store has never seen, which is what an `InMemorySchemaHistory` looks like after any restart —
-the runtime logs at ERROR with the remedy and continues: the event is self-describing and
-still reaches the consumer, and failing the poll would fail every restart for a gap in an
-auxiliary index. A store that is *broken* rather than merely
-inconsistent — an I/O failure, a lost owner lease — still fails the poll. Recording a row's
-shape is stricter; see above.
-
-Retention is applied after each persisted DDL mutation. The default keeps the last 256
-versions per table; `RuntimeConfig::with_schema_history_retention(...)` sets another policy.
-
-### Built-in backends
-
-- `InMemorySchemaHistory`
-  - Intended for tests, local development, and embedders that keep state in process memory
-  - Tracks versioned schema state, timestamp lookup, and drop-table tombstones
-  - Supports explicit retention pruning to bound history growth per table
-
-- `FileSchemaHistory`
-  - Durable local JSON backend for long-lived deployments
-  - Uses write-rename persistence with file and directory fsync for crash-safe single-process durability
-  - Every filesystem call, including both `fsync`s, runs on a blocking worker rather than on the caller's async executor
-  - A recognised replay writes nothing, so a redelivered DDL costs no file rewrite
-  - Writes with restrictive file permissions by default and uses unique temp-file creation with collision retries before atomic rename
-  - Reloads schema versions on process restart from configured history file
-  - Persists retention-pruned state after applying retention policy
-
-Embedders can provide custom `SchemaHistory` implementations for external stores (for example, object storage or relational metadata catalogs).
+PostgreSQL and SQL Server do not send the statement, so `statement` is a placeholder that names the table.
+The parsers in `rustcdc::ddl_capture` are public. *Limit:* they cover common table statements, not every
+vendor-specific clause.
 
 ## What does a schema-change event look like?
 
-A captured DDL statement is emitted as:
+| Field | Value |
+|---|---|
+| `op` | `schema_change` |
+| `schema` | The affected schema |
+| `table` | `<table>__ddl_events` |
+| `after` | `ddl_type`, `schema`, `table`, `statement`, and where known `result_schema` and `schema_diff` |
 
-- `op = Operation::SchemaChange`
-- `schema` set to the affected namespace
-- `table` encoded as `<table>__ddl_events`
-- `after` payload with `ddl_type`, `schema`, `table`, `statement`
-- Optional `result_schema` and `schema_diff` for richer evolution metadata
+`result_schema` is absent for a `DROP TABLE`, and for a `CREATE TABLE` that lists no columns (`LIKE`,
+`AS SELECT`): the first row's shape supplies them.
 
 ## Every row carries its shape
-
-Each row event carries `shape`: the table's columns (name, declared type, nullability) in
-ordinal order, its primary key, and a content `id`. A consumer parses a row's text values
-with the types in the row itself — no other event, topic ordering or registry is needed.
 
 ```json
 {
@@ -147,88 +53,72 @@ with the types in the row itself — no other event, topic ordering or registry 
 }
 ```
 
-`id` is the lowercase hex SHA-256 of the bytes `rustcdc/v2/row-shape` followed by, each
-string as a 4-byte big-endian length and its UTF-8 bytes and each count as 4 bytes
-big-endian: `schema`, `table`, the column count, then per column `name`, `data_type` and one
-byte (`1` nullable, `0` not), then the key count and each key column. It names a shape, not a
-point in history: a table altered from A to B and back to A carries A's id again. A *compact*
-shape (the server's `runtime.row_shape = "id"`) carries only `id`, `schema` and `table`.
-CloudEvents output also sets `dataschema` to `urn:rustcdc:row-shape:<id>`, and the Kafka sink
-sets the `__rustcdc.row_shape` header.
+`data_type` is the source's own type syntax with its modifier. A type that cannot be read is `unknown`.
 
-No separate event describes a table: its shape is on its rows. A schema-change event is
-emitted for captured DDL only, and carries the shape the statement leaves where it is known.
+| Source | Example |
+|---|---|
+| PostgreSQL | `numeric(12,4)`, `character varying(64)`, enum and domain names |
+| MySQL, MariaDB | `decimal(12,4)`, `int unsigned`, `enum('a','b')` |
+| SQL Server | `decimal(12,4)`, `nvarchar(255)`, `datetime2(3)` |
 
-`data_type` is the **source's own type syntax**, modifier included, read from the server:
+`id` identifies the content: a table altered from A to B and back to A has A's
+id again. CloudEvents output sets `dataschema` to `urn:rustcdc:row-shape:<id>`, and
+the server's Kafka sink sets the `__rustcdc.row_shape` header. With `runtime.row_shape = "id"` the server
+sends only `id`, `schema` and `table`.
 
-| Source | Read from | Example |
+### How exact is the shape?
+
+| Source | Stream rows | Limit |
 |---|---|---|
-| PostgreSQL | `pg_catalog.format_type()` | `numeric(12,4)`, `character varying(64)`, enum and domain names |
-| MySQL / MariaDB | `information_schema.COLUMNS.COLUMN_TYPE` | `decimal(12,4)`, `int unsigned`, `enum('a','b')` |
-| SQL Server | `sys.columns` via the capture instance | `decimal(12,4)`, `nvarchar(255)`, `datetime2(3)` |
+| PostgreSQL | Types as of the row | Nullability and primary key are the catalogue's when the table was last read, which can be later than the row |
+| MySQL, MariaDB | The catalogue's columns, only when they agree with the row's binlog table map | A change within one type family, such as `varchar(64)` to `varchar(128)`, is not detected: an older row can carry the newer declaration |
+| SQL Server | The capture instance's columns | A new column appears with a new capture instance |
 
-`nullable` is read from the catalogue too, not derived from the primary key. A type that
-cannot be read is the literal `unknown` — never a guess.
+Snapshot rows carry the catalogue read at the snapshot's start; incremental snapshots read it before each
+chunk. *Limit:* a type change between that read and the chunk's is not detected.
 
-| Connector | Snapshot rows | Stream rows |
-|---|---|---|
-| PostgreSQL | the catalogue read at snapshot start | types from each `RELATION` message; nullability and key from the catalogue (below) |
-| MySQL / MariaDB | `information_schema` read at snapshot start | `information_schema`, stamped only when it agrees with the row's binlog table map (below) |
-| SQL Server | `INFORMATION_SCHEMA` read at snapshot start | the capture instance's columns; a new capture instance brings a new shape |
+### When does a row carry no shape?
 
-**PostgreSQL.** Each column's declared type is `format_type` of the type OID and modifier the
-`RELATION` message carries, so a row resumed from before an `ALTER COLUMN … TYPE` carries the
-type it was written under. pgoutput carries neither nullability nor the primary key; both are
-re-read from the catalogue when a `RELATION` changes. *Limit:* those two are the catalogue's
-at the moment of that read, not necessarily at the row's position.
+A missing shape means unknown, never "no columns":
 
-**MySQL and MariaDB.** The catalogue is read now; a row may be older — after a resume, or
-while the stream catches up past an `ALTER`. So a row carries the catalogue's shape only when
-its table map agrees on column count, names, each column's binlog type family, nullability and
-primary key (`binlog_row_metadata = FULL` supplies names and key). A DDL statement naming the
-table, and a table map the held shape disagrees with, trigger a re-read; until one agrees the
-rows carry no shape. *Limit:* a change within one type family (`varchar(64)` to
-`varchar(128)`) is invisible to the table map, so a row captured before such a change and
-read after it carries the newer declaration.
+- the Snowflake source, and custom sources that do not set one;
+- truncates, and offline snapshots, which have no catalogue;
+- MySQL and MariaDB rows whose table map disagrees with the catalogue, usually while the stream catches up
+  past an `ALTER`;
+- rows a transform changed. A projection keeps a narrowed shape with a new `id`, unless it drops a key
+  column. A rename, copy, literal, mask, hash, unwrap, outbox or WASM stage removes it.
 
-**Incremental snapshots.** The table is described (one catalogue query) before each chunk,
-and the chunk's rows carry that shape only when the columns the chunk read are exactly the
-described ones. *Limit:* a type change between that describe and the chunk's read is not
-detected.
+### How is `id` computed?
 
-**Transforms.** A projection that only drops columns narrows the shape to the remaining
-columns, with a new id; dropping a primary-key column removes it. Anything else that changes
-the column set or what values mean removes the shape: a rename, copy or literal in a field
-mapping, a mask or hash, an unwrap or flatten, the outbox router, and every WASM module.
-`before` and `after` are both compared. A route that renames `table` keeps the shape, which
-still names the source table.
+It is the lowercase hex SHA-256 of `rustcdc/v2/row-shape` followed by `schema`, `table`, the column count,
+then per column `name`, `data_type` and one byte (`1` nullable, `0` not), then the key count and each key
+column. A string is its 4-byte big-endian length and its UTF-8 bytes; a count is 4 bytes big-endian.
 
-**No shape** means unknown, never "no columns". These paths carry none: an offline snapshot
-(no catalogue), the Snowflake source, a truncate, MySQL/MariaDB rows whose table map
-disagrees with the catalogue, an incremental snapshot chunk whose columns differ from the shape
-described before it, and rows a transform reshaped.
+## How is schema history stored?
 
-## Operating it
+In a `SchemaHistory` store, which the runtime writes when a DDL statement or a changed row shape arrives.
+The default retention keeps the last 256 versions per table;
+`RuntimeConfig::with_schema_history_retention(...)` changes it.
 
-- Keep schema history durable (`FileSchemaHistory` or your own store) when replay or recovery
-  windows are large.
-- Run an `ALTER TABLE` against staging first and check the consumer reads the new shape.
+| Store | Use |
+|---|---|
+| `InMemorySchemaHistory` | Tests. Empty after a restart |
+| `FileSchemaHistory` | Production, one process. Written atomically with `fsync` |
+| Your own `SchemaHistory` | A shared or replicated store |
 
-## What are the limits?
+| Method | Purpose |
+|---|---|
+| `latest_schema(table)` | The current definition |
+| `get_schema_at_version`, `get_schema_at_timestamp` | An earlier definition |
+| `record_ddl(ddl_id, ddl)` | Appends a change and returns its version |
+| `apply_retention(policy)` | Removes old versions |
 
-1. Parsing covers common CREATE/ALTER/DROP table shapes; exotic vendor-specific syntax can require parser extension.
-2. `DROP_TABLE` emits a schema-history tombstone and does not include `result_schema`.
-3. `FileSchemaHistory` is single-process and local; multi-process or replicated durability needs a custom implementation.
-4. A PostgreSQL row's nullability and primary key are the catalogue's when its `RELATION`
-   was last read, not necessarily at the row's position.
-5. An offline snapshot — one with no live connection — has no catalogue to read, so its rows
-   carry no `shape`.
-6. A MySQL/MariaDB type change within one binlog type family is not detected by the
-   table-map comparison; see [Every row carries its shape](#every-row-carries-its-shape).
+A custom store must make `record_ddl` idempotent on `ddl_id`: a repeated id returns the version it already
+has. A crash can replay a statement, and applying it twice would fail on every restart. An empty id opts
+out.
 
-## Related documentation
-
-- [Configuration reference](@/docs/config-reference.md)
-- [Architecture](@/docs/architecture.md)
-- [API guide](@/docs/api.md)
-- [Reliability testing](@/docs/reliability-testing.md)
+| Error while recording | Effect |
+|---|---|
+| The history does not know the table a statement alters | Logged at ERROR; the event is still delivered |
+| The store fails on a statement (I/O, lost lease) | The poll fails |
+| Anything while recording a row's shape | The pipeline stops with `Error::Unrecoverable`; a restart redelivers the row |

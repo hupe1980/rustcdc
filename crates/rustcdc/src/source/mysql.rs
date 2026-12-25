@@ -13,7 +13,6 @@ use mysql_common::{
         events::{EventData, RowsEventData, TableMapEvent},
         row::BinlogRow,
     },
-    packets::Sid,
     value::Value as MysqlValue,
 };
 use tokio::{sync::Mutex, task::JoinHandle};
@@ -21,10 +20,13 @@ use tokio::{sync::Mutex, task::JoinHandle};
 use crate::{
     checkpoint::{GenericOffset, MysqlOffset},
     core::{Error, Event, Offset, Result, SecretString, StructuredLogger, TransportConfig},
-    ddl_capture::{DdlDialect, extract_captured_ddl},
+    ddl_capture::{
+        DdlDialect, ParsedDdlStatement, parse_ddl_statements, parse_truncate_targets,
+        parsing::strip_prefix_ascii_ci,
+    },
     source::{
         ConnectorCapabilities, DatabaseAuthMode, HandoffResult, IncrementalSnapshotConfig,
-        SnapshotEnd, SnapshotHandle, Source, StreamHandle,
+        SnapshotEnd, SnapshotHandle, SnapshotOffsetKey, Source, StreamHandle,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -51,13 +53,11 @@ mod stream_start;
 mod transaction_id;
 
 use self::{
-    parser::{
-        mysql_qualified_table_name_from_reference, parse_truncate_target, quoted_mysql_identifier,
-    },
+    gtid::{GtidSet, format_gtid},
+    parser::mysql_qualified_table_name,
     query::{
-        EnumSetLabels, binlog_row_to_mysql_row, format_gtid, mysql_json_value_to_param,
-        mysql_row_to_json, mysql_row_to_json_with_labels, mysql_value_to_json,
-        primary_key_columns_from_row,
+        EnumSetLabels, KeyColumn, binlog_row_to_mysql_row, cursor_params, key_cursor,
+        mysql_row_to_json, mysql_row_to_json_with_labels, primary_key_columns_from_row,
     },
     state::{
         ConnectionState, MysqlBinlogMessage, MysqlRowChange, MysqlStream, SnapshotCheckpointState,
@@ -181,22 +181,6 @@ pub struct MysqlSourceConfig {
     /// An empty list means no tables are excluded.
     #[serde(default)]
     pub table_exclude_list: Vec<String>,
-    /// Wall-clock budget in milliseconds for draining overlap events during snapshot-to-stream
-    /// handoff deduplication.
-    ///
-    /// During handoff, the connector polls the stream for events that overlap between the
-    /// snapshot consistent-read LSN and the stream start position. For high-traffic tables
-    /// with large batches, a hard poll-count cap can be exhausted before overlap is fully
-    /// drained, silently delivering duplicate rows.
-    ///
-    /// This budget replaces the legacy hard-coded `polls < 8` cap with an explicit
-    /// wall-clock limit. When the budget is exhausted with remaining overlap events,
-    /// a `tracing::warn!` is emitted with the residual count.
-    ///
-    /// Set to `0` to disable the budget (unlimited drain time — not recommended
-    /// for latency-sensitive deployments). Default: `stream_poll_interval_ms * 8`.
-    #[serde(default = "MysqlSourceConfig::default_handoff_overlap_drain_budget_ms")]
-    pub handoff_overlap_drain_budget_ms: u64,
     /// Bytes of one open transaction's decoded events held until its XID, by their
     /// estimated JSON size (their size in memory is several times larger).
     ///
@@ -239,7 +223,7 @@ pub struct MysqlSnapshot {
     /// Binlog file the snapshot's consistent view corresponds to.
     pub binlog_file: String,
     /// Binlog position the snapshot's consistent view corresponds to.
-    pub binlog_pos: u32,
+    pub binlog_pos: u64,
     /// Executed GTID set at the snapshot's consistent view.
     ///
     /// This is what the stream resumes from at handoff. Losing it forces a resume by
@@ -254,9 +238,12 @@ pub struct MysqlSnapshotHandle {
     tables: Vec<TableSnapshotState>,
     connection: Option<mysql_async::Conn>,
     transaction_open: bool,
+    offset_key: SnapshotOffsetKey,
     current_table: usize,
     next_chunk_index: u32,
     emitted_rows: u64,
+    /// Resumed from a checkpoint, under a view newer than the row counts.
+    resumed: bool,
 }
 
 #[async_trait]
@@ -281,7 +268,7 @@ trait MysqlBinlogProvider: Send + Sync {
 struct LiveMysqlBinlogProvider {
     stream: BinlogStream,
     binlog_file: String,
-    next_pos: u32,
+    next_pos: u64,
     tx: transaction_id::TransactionTracker,
     poll_interval_ms: u64,
     /// Binlog event types already warned about, so an unrecognised type produces one
@@ -291,39 +278,54 @@ struct LiveMysqlBinlogProvider {
 
 /// Fold one binlog event's `log_pos` into the tracked resume coordinate.
 ///
-/// `log_pos` is the *end* position of the event in the binlog file, and is what a
-/// restart resumes from. It is **zero** for two classes of event, and both must leave
-/// the last real position in place rather than overwrite it with zero:
+/// `log_pos` is the *end* position of the event in the binlog file, and is what a restart resumes
+/// from. It is **zero** for two classes of event, and both must leave the last real position in
+/// place:
 ///
-/// * **Events unpacked from a `Transaction_payload_event`.** With
-///   `binlog_transaction_compression = ON` (MySQL 8.0.20+) the server writes a whole
-///   transaction as one zstd-compressed payload event. `mysql_async` decompresses it
-///   transparently and yields the inner `BEGIN` / `TABLE_MAP` / rows / `XID` events —
-///   but those inner headers carry `log_pos = 0`, because they were never written to
-///   the file individually and so have no position of their own. MySQL's own rule is
-///   that the resume coordinate for anything inside a compressed transaction is the
-///   **end position of the payload event**, which is exactly what the caller still
-///   holds here: the payload event is yielded before its contents.
+/// * **Events unpacked from a `Transaction_payload_event`** (`binlog_transaction_compression =
+///   ON`). They were never written to the file individually. The resume coordinate for anything
+///   inside a compressed transaction is the **end position of the payload event**, which the caller
+///   still holds here, because that event is yielded before its contents.
 /// * **Artificial events** the server synthesises at the head of a dump, notably the
 ///   `FORMAT_DESCRIPTION_EVENT`.
 ///
-/// Without the guard, every commit under transaction compression checkpointed at
-/// `<file>:0`. That is not a recoverable coordinate — the server rejects a dump
-/// request below position 4 outright (`Client requested master to start replication
-/// from position < 4`) — so a restart after any compressed transaction failed to
-/// resume at all, and `checkpoint`'s monotonicity check does not catch it because the
-/// committed-event count still advances. GTID-positioned streams were shielded by the
-/// GTID set; the default file+position configuration was not.
+/// A checkpoint at `<file>:0` could not be resumed from: the server rejects a dump request below
+/// position 4. `checkpoint`'s monotonicity check would not catch it, because the committed-event
+/// count still advances.
 ///
-/// This mirrors the guard in the reference Java binlog connector
-/// (`BinaryLogClient::updateClientBinlogFilenameAndPosition`: `if (nextBinlogPosition
-/// > 0)`).
-const fn advance_binlog_pos(current: u32, event_log_pos: u32) -> u32 {
-    if event_log_pos > 0 {
-        event_log_pos
-    } else {
-        current
+/// The field has 32 bits, and a transaction can make a file longer than that: it is written whole,
+/// whatever `max_binlog_size` says. From there on the field starts over, so the upper bits are
+/// counted here. An event is at most 1 GiB, which tells a wrap from the smaller steps back a server
+/// may report.
+const fn advance_binlog_pos(current: u64, event_log_pos: u32) -> u64 {
+    const GIB: u64 = 1 << 30;
+    let reported = event_log_pos as u64;
+    if reported == 0 {
+        return current;
     }
+    let (turns, low) = (current >> 32, current & 0xffff_ffff);
+    let wrapped = low >= 3 * GIB && reported < GIB;
+    ((turns + wrapped as u64) << 32) | reported
+}
+
+/// The file and position to ask a binlog dump for.
+///
+/// Neither with a GTID set. A server that is given a file starts at that file and uses the
+/// set only to filter, so after a failover it either has no such file or skips the
+/// transactions its own earlier files hold. Without one it looks up the file by the set.
+fn dump_start(binlog_file: &str, position: u64, by_gtid: bool) -> Result<(&str, u64)> {
+    if by_gtid {
+        return Ok(("", 4));
+    }
+    if position > u64::from(u32::MAX) {
+        return Err(Error::Unrecoverable(format!(
+            "cannot resume at {binlog_file}:{position}: the replication protocol cannot name a \
+             position beyond 4 GiB. A transaction larger than that ended just before the \
+             checkpoint. Start from a fresh snapshot, and resume by GTID (gtid_mode_enabled) \
+             where the server supports it"
+        )));
+    }
+    Ok((binlog_file, position))
 }
 
 /// How long the binlog read loop may block for its next event, or `None` to stop.
@@ -358,7 +360,8 @@ fn binlog_read_timeout(
     Some(remaining.min(poll_interval))
 }
 
-/// Decode a MariaDB `GTID_EVENT` (type 162) body into `domain-server-sequence` form.
+/// Decode a MariaDB `GTID_EVENT` (type 162) body: `domain-server-sequence`, and whether the
+/// event group is a transaction, which this event then opens in place of a `BEGIN`.
 ///
 /// Body layout, per the MariaDB binlog documentation:
 ///
@@ -366,7 +369,7 @@ fn binlog_read_timeout(
 /// |---|---|---|
 /// | 0 | 8 | sequence number (little-endian `u64`) |
 /// | 8 | 4 | domain id (little-endian `u32`) |
-/// | 12 | 1 | flags |
+/// | 12 | 1 | flags; bit 0 (`FL_STANDALONE`) marks a statement with no commit event |
 ///
 /// Further optional fields follow depending on `flags` and are not needed here. The
 /// server id comes from the common event header, not the body.
@@ -374,52 +377,72 @@ fn binlog_read_timeout(
 /// Returns `None` when the body is too short to hold the fixed prefix — the caller
 /// turns that into an error rather than a silent skip, because a missing GTID
 /// downgrades the checkpoint to a server-local binlog coordinate.
-fn parse_mariadb_gtid_event(server_id: u32, data: &[u8]) -> Option<String> {
+fn parse_mariadb_gtid_event(server_id: u32, data: &[u8]) -> Option<(String, bool)> {
     const MIN_BODY_LEN: usize = 13;
+    const FL_STANDALONE: u8 = 1;
     if data.len() < MIN_BODY_LEN {
         return None;
     }
 
     let sequence = u64::from_le_bytes(data[0..8].try_into().ok()?);
     let domain_id = u32::from_le_bytes(data[8..12].try_into().ok()?);
-    Some(format!("{domain_id}-{server_id}-{sequence}"))
+    Some((
+        format!("{domain_id}-{server_id}-{sequence}"),
+        data[12] & FL_STANDALONE == 0,
+    ))
 }
 
-/// Parse a MySQL GTID set into the `Sid` list `COM_BINLOG_DUMP_GTID` expects.
-///
-/// A GTID set is comma-separated `uuid_set`s, each `uuid:interval[:interval]...` with
-/// intervals written `m` or `m-n`. Per-UUID parsing is delegated to `mysql_common`'s
-/// `Sid: FromStr`, so the interval semantics (`m` means `[m, m+1)`, `m-n` means
-/// `[m, n+1)`) and the binary encoding come from the same crate that writes the packet —
-/// there is no place here for the two to disagree.
-///
-/// An empty or whitespace-only set yields an empty list, which the caller treats as
-/// "no GTID position known" and leaves `BINLOG_THROUGH_GTID` unset.
-fn parse_gtid_set(gtid_set: &str) -> std::result::Result<Vec<Sid<'static>>, String> {
-    use std::str::FromStr as _;
+/// What a binlog `Query` event does to the transaction around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueryKind {
+    Begin,
+    /// Ends a transaction that touched a non-transactional engine; InnoDB's ends in an XID.
+    Commit,
+    Rollback,
+    RollbackToSavepoint,
+    /// Changes nothing: a savepoint, or `XA END` before the prepare.
+    Inert,
+    /// A row change logged as its SQL text, so its rows are nowhere in the binlog.
+    StatementChange,
+    /// Any other statement, DDL included.
+    Statement,
+}
 
-    let trimmed = gtid_set.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
+impl QueryKind {
+    fn of(statement: &str) -> Self {
+        let statement = statement.trim();
+        let starts = |keyword: &str| {
+            strip_prefix_ascii_ci(statement, keyword)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        };
+        if statement.eq_ignore_ascii_case("BEGIN") || starts("XA START") || starts("XA BEGIN") {
+            Self::Begin
+        } else if statement.eq_ignore_ascii_case("COMMIT") {
+            Self::Commit
+        } else if statement.eq_ignore_ascii_case("ROLLBACK") {
+            Self::Rollback
+        } else if starts("ROLLBACK TO") {
+            Self::RollbackToSavepoint
+        } else if starts("SAVEPOINT") || starts("XA END") {
+            Self::Inert
+        } else if ["INSERT", "UPDATE", "DELETE", "REPLACE", "LOAD"]
+            .into_iter()
+            .any(starts)
+        {
+            Self::StatementChange
+        } else {
+            Self::Statement
+        }
     }
-
-    trimmed
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| {
-            Sid::from_str(entry).map_err(|error| format!("invalid GTID '{entry}': {error}"))
-        })
-        .collect()
 }
 
 impl LiveMysqlBinlogProvider {
     async fn new(
         config: &MysqlSourceConfig,
         binlog_file: String,
-        next_pos: u32,
+        next_pos: u64,
         gtid_mode_enabled: bool,
-        resume_gtid_set: &str,
+        resume_gtids: &GtidSet,
         poll_interval_ms: u64,
     ) -> Result<Self> {
         let connection = MySqlBinlogConn::new(config.build_pool_opts()?)
@@ -430,9 +453,14 @@ impl LiveMysqlBinlogProvider {
                 ))
             })?;
 
+        let (dump_file, dump_position) = dump_start(
+            &binlog_file,
+            next_pos,
+            gtid_mode_enabled && !resume_gtids.is_empty(),
+        )?;
         let mut request = BinlogStreamRequest::new(config.server_id)
-            .with_filename(binlog_file.as_bytes())
-            .with_pos(u64::from(next_pos));
+            .with_filename(dump_file.as_bytes())
+            .with_pos(dump_position);
 
         // Position by GTID set when the server supports it and we have one.
         //
@@ -448,12 +476,8 @@ impl LiveMysqlBinlogProvider {
         if gtid_mode_enabled {
             request = request.with_gtid();
 
-            let sids = parse_gtid_set(resume_gtid_set).map_err(|error| {
-                Error::CheckpointError(format!(
-                    "cannot resume mysql stream: checkpointed GTID set is malformed: {error}. \
-                     Expected a set such as \
-                     '3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5,8-10'."
-                ))
+            let sids = resume_gtids.to_sids().map_err(|error| {
+                Error::CheckpointError(format!("cannot resume mysql stream: {error}"))
             })?;
             if !sids.is_empty() {
                 request = request.with_gtid_set(sids);
@@ -496,7 +520,7 @@ impl LiveMysqlBinlogProvider {
 
         // ENUM and SET arrive as an ordinal and a bitmask; the labels live in the
         // table-map's optional metadata, which `binlog_row_metadata=FULL` supplies.
-        let labels = EnumSetLabels::from_table_map(table_map);
+        let labels = EnumSetLabels::from_table_map(table_map)?;
 
         Ok(MysqlRowChange {
             schema: Some(table_map.database_name().into_owned()),
@@ -504,10 +528,12 @@ impl LiveMysqlBinlogProvider {
             primary_key,
             before: before
                 .as_ref()
-                .map(|row| mysql_row_to_json_with_labels(row, &labels)),
+                .map(|row| mysql_row_to_json_with_labels(row, &labels))
+                .transpose()?,
             after: after
                 .as_ref()
-                .map(|row| mysql_row_to_json_with_labels(row, &labels)),
+                .map(|row| mysql_row_to_json_with_labels(row, &labels))
+                .transpose()?,
             table_map: Arc::clone(table_map_columns),
         })
     }
@@ -528,21 +554,26 @@ impl LiveMysqlBinlogProvider {
     /// | 162 | `GTID_EVENT` | **Decoded** — this is the replication position |
     /// | 163 | `GTID_LIST_EVENT` | Skip — the state at the start of a binlog file |
     /// | 164 | `START_ENCRYPTION_EVENT` | **Hard error** — every following event is ciphertext |
+    /// | 165–171 | `QUERY_COMPRESSED_EVENT` … `DELETE_ROWS_COMPRESSED_EVENT` | **Hard error** — statements and rows under `log_bin_compress` |
     fn decode_mariadb_event(
         &mut self,
         raw_event_type: u8,
         server_id: u32,
         data: &[u8],
+        timestamp_ms: u64,
     ) -> Result<Vec<MysqlBinlogMessage>> {
         const MARIA_ANNOTATE_ROWS_EVENT: u8 = 160;
         const MARIA_BINLOG_CHECKPOINT_EVENT: u8 = 161;
         const MARIA_GTID_EVENT: u8 = 162;
         const MARIA_GTID_LIST_EVENT: u8 = 163;
         const MARIA_START_ENCRYPTION_EVENT: u8 = 164;
+        const MARIA_QUERY_COMPRESSED_EVENT: u8 = 165;
+        const MARIA_DELETE_ROWS_COMPRESSED_EVENT: u8 = 171;
 
         match raw_event_type {
             MARIA_GTID_EVENT => {
-                let Some(gtid) = parse_mariadb_gtid_event(server_id, data) else {
+                let Some((gtid, opens_transaction)) = parse_mariadb_gtid_event(server_id, data)
+                else {
                     return Err(Error::SourceError(format!(
                         "mariadb GTID event payload is {} bytes, which is shorter than the \
                          13-byte minimum (8-byte sequence number, 4-byte domain id, 1-byte \
@@ -553,7 +584,19 @@ impl LiveMysqlBinlogProvider {
                     )));
                 };
                 self.tx.announce(gtid.clone());
-                Ok(vec![MysqlBinlogMessage::Gtid { gtid }])
+                let mut out = vec![MysqlBinlogMessage::Gtid { gtid }];
+                if opens_transaction {
+                    out.push(self.begin(timestamp_ms));
+                }
+                Ok(out)
+            }
+            MARIA_QUERY_COMPRESSED_EVENT..=MARIA_DELETE_ROWS_COMPRESSED_EVENT => {
+                Err(Error::Unrecoverable(format!(
+                    "the mariadb binlog holds compressed events (type {raw_event_type}), which \
+                     this connector cannot decode; skipping them would lose the changes they \
+                     carry. Set log_bin_compress=OFF, then take a new snapshot and start from \
+                     its position"
+                )))
             }
             MARIA_START_ENCRYPTION_EVENT => Err(Error::Unrecoverable(
                 "mariadb binlog encryption is enabled (START_ENCRYPTION_EVENT). Every \
@@ -583,6 +626,93 @@ impl LiveMysqlBinlogProvider {
         }
     }
 
+    fn begin(&mut self, timestamp_ms: u64) -> MysqlBinlogMessage {
+        MysqlBinlogMessage::Begin {
+            tx_id: self.tx.begin(&self.binlog_file, self.next_pos),
+            timestamp_ms,
+        }
+    }
+
+    fn commit(&mut self, timestamp_ms: u64) -> MysqlBinlogMessage {
+        MysqlBinlogMessage::Commit {
+            tx_id: self.tx.end(&self.binlog_file, self.next_pos),
+            timestamp_ms,
+            binlog_file: self.binlog_file.clone(),
+            binlog_pos: self.next_pos,
+        }
+    }
+
+    fn decode_query(
+        &mut self,
+        statement: &str,
+        session_schema: &str,
+        timestamp_ms: u64,
+        out: &mut Vec<MysqlBinlogMessage>,
+    ) -> Result<()> {
+        match QueryKind::of(statement) {
+            QueryKind::Begin => out.push(self.begin(timestamp_ms)),
+            QueryKind::Commit => out.push(self.commit(timestamp_ms)),
+            QueryKind::Rollback => out.push(MysqlBinlogMessage::Rollback {
+                tx_id: self.tx.end(&self.binlog_file, self.next_pos),
+                timestamp_ms,
+                binlog_file: self.binlog_file.clone(),
+                binlog_pos: self.next_pos,
+            }),
+            // The server cuts the rolled-back part out of a row-based transaction before it
+            // writes it, so this is not expected; the rows before it cannot all be trusted.
+            QueryKind::RollbackToSavepoint => {
+                return Err(Error::Unrecoverable(format!(
+                    "the binlog rolls part of a transaction back at {}:{} ({statement}), which \
+                     this connector cannot apply. Take a new snapshot and start from its \
+                     position",
+                    self.binlog_file, self.next_pos
+                )));
+            }
+            QueryKind::Inert => {}
+            QueryKind::StatementChange | QueryKind::Statement => {
+                if QueryKind::of(statement) == QueryKind::StatementChange {
+                    tracing::warn!(
+                        target: "rustcdc::source::mysql",
+                        file = %self.binlog_file,
+                        pos = self.next_pos,
+                        "the binlog holds a change as its SQL statement, not as rows, so it is \
+                         not captured. A session set binlog_format to STATEMENT or MIXED, or the \
+                         server emptied a MEMORY table at startup",
+                    );
+                }
+                // A statement outside a transaction commits on its own. Bracketing it gives
+                // its events one identity, one resume position and its GTID like any other's.
+                let standalone = self.tx.current().is_none();
+                if standalone {
+                    out.push(self.begin(timestamp_ms));
+                }
+                let session_schema = (!session_schema.is_empty()).then_some(session_schema);
+                if let Some(targets) = parse_truncate_targets(DdlDialect::Mysql, statement) {
+                    out.extend(targets.into_iter().map(|(schema, table)| {
+                        MysqlBinlogMessage::Truncate {
+                            schema: schema.or_else(|| session_schema.map(str::to_string)),
+                            table,
+                        }
+                    }));
+                } else {
+                    out.extend(
+                        parse_ddl_statements(DdlDialect::Mysql, session_schema, statement)
+                            .into_iter()
+                            .map(ParsedDdlStatement::into_captured)
+                            .map(|mut captured| {
+                                captured.ts = timestamp_ms;
+                                MysqlBinlogMessage::Ddl { captured }
+                            }),
+                    );
+                }
+                if standalone {
+                    out.push(self.commit(timestamp_ms));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn decode_event_data(
         &mut self,
         data: EventData<'_>,
@@ -591,54 +721,12 @@ impl LiveMysqlBinlogProvider {
         let mut out = Vec::new();
         match data {
             EventData::QueryEvent(query) => {
-                let statement = query.query();
-                if statement.trim().eq_ignore_ascii_case("BEGIN") {
-                    let (tx_id, _) = self.tx.open(&self.binlog_file, self.next_pos);
-                    out.push(MysqlBinlogMessage::Begin {
-                        tx_id,
-                        timestamp_ms,
-                    });
-                } else if let Some(mut captured) =
-                    extract_captured_ddl(DdlDialect::Mysql, &statement)
-                {
-                    captured.ts = timestamp_ms;
-                    // The stream handle commits whatever is open; the GTID was the DDL's.
-                    self.tx.implicit_commit();
-                    out.push(MysqlBinlogMessage::Ddl {
-                        captured,
-                        timestamp_ms,
-                        binlog_file: self.binlog_file.clone(),
-                        binlog_pos: self.next_pos,
-                    });
-                } else if let Some((schema, table)) = parse_truncate_target(&statement) {
-                    // TRUNCATE TABLE is a DDL statement logged as a QueryEvent in MySQL/MariaDB.
-                    // It is NOT wrapped in BEGIN/XID, so it commits immediately on arrival.
-                    // Flush any open implicit transaction before emitting the truncate event.
-                    if let Some((tx_id, gtid)) = self.tx.implicit_commit() {
-                        out.push(MysqlBinlogMessage::Xid {
-                            tx_id,
-                            timestamp_ms,
-                            binlog_file: self.binlog_file.clone(),
-                            binlog_pos: self.next_pos,
-                            gtid,
-                        });
-                    }
-                    out.push(MysqlBinlogMessage::Truncate {
-                        schema,
-                        table,
-                        timestamp_ms,
-                        binlog_file: self.binlog_file.clone(),
-                        binlog_pos: self.next_pos,
-                    });
-                }
+                let schema = query.schema();
+                self.decode_query(&query.query(), &schema, timestamp_ms, &mut out)?;
             }
             EventData::RowsEvent(rows) => {
-                let (tx_id, opened_here) = self.tx.open(&self.binlog_file, self.next_pos);
-                if opened_here {
-                    out.push(MysqlBinlogMessage::Begin {
-                        tx_id,
-                        timestamp_ms,
-                    });
+                if self.tx.current().is_none() {
+                    out.push(self.begin(timestamp_ms));
                 }
 
                 let table_map = self.stream.get_tme(rows.table_id()).ok_or_else(|| {
@@ -674,33 +762,40 @@ impl LiveMysqlBinlogProvider {
                     }
                 }
             }
-            EventData::XidEvent(_) => {
-                let (tx_id, gtid) = self.tx.commit(&self.binlog_file, self.next_pos);
-                out.push(MysqlBinlogMessage::Xid {
-                    tx_id,
-                    timestamp_ms,
-                    binlog_file: self.binlog_file.clone(),
-                    binlog_pos: self.next_pos,
-                    gtid,
+            EventData::XidEvent(_) => out.push(self.commit(timestamp_ms)),
+            EventData::XaPrepareLogEvent(body) => {
+                // The body opens with a flag: this is `XA COMMIT ... ONE PHASE`, which is a
+                // commit, rather than `XA PREPARE`.
+                out.push(if body.first().is_some_and(|flag| *flag != 0) {
+                    self.commit(timestamp_ms)
+                } else {
+                    MysqlBinlogMessage::XaPrepare {
+                        tx_id: self.tx.end(&self.binlog_file, self.next_pos),
+                        timestamp_ms,
+                        binlog_file: self.binlog_file.clone(),
+                        binlog_pos: self.next_pos,
+                    }
                 });
+            }
+            EventData::IncidentEvent(incident) => {
+                return Err(Error::Unrecoverable(format!(
+                    "the server recorded that changes are missing from its binlog: {}. Take a \
+                     new snapshot and start from its position",
+                    incident.message()
+                )));
             }
             EventData::RotateEvent(rotate) => {
                 // The name field can carry a trailing event checksum; see
                 // `sanitize_binlog_file_name` for what that costs if it reaches a checkpoint.
                 self.binlog_file = parser::sanitize_binlog_file_name(&rotate.name())?;
-                self.next_pos = u32::try_from(rotate.position()).map_err(|_| {
-                    Error::SourceError(format!(
-                        "mysql rotate position exceeds u32: {}",
-                        rotate.position()
-                    ))
-                })?;
+                self.next_pos = rotate.position();
                 out.push(MysqlBinlogMessage::Rotate {
                     binlog_file: self.binlog_file.clone(),
                     binlog_pos: self.next_pos,
                 });
             }
             EventData::GtidEvent(gtid) => {
-                let value = format_gtid(gtid.sid(), gtid.gno());
+                let value = format_gtid(gtid.sid(), gtid.tag().map(|tag| &**tag), gtid.gno());
                 self.tx.announce(value.clone());
                 out.push(MysqlBinlogMessage::Gtid { gtid: value });
             }
@@ -760,18 +855,17 @@ impl MysqlBinlogProvider for LiveMysqlBinlogProvider {
             // Server both carry microsecond-resolution commit timestamps and are exact.
             let timestamp_ms = u64::from(header.timestamp()) * 1_000;
 
-            // `read_data()` returns `Ok(None)` for any event type `mysql_common`'s
-            // `EventType` enum does not know — which is every MariaDB-specific type
-            // (160-164). Those were silently discarded, so MariaDB GTIDs never reached
-            // the checkpoint (leaving file+position, which is server-local and
-            // meaningless after a failover) and an encrypted binlog looked like an
-            // empty one. Handle the raw type before falling through.
+            // `read_data()` returns `Ok(None)` for any event type `mysql_common`'s `EventType` enum
+            // does not know, which is every MariaDB-specific type. Falling through would lose
+            // MariaDB's GTIDs and make an encrypted binlog look like an empty one, so handle the
+            // raw type first.
             let raw_event_type = event.header().event_type().err().map(u8::from);
             if let Some(raw_event_type) = raw_event_type {
                 out.extend(self.decode_mariadb_event(
                     raw_event_type,
                     event.header().server_id(),
                     event.data(),
+                    timestamp_ms,
                 )?);
                 continue;
             }
@@ -814,9 +908,7 @@ pub struct MysqlStreamHandle {
     /// The open transaction's events, released early past
     /// [`MysqlSourceConfig::transaction_buffer_bytes`].
     tx_buffer: crate::source::transaction::TransactionBuffer,
-    /// The GTID set before the open transaction's GTID was merged into it.
-    gtid_before_tx: Option<String>,
-    /// The GTID announced for the next transaction.
+    /// The GTID announced for the open or next transaction, until it ends.
     tx_gtid: Option<String>,
     /// Where the stream stood before the open transaction: every event but its last
     /// resumes here.
@@ -831,7 +923,6 @@ pub struct MysqlStreamHandle {
     /// Fingerprint of the table filter; see
     /// [`TransactionResume::filter`](crate::checkpoint::TransactionResume::filter).
     capture_filter: String,
-    requeued_events: VecDeque<Event>,
     events_polled: u64,
     max_events_per_poll: usize,
     stream_poll_interval_ms: u64,
@@ -865,7 +956,6 @@ impl MysqlStreamHandle {
             tx_buffer: crate::source::transaction::TransactionBuffer::new(
                 MysqlSourceConfig::default_transaction_buffer_bytes(),
             ),
-            gtid_before_tx: None,
             tx_gtid: None,
             tx_start: String::new(),
             tx_event_offset: String::new(),
@@ -875,7 +965,6 @@ impl MysqlStreamHandle {
                 &table_include_list,
                 &table_exclude_list,
             ]),
-            requeued_events: VecDeque::new(),
             events_polled: 0,
             max_events_per_poll: max_events_per_poll.max(1),
             stream_poll_interval_ms: stream_poll_interval_ms.max(1),
@@ -893,21 +982,24 @@ impl MysqlSnapshotHandle {
         tables: Vec<TableSnapshotState>,
         connection: Option<mysql_async::Conn>,
         transaction_open: bool,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             source_name,
             snapshot,
             tables,
             connection,
             transaction_open,
+            offset_key: SnapshotOffsetKey::generate()?,
             current_table: 0,
             next_chunk_index: 0,
             emitted_rows: 0,
-        }
+            resumed: false,
+        })
     }
 
     fn resume_from_checkpoint_payload(mut self, payload: &[u8]) -> Result<Self> {
-        let state: SnapshotCheckpointState = serde_json::from_slice(payload)?;
+        let state: SnapshotCheckpointState =
+            crate::source::snapshot_offset::decode_snapshot_checkpoint(payload, "mysql")?;
         if state.tables.len() != self.tables.len() {
             return Err(Error::CheckpointError(
                 "mysql snapshot checkpoint table count does not match snapshot handle".into(),
@@ -919,12 +1011,20 @@ impl MysqlSnapshotHandle {
         self.snapshot.binlog_file = state.binlog_file;
         self.snapshot.binlog_pos = state.binlog_pos;
         self.snapshot.gtid = state.gtid;
+        self.offset_key = state.offset_key;
         self.current_table = state.current_table;
         self.next_chunk_index = state.next_chunk_index;
         self.emitted_rows = 0;
 
         for (index, table_state) in self.tables.iter_mut().enumerate() {
             let saved = &state.tables[index];
+            if saved.table != table_state.snapshot.table {
+                return Err(Error::CheckpointError(format!(
+                    "mysql snapshot checkpoint holds table '{}' where the configuration names \
+                     '{}'; resume with the tables the snapshot started with",
+                    saved.table, table_state.snapshot.table
+                )));
+            }
             table_state.snapshot = saved.clone();
             if table_state.live_query {
                 table_state.next_row = 0;
@@ -945,8 +1045,19 @@ impl MysqlSnapshotHandle {
             self.emitted_rows += saved.rows_processed;
         }
 
+        self.resumed = true;
         self.sync_snapshot_tables();
         Ok(self)
+    }
+
+    /// Where the snapshot's view stands in the binlog, as a stream position.
+    fn watermark(&self) -> MysqlOffset {
+        MysqlOffset::new(
+            self.source_name.clone(),
+            self.snapshot.binlog_file.clone(),
+            self.snapshot.binlog_pos,
+            self.snapshot.gtid.clone(),
+        )
     }
 
     fn is_complete(&self) -> bool {
@@ -986,55 +1097,42 @@ impl MysqlSnapshotHandle {
             )));
         }
 
-        let table_ref = mysql_qualified_table_name_from_reference(&table.snapshot.table)?;
-
-        let cursor_projection = table
+        let table_ref = mysql_qualified_table_name(Some(&table.schema_name), &table.bare_table);
+        let keys: Vec<KeyColumn> = table
             .primary_key_columns
             .iter()
-            .map(|column| quoted_mysql_identifier(column))
-            .collect::<Vec<_>>()
-            .join(", ");
+            .map(|name| {
+                let declared = table.catalog_columns.iter().find(|c| c.name == *name);
+                KeyColumn::new(name, declared.map_or("", |c| c.data_type.as_str()))
+            })
+            .collect();
+        let (key_order, placeholders) = KeyColumn::lists(&keys);
 
-        let cursor_values = if let Some(raw_cursor) = cursor {
-            let parsed_cursor: Vec<serde_json::Value> =
+        let mut query_params = Vec::with_capacity(keys.len() + 1);
+        let mut where_clause = String::new();
+        if let Some(raw_cursor) = cursor {
+            let cursor: Vec<serde_json::Value> =
                 serde_json::from_str(raw_cursor).map_err(|error| {
                     Error::CheckpointError(format!(
                         "mysql snapshot cursor decode failed for table '{}': {error}",
                         table.snapshot.table
                     ))
                 })?;
-
-            if parsed_cursor.len() != table.primary_key_columns.len() {
+            if cursor.len() != keys.len() {
                 return Err(Error::CheckpointError(format!(
                     "mysql snapshot cursor width mismatch for table '{}'",
                     table.snapshot.table
                 )));
             }
-
-            let mut params = Vec::with_capacity(parsed_cursor.len());
-            for value in &parsed_cursor {
-                params.push(mysql_json_value_to_param(value)?);
-            }
-
-            Some(params)
-        } else {
-            None
-        };
-
-        let where_clause = cursor_values
-            .as_ref()
-            .map(|values| {
-                let placeholders = vec!["?"; values.len()].join(", ");
-                format!("WHERE ({cursor_projection}) > ({placeholders})")
-            })
-            .unwrap_or_default();
+            query_params = cursor_params(&cursor)?;
+            where_clause = format!("WHERE ({key_order}) > ({placeholders})");
+        }
 
         let query = format!(
-            "SELECT * FROM {} {where_clause} ORDER BY {cursor_projection} LIMIT ?",
+            "SELECT * FROM {} {where_clause} ORDER BY {key_order} LIMIT ?",
             table_ref
         );
 
-        let mut query_params = cursor_values.unwrap_or_default();
         query_params.push(MysqlValue::UInt(limit as u64));
 
         let rows: Vec<mysql_async::Row> = connection
@@ -1049,26 +1147,12 @@ impl MysqlSnapshotHandle {
 
         let mut decoded = Vec::with_capacity(rows.len());
         for row in rows {
-            let row_json = mysql_row_to_json(&row);
-            let mut cursor_values = Vec::with_capacity(table.primary_key_columns.len());
-            for column in &table.primary_key_columns {
-                let index = row
-                    .columns_ref()
-                    .iter()
-                    .position(|row_column| row_column.name_str() == column.as_str())
-                    .ok_or_else(|| {
-                        Error::SerializationError(format!(
-                            "mysql snapshot primary key column '{}' missing from row for table '{}'",
-                            column, table.snapshot.table
-                        ))
-                    })?;
-                let value = row
-                    .as_ref(index)
-                    .map(mysql_value_to_json)
-                    .unwrap_or(serde_json::Value::Null);
-                cursor_values.push(value);
-            }
-            let cursor_json = serde_json::Value::Array(cursor_values);
+            let row_json = mysql_row_to_json(&row)?;
+            let cursor_json = serde_json::Value::Array(key_cursor(
+                &row,
+                &table.primary_key_columns,
+                &table.snapshot.table,
+            )?);
             decoded.push((cursor_json, row_json));
         }
 
@@ -1249,9 +1333,18 @@ impl MysqlConnection {
             .await
             .map_err(|error| error.context("failed to acquire mysql connection"))?;
 
-        let setup_result =
-            begin_snapshot_and_collect_table_states(&mut connection, tables, &self.config.database)
-                .await;
+        let locker = pool
+            .get_conn()
+            .await
+            .map_err(|error| error.context("failed to acquire mysql connection"))?;
+
+        let setup_result = begin_snapshot_and_collect_table_states(
+            &mut connection,
+            locker,
+            tables,
+            &self.config.database,
+        )
+        .await;
 
         let (snapshot, states) = match setup_result {
             Ok(value) => value,
@@ -1267,7 +1360,7 @@ impl MysqlConnection {
             states,
             Some(connection),
             true,
-        );
+        )?;
 
         if let Some(offset) = resume_from {
             let expected = self.config.server_flavor.snapshot_source_name();
@@ -1281,12 +1374,7 @@ impl MysqlConnection {
             handle = handle.resume_from_checkpoint_payload(&offset.encode()?)?;
         }
 
-        self.snapshot_watermark = Some(MysqlOffset::new(
-            self.config.server_flavor.source_name(),
-            handle.snapshot.binlog_file.clone(),
-            handle.snapshot.binlog_pos,
-            handle.snapshot.gtid.clone(),
-        ));
+        self.snapshot_watermark = Some(handle.watermark());
 
         Ok(Box::new(handle))
     }
@@ -1394,7 +1482,22 @@ impl Source for MysqlConnection {
             })?
         };
 
-        let start = resolve_stream_start_position(&pool, self.source_type(), resume_from).await?;
+        // After a snapshot, "no position" means the snapshot's: the live head is past every
+        // change committed since its view.
+        let snapshot_start = self
+            .snapshot_watermark
+            .as_ref()
+            .map(|watermark| watermark as &dyn Offset);
+        let start = resolve_stream_start_position(
+            &pool,
+            self.source_type(),
+            resume_from.or(snapshot_start),
+            self.config.gtid_mode_enabled,
+        )
+        .await?;
+        let executed = GtidSet::parse(&start.gtid).map_err(|error| {
+            Error::CheckpointError(format!("cannot start the mysql stream: {error}"))
+        })?;
         let resume_within = start.transaction.clone();
 
         // Two catalog reads, once per stream start. The binlog decode path is synchronous
@@ -1416,7 +1519,10 @@ impl Source for MysqlConnection {
         let mut stream = MysqlStream {
             binlog_file: start.binlog_file.clone(),
             binlog_pos: start.binlog_pos,
-            gtid: start.gtid.clone(),
+            // A set started empty on a server that already ran transactions would be partial,
+            // and a resume from it would replay everything it leaves out.
+            tracks_gtids: self.config.gtid_mode_enabled || !executed.is_empty(),
+            executed: executed.clone(),
             stream_state: StreamState::Starting,
         };
         stream.stream_state = StreamState::Streaming;
@@ -1438,7 +1544,7 @@ impl Source for MysqlConnection {
                     start.binlog_file,
                     start.binlog_pos,
                     self.config.gtid_mode_enabled,
-                    &start.gtid,
+                    &executed,
                     self.stream_poll_interval_ms,
                 )
                 .await?,
@@ -1467,7 +1573,7 @@ impl Source for MysqlConnection {
     async fn perform_handoff(
         &mut self,
         snapshot: &mut dyn SnapshotHandle,
-        stream: &mut dyn StreamHandle,
+        _stream: &mut dyn StreamHandle,
     ) -> Result<HandoffResult> {
         // Retrieve watermarks recorded during start_snapshot / start_stream.
         let snapshot_wm = self.snapshot_watermark.clone().ok_or_else(|| {
@@ -1481,14 +1587,10 @@ impl Source for MysqlConnection {
             )
         })?;
 
-        mysql_handoff_result(
-            snapshot,
-            stream,
-            snapshot_wm,
-            stream_wm,
-            self.config.handoff_overlap_drain_budget_ms,
-        )
-        .await
+        let result = mysql_handoff_result(snapshot, snapshot_wm, stream_wm).await?;
+        // Spent: a later `start_stream(None)` means "from now" again.
+        self.snapshot_watermark = None;
+        Ok(result)
     }
 
     fn source_type(&self) -> &str {
@@ -1527,6 +1629,7 @@ impl SnapshotHandle for MysqlSnapshotHandle {
             binlog_file: self.snapshot.binlog_file.clone(),
             binlog_pos: self.snapshot.binlog_pos,
             gtid: self.snapshot.gtid.clone(),
+            offset_key: self.offset_key.clone(),
             current_table: self.current_table,
             next_chunk_index: self.next_chunk_index,
             tables: self.snapshot.tables.clone(),
@@ -1536,6 +1639,10 @@ impl SnapshotHandle for MysqlSnapshotHandle {
         let snapshot_source = format!("{}_snapshot", self.source_name);
         let offset = GenericOffset::new(&snapshot_source, encoded);
         checkpoint.save(&offset, committed_event_count).await
+    }
+
+    fn stream_start(&self) -> Option<Box<dyn Offset>> {
+        Some(Box::new(self.watermark()))
     }
 
     async fn finish(&mut self) -> Result<SnapshotEnd> {
@@ -1552,7 +1659,9 @@ impl SnapshotHandle for MysqlSnapshotHandle {
                 self.emitted_rows
             )));
         }
-        if self.total_expected_rows() != total_processed {
+        // One view serves the count and every chunk, so a difference means a chunk skipped or
+        // repeated rows.
+        if !self.resumed && self.total_expected_rows() != total_processed {
             return Err(Error::SourceError(
                 "mysql snapshot consistency check failed: not all rows were emitted".into(),
             ));
@@ -1586,11 +1695,6 @@ impl StreamHandle for MysqlStreamHandle {
             return Err(Error::StateError(
                 "mysql stream polling requested while stream is not running".into(),
             ));
-        }
-
-        if !self.requeued_events.is_empty() {
-            let drained = self.requeued_events.drain(..).collect::<Vec<_>>();
-            return Ok(drained);
         }
 
         let started = std::time::Instant::now();
@@ -1640,31 +1744,11 @@ impl StreamHandle for MysqlStreamHandle {
         &self,
         checkpoint: &mut dyn crate::checkpoint::Checkpoint,
     ) -> Result<()> {
-        // `source_name` is the flavor ("mysql" or "mariadb") and determines the
-        // checkpoint file name. Hardcoding "mysql" made a MariaDB stream write
-        // checkpoint_mysql.json, find nothing on restart, and silently resume from the
-        // current binlog position.
-        let offset = MysqlOffset::new(
-            self.source_name.clone(),
-            self.stream.binlog_file.clone(),
-            self.stream.binlog_pos,
-            self.stream.gtid.clone(),
-        );
-        checkpoint.save(&offset, self.events_polled).await
+        checkpoint.save(&self.position(), self.events_polled).await
     }
 
     fn position_offset(&self) -> Option<Box<dyn crate::core::Offset>> {
-        Some(Box::new(MysqlOffset::new(
-            self.source_name.clone(),
-            self.stream.binlog_file.clone(),
-            self.stream.binlog_pos,
-            self.stream.gtid.clone(),
-        )))
-    }
-
-    async fn requeue_events(&mut self, events: Vec<Event>) -> Result<()> {
-        self.requeued_events.extend(events);
-        Ok(())
+        Some(Box::new(self.position()))
     }
 
     async fn confirm_lsn(&mut self, _lsn: u64) -> Result<()> {
@@ -1711,6 +1795,19 @@ fn is_last_of_transaction(event: &Event) -> bool {
 }
 
 impl MysqlStreamHandle {
+    /// The end of the last transaction handed over whole. An open transaction moves neither
+    /// the coordinate nor the executed set.
+    fn position(&self) -> MysqlOffset {
+        // `source_name` is the flavor ("mysql" or "mariadb") and determines the checkpoint
+        // file name.
+        MysqlOffset::new(
+            self.source_name.clone(),
+            self.stream.binlog_file.clone(),
+            self.stream.binlog_pos,
+            self.stream.executed.to_string(),
+        )
+    }
+
     fn tx_boundary(&self, tx_id: u64) -> Option<&MysqlTxBoundary> {
         self.tx_boundaries
             .iter()
@@ -1728,7 +1825,6 @@ impl Drop for MysqlStreamHandle {
 #[cfg(test)]
 mod tests {
     use super::row_shape;
-    use crate::core::BeforeImage;
     use std::{
         collections::VecDeque,
         sync::{
@@ -1759,7 +1855,7 @@ mod tests {
         TableSnapshot, TableSnapshotState,
     };
     use crate::SecretString;
-    use crate::ddl_capture::{DdlDialect, extract_captured_ddl};
+    use crate::ddl_capture::DdlDialect;
 
     #[test]
     fn config_validation_rejects_empty_fields() {
@@ -1998,6 +2094,7 @@ mod tests {
             full_metadata: Some(true),
             full_image: Some(true),
             complete_json: Some(true),
+            uncompressed_events: None,
             replication: Some(true),
             binlog_enabled: Some(true),
             position: Some(true),
@@ -2011,6 +2108,13 @@ mod tests {
             ..Default::default()
         };
         ready().validate(&config).unwrap();
+        for (value, accepted) in [(Some(true), true), (Some(false), false)] {
+            let observed = MysqlPrerequisites {
+                uncompressed_events: value,
+                ..ready()
+            };
+            assert_eq!(observed.validate(&config).is_ok(), accepted);
+        }
         for value in [Some(false), None] {
             for (observed, field) in [
                 (
@@ -2091,25 +2195,17 @@ mod tests {
 
     #[test]
     fn a_compressed_transaction_keeps_the_payload_events_end_position() {
-        // Regression: `binlog_transaction_compression = ON` (MySQL 8.0.20+) writes a
-        // whole transaction as one zstd `Transaction_payload_event`. `mysql_async`
-        // decompresses it transparently and hands back the inner events, whose headers
-        // carry `log_pos = 0` — they were never written to the file individually. A
-        // position tracker that assigned that zero would checkpoint every commit inside a
-        // compressed transaction at `<file>:0`. The server rejects a dump request below
-        // position 4 outright, so a restart could not resume; the checkpoint's
-        // monotonicity check does not catch it because the committed-event count still
-        // advances.
-        //
-        // This walks the exact header sequence such a transaction produces.
-        const PAYLOAD_END: u32 = 4_242;
+        // The header sequence of a transaction written with `binlog_transaction_compression = ON`:
+        // the inner events carry `log_pos = 0`. Checkpointed as it stands, `<file>:0` cannot be
+        // resumed from, and the monotonicity check does not catch it.
+        const PAYLOAD_END: u64 = 4_242;
 
         let mut pos = 1_000;
         // GTID_EVENT — a real, positioned event.
         pos = advance_binlog_pos(pos, 1_100);
         // TRANSACTION_PAYLOAD_EVENT — yielded first, carries the real end position for
         // everything inside it.
-        pos = advance_binlog_pos(pos, PAYLOAD_END);
+        pos = advance_binlog_pos(pos, 4_242);
         // The decompressed contents: BEGIN, TABLE_MAP, WRITE_ROWS, XID — all `log_pos = 0`.
         for _ in 0..4 {
             pos = advance_binlog_pos(pos, 0);
@@ -2122,6 +2218,39 @@ mod tests {
 
         // The next ordinary event resumes normal tracking.
         assert_eq!(advance_binlog_pos(pos, 4_400), 4_400);
+    }
+
+    /// One transaction can make a binlog file longer than its 32-bit positions reach.
+    #[test]
+    fn a_position_past_four_gib_keeps_counting() {
+        let mut pos = 0;
+        for reported in [1 << 30, 2 << 30, 3 << 30, u32::MAX, 500, 1_000] {
+            pos = advance_binlog_pos(pos, reported);
+        }
+        assert_eq!(pos, (1 << 32) + 1_000);
+        assert_eq!(advance_binlog_pos(pos, 0), pos, "an unpositioned event");
+        assert_eq!(advance_binlog_pos(9_000, 8_000), 8_000, "not a wrap");
+    }
+
+    /// A file named beside a GTID set is where the server starts reading: after a failover,
+    /// past transactions it holds in earlier files.
+    #[test]
+    fn a_resume_by_gtid_names_no_file() {
+        use super::dump_start;
+        assert_eq!(dump_start("bin.000042", 900, true).unwrap(), ("", 4));
+        assert_eq!(dump_start("bin.000042", 1 << 40, true).unwrap(), ("", 4));
+        assert_eq!(
+            dump_start("bin.000042", 900, false).unwrap(),
+            ("bin.000042", 900)
+        );
+    }
+
+    /// The dump request holds 32 bits: asked for more, the server would read from elsewhere.
+    #[test]
+    fn a_file_position_the_protocol_cannot_name_is_refused() {
+        assert!(super::dump_start("bin.000001", u64::from(u32::MAX), false).is_ok());
+        let error = super::dump_start("bin.000001", 1 << 32, false).unwrap_err();
+        assert!(error.to_string().contains("bin.000001"), "{error}");
     }
 
     #[test]
@@ -2198,7 +2327,8 @@ mod tests {
             MysqlStream {
                 binlog_file: "mysql-bin.000001".into(),
                 binlog_pos: 4,
-                gtid: String::new(),
+                executed: super::GtidSet::default(),
+                tracks_gtids: true,
                 stream_state: StreamState::Streaming,
             },
             Box::new(provider),
@@ -2257,12 +2387,11 @@ mod tests {
                     Some(json!({"id": "2", "amount": "1.0000"})),
                     users_table_map(),
                 )),
-                MysqlBinlogMessage::Xid {
+                MysqlBinlogMessage::Commit {
                     tx_id: 7,
                     timestamp_ms: 2,
                     binlog_file: "mysql-bin.000001".into(),
                     binlog_pos: 100,
-                    gtid: None,
                 },
             ]]),
             catalog,
@@ -2342,12 +2471,11 @@ mod tests {
                         &["id"],
                     ),
                 )),
-                MysqlBinlogMessage::Xid {
+                MysqlBinlogMessage::Commit {
                     tx_id: 7,
                     timestamp_ms: 2,
                     binlog_file: "mysql-bin.000001".into(),
                     binlog_pos: 100,
-                    gtid: None,
                 },
             ]]),
             catalog,
@@ -2440,35 +2568,51 @@ mod tests {
         )
     }
 
-    fn insert_tx(tx_id: u64, pos: u32, change: MysqlRowChange) -> Vec<MysqlBinlogMessage> {
+    fn insert_tx(tx_id: u64, pos: u64, change: MysqlRowChange) -> Vec<MysqlBinlogMessage> {
         vec![
             MysqlBinlogMessage::Begin {
                 tx_id,
                 timestamp_ms: 1,
             },
             MysqlBinlogMessage::WriteRows(change),
-            MysqlBinlogMessage::Xid {
+            MysqlBinlogMessage::Commit {
                 tx_id,
                 timestamp_ms: 2,
                 binlog_file: "mysql-bin.000001".into(),
                 binlog_pos: pos,
-                gtid: None,
             },
         ]
     }
 
-    fn add_note_ddl(pos: u32) -> MysqlBinlogMessage {
-        MysqlBinlogMessage::Ddl {
-            captured: crate::ddl_capture::parse_ddl_statement(
-                crate::ddl_capture::DdlDialect::Mysql,
-                "ALTER TABLE users ADD COLUMN note text",
-            )
-            .expect("a parseable ALTER")
-            .into_captured(),
-            timestamp_ms: 3,
-            binlog_file: "mysql-bin.000001".into(),
+    /// A statement that commits on its own, as the provider hands it over.
+    fn statement_tx(tx_id: u64, file: &str, pos: u64, statement: &str) -> Vec<MysqlBinlogMessage> {
+        let mut messages = vec![MysqlBinlogMessage::Begin {
+            tx_id,
+            timestamp_ms: 2500,
+        }];
+        messages.extend(
+            crate::ddl_capture::parse_ddl_statements(DdlDialect::Mysql, Some("app"), statement)
+                .into_iter()
+                .map(|parsed| MysqlBinlogMessage::Ddl {
+                    captured: parsed.into_captured(),
+                }),
+        );
+        messages.push(MysqlBinlogMessage::Commit {
+            tx_id,
+            timestamp_ms: 2500,
+            binlog_file: file.into(),
             binlog_pos: pos,
-        }
+        });
+        messages
+    }
+
+    fn add_note_ddl(pos: u64) -> Vec<MysqlBinlogMessage> {
+        statement_tx(
+            50,
+            "mysql-bin.000001",
+            pos,
+            "ALTER TABLE users ADD COLUMN note text",
+        )
     }
 
     /// Resumed from before an `ALTER`: the catalogue read at start is already the new shape,
@@ -2491,7 +2635,7 @@ mod tests {
         );
         // Unqualified, as an application would write it: the parser files it under a
         // placeholder schema, and the re-read must still find `app.users`.
-        messages.push(add_note_ddl(200));
+        messages.extend(add_note_ddl(200));
         messages.extend(insert_tx(
             2,
             300,
@@ -2557,7 +2701,7 @@ mod tests {
                 ),
             ),
         );
-        messages.push(add_note_ddl(200));
+        messages.extend(add_note_ddl(200));
         messages.extend(insert_tx(
             2,
             300,
@@ -2626,17 +2770,12 @@ mod tests {
             100,
             row_change_under("users", None, Some(json!({"id": "1"})), string_map()),
         );
-        messages.push(MysqlBinlogMessage::Ddl {
-            captured: crate::ddl_capture::parse_ddl_statement(
-                crate::ddl_capture::DdlDialect::Mysql,
-                "ALTER TABLE users MODIFY note varchar(128)",
-            )
-            .expect("a parseable ALTER")
-            .into_captured(),
-            timestamp_ms: 3,
-            binlog_file: "mysql-bin.000001".into(),
-            binlog_pos: 200,
-        });
+        messages.extend(statement_tx(
+            50,
+            "mysql-bin.000001",
+            200,
+            "ALTER TABLE users MODIFY note varchar(128)",
+        ));
         messages.extend(insert_tx(
             2,
             300,
@@ -2680,7 +2819,6 @@ mod tests {
     /// (here there is no reader) the rows carry none — never the old one.
     #[tokio::test]
     async fn rows_after_an_alter_claim_no_stale_shape() {
-        use crate::ddl_capture::{DdlDialect, parse_ddl_statement};
         use crate::source::schema_catalog::{CatalogColumn, CatalogSchemas};
 
         let mut catalog = CatalogSchemas::new();
@@ -2692,49 +2830,19 @@ mod tests {
                 nullable: false,
             }],
         );
-        let alter = parse_ddl_statement(
-            DdlDialect::Mysql,
-            "ALTER TABLE app.users ADD COLUMN note text",
-        )
-        .expect("a parseable ALTER")
-        .into_captured();
         let mut handle = make_stream_handle_with_catalog(
-            MockBinlogProvider::new(vec![vec![
-                MysqlBinlogMessage::Begin {
-                    tx_id: 1,
-                    timestamp_ms: 1,
-                },
-                MysqlBinlogMessage::WriteRows(row_change("users", None, Some(json!({"id": "1"})))),
-                MysqlBinlogMessage::Xid {
-                    tx_id: 1,
-                    timestamp_ms: 2,
-                    binlog_file: "mysql-bin.000001".into(),
-                    binlog_pos: 100,
-                    gtid: None,
-                },
-                MysqlBinlogMessage::Ddl {
-                    captured: alter,
-                    timestamp_ms: 3,
-                    binlog_file: "mysql-bin.000001".into(),
-                    binlog_pos: 200,
-                },
-                MysqlBinlogMessage::Begin {
-                    tx_id: 2,
-                    timestamp_ms: 4,
-                },
-                MysqlBinlogMessage::WriteRows(row_change(
-                    "users",
-                    None,
-                    Some(json!({"id": "2", "note": "x"})),
-                )),
-                MysqlBinlogMessage::Xid {
-                    tx_id: 2,
-                    timestamp_ms: 5,
-                    binlog_file: "mysql-bin.000001".into(),
-                    binlog_pos: 300,
-                    gtid: None,
-                },
-            ]]),
+            MockBinlogProvider::new(vec![
+                [
+                    insert_tx(1, 100, row_change("users", None, Some(json!({"id": "1"})))),
+                    add_note_ddl(200),
+                    insert_tx(
+                        2,
+                        300,
+                        row_change("users", None, Some(json!({"id": "2", "note": "x"}))),
+                    ),
+                ]
+                .concat(),
+            ]),
             catalog,
             std::collections::HashMap::from([(
                 ("app".to_string(), "users".to_string()),
@@ -2761,7 +2869,7 @@ mod tests {
 
     fn make_stream_handle(
         file: &str,
-        pos: u32,
+        pos: u64,
         gtid: &str,
         provider: MockBinlogProvider,
     ) -> MysqlStreamHandle {
@@ -2770,7 +2878,8 @@ mod tests {
             MysqlStream {
                 binlog_file: file.into(),
                 binlog_pos: pos,
-                gtid: gtid.into(),
+                executed: super::GtidSet::parse(gtid).unwrap(),
+                tracks_gtids: true,
                 stream_state: StreamState::Streaming,
             },
             Box::new(provider),
@@ -2795,12 +2904,11 @@ mod tests {
     }
 
     fn xid(tx_id: u64) -> MysqlBinlogMessage {
-        MysqlBinlogMessage::Xid {
+        MysqlBinlogMessage::Commit {
             tx_id,
             timestamp_ms: 2,
             binlog_file: "mysql-bin.000001".into(),
             binlog_pos: 9_000,
-            gtid: None,
         }
     }
 
@@ -2900,6 +3008,9 @@ mod tests {
             4,
             "",
             MockBinlogProvider::new(vec![vec![
+                MysqlBinlogMessage::Gtid {
+                    gtid: "uuid:1-10".into(),
+                },
                 MysqlBinlogMessage::Begin {
                     tx_id: 77,
                     timestamp_ms: 1,
@@ -2919,12 +3030,11 @@ mod tests {
                     Some(json!({"id": 1, "name": "bob"})),
                     None,
                 )),
-                MysqlBinlogMessage::Xid {
+                MysqlBinlogMessage::Commit {
                     tx_id: 77,
                     timestamp_ms: 1234,
                     binlog_file: "mysql-bin.000002".into(),
                     binlog_pos: 900,
-                    gtid: Some("uuid:1-10".into()),
                 },
             ]]),
         );
@@ -2938,7 +3048,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .all(|event| event.source.offset == "mysql-bin.000001:4"),
+                .all(|event| event.source.offset == "mysql-bin.000001:4#gtid=uuid:1-10"),
             "{:?}",
             events.iter().map(|e| &e.source.offset).collect::<Vec<_>>()
         );
@@ -2953,7 +3063,180 @@ mod tests {
 
         assert_eq!(handle.stream.binlog_file, "mysql-bin.000002");
         assert_eq!(handle.stream.binlog_pos, 900);
-        assert_eq!(handle.stream.gtid, "uuid:1-10");
+        assert_eq!(handle.stream.executed.to_string(), "uuid:1-10");
+    }
+
+    fn begin(tx_id: u64) -> MysqlBinlogMessage {
+        MysqlBinlogMessage::Begin {
+            tx_id,
+            timestamp_ms: 1,
+        }
+    }
+
+    fn gtid(gtid: &str) -> MysqlBinlogMessage {
+        MysqlBinlogMessage::Gtid { gtid: gtid.into() }
+    }
+
+    fn insert(id: u32) -> MysqlBinlogMessage {
+        MysqlBinlogMessage::WriteRows(row_change("users", None, Some(json!({"id": id}))))
+    }
+
+    fn position(handle: &MysqlStreamHandle) -> MysqlOffset {
+        MysqlOffset::from_bytes(&handle.position_offset().unwrap().encode().unwrap()).unwrap()
+    }
+
+    /// A position taken while a transaction is open names where the stream stood before it:
+    /// one that already claimed its GTID would have the server skip the rest of it.
+    #[tokio::test]
+    async fn a_position_inside_a_transaction_does_not_claim_it() {
+        let mut handle = make_stream_handle(
+            "mysql-bin.000001",
+            4,
+            "uuid:1-7",
+            MockBinlogProvider::new(vec![
+                vec![gtid("uuid:8"), begin(8), insert(1), insert(2)],
+                vec![xid(8)],
+            ]),
+        );
+        handle.tx_buffer = crate::source::transaction::TransactionBuffer::new(1);
+        let released = handle.next_events(0).await.unwrap();
+        assert_eq!(released.len(), 1, "one event is released before the commit");
+        let open = position(&handle);
+        assert_eq!((open.binlog_pos, open.gtid.as_str()), (4, "uuid:1-7"));
+
+        handle.next_events(0).await.unwrap();
+        let ended = position(&handle);
+        assert_eq!((ended.binlog_pos, ended.gtid.as_str()), (9_000, "uuid:1-8"));
+    }
+
+    /// Every way a transaction can end, and what becomes of its rows.
+    #[tokio::test]
+    async fn a_transaction_ends_by_commit_rollback_or_prepare() {
+        let end = |tx_id| (tx_id, 2, "mysql-bin.000001".to_string(), 9_000);
+        let rollback = |tx_id| {
+            let (tx_id, timestamp_ms, binlog_file, binlog_pos) = end(tx_id);
+            MysqlBinlogMessage::Rollback {
+                tx_id,
+                timestamp_ms,
+                binlog_file,
+                binlog_pos,
+            }
+        };
+        let prepare = |tx_id| {
+            let (tx_id, timestamp_ms, binlog_file, binlog_pos) = end(tx_id);
+            MysqlBinlogMessage::XaPrepare {
+                tx_id,
+                timestamp_ms,
+                binlog_file,
+                binlog_pos,
+            }
+        };
+        let run = |messages: Vec<MysqlBinlogMessage>| async move {
+            let mut handle = make_stream_handle(
+                "mysql-bin.000001",
+                4,
+                "uuid:1-7",
+                MockBinlogProvider::new(vec![messages]),
+            );
+            let result = handle.next_events(0).await;
+            (result, position(&handle).gtid)
+        };
+
+        let (events, executed) = run(vec![
+            gtid("uuid:8"),
+            begin(8),
+            insert(1),
+            rollback(8),
+            gtid("uuid:9"),
+            begin(9),
+            insert(2),
+            xid(9),
+        ])
+        .await;
+        let events = events.unwrap();
+        assert_eq!(events.len(), 1, "only the committed row stands: {events:?}");
+        assert_eq!(events[0].after, Some(json!({"id": 2})));
+        assert_eq!(executed, "uuid:1-9", "the rolled-back one was executed too");
+
+        // No captured row: nothing to decide, so the stream moves on.
+        let (events, executed) = run(vec![gtid("uuid:8"), begin(8), prepare(8)]).await;
+        assert!(events.unwrap().is_empty());
+        assert_eq!(executed, "uuid:1-8");
+
+        let (result, executed) = run(vec![gtid("uuid:8"), begin(8), insert(1), prepare(8)]).await;
+        let error = result.unwrap_err();
+        assert!(matches!(error, crate::Error::Unrecoverable(_)), "{error:?}");
+        assert!(error.to_string().contains("XA PREPARE"), "{error}");
+        assert_eq!(executed, "uuid:1-7", "a restart meets it again");
+    }
+
+    /// The rows of a transaction whose end is not recognised must not be dropped in silence.
+    #[tokio::test]
+    async fn a_transaction_that_never_ended_is_an_error_not_a_loss() {
+        let mut handle = make_stream_handle(
+            "mysql-bin.000001",
+            4,
+            "",
+            MockBinlogProvider::new(vec![vec![begin(1), insert(1), begin(2), insert(2), xid(2)]]),
+        );
+        let error = handle.next_events(0).await.unwrap_err();
+        assert!(matches!(error, crate::Error::Unrecoverable(_)), "{error:?}");
+    }
+
+    /// `CREATE TABLE ... SELECT` is one transaction holding a statement and rows, and `DROP
+    /// TABLE a, b` one statement about two tables. Each resumes as a whole.
+    #[tokio::test]
+    async fn a_statements_events_belong_to_its_transaction() {
+        let mut create = statement_tx(8, "mysql-bin.000001", 9_000, "CREATE TABLE users (id INT)");
+        create.insert(0, gtid("uuid:8"));
+        create.insert(3, insert(1));
+        let mut handle = make_stream_handle(
+            "mysql-bin.000001",
+            4,
+            "uuid:1-7",
+            MockBinlogProvider::new(vec![
+                create,
+                statement_tx(9, "mysql-bin.000001", 9_500, "DROP TABLE a, b"),
+            ]),
+        );
+        let created = handle.next_events(0).await.unwrap();
+        let indexes = |events: &[Event]| -> Vec<(u32, Option<u32>)> {
+            events
+                .iter()
+                .map(|event| event.transaction.as_ref().unwrap())
+                .map(|tx| (tx.event_index, tx.total_events))
+                .collect()
+        };
+        assert_eq!(indexes(&created), [(0, Some(2)), (1, Some(2))]);
+        assert_eq!(
+            handle.resume_offset_for(&created[0]).as_deref(),
+            Some("mysql-bin.000001:4#gtid=uuid:1-7"),
+            "the row after the statement is still owed"
+        );
+        let dropped = handle.next_events(0).await.unwrap();
+        let tables: Vec<&str> = dropped.iter().map(|event| event.table.as_str()).collect();
+        assert_eq!(tables, ["a__ddl_events", "b__ddl_events"]);
+        assert_eq!(indexes(&dropped), [(0, Some(2)), (1, Some(2))]);
+    }
+
+    #[test]
+    fn a_query_event_is_classified_by_what_it_does_to_the_transaction() {
+        use super::QueryKind;
+        for (statement, kind) in [
+            ("BEGIN", QueryKind::Begin),
+            ("XA START X'7831',X'',1", QueryKind::Begin),
+            ("COMMIT", QueryKind::Commit),
+            ("ROLLBACK", QueryKind::Rollback),
+            ("ROLLBACK TO `s`", QueryKind::RollbackToSavepoint),
+            ("SAVEPOINT `s`", QueryKind::Inert),
+            ("XA END X'7831',X'',1", QueryKind::Inert),
+            ("XA COMMIT X'7831',X'',1", QueryKind::Statement),
+            ("XA ROLLBACK X'7831',X'',1", QueryKind::Statement),
+            ("INSERT INTO t VALUES (1)", QueryKind::StatementChange),
+            ("TRUNCATE TABLE t", QueryKind::Statement),
+        ] {
+            assert_eq!(QueryKind::of(statement), kind, "{statement}");
+        }
     }
 
     #[tokio::test]
@@ -2978,34 +3261,34 @@ mod tests {
         assert!(events.is_empty());
         assert_eq!(handle.stream.binlog_file, "mysql-bin.000010");
         assert_eq!(handle.stream.binlog_pos, 120);
-        assert_eq!(handle.stream.gtid, "uuid:100-120");
+        // What the GTID names has not ended, so a position taken now must not claim it.
+        assert!(handle.stream.executed.is_empty());
     }
 
     #[tokio::test]
     async fn stream_emits_schema_change_for_ddl_query_message() {
-        let mut captured =
-            extract_captured_ddl(DdlDialect::Mysql, "CREATE TABLE products (id INT)")
-                .expect("expected mysql DDL extraction");
-        captured.ts = 2500;
-
         let mut handle = make_stream_handle(
             "mysql-bin.000001",
             4,
             "",
-            MockBinlogProvider::new(vec![vec![MysqlBinlogMessage::Ddl {
-                captured,
-                timestamp_ms: 2500,
-                binlog_file: "mysql-bin.000010".into(),
-                binlog_pos: 321,
-            }]]),
+            MockBinlogProvider::new(vec![statement_tx(
+                7,
+                "mysql-bin.000001",
+                321,
+                "CREATE TABLE products (id INT)",
+            )]),
         );
 
         let events = handle.next_events(20).await.unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].op, crate::core::Operation::SchemaChange);
-        assert_eq!(events[0].source.offset, "mysql-bin.000010:321");
+        assert_eq!(events[0].source.offset, "mysql-bin.000001:4");
+        assert_eq!(
+            handle.resume_offset_for(&events[0]).as_deref(),
+            Some("mysql-bin.000001:321")
+        );
         assert_eq!(events[0].source.timestamp, 2500);
-        assert_eq!(events[0].schema.as_deref(), Some("default"));
+        assert_eq!(events[0].schema.as_deref(), Some("app"));
         assert_eq!(events[0].table, "products__ddl_events");
     }
 
@@ -3016,29 +3299,21 @@ mod tests {
         // apply as to every row event. The binlog position
         // moved regardless, so it must still be recorded, or the checkpoint would replay
         // the DDL forever.
-        let mut captured = extract_captured_ddl(
-            DdlDialect::Mysql,
-            "CREATE TABLE app.secrets (id INT, ssn VARCHAR(11))",
-        )
-        .expect("expected mysql DDL extraction");
-        captured.ts = 2500;
-
         let mut handle = MysqlStreamHandle::new(
             "mysql".into(),
             MysqlStream {
                 binlog_file: "mysql-bin.000001".into(),
                 binlog_pos: 4,
-                gtid: String::new(),
+                executed: super::GtidSet::default(),
+                tracks_gtids: true,
                 stream_state: StreamState::Streaming,
             },
-            Box::new(MockBinlogProvider::new(vec![vec![
-                MysqlBinlogMessage::Ddl {
-                    captured,
-                    timestamp_ms: 2500,
-                    binlog_file: "mysql-bin.000010".into(),
-                    binlog_pos: 321,
-                },
-            ]])),
+            Box::new(MockBinlogProvider::new(vec![statement_tx(
+                7,
+                "mysql-bin.000010",
+                321,
+                "CREATE TABLE app.secrets (id INT, ssn VARCHAR(11))",
+            )])),
             super::MAX_EVENTS_PER_POLL,
             super::STREAM_POLL_INTERVAL_MS,
             Vec::new(),
@@ -3064,17 +3339,19 @@ mod tests {
             4,
             "",
             MockBinlogProvider::new(vec![vec![
+                MysqlBinlogMessage::Gtid {
+                    gtid: "uuid:20-21".into(),
+                },
                 MysqlBinlogMessage::Begin {
                     tx_id: 88,
                     timestamp_ms: 10,
                 },
                 MysqlBinlogMessage::WriteRows(row_change("users", None, Some(json!({"id": 5})))),
-                MysqlBinlogMessage::Xid {
+                MysqlBinlogMessage::Commit {
                     tx_id: 88,
                     timestamp_ms: 20,
                     binlog_file: "mysql-bin.000003".into(),
                     binlog_pos: 12345,
-                    gtid: Some("uuid:20-21".into()),
                 },
             ]]),
         );
@@ -3111,12 +3388,11 @@ mod tests {
                 },
                 MysqlBinlogMessage::WriteRows(row_change("users", None, Some(json!({"id": 1})))),
                 MysqlBinlogMessage::WriteRows(row_change("users", None, Some(json!({"id": 2})))),
-                MysqlBinlogMessage::Xid {
+                MysqlBinlogMessage::Commit {
                     tx_id: 9,
                     timestamp_ms: 2,
                     binlog_file: "mysql-bin.000001".into(),
                     binlog_pos: 500,
-                    gtid: Some("uuid:8".into()),
                 },
             ]]),
         );
@@ -3256,6 +3532,7 @@ mod tests {
             None,
             false,
         )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -3346,12 +3623,77 @@ mod tests {
         assert_eq!(next[1].after.as_ref().unwrap()["id"], json!(12));
     }
 
+    /// The runtime starts the stream here, also after a resume, whose own view is newer.
+    #[tokio::test]
+    async fn a_snapshot_names_where_the_stream_starts() {
+        let mut handle = test_snapshot_handle(vec![json!({"id": 1}), json!({"id": 2})]);
+        handle.next_chunk(1).await.unwrap();
+        let mut checkpoint = InMemoryCheckpoint::default();
+        handle.checkpoint(&mut checkpoint, 1).await.unwrap();
+        let payload = checkpoint.load().await.unwrap().unwrap().encode().unwrap();
+
+        let mut later = test_snapshot_handle(vec![json!({"id": 1}), json!({"id": 2})]);
+        later.snapshot.binlog_pos = 700;
+        later.source_name = "mariadb".into();
+        let resumed = later.resume_from_checkpoint_payload(&payload).unwrap();
+        let start = resumed.stream_start().unwrap();
+        assert_eq!(start.source_type(), "mariadb");
+        let start = MysqlOffset::from_bytes(&start.encode().unwrap()).unwrap();
+        assert_eq!(
+            start.binlog_pos, 4,
+            "the first view's position, not the second's"
+        );
+    }
+
+    /// Rows can come and go while a snapshot is stopped, so its first count binds no more.
+    #[tokio::test]
+    async fn a_resumed_snapshot_does_not_fail_on_a_changed_row_count() {
+        let mut handle = test_snapshot_handle(vec![json!({"id": 1}), json!({"id": 2})]);
+        handle.next_chunk(1).await.unwrap();
+        let mut checkpoint = InMemoryCheckpoint::default();
+        handle.checkpoint(&mut checkpoint, 1).await.unwrap();
+        let payload = checkpoint.load().await.unwrap().unwrap().encode().unwrap();
+
+        let rows = vec![json!({"id": 1}), json!({"id": 2}), json!({"id": 3})];
+        let mut resumed = test_snapshot_handle(rows)
+            .resume_from_checkpoint_payload(&payload)
+            .unwrap();
+        assert_eq!(resumed.next_chunk(10).await.unwrap().len(), 2);
+        resumed.finish().await.unwrap();
+    }
+
     #[tokio::test]
     async fn snapshot_finish_returns_end_timestamp() {
         let mut handle = test_snapshot_handle(vec![json!({"id": 1, "name": "alice"})]);
         let _ = handle.next_chunk(10).await.unwrap();
         let end = handle.finish().await.unwrap();
         assert!(end.snapshot_end_ts > 0);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_row_offset_is_stable_across_a_resume_and_hides_the_key() {
+        let rows = vec![json!({"id": 1}), json!({"id": 2})];
+        let mut handle = test_snapshot_handle(rows.clone());
+        let mut checkpoint = InMemoryCheckpoint::default();
+        handle.checkpoint(&mut checkpoint, 0).await.unwrap();
+        let payload = checkpoint.load().await.unwrap().unwrap().encode().unwrap();
+        let first = handle.next_chunk(10).await.unwrap();
+        let again = test_snapshot_handle(rows)
+            .resume_from_checkpoint_payload(&payload)
+            .unwrap()
+            .next_chunk(10)
+            .await
+            .unwrap();
+        assert_eq!(first[0].source.offset, again[0].source.offset);
+        assert_ne!(first[0].source.offset, first[1].source.offset);
+        assert!(
+            first[0]
+                .source
+                .offset
+                .starts_with("snapshot:mysql-snapshot-test:testdb.users:"),
+            "{}",
+            first[0].source.offset
+        );
     }
 
     #[tokio::test]
@@ -3452,69 +3794,6 @@ mod tests {
         }
         async fn confirm_lsn(&mut self, _: u64) -> crate::core::Result<()> {
             Ok(())
-        }
-    }
-
-    struct HandoffStreamHandle {
-        batches: VecDeque<Vec<Event>>,
-        requeued: Vec<Event>,
-    }
-
-    impl HandoffStreamHandle {
-        fn new(batches: Vec<Vec<Event>>) -> Self {
-            Self {
-                batches: batches.into_iter().collect(),
-                requeued: Vec::new(),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl StreamHandle for HandoffStreamHandle {
-        async fn next_events(&mut self, _: u64) -> crate::core::Result<Vec<Event>> {
-            Ok(self.batches.pop_front().unwrap_or_default())
-        }
-
-        async fn save_position(
-            &self,
-            _: &mut dyn crate::checkpoint::Checkpoint,
-        ) -> crate::core::Result<()> {
-            Ok(())
-        }
-
-        async fn requeue_events(&mut self, events: Vec<Event>) -> crate::core::Result<()> {
-            self.requeued.extend(events);
-            Ok(())
-        }
-
-        async fn confirm_lsn(&mut self, _: u64) -> crate::core::Result<()> {
-            Ok(())
-        }
-    }
-
-    fn handoff_event(offset: &str, id: i64) -> Event {
-        Event {
-            before: BeforeImage::Unavailable,
-            after: Some(json!({"id": id, "v": format!("value-{id}")})),
-            op: crate::core::Operation::Update,
-            source: crate::core::SourceMetadata {
-                source_name: "mysql".into(),
-                offset: offset.into(),
-                timestamp: 1,
-            },
-            ts: 1,
-            schema: Some("app".into()),
-            table: "users".into(),
-            primary_key: Some(vec!["id".into()]),
-            snapshot: None,
-            transaction: Some(crate::core::TransactionMetadata {
-                tx_id: 1,
-                total_events: Some(1),
-                event_index: 0,
-            }),
-            envelope_version: crate::core::EVENT_ENVELOPE_VERSION,
-            shape: None,
-            unavailable_columns: Vec::new(),
         }
     }
 
@@ -3678,184 +3957,10 @@ mod tests {
         assert_eq!(result.overlap_events_dropped, Some(0));
     }
 
-    #[tokio::test]
-    async fn handoff_overlap_is_deduplicated_by_primary_key_and_requeued() {
-        let snapshot_wm = MysqlOffset {
-            binlog_file: "mysql-bin.000001".into(),
-            binlog_pos: 100,
-            source_flavor: "mysql".into(),
-            gtid: String::new(),
-            incremental_snapshot: None,
-            transaction: None,
-        };
-        let stream_wm = MysqlOffset {
-            binlog_file: "mysql-bin.000001".into(),
-            binlog_pos: 10,
-            source_flavor: "mysql".into(),
-            gtid: String::new(),
-            incremental_snapshot: None,
-            transaction: None,
-        };
-        let mut conn = make_connection_with_watermarks(snapshot_wm, stream_wm);
-
-        let mut stream = HandoffStreamHandle::new(vec![vec![
-            handoff_event("mysql-bin.000001:90", 1),
-            handoff_event("mysql-bin.000001:95", 1),
-            handoff_event("mysql-bin.000001:99", 2),
-            handoff_event("mysql-bin.000001:120", 3),
-        ]]);
-
-        let result = conn
-            .perform_handoff(&mut AlreadyDoneSnapshotHandle, &mut stream)
-            .await
-            .unwrap();
-
-        // id=1 appears twice in the overlap window and must be compacted.
-        assert_eq!(result.overlap_events_dropped, Some(1));
-        assert_eq!(stream.requeued.len(), 3);
-        assert_eq!(
-            stream.requeued[0].after.as_ref().unwrap()["id"],
-            serde_json::json!(1)
-        );
-        assert_eq!(
-            stream.requeued[1].after.as_ref().unwrap()["id"],
-            serde_json::json!(2)
-        );
-        assert_eq!(
-            stream.requeued[2].after.as_ref().unwrap()["id"],
-            serde_json::json!(3)
-        );
-    }
-
-    #[test]
-    fn dedup_overlap_events_by_pk_keeps_last_writer_wins() {
-        let events = vec![
-            handoff_event("mysql-bin.000001:10", 10),
-            handoff_event("mysql-bin.000001:11", 10),
-            handoff_event("mysql-bin.000001:12", 11),
-        ];
-
-        let (deduped, duplicates) = super::query::dedup_overlap_events_by_pk(events);
-        assert_eq!(duplicates, 1);
-        assert_eq!(deduped.len(), 2);
-        assert_eq!(deduped[0].after.as_ref().unwrap()["id"], json!(10));
-        assert_eq!(deduped[1].after.as_ref().unwrap()["id"], json!(11));
-    }
-
-    /// A GTID checkpoint must accumulate a **set**, never collapse to one GTID.
-    ///
-    /// Overwriting the executed set read at startup with each GtidEvent's single GTID
-    /// would checkpoint `uuid:501` for a connector that began at `uuid:1-500` — resuming
-    /// from which tells the server the replica executed only transaction 501, replaying
-    /// 1–500 as a silent mass duplication.
-    #[test]
-    fn gtid_merge_accumulates_a_set_instead_of_overwriting() {
-        use super::query::merge_gtid_into_set;
-        const UUID: &str = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
-
-        // The catastrophic case: an existing range plus the next transaction. The
-        // range must EXTEND to 1-501. Overwriting to a bare `501` is what caused the
-        // replay of 1-500.
-        let merged = merge_gtid_into_set(&format!("{UUID}:1-500"), &format!("{UUID}:501"));
-        assert_eq!(
-            merged,
-            format!("{UUID}:1-501"),
-            "an adjacent transaction must extend the existing range, never replace it"
-        );
-        assert_ne!(
-            merged,
-            format!("{UUID}:501"),
-            "collapsing the set to a single GTID replays every earlier transaction"
-        );
-
-        // Consecutive transactions coalesce rather than accumulating one entry each —
-        // otherwise the set grows without bound over a long-running stream.
-        let mut set = format!("{UUID}:1");
-        for gno in 2..=50 {
-            set = merge_gtid_into_set(&set, &format!("{UUID}:{gno}"));
-        }
-        assert_eq!(set, format!("{UUID}:1-50"), "got {set}");
-
-        // A gap must be preserved, not silently bridged — bridging would claim
-        // transactions we never saw, so the server would skip them.
-        let gapped = merge_gtid_into_set(&format!("{UUID}:1-5"), &format!("{UUID}:9"));
-        assert_eq!(gapped, format!("{UUID}:1-5:9"), "got {gapped}");
-
-        // A single transaction renders as `m`, never `m-m`: MySQL's grammar requires
-        // n > m strictly in the range form and rejects `9-9`.
-        assert_eq!(
-            merge_gtid_into_set("", &format!("{UUID}:9")),
-            format!("{UUID}:9")
-        );
-
-        // Multiple source UUIDs (multi-primary) are preserved independently.
-        const UUID2: &str = "11111111-2222-3333-4444-555555555555";
-        let multi = merge_gtid_into_set(&format!("{UUID}:1-5,{UUID2}:1-2"), &format!("{UUID2}:3"));
-        assert!(multi.contains(&format!("{UUID}:1-5")), "got {multi}");
-        assert!(multi.contains(&format!("{UUID2}:1-3")), "got {multi}");
-
-        // Re-seeing an already-covered transaction is a no-op, not a duplicate entry.
-        let idempotent = merge_gtid_into_set(&format!("{UUID}:1-10"), &format!("{UUID}:5"));
-        assert_eq!(idempotent, format!("{UUID}:1-10"));
-    }
-
-    /// The parser that feeds `COM_BINLOG_DUMP_GTID` must accept what we checkpoint.
-    ///
-    /// Per-UUID parsing is delegated to `mysql_common`'s `Sid: FromStr`, which also owns
-    /// the binary encoding — so the text we write and the packet we send cannot drift
-    /// apart. This test guards the set-level splitting we do ourselves.
-    #[test]
-    fn gtid_set_parses_into_sids_for_the_dump_request() {
-        const UUID: &str = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
-        const UUID2: &str = "11111111-2222-3333-4444-555555555555";
-
-        assert!(
-            super::parse_gtid_set("").unwrap().is_empty(),
-            "an empty set means 'no GTID position known'"
-        );
-        assert!(super::parse_gtid_set("   ").unwrap().is_empty());
-
-        assert_eq!(
-            super::parse_gtid_set(&format!("{UUID}:1-500"))
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            super::parse_gtid_set(&format!("{UUID}:1-5:9,{UUID2}:1-2"))
-                .unwrap()
-                .len(),
-            2,
-            "each comma-separated uuid_set becomes one Sid"
-        );
-
-        // Round-trip: whatever `merge_gtid_into_set` produces must parse back.
-        let merged =
-            super::query::merge_gtid_into_set(&format!("{UUID}:1-5"), &format!("{UUID}:9"));
-        assert!(
-            super::parse_gtid_set(&merged).is_ok(),
-            "checkpointed set must be parseable for resume: {merged}"
-        );
-
-        assert!(
-            super::parse_gtid_set("not-a-uuid:1").is_err(),
-            "a malformed set must fail loud rather than silently positioning nowhere"
-        );
-    }
-
-    #[test]
-    fn format_gtid_renders_standard_sid_gno_notation() {
-        let sid = [
-            0x3e, 0x11, 0xfa, 0x47, 0x71, 0xca, 0x11, 0xe1, 0x9e, 0x33, 0xc8, 0x0a, 0xa9, 0x42,
-            0x95, 0x62,
-        ];
-        let gtid = super::format_gtid(sid, 23);
-        assert_eq!(gtid, "3e11fa47-71ca-11e1-9e33-c80aa9429562:23");
-    }
-
     #[test]
     fn mysql_value_to_json_encodes_binary_bytes_as_hex() {
-        let value = super::mysql_value_to_json(&super::MysqlValue::Bytes(vec![0xff, 0x00, 0x1a]));
+        let value =
+            super::query::mysql_value_to_json(&super::MysqlValue::Bytes(vec![0xff, 0x00, 0x1a]));
         assert_eq!(value, json!("ff001a"));
     }
 
@@ -3889,12 +3994,11 @@ mod tests {
                 Some(json!({"id": i, "v": "b"})),
             )));
         }
-        second_batch.push(MysqlBinlogMessage::Xid {
+        second_batch.push(MysqlBinlogMessage::Commit {
             tx_id: 42,
             timestamp_ms: 2,
             binlog_file: "mysql-bin.000001".into(),
             binlog_pos: 9999,
-            gtid: None,
         });
         // Third batch is empty — triggers timeout path.
         let provider = MockBinlogProvider::new(vec![first_batch, second_batch, vec![]]);
@@ -3945,9 +4049,10 @@ mod tests {
         // failover.
         let body = mariadb_gtid_body(100, 0, 0);
         assert_eq!(
-            parse_mariadb_gtid_event(1, &body).as_deref(),
-            Some("0-1-100"),
-            "MariaDB GTIDs are written domain-server-sequence"
+            parse_mariadb_gtid_event(1, &body),
+            Some(("0-1-100".to_string(), true)),
+            "MariaDB GTIDs are written domain-server-sequence, and one without FL_STANDALONE \
+             opens a transaction"
         );
     }
 
@@ -3955,8 +4060,8 @@ mod tests {
     fn mariadb_gtid_event_uses_the_header_server_id_and_a_non_zero_domain() {
         let body = mariadb_gtid_body(4_294_967_296, 7, 0);
         assert_eq!(
-            parse_mariadb_gtid_event(42, &body).as_deref(),
-            Some("7-42-4294967296"),
+            parse_mariadb_gtid_event(42, &body),
+            Some(("7-42-4294967296".to_string(), true)),
             "the sequence number is a u64 and must not be truncated to u32"
         );
     }
@@ -3973,9 +4078,13 @@ mod tests {
     fn mariadb_gtid_event_ignores_trailing_optional_fields() {
         // `flags & FL_GROUP_COMMIT_ID` appends a commit id; the fixed prefix is
         // unaffected and must still decode.
-        let mut body = mariadb_gtid_body(5, 1, 0x02);
+        let mut body = mariadb_gtid_body(5, 1, 0x03);
         body.extend_from_slice(&99u64.to_le_bytes());
-        assert_eq!(parse_mariadb_gtid_event(3, &body).as_deref(), Some("1-3-5"));
+        assert_eq!(
+            parse_mariadb_gtid_event(3, &body),
+            Some(("1-3-5".to_string(), false)),
+            "FL_STANDALONE: no transaction opens"
+        );
     }
 
     // ─── Binlog batch-assembly deadline ──────────────────────────────────────

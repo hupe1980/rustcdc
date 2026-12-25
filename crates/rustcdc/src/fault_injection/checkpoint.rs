@@ -133,6 +133,14 @@ where
     async fn get_committed_count(&self) -> Result<u64> {
         self.inner.get_committed_count().await
     }
+
+    fn awaits_external_commit(&self) -> bool {
+        self.inner.awaits_external_commit()
+    }
+
+    async fn external_commit_succeeded(&mut self) -> Result<()> {
+        self.inner.external_commit_succeeded().await
+    }
 }
 
 #[cfg(test)]

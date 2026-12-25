@@ -2704,6 +2704,64 @@ async fn debezium_json_delivers_keyless_events_unkeyed_and_splits_key_changes() 
     binding.close().await.expect("binding close");
 }
 
+/// The same in the formats that are not Debezium's: a record is keyed by the row it carries,
+/// so without the delete a compacted topic keeps the old row forever.
+#[tokio::test]
+async fn every_format_deletes_the_old_key_of_a_key_change() {
+    use crate::config::codec::CodecConfig;
+
+    let broker = krafka::testing::FakeBroker::start()
+        .await
+        .expect("fake broker");
+    let mut event = Event::builder("users", Operation::Update)
+        .schema("public")
+        .source(SourceMetadata::new("postgres", "0/16B6A71", 1))
+        .before(json!({"id": "1", "name": "a"}))
+        .after(json!({"id": "2", "name": "a"}))
+        .primary_key(["id"])
+        .build();
+    event.ts = 1;
+
+    for (topic, codec) in [
+        ("cdc.fake.json", CodecConfig::Json),
+        ("cdc.fake.cloudevents", CodecConfig::CloudEvents),
+        ("cdc.fake.avro", CodecConfig::Avro),
+        ("cdc.fake.protobuf", CodecConfig::Protobuf),
+    ] {
+        broker.create_topic(topic, 1);
+        let mut cfg = sample_kafka_config(&broker.bootstrap_servers(), topic);
+        cfg.codec = Some(codec);
+        cfg.tombstones_on_delete = true;
+        let mut binding = crate::sink::build_binding(
+            &crate::config::schema::SinkConfig::Kafka(cfg),
+            &crate::sink::SinkBuildContext::new(usize::MAX),
+        )
+        .await
+        .expect("sink binding");
+        binding.send_event(&event).await.expect("send");
+        use rustcdc::sink::SinkAdapter as _;
+        binding.flush().await.expect("flush");
+
+        let records = read_raw(&broker, topic).await;
+        let text = |bytes: &Option<bytes::Bytes>| {
+            bytes
+                .as_ref()
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        };
+        let keys: Vec<_> = records.iter().map(|record| text(&record.key)).collect();
+        assert_eq!(records.len(), 3, "{topic}: {keys:?}");
+        assert!(keys[0].as_deref().is_some_and(|key| key.contains('1')));
+        assert_eq!(
+            keys[0], keys[1],
+            "{topic}: the tombstone follows its delete"
+        );
+        assert!(records[1].value.is_none(), "{topic}");
+        assert!(keys[2].as_deref().is_some_and(|key| key.contains('2')));
+        assert!(records[2].value.is_some(), "{topic}");
+        binding.close().await.expect("binding close");
+    }
+}
+
 #[test]
 fn omitted_description_is_not_evidence_of_a_missing_topic() {
     assert!(super::topic_visible::<()>(None).is_err());

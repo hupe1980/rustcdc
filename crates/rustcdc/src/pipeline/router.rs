@@ -11,13 +11,11 @@ use crate::sink::{BoxedSink, SinkAdapter, SinkDeliveryGuarantee, SinkDeliveryMet
 
 /// Match a glob `pattern` against a `"schema.table"` or bare `"table"` key.
 ///
-/// Re-exported from the crate's single glob implementation so routing and the connectors'
-/// `table_include_list` / `table_exclude_list` cannot drift apart — they used to, with the
-/// connectors matching exact strings only while nothing said so.
+/// The crate's single glob implementation, so routing and the connectors' `table_include_list` /
+/// `table_exclude_list` cannot drift apart.
 ///
-/// See [`crate::core`]'s glob module documentation for the full pattern table. In short:
-/// `"*"` is a catch-all, `"schema.*"` scopes to a schema, `"*.table"` scopes to a name,
-/// and an **unqualified** pattern such as `"orders"` matches that table in *every* schema.
+/// `"*"` is a catch-all, `"schema.*"` scopes to a schema, `"*.table"` scopes to a name, and an
+/// **unqualified** pattern such as `"orders"` matches that table in *every* schema.
 pub fn table_matches(pattern: &str, table_key: &str) -> bool {
     crate::core::glob::table_matches(pattern, table_key)
 }
@@ -25,8 +23,8 @@ pub fn table_matches(pattern: &str, table_key: &str) -> bool {
 // Matching is ASCII case-insensitive, and that lives in the matcher rather than at either
 // call site. If the router answered case-sensitively while the connector filter did not, a
 // server that folds identifiers (PostgreSQL to lower, Snowflake to upper, MySQL depending on
-// the host filesystem) could pass a table through the include list and then match no route,
-// with `drop_unrouted` on by default. See `the_router_and_the_connector_filter_agree_on_case`.
+// the host filesystem) could pass a table through the include list and then match no route:
+// the default sink's, an error, or with `drop_unrouted` lost. See `the_router_and_the_connector_filter_agree_on_case`.
 
 /// A type alias for a [`TableRouter`] that accepts heterogeneous sink types.
 ///
@@ -85,7 +83,7 @@ pub struct TableRouterBuilder<S> {
     drop_unrouted: bool,
 }
 
-impl<S: SinkAdapter> TableRouterBuilder<S> {
+impl<S> TableRouterBuilder<S> {
     fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -105,19 +103,18 @@ impl<S: SinkAdapter> TableRouterBuilder<S> {
 
     /// Set a fallback sink for events that match no explicit pattern.
     ///
-    /// When no default is provided, unmatched events are silently dropped (or return an
-    /// error depending on [`drop_unrouted`](Self::drop_unrouted)).
+    /// Without one, an unmatched event is an error, unless
+    /// [`drop_unrouted`](Self::drop_unrouted) discards it.
     pub fn default(mut self, sink: S) -> Self {
         self.default = Some(sink);
         self
     }
 
-    /// When `true` (the default), events that match no route and have no default sink are
-    /// silently dropped.  When `false`, such events return a [`Error::StateError`].
+    /// Discard events that match no route when there is no default sink.
     ///
-    /// Silently dropping unmatched events is the right default for fan-out pipelines where
-    /// you only care about a subset of tables.  Set this to `false` when you want strict
-    /// auditability guarantees (every event must land somewhere).
+    /// Off by default: such an event returns an [`Error::StateError`], so a table nobody
+    /// routed is noticed. Turn it on when the pipeline wants a subset of what is captured;
+    /// a discarded event counts as delivered and is not reported.
     pub fn drop_unrouted(mut self, drop: bool) -> Self {
         self.drop_unrouted = drop;
         self
@@ -182,8 +179,8 @@ impl<S: SinkAdapter> TableRouterBuilder<S> {
 /// Each incoming event is compared against the registered routes (in insertion order)
 /// using glob pattern matching.  The first matching sink receives the event.  If no route
 /// matches and a default sink is configured, the event goes to the default sink.
-/// Otherwise the event is silently dropped (or an error is returned — see
-/// [`TableRouterBuilder::drop_unrouted`]).
+/// Otherwise an error is returned, or the event is discarded — see
+/// [`TableRouterBuilder::drop_unrouted`].
 ///
 /// `TableRouter` itself implements [`SinkAdapter`], so it can be nested or composed
 /// freely with other pipeline components.
@@ -216,7 +213,7 @@ pub struct TableRouter<S> {
     closed: bool,
 }
 
-impl<S: SinkAdapter> TableRouter<S> {
+impl<S> TableRouter<S> {
     /// Return an ergonomic builder.
     pub fn builder(name: impl Into<String>) -> TableRouterBuilder<S> {
         TableRouterBuilder::new(name)
@@ -293,7 +290,9 @@ impl<S: SinkAdapter> TableRouter<S> {
     pub fn pattern_names(&self) -> impl Iterator<Item = &str> {
         self.routes.iter().map(|r| r.pattern.as_str())
     }
+}
 
+impl<S: SinkAdapter> TableRouter<S> {
     /// Flush all sinks (routes + default).
     ///
     /// Failures are aggregated under the most severe [`ErrorKind`](crate::core::ErrorKind)
@@ -463,6 +462,34 @@ impl<S: SinkAdapter> SinkAdapter for TableRouter<S> {
             any = true;
         }
         if any { Some(agg) } else { None }
+    }
+
+    // ── Batches ───────────────────────────────────────────────────────────────
+    // Every sink hears both: a retry re-sends each route's events, whichever route failed.
+
+    async fn begin_batch(&mut self) -> Result<()> {
+        join_all(
+            self.routes
+                .iter_mut()
+                .map(|route| &mut route.sink)
+                .chain(self.default.as_mut())
+                .map(|sink| sink.begin_batch()),
+        )
+        .await
+        .into_iter()
+        .find(|r| r.is_err())
+        .unwrap_or(Ok(()))
+    }
+
+    fn end_batch(&mut self) {
+        for sink in self
+            .routes
+            .iter_mut()
+            .map(|route| &mut route.sink)
+            .chain(self.default.as_mut())
+        {
+            sink.end_batch();
+        }
     }
 
     // ── Checkpoint barrier (2PC semantics) ────────────────────────────────────
@@ -878,13 +905,8 @@ mod tests {
         assert_eq!(router.routes()[0].sink.events().len(), 2);
     }
 
-    /// The connector filter and the sink router must agree about the same pattern.
-    ///
-    /// The documentation says they share one semantics. They shared the *matcher* but not
-    /// the case handling: `table_is_allowed` lowered both sides before calling it and the
-    /// router did not. So a table whose server folds its identifiers — PostgreSQL to lower,
-    /// Snowflake to upper, MySQL depending on the host filesystem — could pass the include
-    /// list and then match no route, and `drop_unrouted` is on by default. Silently.
+    /// The connector filter and the sink router must agree about the same pattern, or a table whose
+    /// server folds its identifiers passes the include list and then matches no route.
     #[test]
     fn the_router_and_the_connector_filter_agree_on_case() {
         use crate::source::table_is_allowed;

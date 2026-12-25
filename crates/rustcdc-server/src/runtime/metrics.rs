@@ -722,7 +722,7 @@ impl SinkMetricsSnapshot {
         );
         // The configured size alone cannot tell an operator whether the pool is doing
         // anything: eight slots that are never more than one-deep look identical from the
-        // outside to a pool of one, while costing eight compiled modules of memory. This
+        // outside to a pool of one, while costing eight instances' memory. This
         // is the number to compare against `..._pool_size` when tuning
         // `wasm.instance_pool_size` or `runtime.prepare_parallelism`.
         encoder.gauge(
@@ -976,31 +976,31 @@ impl SinkMetricsSnapshot {
         );
         encoder.counter(
             "rustcdc_sink_http_batch_retry_duration_seconds_total",
-            "Total elapsed retry/salvage time in seconds across flushed HTTP batches",
+            "Total elapsed delivery time, retries included, in seconds across flushed HTTP batches",
             &sink_labels,
             millis_to_seconds(self.sink_http_batch_retry_duration_ms_total),
         );
         encoder.gauge(
             "rustcdc_sink_http_batch_retry_duration_seconds_avg",
-            "Average elapsed retry/salvage time in seconds per flushed HTTP batch",
+            "Average elapsed delivery time, retries included, in seconds per flushed HTTP batch",
             &sink_labels,
             self.sink_http_batch_retry_duration_ms_avg,
         );
         encoder.gauge(
             "rustcdc_sink_http_batch_retry_duration_seconds_last",
-            "Elapsed retry/salvage time in seconds for the last flushed HTTP batch",
+            "Elapsed delivery time, retries included, in seconds for the last flushed HTTP batch",
             &sink_labels,
             millis_to_seconds(self.sink_http_batch_retry_duration_ms_last),
         );
         encoder.gauge(
             "rustcdc_sink_http_batch_retry_duration_seconds_p50",
-            "Approximate p50 elapsed retry/salvage time in seconds per flushed HTTP batch",
+            "Approximate p50 elapsed delivery time, retries included, in seconds per flushed HTTP batch",
             &sink_labels,
             millis_to_seconds(self.sink_http_batch_retry_duration_ms_p50),
         );
         encoder.gauge(
             "rustcdc_sink_http_batch_retry_duration_seconds_p95",
-            "Approximate p95 elapsed retry/salvage time in seconds per flushed HTTP batch",
+            "Approximate p95 elapsed delivery time, retries included, in seconds per flushed HTTP batch",
             &sink_labels,
             millis_to_seconds(self.sink_http_batch_retry_duration_ms_p95),
         );
@@ -1197,7 +1197,7 @@ impl SinkMetricsSnapshot {
             "rustcdc_data_duplicate_rate",
             "Duplicate event ratio duplicates_total/events_total",
             &sink_labels,
-            average_latency_seconds(self.data_duplicates_total, self.data_events_total),
+            mean(self.data_duplicates_total, self.data_events_total),
         );
         encoder.counter(
             "rustcdc_data_reorders_total",
@@ -1266,7 +1266,7 @@ impl SinkMetricsSnapshot {
             encoder.write_metric_value_line(
                 "rustcdc_data_duplicate_rate",
                 &labels,
-                average_latency_seconds(stream.duplicates_total, stream.events_total),
+                mean(stream.duplicates_total, stream.events_total),
             );
             encoder.write_metric_value_line(
                 "rustcdc_data_reorders_total",
@@ -1412,7 +1412,7 @@ pub(crate) fn sink_metrics_prometheus(
         transform_latency_us_total,
         transform_latency_us_last,
         transform_latency_us_buckets,
-        &transform::WasmRuntimeMetricsSnapshot::default(),
+        &rustcdc::wasm::WasmRuntimeMetrics::default(),
         prepare_ops_total,
         prepare_latency_us_total,
         prepare_latency_us_last,
@@ -1464,7 +1464,7 @@ pub(crate) fn sink_metrics_snapshot(
     transform_latency_us_total: u64,
     transform_latency_us_last: u64,
     transform_latency_us_buckets: &[u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    wasm_metrics: &transform::WasmRuntimeMetricsSnapshot,
+    wasm_metrics: &rustcdc::wasm::WasmRuntimeMetrics,
     prepare_ops_total: u64,
     prepare_latency_us_total: u64,
     prepare_latency_us_last: u64,
@@ -1513,8 +1513,8 @@ pub(crate) fn sink_metrics_snapshot(
         transform_latency_us_total,
         transform_latency_us_last,
         transform_latency_us_buckets: *transform_latency_us_buckets,
-        transform_wasm_instance_pool_size: wasm_metrics.instance_pool_size,
-        transform_wasm_instance_pool_peak_in_use: wasm_metrics.instance_pool_peak_in_use,
+        transform_wasm_instance_pool_size: wasm_metrics.instance_pool_size as u64,
+        transform_wasm_instance_pool_peak_in_use: wasm_metrics.instance_pool_peak_in_use as u64,
         transform_wasm_invocations_total: wasm_metrics.transform_total,
         transform_wasm_errors_total: wasm_metrics.transform_error_total,
         transform_wasm_filtered_total: wasm_metrics.filtered_total,
@@ -1718,7 +1718,7 @@ pub(crate) struct RuntimeLoopMetricsAccumulator {
     sink_queue_depth_window: VecDeque<u64>,
     queue_depth_p95_window_samples: usize,
     pipeline_started: Instant,
-    wasm_metrics: transform::WasmRuntimeMetricsSnapshot,
+    wasm_metrics: rustcdc::wasm::WasmRuntimeMetrics,
     unmatched_transform_rules: Vec<rustcdc::transform::UnmatchedRule>,
     // The *identity* of the last verdict, not the verdict itself.
     //
@@ -1822,7 +1822,7 @@ impl RuntimeLoopMetricsAccumulator {
             sink_queue_depth_window: VecDeque::with_capacity(queue_depth_p95_window_samples),
             queue_depth_p95_window_samples,
             pipeline_started: Instant::now(),
-            wasm_metrics: transform::WasmRuntimeMetricsSnapshot::default(),
+            wasm_metrics: rustcdc::wasm::WasmRuntimeMetrics::default(),
             unmatched_transform_rules: Vec::new(),
             last_health_verdict: None,
         }
@@ -1877,11 +1877,8 @@ impl RuntimeLoopMetricsAccumulator {
 
     /// Refresh the cached WASM metrics snapshot from the live runtime.
     /// Called once per batch by `record_batch_metrics_and_admin`.
-    pub(crate) async fn update_transform_metrics(
-        &mut self,
-        pipeline: &transform::TransformPipeline,
-    ) {
-        self.wasm_metrics = pipeline.wasm_metrics().await;
+    pub(crate) fn update_transform_metrics(&mut self, pipeline: &transform::TransformPipeline) {
+        self.wasm_metrics = pipeline.wasm_metrics().unwrap_or_default();
         // Recomputed rather than accumulated: a rule that matches later must stop being
         // reported, so the metric tracks the live state of the pipeline.
         self.unmatched_transform_rules = pipeline.unmatched_rules();
@@ -2488,7 +2485,7 @@ mod tests {
             "health": {
                 "status": "stalled",
                 "cause": "poll_loop_not_turning",
-                // The part that moves on every evaluation, and the whole bug.
+                // The part that moves on every evaluation.
                 "reason": format!("no poll has returned for {elapsed_ms}ms (threshold 30000ms)"),
             },
         }))
@@ -2556,11 +2553,8 @@ mod tests {
         });
     }
 
-    /// A stall whose *cause* changes is a different stall, and must be reported.
-    ///
-    /// The fix must not overcorrect into "log only when the verdict label changes": an
-    /// unconfirmed source position becoming a consumer stall is a different problem with
-    /// a different remedy and a different owner, and both render as `verdict="stalled"`.
+    /// A stall whose *cause* changes is a different stall, with a different remedy and owner, and
+    /// must be reported although both render as `verdict="stalled"`.
     #[test]
     fn a_stall_that_changes_cause_logs_again() {
         use tracing_subscriber::layer::SubscriberExt;
@@ -2704,6 +2698,26 @@ mod tests {
 
         metrics.record_correctness_sample(&CorrectnessSample::from_event(&first));
         assert_eq!(metrics.data_duplicates_total, 1);
+        metrics.record_correctness_sample(&CorrectnessSample::from_event(&sample_event(
+            "postgres", "0/12", 1_002, 1_002,
+        )));
+
+        // One duplicate in four events, for the aggregate and for the stream.
+        let rendered = metrics
+            .build_runtime_metrics_snapshot(
+                healthy_snapshot(),
+                crate::runtime::recovery::RecoverableErrorState::new(1).snapshot(),
+            )
+            .render_prometheus();
+        let rates: Vec<_> = rendered
+            .lines()
+            .filter(|line| line.starts_with("rustcdc_data_duplicate_rate{"))
+            .collect();
+        assert_eq!(rates.len(), 2, "{rates:?}");
+        assert!(
+            rates.iter().all(|line| line.ends_with(" 0.25")),
+            "{rates:?}"
+        );
     }
 
     #[test]
@@ -2862,10 +2876,8 @@ mod tests {
             out.contains("rustcdc_runtime_events_skipped_total"),
             "{out}"
         );
-        // The canonical name. The duplicate renderer called this
-        // `rustcdc_runtime_replication_slot_lag_bytes`, and the shipped alert rules
-        // referenced both spellings — so one of the two could never fire, on the signal
-        // whose unbounded growth fills a PostgreSQL primary's WAL volume.
+        // The one name the shipped alert rules reference; under a second spelling the alert on a
+        // filling WAL volume could never fire.
         assert!(
             out.contains("rustcdc_replication_slot_lag_bytes{source_type=\"postgres\"} 42"),
             "{out}"

@@ -7,7 +7,7 @@ use crate::core::{Error, Offset, Result};
 
 pub(super) struct MysqlStreamStartPosition {
     pub(super) binlog_file: String,
-    pub(super) binlog_pos: u32,
+    pub(super) binlog_pos: u64,
     pub(super) gtid: String,
     /// The checkpoint's in-transaction position, if it falls inside one.
     pub(super) transaction: Option<crate::checkpoint::TransactionResume>,
@@ -17,47 +17,9 @@ pub(super) async fn resolve_stream_start_position(
     pool: &MysqlConnections,
     source_type: &str,
     resume_from: Option<&dyn Offset>,
+    gtid_mode_enabled: bool,
 ) -> Result<MysqlStreamStartPosition> {
-    let (mut binlog_file, mut binlog_pos_u64): (String, u64) = {
-        let mut conn = pool
-            .get_conn()
-            .await
-            .map_err(|error| error.context("failed to acquire mysql connection for stream"))?;
-        let mut row: mysql_async::Row = match conn.query_first("SHOW MASTER STATUS").await {
-            Ok(Some(row)) => row,
-            Ok(None) => {
-                return Err(Error::SourceError(
-                    "mysql master status unavailable for stream start".into(),
-                ));
-            }
-            Err(primary_error) => conn
-                .query_first("SHOW BINARY LOG STATUS")
-                .await
-                .map_err(|fallback_error| {
-                    Error::SourceError(format!(
-                        "failed to read mysql binary log status for stream start (SHOW MASTER STATUS error: {primary_error}; SHOW BINARY LOG STATUS error: {fallback_error})"
-                    ))
-                })?
-                .ok_or_else(|| {
-                    Error::SourceError(
-                        "mysql binary log status unavailable for stream start".into(),
-                    )
-                })?,
-        };
-        (row.take(0).unwrap_or_default(), row.take(1).unwrap_or(4))
-    };
-    let mut gtid: String = {
-        let mut conn = pool
-            .get_conn()
-            .await
-            .map_err(|error| error.context("failed to acquire mysql connection for gtid query"))?;
-        conn.query_first("SELECT @@GLOBAL.GTID_EXECUTED")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-    };
-
+    let (mut binlog_file, mut binlog_pos, mut gtid) = (String::new(), 0, String::new());
     let mut transaction = None;
     if let Some(offset) = resume_from {
         let resumed = decode_stream_resume_position(source_type, offset)?;
@@ -71,26 +33,88 @@ pub(super) async fn resolve_stream_start_position(
         // unrecoverable gap into an actionable message naming the missing transactions.
         if !resumed.gtid.is_empty() {
             verify_gtid_position_still_available(pool, &resumed.gtid).await?;
+        } else if gtid_mode_enabled {
+            // The server's current set would claim everything since the checkpoint, and an
+            // empty one would have the server resend its whole history.
+            return Err(Error::CheckpointError(format!(
+                "gtid_mode_enabled is set, but the checkpoint at {}:{} holds no GTID set: it was \
+                 written while the server had none. Unset gtid_mode_enabled, or start from a \
+                 fresh snapshot",
+                resumed.binlog_file, resumed.binlog_pos
+            )));
         }
 
         binlog_file = resumed.binlog_file;
-        binlog_pos_u64 = u64::from(resumed.binlog_pos);
-        if !resumed.gtid.is_empty() {
-            gtid = resumed.gtid;
-        }
+        binlog_pos = resumed.binlog_pos;
+        gtid = resumed.gtid;
     }
-
-    let binlog_pos = u32::try_from(binlog_pos_u64).map_err(|_| {
-        Error::SourceError(format!(
-            "mysql stream start binlog pos exceeds u32: {binlog_pos_u64}"
-        ))
-    })?;
+    if resume_from.is_none() {
+        let mut conn = pool
+            .get_conn()
+            .await
+            .map_err(|error| error.context("failed to acquire mysql connection for stream"))?;
+        let status = binlog_status(&mut conn).await?;
+        binlog_file = status.file;
+        binlog_pos = status.position;
+        gtid = status.executed_gtids;
+        warn_on_prepared_transactions(&mut conn).await;
+    }
 
     Ok(MysqlStreamStartPosition {
         binlog_file,
         binlog_pos,
         gtid,
         transaction,
+    })
+}
+
+/// A transaction prepared before the stream starts and committed after it is announced only by
+/// its `XA COMMIT`; its rows are behind the start position.
+async fn warn_on_prepared_transactions(conn: &mut mysql_async::Conn) {
+    // Needs a privilege on MySQL 8, so failing to read it says nothing.
+    if let Ok(prepared) = conn.query::<mysql_async::Row, _>("XA RECOVER").await
+        && !prepared.is_empty()
+    {
+        tracing::warn!(
+            target: "rustcdc::source::mysql",
+            prepared = prepared.len(),
+            "the server holds prepared XA transactions. Changes they make to captured tables \
+             are before the stream's start and are not captured when they commit",
+        );
+    }
+}
+
+/// The server's current binlog coordinate, and the GTIDs executed as of the same read.
+pub(super) struct BinlogStatus {
+    pub(super) file: String,
+    pub(super) position: u64,
+    /// Empty with `gtid_mode = OFF` and on MariaDB, whose `Gtid_Binlog_Pos` column is no
+    /// executed set: it advances at the binlog flush, before the engine commit.
+    pub(super) executed_gtids: String,
+}
+
+pub(super) async fn binlog_status(conn: &mut mysql_async::Conn) -> Result<BinlogStatus> {
+    // MySQL 8.4 dropped the first spelling, and MariaDB never had the second.
+    let row: Option<mysql_async::Row> = match conn.query_first("SHOW MASTER STATUS").await {
+        Ok(row) => row,
+        Err(primary) => conn
+            .query_first("SHOW BINARY LOG STATUS")
+            .await
+            .map_err(|fallback| {
+                Error::SourceError(format!(
+                    "failed to read mysql binary log status (SHOW MASTER STATUS error: \
+                     {primary}; SHOW BINARY LOG STATUS error: {fallback})"
+                ))
+            })?,
+    };
+    let mut row = row.ok_or_else(|| {
+        Error::SourceError("mysql binary log status is empty: binary logging is off".into())
+    })?;
+    let position: u64 = row.take(1).unwrap_or(4);
+    Ok(BinlogStatus {
+        file: row.take(0).unwrap_or_default(),
+        position,
+        executed_gtids: row.take("Executed_Gtid_Set").unwrap_or_default(),
     })
 }
 

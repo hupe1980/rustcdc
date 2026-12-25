@@ -56,10 +56,6 @@ echo "Report written to $latency_evidence_report_path" | tee -a "$latency_eviden
 # event reaching the consumer, measured against a single clock with writes running
 # concurrently with polling. See crates/rustcdc/tests/latency_evidence_common.rs.
 #
-# The previous thresholds (p95 <= 500 ms) gated `poll_latency`, which timed draining an
-# already-populated in-process VecDeque. That is a sub-millisecond operation, so a 500 ms
-# ceiling could not fail for performance reasons — the gate was decorative.
-#
 # Values below are set per connector from observed local runs, with roughly an order of
 # magnitude of headroom for slower and noisier CI hardware. They are meant to catch a
 # structural regression (a poll interval left at seconds, a lost wakeup, an accidental

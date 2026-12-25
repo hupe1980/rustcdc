@@ -218,8 +218,16 @@ pub(super) fn from_text(dialect: Dialect, ty: &PrimitiveType, text: &str) -> Res
         },
         PrimitiveType::Int => text.parse().map(Value::Int).map_err(|_| mismatch()),
         PrimitiveType::Long => text.parse().map(Value::Long).map_err(|_| mismatch()),
-        PrimitiveType::Float => text.parse().map(Value::Float).map_err(|_| mismatch()),
-        PrimitiveType::Double => text.parse().map(Value::Double).map_err(|_| mismatch()),
+        PrimitiveType::Float => match text.parse::<f32>() {
+            Ok(value) if value.is_infinite() && !spells_infinity(text) => Err(mismatch()),
+            Ok(value) => Ok(Value::Float(value)),
+            Err(_) => Err(mismatch()),
+        },
+        PrimitiveType::Double => match text.parse::<f64>() {
+            Ok(value) if value.is_infinite() && !spells_infinity(text) => Err(mismatch()),
+            Ok(value) => Ok(Value::Double(value)),
+            Err(_) => Err(mismatch()),
+        },
         PrimitiveType::Decimal { precision, scale } => parse_decimal(text, *precision, *scale)
             .map(Value::Decimal)
             .ok_or_else(mismatch),
@@ -249,6 +257,12 @@ pub(super) fn from_text(dialect: Dialect, ty: &PrimitiveType, text: &str) -> Res
         }
         _ => Err(format!("{ty} is not a type this sink writes")),
     }
+}
+
+/// Rust parses a number too large for its type as infinity. One the source wrote as infinity
+/// is a value; one that overflowed is not.
+fn spells_infinity(text: &str) -> bool {
+    !text.bytes().any(|b| b.is_ascii_digit())
 }
 
 /// A value quoted for a detail message, cut short: the event itself is beside the detail.
@@ -285,10 +299,17 @@ pub(super) fn parse_decimal(text: &str, precision: u32, scale: u32) -> Option<i1
     // The value is `digits × 10^-places`.
     let places = i64::try_from(fraction.len()).ok()? - i64::from(exponent);
     let scale = i64::from(scale);
+    if digits.bytes().all(|b| b == b'0') {
+        return Some(0);
+    }
+    // Before any padding: the exponent alone would size it.
+    if scale - places > i64::from(precision) {
+        return None;
+    }
     if places > scale {
         let drop = usize::try_from(places - scale).ok()?;
         if drop > digits.len() {
-            return digits.bytes().all(|b| b == b'0').then_some(0);
+            return None;
         }
         let (kept, dropped) = digits.split_at(digits.len() - drop);
         if !dropped.bytes().all(|b| b == b'0') {
@@ -305,18 +326,15 @@ pub(super) fn parse_decimal(text: &str, precision: u32, scale: u32) -> Option<i1
     if significant.len() > usize::try_from(precision).ok()? {
         return None;
     }
-    let unscaled: i128 = if significant.is_empty() {
-        0
-    } else {
-        significant.parse().ok()?
-    };
+    let unscaled: i128 = significant.parse().ok()?;
     Some(if negative { -unscaled } else { unscaled })
 }
 
 /// `YYYY-MM-DD` as days since 1970-01-01.
 pub(super) fn parse_date(text: &str) -> Option<i32> {
     let bytes = text.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    // Any text can arrive here; slicing it needs one byte per character.
+    if !text.is_ascii() || bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
     let year: i64 = digits(&text[0..4])?;
@@ -332,7 +350,7 @@ pub(super) fn parse_date(text: &str) -> Option<i32> {
 /// Iceberg holds microseconds.
 pub(super) fn parse_time(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
-    if bytes.len() < 8 || bytes[2] != b':' || bytes[5] != b':' {
+    if !text.is_ascii() || bytes.len() < 8 || bytes[2] != b':' || bytes[5] != b':' {
         return None;
     }
     let hour: i64 = digits(&text[0..2])?;
@@ -363,7 +381,7 @@ pub(super) fn parse_time(text: &str) -> Option<i64> {
 /// 1970-01-01 00:00, and the offset in seconds when it has one (`Z`, `±HH`, `±HHMM`,
 /// `±HH:MM`).
 pub(super) fn parse_datetime(text: &str) -> Option<(i64, Option<i64>)> {
-    if text.len() < 19 || !matches!(text.as_bytes()[10], b'T' | b' ') {
+    if !text.is_ascii() || text.len() < 19 || !matches!(text.as_bytes()[10], b'T' | b' ') {
         return None;
     }
     let days = i64::from(parse_date(&text[..10])?);
@@ -581,6 +599,39 @@ mod tests {
         );
         assert_eq!(parse_time("12:34:56.1234567"), Some(45_296_123_456));
         assert_eq!(parse_time("26:03:04"), None);
+    }
+
+    /// An application writes an outbox payload, so its text can be anything. It is refused,
+    /// never a panic and never an allocation sized by an exponent.
+    #[test]
+    fn arbitrary_text_is_refused() {
+        for text in [
+            "12:34:5é",
+            "2026-07-20T12:34:5é",
+            "2026-07-20T12:34:56+0é0",
+            "2026-07-2é",
+            "é",
+            "",
+        ] {
+            assert_eq!(parse_time(text), None, "{text:?}");
+            assert_eq!(parse_datetime(text), None, "{text:?}");
+            assert_eq!(parse_date(text), None, "{text:?}");
+        }
+        assert_eq!(parse_decimal("1e2000000000", 38, 2), None);
+        assert_eq!(parse_decimal("0e2000000000", 38, 2), Some(0));
+        assert_eq!(parse_decimal("1e-2000000000", 38, 2), None);
+    }
+
+    /// A number past the type's range is refused, not written as infinity; an infinity the
+    /// source holds is kept.
+    #[test]
+    fn a_float_out_of_range_is_refused() {
+        let float = |text| from_text(Dialect::Mysql, &P::Float, text);
+        let double = |text| from_text(Dialect::Postgres, &P::Double, text);
+        assert!(float("1e39").is_err());
+        assert!(double("1e400").is_err());
+        assert_eq!(double("-Infinity"), Ok(Value::Double(f64::NEG_INFINITY)));
+        assert!(matches!(double("NaN"), Ok(Value::Double(v)) if v.is_nan()));
     }
 
     #[test]

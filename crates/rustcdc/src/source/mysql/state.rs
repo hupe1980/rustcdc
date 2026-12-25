@@ -2,7 +2,8 @@ use super::connections::MysqlConnections;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
-use crate::ddl_capture::CapturedDdl;
+use super::gtid::GtidSet;
+use crate::{checkpoint::binlog_sequence, ddl_capture::CapturedDdl};
 
 #[derive(Default)]
 pub(super) struct ConnectionState {
@@ -39,8 +40,10 @@ pub(super) struct SnapshotCheckpointState {
     pub(super) snapshot_id: String,
     pub(super) snapshot_start_ts: u64,
     pub(super) binlog_file: String,
-    pub(super) binlog_pos: u32,
+    pub(super) binlog_pos: u64,
     pub(super) gtid: String,
+    /// The secret behind this snapshot's row offsets. Never published.
+    pub(super) offset_key: crate::source::SnapshotOffsetKey,
     pub(super) current_table: usize,
     pub(super) next_chunk_index: u32,
     pub(super) tables: Vec<super::TableSnapshot>,
@@ -57,17 +60,27 @@ pub(super) enum StreamState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MysqlHandoff {
     pub(super) snapshot_binlog_file: String,
-    pub(super) snapshot_binlog_pos: u32,
+    pub(super) snapshot_binlog_pos: u64,
     pub(super) snapshot_gtid: String,
     pub(super) stream_start_binlog_file: String,
-    pub(super) stream_start_binlog_pos: u32,
+    pub(super) stream_start_binlog_pos: u64,
     pub(super) stream_start_gtid: String,
 }
 
 impl MysqlHandoff {
-    /// Returns true when the stream start position is at or before the snapshot watermark,
-    /// meaning no gap exists between snapshot and stream.
+    /// Whether the stream starts at or before the snapshot's view, so that nothing falls between.
+    ///
+    /// By executed set when both have one: file and position belong to one server, and mean
+    /// nothing after a failover between a snapshot's checkpoint and its resume.
     pub(super) fn has_no_gap(&self) -> bool {
+        if let (Ok(stream), Ok(snapshot)) = (
+            GtidSet::parse(&self.stream_start_gtid),
+            GtidSet::parse(&self.snapshot_gtid),
+        ) && !stream.is_empty()
+            && !snapshot.is_empty()
+        {
+            return stream.is_subset_of(&snapshot);
+        }
         compare_binlog_position(
             &self.stream_start_binlog_file,
             self.stream_start_binlog_pos,
@@ -78,25 +91,30 @@ impl MysqlHandoff {
     }
 }
 
-/// Compare two binlog positions (file + pos) and return their ordering.
-/// Binlog files are ordered lexicographically (mysql-bin.000001 < mysql-bin.000002).
+/// Order two binlog positions as the server does: by file sequence number, then position. A
+/// name without a sequence number falls back to its text.
 pub(super) fn compare_binlog_position(
     file_a: &str,
-    pos_a: u32,
+    pos_a: u64,
     file_b: &str,
-    pos_b: u32,
+    pos_b: u64,
 ) -> std::cmp::Ordering {
-    match file_a.cmp(file_b) {
-        std::cmp::Ordering::Equal => pos_a.cmp(&pos_b),
-        other => other,
-    }
+    let by_file = match (binlog_sequence(file_a), binlog_sequence(file_b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        _ => file_a.cmp(file_b),
+    };
+    by_file.then(pos_a.cmp(&pos_b))
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct MysqlStream {
     pub(super) binlog_file: String,
-    pub(super) binlog_pos: u32,
-    pub(super) gtid: String,
+    pub(super) binlog_pos: u64,
+    /// Every transaction ended so far. The open one's GTID joins it at its end, so a position
+    /// taken mid-transaction does not claim it.
+    pub(super) executed: GtidSet,
+    /// Whether `executed` is complete, and so worth keeping up to date.
+    pub(super) tracks_gtids: bool,
     pub(super) stream_state: StreamState,
 }
 
@@ -121,33 +139,82 @@ pub(super) enum MysqlBinlogMessage {
     WriteRows(MysqlRowChange),
     UpdateRows(MysqlRowChange),
     DeleteRows(MysqlRowChange),
-    Xid {
+    /// The open transaction ended and its changes stand.
+    Commit {
         tx_id: u64,
         timestamp_ms: u64,
         binlog_file: String,
-        binlog_pos: u32,
-        gtid: Option<String>,
+        binlog_pos: u64,
+    },
+    /// The open transaction ended and its changes do not stand.
+    Rollback {
+        tx_id: u64,
+        timestamp_ms: u64,
+        binlog_file: String,
+        binlog_pos: u64,
+    },
+    /// The open transaction ended in `XA PREPARE`: whether its changes stand is decided by a
+    /// later `XA COMMIT` or `XA ROLLBACK`.
+    XaPrepare {
+        tx_id: u64,
+        timestamp_ms: u64,
+        binlog_file: String,
+        binlog_pos: u64,
     },
     Rotate {
         binlog_file: String,
-        binlog_pos: u32,
+        binlog_pos: u64,
     },
     Gtid {
         gtid: String,
     },
+    /// A DDL statement of the open transaction. The binlog holds one that commits on its own
+    /// without `BEGIN`; the provider brackets it, so every change belongs to a transaction.
     Ddl {
         captured: CapturedDdl,
-        timestamp_ms: u64,
-        binlog_file: String,
-        binlog_pos: u32,
     },
-    /// A `TRUNCATE [TABLE] schema.table` statement captured from a QueryEvent.
+    /// A `TRUNCATE` statement of the open transaction, bracketed like [`Self::Ddl`].
     Truncate {
         schema: Option<String>,
         table: String,
-        timestamp_ms: u64,
-        binlog_file: String,
-        binlog_pos: u32,
     },
     Heartbeat,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn binlog_files_order_by_number_across_the_seven_digit_rollover() {
+        let compare = |a, b| compare_binlog_position(a, 4, b, 9);
+        assert_eq!(compare("binlog.999999", "binlog.1000000"), Ordering::Less);
+        assert_eq!(
+            compare("binlog.1000000", "binlog.999999"),
+            Ordering::Greater
+        );
+        assert_eq!(compare("binlog.000001", "binlog.000001"), Ordering::Less);
+    }
+
+    #[test]
+    fn a_handoff_with_executed_sets_is_judged_by_them() {
+        let mut handoff = MysqlHandoff {
+            snapshot_binlog_file: "binlog.000002".into(),
+            snapshot_binlog_pos: 100,
+            snapshot_gtid: "uuid:1-5".into(),
+            // Another server's coordinate: later as text, earlier in fact.
+            stream_start_binlog_file: "binlog.000009".into(),
+            stream_start_binlog_pos: 4,
+            stream_start_gtid: "uuid:1-5".into(),
+        };
+        assert!(handoff.has_no_gap());
+        handoff.stream_start_gtid = "uuid:1-6".into();
+        assert!(!handoff.has_no_gap());
+        handoff.stream_start_gtid = String::new();
+        assert!(
+            !handoff.has_no_gap(),
+            "without sets, the coordinate decides"
+        );
+    }
 }

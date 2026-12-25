@@ -20,10 +20,10 @@ use crate::{
 use super::{
     SqlClient, SqlServerSourceConfig,
     parser::{
-        build_snapshot_fetch_sql, compare_lsn, lsn_bytes_to_hex, lsn_from_source_offset,
-        parse_schema_table, qualified_table_name,
+        KeyColumn, build_snapshot_fetch_sql, decode_cursor, decode_row_json, lsn_bytes_to_hex,
+        lsn_from_source_offset, parse_schema_table, qualified_table_name,
     },
-    query::connect_client,
+    query::{self, connect_client},
 };
 
 /// A [`StreamHandle`] that interleaves SQL Server chunk reads with the live CDC stream.
@@ -52,73 +52,10 @@ pub(super) async fn start(
     .await
 }
 
-/// CDC log sequence number, as the 10-byte `binary(10)` SQL Server uses.
-///
-/// Ordering is deliberately **not** derived. A `[u8; 10]` would compare
-/// lexicographically, which happens to agree with LSN order — but relying on that
-/// coincidence rather than on the documented comparison is how the equivalent MySQL
-/// code got it wrong. The connector's own `compare_lsn` is the definition of record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// CDC log sequence number: the 10-byte `binary(10)` SQL Server uses, which is big-endian, so
+/// its byte order is the LSN order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CdcLsn(pub [u8; 10]);
-
-impl Ord for CdcLsn {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        compare_lsn(&self.0, &other.0)
-    }
-}
-
-impl PartialOrd for CdcLsn {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// A primary-key value bound into the keyset predicate.
-///
-/// tiberius binds by concrete type, so a JSON cursor value has to be narrowed back
-/// to one before it can be a query parameter.
-#[derive(Debug)]
-enum CursorParam {
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    Text(String),
-}
-
-impl CursorParam {
-    fn bind(&self, query: &mut tiberius::Query) {
-        match self {
-            Self::Bool(value) => query.bind(*value),
-            Self::Int(value) => query.bind(*value),
-            Self::Float(value) => query.bind(*value),
-            Self::Text(value) => query.bind(value.clone()),
-        }
-    }
-}
-
-fn json_value_to_cursor_param(value: &serde_json::Value) -> Result<CursorParam> {
-    match value {
-        serde_json::Value::Null => Err(Error::CheckpointError(
-            "sqlserver incremental snapshot cursor does not support NULL pk values".into(),
-        )),
-        serde_json::Value::Bool(flag) => Ok(CursorParam::Bool(*flag)),
-        serde_json::Value::Number(number) => {
-            if let Some(value) = number.as_i64() {
-                Ok(CursorParam::Int(value))
-            } else if let Some(value) = number.as_f64() {
-                Ok(CursorParam::Float(value))
-            } else {
-                Err(Error::CheckpointError(
-                    "sqlserver incremental snapshot: unsupported numeric pk value".into(),
-                ))
-            }
-        }
-        serde_json::Value::String(text) => Ok(CursorParam::Text(text.clone())),
-        _ => Err(Error::CheckpointError(
-            "sqlserver incremental snapshot: only scalar pk values are supported".into(),
-        )),
-    }
-}
 
 /// SQL Server half of the incremental snapshot.
 pub struct SqlServerSnapshotBackend {
@@ -129,12 +66,20 @@ pub struct SqlServerSnapshotBackend {
 impl IncrementalSnapshotBackend for SqlServerSnapshotBackend {
     type Position = CdcLsn;
 
-    async fn describe_table(&mut self, table_ref: &str) -> Result<SnapshotTable> {
+    async fn describe_table(&mut self, table_ref: &str) -> Result<Option<SnapshotTable>> {
         let (schema, name) = parse_schema_table(table_ref)?;
-        let pk_columns = load_pk_columns(&mut self.client, &schema, &name).await?;
-        let columns = load_all_columns(&mut self.client, &schema, &name).await?;
+        let pk_columns = query::load_key_columns(&mut self.client, &schema, &name).await?;
+        let (pk_columns, pk_types) = pk_columns.into_iter().unzip();
+        let columns = super::load_table_catalog_columns(&mut self.client, &schema, &name)
+            .await?
+            .into_iter()
+            .map(|column| column.name)
+            .collect::<Vec<_>>();
+        if columns.is_empty() {
+            return Ok(None);
+        }
         let qualified = qualified_table_name(&schema, &name);
-        Ok(SnapshotTable {
+        Ok(Some(SnapshotTable {
             // Filled in by the driver from `IncrementalSnapshotConfig::table_conditions`.
             condition: None,
             shape: None,
@@ -142,9 +87,9 @@ impl IncrementalSnapshotBackend for SqlServerSnapshotBackend {
             name,
             qualified,
             pk_columns,
-            pk_types: Vec::new(),
+            pk_types,
             columns,
-        })
+        }))
     }
 
     async fn describe_shape(
@@ -179,30 +124,7 @@ impl IncrementalSnapshotBackend for SqlServerSnapshotBackend {
     /// changes nothing downstream. So this backend keeps the default ordinal bracket
     /// deliberately, not for lack of a way to override it.
     async fn current_position(&mut self) -> Result<CdcLsn> {
-        let rows = self
-            .client
-            .query(
-                "SELECT sys.fn_varbintohexstr(sys.fn_cdc_get_max_lsn())",
-                &[],
-            )
-            .await
-            .map_err(|error| {
-                Error::SourceError(format!(
-                    "incremental snapshot: max LSN query failed: {error}"
-                ))
-            })?
-            .into_first_result()
-            .await
-            .map_err(|error| {
-                Error::SourceError(format!(
-                    "incremental snapshot: max LSN decode failed: {error}"
-                ))
-            })?;
-
-        let hex: &str = rows.first().and_then(|row| row.get(0)).ok_or_else(|| {
-            Error::SourceError("incremental snapshot: max LSN returned no row".into())
-        })?;
-        super::parser::lsn_hex_to_bytes(hex).map(CdcLsn)
+        query::max_lsn(&mut self.client).await.map(CdcLsn)
     }
 
     async fn fetch_chunk(
@@ -211,23 +133,31 @@ impl IncrementalSnapshotBackend for SqlServerSnapshotBackend {
         cursor: Option<&[serde_json::Value]>,
         limit: usize,
     ) -> Result<Vec<ChunkRow>> {
-        // The limit parameter is numbered after the cursor parameters.
-        let cursor_param_count = cursor.map_or(0, <[serde_json::Value]>::len);
+        let keys = table
+            .pk_columns
+            .iter()
+            .zip(&table.pk_types)
+            .map(|(name, spec)| KeyColumn::new(name, spec))
+            .collect::<Result<Vec<_>>>()?;
         let sql = build_snapshot_fetch_sql(
             &table.qualified,
-            &table.pk_columns,
+            &keys,
             &table.columns,
-            cursor_param_count + 1,
             cursor.is_some(),
             table.condition.as_deref(),
         );
         let limit = i32::try_from(limit.min(i32::MAX as usize)).unwrap_or(i32::MAX);
 
         let mut query = tiberius::Query::new(&sql);
-        if let Some(cursor) = cursor {
-            for value in cursor {
-                json_value_to_cursor_param(value)?.bind(&mut query);
-            }
+        for value in cursor.into_iter().flatten() {
+            let value = value.as_str().ok_or_else(|| {
+                Error::CheckpointError(format!(
+                    "incremental snapshot: the cursor of '{}' holds {value}, but its values are \
+                     text",
+                    table.qualified
+                ))
+            })?;
+            query.bind(value);
         }
         query.bind(limit);
 
@@ -266,40 +196,12 @@ impl IncrementalSnapshotBackend for SqlServerSnapshotBackend {
                 ))
             })?;
 
-            let cursor_object: serde_json::Value =
-                serde_json::from_str(cursor_json).map_err(|error| {
-                    Error::SerializationError(format!(
-                        "incremental snapshot: cursor_json parse failed for '{}': {error}",
-                        table.qualified
-                    ))
-                })?;
-            let row_object = super::parser::decode_row_json_as_text(row_json).map_err(|error| {
-                Error::SerializationError(format!(
-                    "incremental snapshot: row_json parse failed for '{}': {error}",
-                    table.qualified
-                ))
-            })?;
-
-            let cursor: Vec<serde_json::Value> = table
-                .pk_columns
-                .iter()
-                .map(|column| {
-                    cursor_object
-                        .get(column)
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null)
-                })
-                .collect();
-            if cursor.iter().any(serde_json::Value::is_null) {
-                return Err(Error::SourceError(format!(
-                    "incremental snapshot: NULL primary-key column for '{}'",
-                    table.qualified
-                )));
-            }
-
             decoded.push(ChunkRow {
-                cursor,
-                row: row_object,
+                cursor: decode_cursor(cursor_json, keys.len())?
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+                row: decode_row_json(row_json, &table.columns)?,
             });
         }
         Ok(decoded)
@@ -325,79 +227,9 @@ impl IncrementalSnapshotBackend for SqlServerSnapshotBackend {
     }
 }
 
-// ─── Catalog lookups ──────────────────────────────────────────────────────────
-
-async fn load_pk_columns(client: &mut SqlClient, schema: &str, table: &str) -> Result<Vec<String>> {
-    let rows = client
-        .query(
-            "SELECT k.COLUMN_NAME \
-             FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
-             JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE k \
-               ON tc.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
-              AND tc.TABLE_SCHEMA = k.TABLE_SCHEMA \
-             WHERE tc.TABLE_SCHEMA = @P1 \
-               AND tc.TABLE_NAME = @P2 \
-               AND tc.CONSTRAINT_TYPE = 'PRIMARY KEY' \
-             ORDER BY k.ORDINAL_POSITION",
-            &[&schema, &table],
-        )
-        .await
-        .map_err(|error| {
-            Error::SourceError(format!(
-                "incremental snapshot: PK query failed for '{schema}.{table}': {error}"
-            ))
-        })?
-        .into_first_result()
-        .await
-        .map_err(|error| {
-            Error::SourceError(format!(
-                "incremental snapshot: PK decode failed for '{schema}.{table}': {error}"
-            ))
-        })?;
-
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| row.get::<&str, _>(0).map(ToOwned::to_owned))
-        .collect())
-}
-
-async fn load_all_columns(
-    client: &mut SqlClient,
-    schema: &str,
-    table: &str,
-) -> Result<Vec<String>> {
-    let rows = client
-        .query(
-            "SELECT COLUMN_NAME \
-             FROM INFORMATION_SCHEMA.COLUMNS \
-             WHERE TABLE_SCHEMA = @P1 AND TABLE_NAME = @P2 \
-             ORDER BY ORDINAL_POSITION",
-            &[&schema, &table],
-        )
-        .await
-        .map_err(|error| {
-            Error::SourceError(format!(
-                "incremental snapshot: columns query failed for '{schema}.{table}': {error}"
-            ))
-        })?
-        .into_first_result()
-        .await
-        .map_err(|error| {
-            Error::SourceError(format!(
-                "incremental snapshot: columns decode failed for '{schema}.{table}': {error}"
-            ))
-        })?;
-
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| row.get::<&str, _>(0).map(ToOwned::to_owned))
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn lsn(low: u8) -> CdcLsn {
         let mut bytes = [0u8; 10];
@@ -406,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn cdc_lsns_order_by_the_connectors_own_comparison() {
+    fn cdc_lsns_order_by_their_high_bytes_first() {
         assert!(lsn(1) < lsn(2));
         assert_eq!(lsn(3), lsn(3));
 
@@ -414,42 +246,5 @@ mod tests {
         let mut high = [0u8; 10];
         high[0] = 1;
         assert!(CdcLsn(high) > lsn(255));
-    }
-
-    #[test]
-    fn a_null_cursor_value_is_rejected_rather_than_bound_as_a_default() {
-        // Binding NULL would make the keyset predicate `> NULL`, which SQL Server
-        // evaluates as unknown — silently returning zero rows and marking the table
-        // complete with rows unread.
-        let error = json_value_to_cursor_param(&serde_json::Value::Null)
-            .expect_err("NULL must be rejected");
-        assert!(error.to_string().contains("NULL pk values"), "got: {error}");
-    }
-
-    #[test]
-    fn a_non_scalar_cursor_value_is_rejected() {
-        let error =
-            json_value_to_cursor_param(&json!({ "a": 1 })).expect_err("object must be rejected");
-        assert!(error.to_string().contains("scalar"), "got: {error}");
-    }
-
-    #[test]
-    fn scalar_cursor_values_narrow_to_their_bindable_type() {
-        assert!(matches!(
-            json_value_to_cursor_param(&json!(42)).expect("int"),
-            CursorParam::Int(42)
-        ));
-        assert!(matches!(
-            json_value_to_cursor_param(&json!("k")).expect("text"),
-            CursorParam::Text(_)
-        ));
-        assert!(matches!(
-            json_value_to_cursor_param(&json!(true)).expect("bool"),
-            CursorParam::Bool(true)
-        ));
-        assert!(matches!(
-            json_value_to_cursor_param(&json!(1.5)).expect("float"),
-            CursorParam::Float(_)
-        ));
     }
 }

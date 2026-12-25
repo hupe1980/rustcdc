@@ -173,8 +173,8 @@ fn write_row(dir: &Path, row: &Row, value: &str) -> PathBuf {
     fixture(dir, &source, &rest)
 }
 
-/// The rule is derived from the parsed types, so this table is a sample of it: one field
-/// per secret-bearing block, including every key that used to name a variable.
+/// The rule is derived from the parsed types, so this table is a sample of it: one field per
+/// secret-bearing block.
 #[test]
 fn every_secret_field_refuses_a_literal_and_loads_from_a_file() {
     for row in rows() {
@@ -319,5 +319,45 @@ fn a_state_url_without_a_password_may_be_literal() {
             accepted.err().map(|e| e.to_string()),
             rejected.ok().map(|_| "loaded")
         ),
+    }
+}
+
+/// A table whose keys the operator chooses may have one named `env` or `file`.
+#[test]
+fn a_free_form_table_with_one_env_or_file_key_is_not_a_reference() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for key in ["env", "file"] {
+        let path = fixture(
+            dir.path(),
+            PASSWORD,
+            &format!(
+                "{HTTP_SINK}\n[sink.headers]\n{key} = \"prod\"\n\n\
+                 [lineage]\njob = \"orders\"\ntags = {{ {key} = \"prod\" }}\n\n\
+                 [[pipeline.transforms]]\nname = \"tag\"\n\
+                 [[pipeline.transforms.actions]]\ntype = \"field_mapping\"\nset = {{ {key} = \"prod\" }}\n"
+            ),
+        );
+        let config = load(&path).unwrap_or_else(|e| panic!("{key}: {e}"));
+        assert_eq!(config.lineage.expect("lineage").tags[key], "prod");
+    }
+    // The values of such a table are still references.
+    let path = fixture(
+        dir.path(),
+        PASSWORD,
+        &format!("{HTTP_SINK}\n[sink.headers]\nX-Key = {{ env = \"CDC_LOADER_TEST_BEARER\" }}\n"),
+    );
+    let json = serde_json::to_value(load(&path).expect("loads")).expect("json");
+    assert_eq!(json["sink"]["headers"]["X-Key"], "bearer-from-env");
+}
+
+/// A secret of the wrong type is named, never quoted.
+#[test]
+fn a_secret_that_is_not_a_string_is_refused_without_its_value() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (value, leaked) in [("48151623", "48151623"), ("[\"hunter2\"]", "hunter2")] {
+        let path = fixture(dir.path(), value, HTTP_SINK);
+        let error = load(&path).expect_err("not a reference").to_string();
+        assert!(error.contains("password is a secret"), "{error}");
+        assert!(!error.contains(leaked), "{error}");
     }
 }

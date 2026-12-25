@@ -439,6 +439,55 @@ fn the_sink_creates_its_table_in_object_storage_and_a_second_run_appends() {
     });
 }
 
+/// `rustcdc replay` delivers the file it is given: a second file is not mistaken for a repeat
+/// of the first.
+#[test]
+fn every_replayed_file_is_delivered() {
+    let Some(key) = key() else { return };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = outbox_config(dir.path());
+    let text = std::fs::read_to_string(&config).expect("config");
+    let text = text
+        .replace(
+            "table     = \"${table}\"",
+            "table = \"from_files\"\nlayout = \"event_log\"",
+        )
+        .replace(
+            "json_schemas = { \"order.placed\" = { file = \"order_placed.json\" } }",
+            "writer_id = \"live\"",
+        );
+    std::fs::write(&config, text).expect("config");
+    for (name, ids) in [("first.jsonl", [1, 2]), ("second.jsonl", [3, 4])] {
+        let file = dir.path().join(name);
+        let lines: Vec<String> = ids
+            .iter()
+            .map(|id| serde_json::to_string(&event(*id, 1)).expect("line"))
+            .collect();
+        std::fs::write(&file, lines.join("\n") + "\n").expect("events");
+        let output = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+            .args(["replay", "--sink", "iceberg", "--config-file"])
+            .arg(&config)
+            .arg(&file)
+            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+            .env("RUSTCDC_IT_CATALOG_TOKEN", key)
+            .env("RUSTCDC_IT_S3_SECRET", SECRET_KEY)
+            .output()
+            .expect("rustcdc replay");
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    runtime().block_on(async {
+        let catalog = catalog(key).await;
+        assert_eq!(
+            offsets(catalog.as_ref(), "from_files").await,
+            ["lsn-1", "lsn-2", "lsn-3", "lsn-4"]
+        );
+    });
+}
+
 /// The crash exactly-once exists for: the commit landed in object storage and the catalog, the
 /// checkpoint did not move, and the restarted run replays the batch.
 #[test]

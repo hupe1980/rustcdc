@@ -22,6 +22,9 @@ pub struct MysqlPrerequisites {
     pub full_image: Option<bool>,
     /// JSON diffs are disabled. Absent on MariaDB.
     pub complete_json: Option<bool>,
+    /// Binlog events are not compressed (`log_bin_compress`). Absent on MySQL, whose
+    /// transaction compression is supported.
+    pub uncompressed_events: Option<bool>,
     /// Direct global REPLICATION SLAVE grant was observed.
     pub replication: Option<bool>,
     /// The account can read a nonempty binary log filename and valid position.
@@ -135,7 +138,8 @@ impl MysqlPrerequisites {
             .query::<Row, _>(
                 "SHOW GLOBAL VARIABLES WHERE Variable_name IN
             ('log_bin','gtid_mode','binlog_format','binlog_row_metadata',
-             'binlog_row_image','binlog_row_value_options','read_only')",
+             'binlog_row_image','binlog_row_value_options','log_bin_compress',
+             'read_only')",
             )
             .await
         {
@@ -158,6 +162,9 @@ impl MysqlPrerequisites {
                         self.full_image = Some(value.eq_ignore_ascii_case("FULL"))
                     }
                     "binlog_row_value_options" => self.complete_json = Some(value.is_empty()),
+                    "log_bin_compress" => {
+                        self.uncompressed_events = Some(value.eq_ignore_ascii_case("OFF"))
+                    }
                     "read_only" => self.writable = writable(&value),
                     _ => {}
                 }
@@ -228,6 +235,11 @@ impl MysqlPrerequisites {
                 self.check_json(config),
                 self.complete_json,
                 "binlog_row_value_options must be empty to prevent JSON diffs",
+            ),
+            (
+                self.uncompressed_events.is_some(),
+                self.uncompressed_events,
+                "log_bin_compress must be OFF: compressed binlog events cannot be decoded",
             ),
             (
                 true,

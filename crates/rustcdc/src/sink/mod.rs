@@ -160,6 +160,13 @@ impl SinkDeliveryMetrics {
 /// [`flush_tick_interval`], and [`preflight_check`] to advertise capabilities
 /// and hints to the runtime.
 ///
+/// # Batches and retries
+///
+/// The driver brackets every batch with [`begin_batch`] and [`end_batch`]. After a failure or a
+/// cancelled call it delivers the same events again from the batch's first one, so an adapter
+/// that buffers, or whose destination remembers what it committed, overrides both. An adapter
+/// that wraps others must forward them.
+///
 /// # Checkpoint barrier protocol
 ///
 /// Adapters that support effectively-once delivery must override
@@ -203,6 +210,8 @@ impl SinkDeliveryMetrics {
 /// [`queue_depth`]: SinkAdapter::queue_depth
 /// [`flush_tick_interval`]: SinkAdapter::flush_tick_interval
 /// [`preflight_check`]: SinkAdapter::preflight_check
+/// [`begin_batch`]: SinkAdapter::begin_batch
+/// [`end_batch`]: SinkAdapter::end_batch
 /// [`begin_checkpoint_barrier`]: SinkAdapter::begin_checkpoint_barrier
 /// [`commit_checkpoint_barrier`]: SinkAdapter::commit_checkpoint_barrier
 /// [`abort_checkpoint_barrier`]: SinkAdapter::abort_checkpoint_barrier
@@ -257,25 +266,45 @@ pub trait SinkAdapter: Send {
 
     /// Current number of events buffered in-memory and not yet flushed.
     ///
-    /// Used by the runtime to observe back-pressure.  Return `None` when the
-    /// adapter does not maintain an internal buffer.
+    /// The rustcdc server exports it. Return `None` when the adapter has no internal buffer.
     ///
     /// Default: `None`.
     fn queue_depth(&self) -> Option<usize> {
         None
     }
 
-    /// Suggest how often the runtime should call [`flush`](SinkAdapter::flush)
-    /// on a time basis (e.g. when the sink batches events by time window).
+    /// How often whoever drives this sink should call [`flush`](SinkAdapter::flush), for a
+    /// sink that batches by time.
     ///
-    /// The runtime will arrange for periodic flushing no less often than this
-    /// interval.  Return `None` to leave flushing entirely to the runtime's
-    /// checkpoint / batch schedule.
+    /// The rustcdc server honours it; [`CdcRuntime`](crate::CdcRuntime) does not drive sinks,
+    /// so an embedding application calls `flush` itself. `None` leaves flushing to the end of
+    /// each batch.
     ///
     /// Default: `None`.
     fn flush_tick_interval(&self) -> Option<std::time::Duration> {
         None
     }
+
+    // ── Batches ───────────────────────────────────────────────────────────────
+
+    /// An attempt at a batch starts: the next [`send`](SinkAdapter::send) is the first event
+    /// after the last batch that [ended](SinkAdapter::end_batch).
+    ///
+    /// Called again without an `end_batch` in between, it announces a **retry**: the same
+    /// events come again from the first. The previous attempt may have ended anywhere — on
+    /// this adapter's error, on another route's, or with a call dropped mid-await — and some
+    /// of its events may be delivered. Discard what is buffered, treat every commit whose
+    /// answer was not seen as unknown, and restart any per-batch count.
+    ///
+    /// Default: no-op `Ok(())`, right for an adapter that keeps nothing between calls.
+    fn begin_batch(&mut self) -> impl std::future::Future<Output = Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    /// Every event of the batch was sent and flushed; it will not be retried.
+    ///
+    /// Default: no-op.
+    fn end_batch(&mut self) {}
 
     // ── Checkpoint barrier ────────────────────────────────────────────────────
 
@@ -312,8 +341,8 @@ pub trait SinkAdapter: Send {
 
     /// Validate that the sink can accept events before the pipeline starts.
     ///
-    /// The runtime calls this once during startup.  Use it to fail-fast on
-    /// misconfigured endpoints, missing credentials, or unreachable services.
+    /// The rustcdc server calls this once during startup; an embedding application calls it
+    /// itself. Fail here on a wrong endpoint, a missing credential or an unreachable service.
     ///
     /// Default: no-op `Ok(())`.
     fn preflight_check(&mut self) -> impl std::future::Future<Output = Result<()>> + Send {
@@ -413,6 +442,8 @@ trait ErasedSink: Send {
     fn erased_delivery_metrics(&self) -> Option<SinkDeliveryMetrics>;
     fn erased_is_closed(&self) -> bool;
     fn erased_exported_events(&self) -> Option<&[Event]>;
+    fn erased_begin_batch<'a>(&'a mut self) -> BoxFut<'a>;
+    fn erased_end_batch(&mut self);
     fn erased_begin_checkpoint_barrier<'a>(&'a mut self) -> BoxFut<'a>;
     fn erased_commit_checkpoint_barrier<'a>(&'a mut self) -> BoxFut<'a>;
     fn erased_abort_checkpoint_barrier<'a>(&'a mut self) -> BoxFut<'a>;
@@ -455,6 +486,12 @@ impl<T: SinkAdapter> ErasedSink for T {
     }
     fn erased_exported_events(&self) -> Option<&[Event]> {
         self.exported_events()
+    }
+    fn erased_begin_batch<'a>(&'a mut self) -> BoxFut<'a> {
+        Box::pin(self.begin_batch())
+    }
+    fn erased_end_batch(&mut self) {
+        self.end_batch();
     }
     fn erased_begin_checkpoint_barrier<'a>(&'a mut self) -> BoxFut<'a> {
         Box::pin(self.begin_checkpoint_barrier())
@@ -555,6 +592,14 @@ impl SinkAdapter for BoxedSink {
 
     fn exported_events(&self) -> Option<&[Event]> {
         self.0.erased_exported_events()
+    }
+
+    async fn begin_batch(&mut self) -> Result<()> {
+        self.0.erased_begin_batch().await
+    }
+
+    fn end_batch(&mut self) {
+        self.0.erased_end_batch();
     }
 
     async fn begin_checkpoint_barrier(&mut self) -> Result<()> {

@@ -9,11 +9,9 @@ use rustcdc::core::{
     SourceMetadata, TransformErrorPolicy,
 };
 use rustcdc::schema_history::InMemorySchemaHistory;
-use rustcdc::transform::AsyncTransform;
-use rustcdc::wasm::{TransformResult, WasmConfig, WasmRuntime};
+use rustcdc::wasm::{WasmConfig, WasmTransform};
 use serde_json::json;
 use std::path::Path;
-use tokio::sync::Mutex;
 
 fn make_event(table: &str, id: u64) -> Event {
     Event::builder(table, Operation::Insert)
@@ -43,14 +41,10 @@ async fn build_runtime_with_wasm(
     CdcRuntime,
     std::sync::mpsc::Receiver<(Event, rustcdc::Error)>,
 ) {
-    let transform = RuntimeWasmTransform::new(WasmConfig {
+    let transform = WasmTransform::new(WasmConfig {
         module_path: wasm_path.as_ref().to_path_buf(),
-        timeout_ms: 50,
-        memory_limit_mb: 16,
-        instance_pool_size: 1,
-        fuel_async_yield_interval: None,
+        ..WasmConfig::default()
     })
-    .await
     .expect("create wasm transform");
 
     // `Skip` drops the event *and* advances the checkpoint past it, so a dead-letter
@@ -74,46 +68,6 @@ async fn build_runtime_with_wasm(
     runtime.add_async_transform(Box::new(transform));
     runtime.start().await.expect("start runtime");
     (runtime, dead_letter_rx)
-}
-
-struct RuntimeWasmTransform {
-    runtime: Mutex<WasmRuntime>,
-}
-
-impl std::fmt::Debug for RuntimeWasmTransform {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RuntimeWasmTransform")
-            .finish_non_exhaustive()
-    }
-}
-
-impl RuntimeWasmTransform {
-    async fn new(config: WasmConfig) -> rustcdc::Result<Self> {
-        let mut runtime = WasmRuntime::new_with_config(config)?;
-        runtime.init().await?;
-        Ok(Self {
-            runtime: Mutex::new(runtime),
-        })
-    }
-}
-
-// WASM must await, so it implements the async variant of the trait.
-#[async_trait::async_trait]
-impl AsyncTransform for RuntimeWasmTransform {
-    async fn apply(&self, event: &mut Event) -> rustcdc::Result<bool> {
-        let mut runtime = self.runtime.lock().await;
-        match runtime.transform(event).await? {
-            TransformResult::Ok(transformed) => {
-                *event = *transformed;
-                Ok(true)
-            }
-            TransformResult::Filtered => Ok(false),
-        }
-    }
-
-    fn name(&self) -> &str {
-        "wasm_runtime_transform"
-    }
 }
 
 /// Verify that a pass-through WASM module forwards events unchanged.

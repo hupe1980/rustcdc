@@ -60,15 +60,12 @@ impl SlotInspection {
 pub(super) async fn validate_connected_postgres_client(
     config: &PostgresSourceConfig,
     client: &Client,
-) -> Result<()> {
+) -> Result<bool> {
     let backend = LiveValidationBackend { client };
     validate_with_backend(config, &backend).await
 }
 
-async fn provision_missing_slot(
-    config: &PostgresSourceConfig,
-    backend: &dyn ValidationBackend,
-) -> Result<()> {
+fn refuse_unless_creatable(config: &PostgresSourceConfig) -> Result<()> {
     // A missing slot is only safe to create when the caller has explicitly opted
     // in. Creating it unconditionally on every `connect()` turns "the slot was
     // dropped" — by an operator, by a failover to a replica that never had it, or
@@ -87,7 +84,10 @@ async fn provision_missing_slot(
             config.replication_slot_name
         )));
     }
+    Ok(())
+}
 
+async fn create_slot(config: &PostgresSourceConfig, backend: &dyn ValidationBackend) -> Result<()> {
     backend
         .create_replication_slot(&config.replication_slot_name, config.failover_slot)
         .await
@@ -99,18 +99,21 @@ async fn provision_missing_slot(
         })
 }
 
+/// Check the prerequisites, creating the slot when the configuration allows it. Returns whether
+/// it did.
 pub(super) async fn validate_with_backend(
     config: &PostgresSourceConfig,
     backend: &dyn ValidationBackend,
-) -> Result<()> {
+) -> Result<bool> {
     let slot = backend.inspect_slot(&config.replication_slot_name).await?;
+    let missing = matches!(slot.status(), Slot::Missing);
     let problem =
         match slot.status() {
             Slot::Invalidated => {
                 return Err(slot.state.invalidation_error(&config.replication_slot_name));
             }
             Slot::Missing => {
-                provision_missing_slot(config, backend).await?;
+                refuse_unless_creatable(config)?;
                 None
             }
             Slot::Physical => Some("is physical"),
@@ -163,7 +166,12 @@ pub(super) async fn validate_with_backend(
         }
     }
 
-    Ok(())
+    // Last, so that a connect refused for another reason leaves no new slot behind for the next
+    // one to take for the old.
+    if missing {
+        create_slot(config, backend).await?;
+    }
+    Ok(missing)
 }
 
 #[async_trait]
@@ -272,7 +280,12 @@ impl ValidationBackend for LiveValidationBackend<'_> {
         let row = self
             .client
             .query_one(
-                "SELECT rolreplication OR rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user",
+                // RDS and Aurora grant the right through membership and leave the attribute off.
+                "SELECT rolreplication OR rolsuper OR EXISTS (
+                     SELECT FROM pg_catalog.pg_roles granted
+                     WHERE granted.rolname = 'rds_replication'
+                       AND pg_catalog.pg_has_role(own.oid, granted.oid, 'MEMBER'))
+                 FROM pg_catalog.pg_roles own WHERE rolname = current_user",
                 &[],
             )
             .await

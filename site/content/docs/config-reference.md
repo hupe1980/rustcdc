@@ -1,103 +1,22 @@
 +++
 title = "Library configuration reference"
-description = "Every option for embedding rustcdc in Rust: RuntimeOptions, PostgreSQL, MySQL, MariaDB, SQL Server and Snowflake source configs, checkpoints and observability."
+description = "Every option for embedding rustcdc in Rust: runtime options, PostgreSQL, MySQL, MariaDB, SQL Server and Snowflake sources, checkpoints and metrics."
 weight = 40
 +++
 
-This page lists every option you set when embedding rustcdc as a Rust library:
-`RuntimeConfig` and `RuntimeOptions`, each source connector's config struct with its
-defaults, checkpoint stores and observability. The server's TOML file is covered by the
-[server configuration reference](@/docs/configuration.md).
-
----
-
-## Table of Contents
-
-1. [RuntimeConfig](#runtimeconfig)
-2. [Runtime Consumption Model](#runtime-consumption-model)
-3. [On-demand snapshots](#on-demand-snapshots)
-4. [Transaction boundaries](#transaction-boundaries)
-5. [Connector Capabilities](#connector-capabilities)
-6. [Table filter patterns](#table-filter-patterns)
-7. [PostgreSQL Source Configuration](#postgresql-source-configuration)
-8. [Column type mapping](#column-type-mapping)
-9. [MySQL Source Configuration](#mysql-source-configuration)
-10. [MariaDB Source Configuration](#mariadb-source-configuration)
-11. [SQL Server Source Configuration](#sql-server-source-configuration)
-12. [Snowflake Source Configuration](#snowflake-source-configuration)
-13. [Checkpoint Configuration](#checkpoint-configuration)
-14. [Observability Configuration](#observability-configuration)
-15. [Production Recommendations](#production-recommendations)
-
----
+This page lists every option for embedding rustcdc as a Rust library. The server's TOML file is
+covered by the [server configuration reference](@/docs/configuration.md).
 
 ## RuntimeConfig
 
-Core runtime configuration for CDC operations.
-
-### Fields
-
 | Field | Type | Purpose |
 |---|---|---|
-| `source` | `RuntimeSourceConfig` | Typed source connector configuration; see [Source selection](#postgresql-source-configuration) below. |
-| `snapshot_tables` | `Vec<String>` | Tables for the **classic blocking snapshot**, applied on first run when no checkpoint exists. `"schema.table"` format. Empty means stream-only. |
-| `incremental_snapshot` | `Option<IncrementalSnapshotConfig>` | Tables for the **non-blocking DBLog snapshot**. Supersedes `snapshot_tables`; set one or the other, never both. |
-| `checkpoint` | `C: Checkpoint` | Durable position store. `InMemoryCheckpoint` for tests, `FileCheckpoint` or your own backend otherwise. |
-| `schema_history` | `H: SchemaHistory` | Schema/DDL history store, with the same in-memory-vs-durable choice. |
-| `options` | `RuntimeOptions` | Operational knobs; see the table below. |
-
-### RuntimeOptions
-
-`RuntimeOptions` carries the operational knobs. Every default below is chosen to make a
-failure visible rather than to keep the pipeline running through one.
-
-| Field | Type | Default | Purpose |
-|---|---|---|---|
-| `observability` | `RuntimeObservability` | no-op | Metrics collector and event tracer. Nothing is exported until you set these. |
-| `max_buffer_size` | `usize` | 10 000 | Maximum events per delivered batch. |
-| `max_poll_wait_ms` | `u64` | 5 000 | How long `poll_event_batch` waits before returning an empty batch. |
-| `health_stall_threshold_ms` | `Option<u64>` | `None` (derived) | How long the poll loop may go without returning before [`HealthVerdict::Stalled`](@/docs/embedded-operations.md#health-verdict-idle-vs-stalled). `None` derives `max_poll_wait_ms × 6`, floor 30 s. |
-| `max_event_bytes` | `Option<usize>` | `None` | Upper bound on serialized bytes per batch. `None` relies on `max_buffer_size` alone — which is a poor proxy when row sizes vary by orders of magnitude. |
-| `transform_error_policy` | `TransformErrorPolicy` | `Halt` | What a failing transform does. `Halt` preserves failure visibility; `Skip` requires a `dead_letter_handler`. |
-| `dead_letter_handler` | `Option<Arc<dyn Fn(Event, Error)>>` | `None` | Invoked for events discarded under `TransformErrorPolicy::Skip` or `ValidationErrorPolicy::Quarantine`. Mandatory with either — a discarded event is otherwise unrecoverable. |
-| `post_commit_source_confirm_policy` | `PostCommitSourceConfirmPolicy` | `FailFast` | Behaviour when source confirmation fails *after* the durable checkpoint commit. `FailFast` surfaces the divergence; `Continue` is the availability-biased opt-in. |
-| `idempotency` | `Option<IdempotencyOptions>` | on, 100 000 keys | Runtime duplicate suppression. Disable with `with_idempotency_disabled()`. |
-| `validate_events` | `bool` | `true` | Enforce the event envelope contract on every event. |
-| `validation_error_policy` | `ValidationErrorPolicy` | `Halt` | What an event failing envelope validation does. `Halt` stops the pipeline; `Quarantine` routes it to the `dead_letter_handler` and advances past it, and requires that handler. |
-| `schema_history_retention` | `Option<SchemaHistoryRetention>` | `keep_last(256)` | Bounds unbounded schema-history growth. |
-| `connection_retry` | `Option<ConnectionRetryPolicy>` | enabled | Jittered exponential back-off for recoverable source connection errors. `None` propagates immediately. |
-| `sink_close_timeout_ms` | `Option<u64>` | `None` | Timeout applied to a registered sink's `close` during orderly shutdown. |
-| `transaction_boundary` | `TransactionBoundaryPolicy` | `Split` | Whether a delivered batch may end mid-transaction. See [Transaction boundaries](#transaction-boundaries). |
-| `checkpoint_interval` | `Duration` | `ZERO` | How long an acknowledged position may wait before it is written and confirmed to the source. `ZERO`: `commit_ack` returns with it durable. Otherwise a crash replays up to one interval of acknowledged events; nothing is lost. `stop()` writes it. |
-| `checkpoint_max_events` | `u64` | 100 000 | Write after this many acknowledged events, whatever the interval. |
-
-### `health_stall_threshold_ms` — when to set it
-
-The derived default scales *up* with the poll budget and has a floor but no ceiling: at
-`max_poll_wait_ms = 60_000` a wedged pipeline goes unreported for six minutes. Set it to
-shorten that:
-
-```rust
-use rustcdc::RuntimeOptions;
-
-let options = RuntimeOptions::default()
-    .with_max_poll_wait_ms(60_000)
-    // Report a stall after 90s rather than the six minutes this poll budget derives.
-    .with_health_stall_threshold_ms(90_000);
-```
-
-**Set it lower** when you need tighter detection than the derived value gives. **Set it
-higher** when a source's normal poll latency is long enough that the derived value is
-tight and you are seeing stalls on a working pipeline.
-
-Two values are rejected at construction, because each would report a healthy pipeline as
-stalled:
-
-- below `HEALTH_MIN_CONFIGURABLE_STALL_MS` (1 000 ms), where the verdict measures the
-  health-check interval rather than the pipeline;
-- at or below `max_poll_wait_ms`, where a poll that is merely slow reads as a stall.
-
-### RuntimeConfig Builder Example
+| `source` | `RuntimeSourceConfig` | The source: `RuntimeSourceConfig::postgres(…)`, `mysql(…)`, `mariadb(…)`, `sqlserver(…)` or `disabled()` |
+| `snapshot_tables` | `Vec<String>` | `"schema.table"` names for the **blocking** snapshot, taken when no checkpoint exists. Empty means stream only |
+| `incremental_snapshot` | `Option<IncrementalSnapshotConfig>` | Tables for the **non-blocking** snapshot. Setting it together with `snapshot_tables` is a `ConfigError` |
+| `checkpoint` | `Box<dyn Checkpoint>` | Position store, see [Checkpoint configuration](#checkpoint-configuration) |
+| `schema_history` | `Box<dyn SchemaHistory>` | Schema history store |
+| `options` | `RuntimeOptions` | Operational settings, below |
 
 ```rust
 use rustcdc::{
@@ -133,22 +52,92 @@ let config = RuntimeConfig::new(RuntimeSourceConfig::postgres(source), checkpoin
     .with_transform_error_policy(rustcdc::TransformErrorPolicy::Halt);
 ```
 
-For env-driven bootstrapping, use explicit argument parsing in your host
-application and map values into typed source configs.
+### RuntimeOptions
 
-Prefer the associated constructors when selecting a source in embedder code:
+| Field | Type | Default | Purpose |
+|---|---|---|---|
+| `observability` | `RuntimeObservability` | no-op | Metrics collector and event tracer |
+| `max_buffer_size` | `usize` | 10 000 | Maximum events per batch |
+| `max_poll_wait_ms` | `u64` | 5 000 | How long `poll_event_batch` waits before it returns an empty batch |
+| `max_event_bytes` | `Option<usize>` | `None` | Maximum serialized bytes per batch. Set it when row sizes vary widely |
+| `health_stall_threshold_ms` | `Option<u64>` | `None` | How long the poll loop may be silent before [`HealthVerdict::Stalled`](@/docs/embedded-operations.md#health-verdict-idle-vs-stalled). `None` derives 6 × `max_poll_wait_ms`, at least 30 s |
+| `transform_error_policy` | `TransformErrorPolicy` | `Halt` | `Halt` stops on a failing transform. `Skip` drops the event, needs a `dead_letter_handler`, and still halts on a `ConfigError` |
+| `validate_events` | `bool` | `true` | Check every event envelope |
+| `validation_error_policy` | `ValidationErrorPolicy` | `Halt` | `Halt` stops on an invalid envelope. `Quarantine` passes the event to the `dead_letter_handler`, which it needs, and continues |
+| `dead_letter_handler` | `Option<Arc<dyn Fn(Event, Error)>>` | `None` | Receives the events `Skip` and `Quarantine` drop |
+| `post_commit_source_confirm_policy` | `PostCommitSourceConfirmPolicy` | `FailFast` | What happens when confirming to the source fails after the checkpoint is durable: `FailFast` returns the error, `Continue` goes on |
+| `idempotency` | `Option<IdempotencyOptions>` | on | Duplicate suppression. Turn it off with `with_idempotency_disabled()` |
+| `schema_history_retention` | `Option<SchemaHistoryRetention>` | `keep_last(256)` | Schema versions kept per table. The count must be > 0 |
+| `connection_retry` | `Option<ConnectionRetryPolicy>` | on | [Retry](#connection-retry) of recoverable source errors. `None` returns them at once |
+| `sink_close_timeout_ms` | `Option<u64>` | `None` | Timeout for closing a registered sink at shutdown |
+| `transaction_boundary` | `TransactionBoundaryPolicy` | `Split` | Whether a batch may end inside a transaction. See [Transaction boundaries](#transaction-boundaries) |
+| `checkpoint_interval` | `Duration` | `ZERO` | How long an acknowledged position may wait before it is written. With `ZERO`, `commit_ack` returns once it is durable. Otherwise a crash replays up to one interval and loses nothing. `stop()` writes it |
+| `checkpoint_max_events` | `u64` | 100 000 | Write after this many acknowledged events, whatever the interval |
 
-- `RuntimeSourceConfig::postgres(...)`
-- `RuntimeSourceConfig::mysql(...)`
-- `RuntimeSourceConfig::mariadb(...)`
-- `RuntimeSourceConfig::sqlserver(...)`
-- `RuntimeSourceConfig::disabled()`
+| Option type | Field | Default |
+|---|---|---|
+| `IncrementalSnapshotConfig::new(tables)` | `chunk_size` | 5 000 rows |
+| | `table_conditions` | none. Raw, trusted SQL row filter per table |
+| `IdempotencyOptions` | `capacity` | 100 000 fingerprints. Size it for the replay distance |
+| | `ttl_ms` | `None`: evict by capacity only |
+| `ConnectionRetryPolicy` | `max_retries` | `Some(5)`. `None` retries forever |
+| | `initial_delay_ms` / `max_delay_ms` | 300 / 10 000 |
 
-## Runtime Consumption Model
+### `health_stall_threshold_ms` — when to set it
 
-The embedder surface is batch-oriented.
+Set it when `max_poll_wait_ms` is large, because the derived value grows with it: a 60 s poll wait
+gives a six-minute threshold. Raise it when a slow source makes a working pipeline report a stall.
+It must be at least 1 000 (`HEALTH_MIN_CONFIGURABLE_STALL_MS`) and greater than
+`max_poll_wait_ms`.
 
-`poll_event_batch()` returns an `EventBatch` containing the delivered events plus an `AckMode`. Re-polling before acknowledgement redelivers the same in-flight batch, which keeps retry behavior loss-safe.
+```rust
+use rustcdc::RuntimeOptions;
+
+let options = RuntimeOptions::default()
+    .with_max_poll_wait_ms(60_000)
+    // Report a stall after 90s rather than the six minutes this poll budget derives.
+    .with_health_stall_threshold_ms(90_000);
+```
+
+### Connection retry
+
+```rust
+use rustcdc::{ConnectionRetryPolicy, RuntimeOptions};
+# use rustcdc::{checkpoint::InMemoryCheckpoint, schema_history::InMemorySchemaHistory,
+#     RuntimeConfig, RuntimeSourceConfig};
+# let (source, checkpoint, schema_history) = (
+#     RuntimeSourceConfig::Disabled,
+#     InMemoryCheckpoint::default(),
+#     InMemorySchemaHistory::default(),
+# );
+// `with_connection_retry` lives on `RuntimeOptions`, not on `RuntimeConfig`.
+let config = RuntimeConfig::new(source, checkpoint, schema_history)
+    .with_options(RuntimeOptions::new().with_connection_retry(
+        ConnectionRetryPolicy::new()
+            .with_max_retries(Some(5))    // None retries indefinitely
+            .with_initial_delay_ms(300)   // first retry after 300 ms
+            .with_max_delay_ms(10_000),   // backoff capped at 10 s
+    ));
+# let _ = config;
+```
+
+| Error | Retried |
+|---|---|
+| `TimeoutError`, an unclassified `SourceError` | yes |
+| `SourceErrorKind::NetworkTransient`, `QuotaExceeded`, `Unknown` | yes |
+| `SourceErrorKind::AuthFailed`, `SchemaMismatch`, `SlotNotFound`, `SlotInvalidated` | no |
+| `ConfigError`, `ValidationError`, `Unrecoverable` | no |
+
+PostgreSQL errors are classified by SQLSTATE: `28…` or a role without `REPLICATION` is
+`AuthFailed`, `42704` is `SlotNotFound`, and `53…` is `QuotaExceeded`.
+
+With `max_retries: None` a dead source never surfaces as an error. Alert on rising
+`replication_lag_ms` or a flat `total_events_polled` instead.
+
+## Runtime consumption model
+
+`poll_event_batch()` returns an `EventBatch` with events and an `AckMode`; `commit_ack()`
+acknowledges it. Polling again before the acknowledgement delivers the same batch again.
 
 ```rust
 use rustcdc::{CdcRuntime, Result};
@@ -165,7 +154,7 @@ async fn consume_once(runtime: &mut CdcRuntime) -> Result<()> {
 }
 ```
 
-For partial acknowledgement, split the token and commit only the accepted prefix. The remaining suffix will be re-delivered on the next poll.
+To acknowledge only a prefix, split the token. The rest is delivered again on the next poll:
 
 ```rust
 use rustcdc::AckMode;
@@ -180,7 +169,7 @@ if let AckMode::Required(token) = batch.ack_mode() {
 # }
 ```
 
-`event_batches()` exposes the same model as a stream of non-empty `EventBatch` values.
+`event_batches()` returns the same batches as a stream:
 
 ```rust
 use futures_util::StreamExt;
@@ -195,13 +184,19 @@ while let Some(batch) = batches.next().await {
 # }
 ```
 
-`poll_event_batch()` + `commit_ack(batch.ack_mode())` is the canonical runtime acknowledgement API.
+### What does `commit_ack` confirm to the source?
+
+`commit_ack` writes the checkpoint first. PostgreSQL then gets its slot position confirmed, and
+`PostCommitSourceConfirmPolicy` decides what a failure there does. MySQL, MariaDB and SQL Server
+have nothing to confirm: the checkpoint alone is the position. Delivery is at least once for every
+connector, so sinks must be idempotent.
 
 ## On-demand snapshots
 
-`CdcRuntime::request_incremental_snapshot(tables)` snapshots additional tables on a **running**
-pipeline — the equivalent of Debezium's `execute-snapshot` signal, without its prerequisite: there
-is no signal table, so it works against a read-only role and a read replica.
+`CdcRuntime::request_incremental_snapshot(tables)` snapshots more tables on a **running** pipeline
+without pausing the live stream. It needs no signal table, so it works with a read-only role and on
+a replica. The runtime must be built with `with_incremental_snapshot`; otherwise the call returns
+`NotImplemented`.
 
 ```rust
 # use rustcdc::CdcRuntime;
@@ -214,46 +209,16 @@ let enqueued = runtime
 # }
 ```
 
-Use it to backfill a table just added to the publication, rebuild a downstream store, or re-run
-history through a corrected transform. The live stream is never paused: the new tables are chunked
-into it exactly like the configured ones, under the same watermark suppression.
-
 | Table state | Effect |
 |---|---|
-| Not tracked | Added, read from the start |
-| Already in progress | No-op, so retrying a request is safe |
-| Already complete | Rewound and read again |
+| Not tracked | Added and read from the start |
+| In progress | Nothing changes, so a retry is safe |
+| Complete | Read again from the start, with the new request's filter. The rows are delivered again |
 
-Every name is resolved against the catalog before anything is mutated, so one bad reference fails
-the whole call rather than half-applying it. Enqueued tables reach the checkpoint with the next
-commit and are picked up again after a restart, even though they are not in
-`with_incremental_snapshot`'s static list.
+One unknown table fails the whole call before anything changes. Requested tables are durable from
+the next checkpoint. Snapshots page by primary key, so a table without one is rejected.
 
-Requires the runtime to have been built with `with_incremental_snapshot`; otherwise the call
-returns `NotImplemented` rather than reporting a backfill that never happens.
-
-### Pause, resume, stop
-
-A backfill adds read load to the source. Pause it, resume it, or abandon it without stopping
-capture:
-
-```rust
-# use rustcdc::CdcRuntime;
-# async fn example(runtime: &mut CdcRuntime) -> rustcdc::Result<()> {
-let was_paused = runtime.pause_incremental_snapshot().await?;   // idempotent
-// …later…
-runtime.resume_incremental_snapshot().await?;
-
-// Or abandon it entirely; capture keeps running.
-let abandoned_tables = runtime.stop_incremental_snapshot().await?;
-# let _ = (was_paused, abandoned_tables);
-# Ok(())
-# }
-```
-
-**A request may carry its own row filter**, like Debezium's `execute-snapshot` with
-`data-collections` and `additional-conditions`, so a one-off backfill needs no configuration
-change.
+A request can carry a row filter per table, which overrides `table_conditions` for that table:
 
 ```rust,no_run
 # use rustcdc::CdcRuntime;
@@ -269,46 +234,40 @@ runtime
 # }
 ```
 
-Re-requesting a table that already finished is a **deliberate re-snapshot**: it rewinds the
-cursor, adopts the new request's filter, and re-reads the table. The rows are delivered again rather than
-being suppressed as duplicates: a re-snapshot that reported success and delivered nothing
-would be indistinguishable from a table with no changes.
+> **Filters are raw, trusted SQL and not a tenancy boundary.** Never build one from user input.
 
-A request condition **overrides** the configured `table_conditions` entry for the same table; a
-table with no override keeps its configured filter. Both carry the same trust level — raw SQL,
-never built from untrusted input, and not a tenancy boundary.
+A table resumed from a checkpoint keeps the filter it started with; a WARN says so when the
+configured one differs. Request the table again to apply the new filter.
 
-> **The filter applies on every path** — startup tables, tables adopted from a checkpoint,
-> and on-demand requests alike — so a resumed backfill reads by the same predicate.
-> `IncrementalSnapshotState` reports the filter in effect per table.
+### Pause, resume, stop
 
-| Operation | Effect on chunk reads | Effect on the live stream |
-|---|---|---|
-| `pause_incremental_snapshot` | Stops at the next chunk boundary | None — capture continues |
-| `resume_incremental_snapshot` | Continues from the chunk it stopped at | None |
-| `stop_incremental_snapshot` | Abandoned; cursors discarded, and the stop survives a restart | None — capture continues |
+```rust
+# use rustcdc::CdcRuntime;
+# async fn example(runtime: &mut CdcRuntime) -> rustcdc::Result<()> {
+let was_paused = runtime.pause_incremental_snapshot().await?;   // idempotent
+// …later…
+runtime.resume_incremental_snapshot().await?;
 
-Both pause and resume are idempotent and return the **previous** state, so a retried operator
-action is safe and a caller can still tell whether it changed anything.
+// Or abandon it entirely; capture keeps running.
+let abandoned_tables = runtime.stop_incremental_snapshot().await?;
+# let _ = (was_paused, abandoned_tables);
+# Ok(())
+# }
+```
 
-**A stop survives a restart, including for configured tables.** It is recorded as an explicit
-flag, because a configured table with no cursor would otherwise look like one that has not
-started. Re-request the tables to start over; that clears the flag.
+| Operation | Effect on the backfill |
+|---|---|
+| `pause_incremental_snapshot` | Stops after the current chunk |
+| `resume_incremental_snapshot` | Continues with the next chunk |
+| `stop_incremental_snapshot` | Abandons the remaining tables, configured ones included. Request them again to start over |
 
-**Pause takes effect at a chunk boundary.** A chunk already read is merged and delivered
-first, so its cursor stays resumable.
+The live stream continues in all three cases. Pause and resume are idempotent and return the
+previous state. A pause or stop survives a restart once the next checkpoint is written; after a
+crash before that, repeat it.
 
-**The paused flag is durable.** It rides in `IncrementalSnapshotState` with the chunk cursors,
-in the same atomic checkpoint record, so a pause survives a deploy.
+### How do I control a running pipeline from another task?
 
-**A stop reaches the checkpoint with the next checkpoint write.** A crash before that write
-resumes the snapshot; stop it again.
-
-### Driving all of this from another task
-
-`request_incremental_snapshot`, `pause_*`, `resume_*` and `stop_*` all take `&mut self`, and an
-event loop holds `&mut CdcRuntime` for its whole lifetime. `CdcRuntime::control_handle()`
-returns a cloneable `RuntimeControl` that closes that gap:
+`CdcRuntime::control_handle()` returns a cloneable `RuntimeControl` with the same operations:
 
 ```rust
 # use rustcdc::{CdcRuntime, CancellationToken};
@@ -325,27 +284,15 @@ runtime.run_to_completion(shutdown).await?;
 # }
 ```
 
-Commands are applied **between** polls, never raced against one — `poll_event_batch` is not
-cancel-safe, so servicing them as a `select!` arm would discard events. Latency is therefore
-bounded by how often you poll, and a loop that has stopped turning leaves a command waiting;
-wrap the call in `tokio::time::timeout` if the caller has an SLO. Dropping the runtime
-resolves outstanding commands with an error rather than hanging.
-
-`RuntimeControl::incremental_snapshot_state()` is different: it is a plain non-blocking `fn`
-reading a snapshot the runtime republishes every poll, so a progress readout can never be
-starved by a busy pipeline or hang behind a stalled one. It is stale by at most one poll.
+Commands run **between** polls, so a stalled loop leaves them waiting: wrap a call in
+`tokio::time::timeout` when the caller has a deadline. Dropping the runtime resolves waiting
+commands with an error. `RuntimeControl::incremental_snapshot_state()` never waits and is at most
+one poll old.
 
 ## Transaction boundaries
 
-By default a delivered batch may end in the middle of a source transaction. Batches are cut on
-`max_buffer_size`, `max_event_bytes` and free commit-barrier capacity — none of which know
-anything about transactions. That is `TransactionBoundaryPolicy::Split`, and for most sinks it
-is the right trade: lowest latency, strictly bounded memory, and a transaction of any size is
-delivered across as many batches as needed.
-
-It is the wrong trade when your sink must apply each source transaction atomically — a ledger,
-a materialized view with cross-row invariants, anything where a half-applied transaction is a
-state that never existed upstream:
+By default (`Split`) a batch can end inside a source transaction, which keeps latency and memory
+low. Use `PreserveTransactions` when the sink must apply each transaction atomically:
 
 ```rust
 use rustcdc::{RuntimeOptions, TransactionBoundaryPolicy};
@@ -355,33 +302,16 @@ let options = RuntimeOptions::new()
 # let _ = options;
 ```
 
-Under `PreserveTransactions` the runtime withholds the trailing partial transaction from each
-batch and delivers it with the next one, so every batch ends on a transaction boundary.
+The runtime then withholds a transaction until its last event has arrived. Events without
+transaction metadata, such as snapshot rows, are never withheld.
 
-**How the runtime knows a transaction ended.** Two signals count, and nothing else does:
-the event declares its own position (`event_index + 1 == total_events`), or a later event
-belongs to a different transaction. Absence of a signal is not proof of an ending, so a
-transaction whose remaining events have not arrived yet is **withheld** rather than
-delivered partially — including when the rest is simply still in flight from the source,
-which for a streaming connector is the normal case rather than the exception.
+*Limit:* a transaction larger than `max_buffer_size` is delivered split, with a WARN naming its id.
+Raise `max_buffer_size` above the largest transaction if the guarantee must always hold.
 
-A source that releases a large transaction before its commit (PostgreSQL, MySQL or MariaDB
-past `transaction_buffer_bytes`) gives no total until its last event, so the runtime withholds it
-until then, up to `max_buffer_size`.
+## Connector capabilities
 
-**The one case it cannot honour.** A single transaction larger than `max_buffer_size` does not
-fit in any batch. Trimming it would produce an empty batch forever — a silent, permanent stall,
-strictly worse than the split it is trying to avoid. The runtime therefore delivers such a
-transaction split and logs a `WARN` naming the transaction id and `max_buffer_size`. If the
-guarantee has to hold absolutely, raise `max_buffer_size` above the largest transaction the
-source produces.
-
-Events with no transaction metadata — snapshot rows, and connectors that do not report
-transaction boundaries — are treated as their own boundary and are never trimmed.
-
-## Connector Capabilities
-
-Runtime source selection exposes explicit connector capabilities through `ConnectorCapabilities`.
+`RuntimeSourceConfig::capabilities()` and `CdcRuntime::source_capabilities()` say what a source
+supports:
 
 ```rust
 use rustcdc::{ConnectorCapabilities, RuntimeSourceConfig};
@@ -393,162 +323,81 @@ assert!(!caps.handoff);
 assert!(!caps.ddl_capture);
 ```
 
-When running a runtime instance, the same view is available from `source_capabilities()`:
-
-```rust
-# use rustcdc::CdcRuntime;
-# fn example(runtime: &CdcRuntime) {
-let caps = runtime.source_capabilities();
-if !caps.snapshot {
-  // Guard feature wiring in embedders before attempting snapshot mode.
-}
-# }
-```
-
-For configured PostgreSQL/MySQL/MariaDB/SQL Server sources, the runtime advertises
-`snapshot=true`, `handoff=true`, `ddl_capture=true`, `heartbeat=true`, and
-`schema_introspection=true`.
-
-The runtime also provides an embeddable admin/introspection surface that includes
-capabilities, readiness/liveness, buffer depth, and delivery counters.
-
-```rust
-# use rustcdc::{CdcRuntime, Result};
-# fn example(runtime: &CdcRuntime) -> Result<()> {
-let admin = runtime.admin_snapshot();
-assert_eq!(admin.state, "running");
-
-let json = runtime.admin_snapshot_json()?;
-let prometheus = runtime.admin_metrics_prometheus();
-# let _ = (json, prometheus);
-# Ok(())
-# }
-```
-
-`admin_snapshot_json()` is intended for control-plane APIs, and
-`admin_metrics_prometheus()` emits Prometheus-friendly text for embedding in
-lightweight health endpoints.
-
-The runtime constructor enforces capability guards. For example, configuring `snapshot_tables` with a source that does not support snapshots is rejected at construction time.
-
----
+PostgreSQL, MySQL, MariaDB and SQL Server support `snapshot`, `handoff`, `ddl_capture`, `heartbeat`
+and `schema_introspection`. Configuring `snapshot_tables` with a source that cannot snapshot is
+rejected at construction.
 
 ## Table filter patterns
 
-Every connector's `table_include_list` and `table_exclude_list` take the same **case-insensitive
-glob patterns**, matched against `"schema.table"` — or against the bare table name when the
-source reports no schema. The sink router's `table_matches` calls the same matcher on the same
-key, so a pattern that selects an event also routes it.
-
-> **Case folding lives in the matcher**, so the include list and the router give one answer
-> rather than two. That matters because servers fold identifiers differently — PostgreSQL to
-> lower, Snowflake to upper, MySQL depending on the host filesystem — and a table that passed
-> the include list but matched no route would be dropped silently, since `drop_unrouted` is on
-> by default. It is **ASCII** folding, which is what every supported server's
-> identifier rules are defined in terms of.
->
-> The consequence worth knowing: on a case-sensitive MySQL (`lower_case_table_names = 0`), two
-> tables differing only in case cannot be told apart by a pattern — in the include and exclude
-> lists or in routing.
+Every connector's `table_include_list` and `table_exclude_list`, and the sink router's
+`table_matches`, share one **case-insensitive glob matcher** on `"schema.table"`, or on the bare
+table name when the source reports no schema.
 
 | Pattern | Matches |
 |---|---|
-| `*` | everything, qualified or bare — a true catch-all |
+| `*` | everything |
 | `*.*` | any **qualified** `schema.table`, never a bare name |
 | `public.*` | every table in `public` |
 | `*.audit_log` | `audit_log` in any schema |
-| `public.orders` | that table in that schema, and nothing bare |
+| `public.orders` | that table in that schema |
 | `public.tmp_*` | every `public` table whose name starts with `tmp_` |
-| `audit_?` | `audit_1`, not `audit_10` — `?` is exactly one character |
+| `audit_?` | `audit_1`, not `audit_10` |
 
-`*` and `?` do not cross the `.` boundary; use `*.*` to span it. A qualified pattern never
-matches an event the source reports without a schema, because there is nothing to match the
-schema half against. Blank entries are ignored rather than treated as catch-alls.
+`*` and `?` do not cross the `.`. Blank entries are ignored. The include list wins over the exclude
+list.
 
-> **An unqualified pattern is schema-agnostic, and on an allowlist that is a widening.**
-> `table_include_list = ["users"]` captures `public.users` **and** `tenant_private.users`.
-> The behaviour is deliberate — MySQL callers name tables bare, and demanding a schema there
-> would make every pattern database-specific — but an allowlist exists to bound what leaves the
-> database, so `connect()` logs a WARN naming each unqualified include entry. Write
-> `"public.users"` when the schema matters.
+> **An unqualified pattern matches in every schema.** `table_include_list = ["users"]` captures
+> `public.users` **and** `tenant_private.users`; `connect()` logs a WARN for each such entry.
 
-### What the lists cover
+The lists also filter schema-change events, by the real table name, although those events are
+published as `<table>__ddl_events`. *Limit:* on a case-sensitive MySQL server, two tables that
+differ only in case cannot be told apart.
 
-Every event a connector can emit for a table, including its **schema-change events**.
-This matters more than it first looks: `ALTER TABLE` / `CREATE TABLE` / `DROP TABLE` events
-carry a full column list, so a path that skipped the filter would hand an operator who
-allow-listed one table the schema of every other table in the publication, binlog or
-`cdc.change_tables`. All three connectors apply the filter there:
-
-| Connector | Where the schema event comes from | Filtered |
-|---|---|---|
-| PostgreSQL | a changed pgoutput `RELATION` message | yes — the relation *cache* still tracks every table, because the decoder needs it to attribute rows |
-| MySQL / MariaDB | a captured DDL statement in the binlog | yes — the binlog position still advances, or the statement would replay forever |
-| SQL Server | a capture-instance metadata refresh | yes, at load: an excluded instance is not polled either |
-
-Note that a schema-change event is published under a synthetic `<table>__ddl_events`
-name, which is why the filter has to be applied at the source — no downstream matcher on
-the real table name can see it.
-
-**These lists match globs, not exact strings.** `table_exclude_list = ["public.tmp_*"]`
-excludes every matching table. Note the consequence for a literal `*` used as a placeholder:
-it is a catch-all, not a no-op.
-
----
-
-## PostgreSQL Source Configuration
+## PostgreSQL source configuration
 
 | Field | Type | Default | Purpose |
 |---|---|---|---|
-| `host` | `String` | — | Host FQDN or IP. |
+| `host` | `String` | required | Host name or IP |
 | `port` | `u16` | 5432 | |
-| `user` | `String` | — | Needs the `REPLICATION` role. |
-| `password` | `SecretString` | — | Build with `SecretString::new`, `from_provider`, or `from_callback`. |
-| `auth_mode` | `DatabaseAuthMode` | `Password` | `AwsIamToken` switches to short-lived IAM token semantics and requires TLS. |
-| `database` | `String` | — | Database to replicate from. |
-| `replication_slot_name` | `String` | — | e.g. `"rustcdc_slot"`. |
-| `publication_name` | `String` | — | Publication used by pgoutput. |
-| `create_replication_slot_if_missing` | `bool` | `false` | **Read the note below before setting this.** |
-| `failover_slot` | `bool` | `false` | Require a failover-enabled slot (PostgreSQL 17+), including existing slots. [Check both endpoints](@/docs/operations.md#doctor-failover) before promotion. |
-| `table_include_list` | `Vec<String>` | `[]` | Allowlist of `"schema.table"` [glob patterns](#table-filter-patterns). Non-empty means *only* matching tables; takes precedence over the exclude list. Empty means all tables the publication carries. |
-| `table_exclude_list` | `Vec<String>` | `[]` | Blocklist of `"schema.table"` [glob patterns](#table-filter-patterns). Ignored when the include list is non-empty. |
-| `transport` | `TransportConfig` | TLS | TLS by default when the `tls` feature is on. |
-| `conn_timeout_secs` | `u64` | 30 | Range 1–300. |
-| `stream_poll_interval_ms` | `u64` | 50 | Range 1–60 000. |
-| `max_events_per_poll` | `usize` | 1 000 | Range 1–100 000. |
-| `slot_idle_advance_interval_ms` | `u64` | 30 000 | See "Idle slots retain WAL" below. `0` disables. |
-| `slot_state_sample_interval_ms` | `Option<u64>` | unset | Cadence of the slot lag and `wal_status` sample. Unset follows `slot_idle_advance_interval_ms` (15 s when that is `0`). Must be > 0 when set. |
-| `wal_transport` | `WalTransport` | `StreamingReplication` | How the WAL stream is read; see below. |
-| `reselect_unavailable_columns` | `bool` | `false` | Re-read unchanged TOASTed values from the source instead of reporting them absent; see below. |
-| `capture_logical_messages` | `bool` | `false` | Capture `pg_logical_emit_message()` output — the table-free transactional outbox; see below. |
-| `origin` | `PostgresOrigin` | `any` | `none` captures only changes written on this server, leaving out rows a logical-replication subscriber applied. PostgreSQL 16+; see below. |
-| `stream_in_progress_transactions` | `bool` | `true` | Stream large transactions while they run (pgoutput v2, PostgreSQL 14+, `StreamingReplication` only). Rows are released at the commit. See [Large transactions](@/docs/connectors/postgres.md#large-transactions). |
-| `stream_buffer_memory_bytes` | `u64` | 67 108 864 | Memory for streamed, not yet committed transactions; past it one spills. Must be > 0. |
-| `transaction_buffer_bytes` | `u64` | 268 435 456 | One committed transaction's events held until its COMMIT message, by estimated serialized size. Past it they are released with `total_events: None`, under every delivery contract; a checkpoint inside the transaction records how much was delivered, so a restart does not repeat it. Under `sql_peek`, which fetches whole transactions, it applies to a transaction's raw messages and the stream fails past it. Must be > 0. See [Large transactions](@/docs/connectors/postgres.md#large-transactions). |
-| `stream_spill_directory` | `Option<PathBuf>` | system temp dir | Where streamed transactions spill. Checked writable when the stream opens. |
+| `user` | `String` | required | Needs the `REPLICATION` attribute |
+| `password` | `SecretString` | required | See [Secrets](#secrets) |
+| `auth_mode` | `DatabaseAuthMode` | `Password` | `AwsIamToken` needs TLS. See [IAM authentication](#aws-iam-database-authentication-for-rds-and-aurora) |
+| `database` | `String` | required | Database to capture |
+| `replication_slot_name` | `String` | required | |
+| `publication_name` | `String` | required | |
+| `create_replication_slot_if_missing` | `bool` | `false` | Only for first-time provisioning, see below |
+| `failover_slot` | `bool` | `false` | Require a failover-enabled slot (PostgreSQL 17+). [Check both endpoints](@/docs/operations.md#doctor-failover) before promotion |
+| `table_include_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to capture. Empty means every published table |
+| `table_exclude_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to leave out. Ignored when the include list is not empty |
+| `transport` | `TransportConfig` | TLS | See [Transport security](#transport-security) |
+| `conn_timeout_secs` | `u64` | 30 | 1–300 |
+| `stream_poll_interval_ms` | `u64` | 50 | 1–60 000 |
+| `max_events_per_poll` | `usize` | 1 000 | 1–100 000 |
+| `slot_idle_advance_interval_ms` | `u64` | 30 000 | Confirm the server's WAL position after this long without events. `0` disables it, and an idle slot then retains WAL until the disk fills |
+| `slot_state_sample_interval_ms` | `Option<u64>` | unset | Interval of the slot lag, `wal_status` and [publication coverage](@/docs/connectors/postgres.md#a-publication-that-covers-less) sample. Unset follows `slot_idle_advance_interval_ms`, or 15 s when that is `0`. Must be > 0 |
+| `wal_transport` | `WalTransport` | `StreamingReplication` | See [below](#wal-transport) |
+| `reselect_unavailable_columns` | `bool` | `false` | See [below](#reselect-unavailable-columns) |
+| `capture_logical_messages` | `bool` | `false` | See [below](#capture-logical-messages) |
+| `origin` | `PostgresOrigin` | `any` | See [below](#origin) |
+| `stream_in_progress_transactions` | `bool` | `true` | Stream large transactions while they run (PostgreSQL 14+, `StreamingReplication` only). Rows are still released only at the commit |
+| `stream_buffer_memory_bytes` | `u64` | 67 108 864 | Memory for streamed, uncommitted transactions; past it one spills to disk. Must be > 0 |
+| `stream_spill_directory` | `Option<PathBuf>` | system temp dir | Where they spill. Checked writable when the stream opens |
+| `transaction_buffer_bytes` | `u64` | 268 435 456 | Events of one transaction held until its COMMIT. Past it they are released early with `total_events: None`; under `SqlPeek` the stream fails instead. Must be > 0. See [Large transactions](@/docs/connectors/postgres.md#large-transactions) |
 
-**`create_replication_slot_if_missing` is not a convenience flag.** A slot that vanishes
-mid-life — dropped by an operator, lost to a failover onto a replica that never had it, or
-invalidated by `max_slot_wal_keep_size` — is a *data-loss event*: the WAL it was retaining is
-gone. Recreating it silently restarts capture at the current WAL position and skips everything
-in between, which looks exactly like healthy operation. Set it `true` only for first-time
-provisioning or ephemeral test databases; otherwise create the slot out of band:
+**Keep `create_replication_slot_if_missing` off in production.** A slot that disappears has lost
+its WAL. Recreating it resumes at the current position and silently skips everything in between.
+Create the slot yourself:
 
 ```sql
 SELECT pg_create_logical_replication_slot('rustcdc_slot', 'pgoutput');
 ```
 
-**Idle slots retain WAL.** When no committed events are delivered — an idle database, or a
-burst of rolled-back transactions — the slot's `confirmed_flush_lsn` stays pinned and
-PostgreSQL cannot recycle WAL segments. `slot_idle_advance_interval_ms` makes the connector
-confirm the server's current WAL position after that much time without events. Disabling it on a
-long-lived stream is how a disk fills up.
-
+A [checkpoint older than the slot](@/docs/connectors/postgres.md#offset-lsn) is refused either way.
 
 ### `capture_logical_messages`
 
-Capture `pg_logical_emit_message()` output — an application event written straight into the
-WAL, inside the writing transaction:
+Captures `pg_logical_emit_message()` output, so an application can write a row and an event in one
+transaction without an outbox table:
 
 ```sql
 BEGIN;
@@ -557,15 +406,10 @@ SELECT pg_logical_emit_message(true, 'outbox', '{"kind":"OrderPlaced","id":1}');
 COMMIT;
 ```
 
-The row and the event commit together, with no outbox table to create, index, poll or
-vacuum.
-
 ```toml
 [source]   # rustcdc server; in Rust, the PostgresSourceConfig field
 capture_logical_messages = true
 ```
-
-The connector then adds `messages 'true'` to `START_REPLICATION` and emits:
 
 ```json
 {
@@ -584,118 +428,71 @@ The connector then adds `messages 'true'` to `START_REPLICATION` and emits:
 
 | Field | Meaning |
 |---|---|
-| `table` | The synthetic `<prefix>__messages`. Routes and the include/exclude lists match on this, so `table_include_list = ["outbox__messages"]` selects exactly these |
-| `schema` | Always `null` — a message belongs to no schema |
-| `content_encoding` | `utf8` when the bytes are valid UTF-8, `base64` otherwise. Decode on this field, not on a guess |
-| `transactional` | `false` for `pg_logical_emit_message(false, …)`, which is written to the log immediately and **survives a rollback** of the surrounding transaction. Released as decoded rather than held for a commit |
+| `table` | `<prefix>__messages`. Routes and the include and exclude lists match this name |
+| `schema` | Always `null` |
+| `content_encoding` | `utf8`, or `base64` when the bytes are not valid UTF-8 |
+| `transactional` | `false` for `pg_logical_emit_message(false, …)`, which **survives a rollback** |
 
 ### `origin`
 
-A row a logical-replication subscriber applies carries the replication origin it came from.
-In a bidirectional setup — two servers subscribed to each other, or a server that is both a
-subscriber and a captured source — capturing those rows sends every change back towards where
-it started.
+`none` captures only changes written on this server and leaves out rows a logical-replication
+subscriber applied, which prevents loops between two servers subscribed to each other. It needs
+PostgreSQL 16 and is refused at startup on an earlier server. `any` captures every change.
 
 ```toml
 [source]   # rustcdc server; in Rust, the PostgresSourceConfig field
-origin = "none"   # only changes written on this server
+origin = "none"
 ```
-
-`none` passes `origin 'none'` to the slot on either WAL transport. It needs PostgreSQL 16 or
-later and is refused at startup on an earlier server, naming its version. `any`, the default,
-captures every change.
 
 ### `reselect_unavailable_columns`
 
-PostgreSQL does not write an **unchanged** out-of-line (TOASTed) value to the WAL, so an
-`UPDATE` that does not touch such a column emits an event without it and names it in
-`unavailable_columns`. Set this to re-read those values from the source and fill them in:
+PostgreSQL does not log an **unchanged** TOASTed value, so an `UPDATE` can arrive without it, named
+in `unavailable_columns`. This option reads the value from the source and fills it in:
 
 ```toml
 [source]   # rustcdc server; in Rust, the PostgresSourceConfig field
 reselect_unavailable_columns = true
 ```
 
-Filled columns are removed from `unavailable_columns`, so the sink sees a complete row. The
-values use the same projection as the snapshot path, so they match what the WAL would have
-carried — a reselected `boolean` reads `t`, not the `true` a `::text` cast yields.
+It costs one `SELECT` per affected event. *Limits:* the value is read at that moment, not at the
+event's position:
 
-**Cost.** One extra `SELECT` per event that has holes, on the ordinary SQL connection.
-Events without holes are untouched; the per-table catalog lookup happens once per stream.
-
-**Limits.** The value is read *now*, not at the event's LSN:
-
-- a later `UPDATE` to that column, committed before the reselect runs, attaches the newer
-  value to the older event. The window is narrow — PostgreSQL omits the value precisely
-  because the statement did not modify it — but it is not closed;
-- a later `DELETE` leaves nothing to read, and the columns stay absent. A missing row is
-  never reported as `NULL`;
-- holes in the `before` image are never filled; reading the row now cannot recover what a
-  column held beforehand.
-
+- a later update of that column can attach the newer value to the older event;
+- after a later delete the column stays unavailable, never `NULL`;
+- the `before` image is never filled.
 
 ### `wal_transport`
 
-| Value | Mechanism | Choose it when |
-|---|---|---|
-| `StreamingReplication` (default) | `START_REPLICATION ... LOGICAL` | Always, unless the environment forbids it |
-| `SqlPeek` | `pg_logical_slot_peek_binary_changes` | A replication connection cannot be arranged |
+| Value | Use it when |
+|---|---|
+| `StreamingReplication` (default) | Always, if possible. Needs a role with `REPLICATION` (`rds_replication` on RDS) and a direct connection, not a transaction-pooling proxy |
+| `SqlPeek` | Neither can be arranged. It produces the same events but is [several times slower](@/docs/reliability-testing.md#measured-performance), and logs a warning |
 
-`StreamingReplication` requires two things `SqlPeek` does not:
+Both read the same slot, so you can switch between them. See
+[WAL transport](@/docs/architecture.md#wal-transport).
 
-- the connecting role must have the **`REPLICATION`** attribute (`ALTER ROLE … REPLICATION`, or
-  `rds_replication` on RDS);
-- the connection must be **direct** — a pooler in transaction-pooling mode cannot carry a
-  replication stream.
-
-Reach for `SqlPeek` only when neither can be arranged. Both read the same slot and produce the
-same events, LSNs included, so switching is an access-and-performance decision rather than a
-correctness one — but `SqlPeek` measures **4–5× slower for identical capture work**, and it
-re-reads WAL from the slot's `restart_lsn` on every poll rather than once per connection.
-Selecting it logs a warning naming the trade-off, so nobody inherits it by accident.
-
-Why, and what each measures at: [WAL transport](@/docs/architecture.md#wal-transport) ·
-[measured performance](@/docs/reliability-testing.md#measured-performance).
-
-Authentication on the streaming transport: **SCRAM-SHA-256** (PostgreSQL 14+ default), **MD5**
-(deprecated by PostgreSQL; logs a warning), and **cleartext**, refused unless the transport is
-TLS. `SCRAM-SHA-256-PLUS` (channel binding) is not implemented — a server offering only `-PLUS`
-needs `SqlPeek`.
-
-> **TLS means TLS.** `sslmode=require` is set on both connections whenever the transport is TLS.
-> `tokio-postgres` defaults to `prefer`, which silently falls back to plaintext against a server
-> with `ssl = off` — a config that says TLS and delivers cleartext, visible only in a packet
-> capture. A server that refuses TLS fails the connection.
+Streaming supports SCRAM-SHA-256, MD5 (with a warning) and, over TLS only, cleartext passwords. A
+server that offers only `SCRAM-SHA-256-PLUS` needs `SqlPeek`.
 
 ### Large transactions
 
-On PostgreSQL 14+ under `StreamingReplication`, the connector negotiates pgoutput
-**`proto_version '2'`** with `streaming 'on'`: a transaction past the server's
-`logical_decoding_work_mem` (default **64 MB**) is streamed while it runs and held by the
-connector — in memory up to `stream_buffer_memory_bytes`, then in a temporary file under
-`stream_spill_directory` — until it commits. Rows are released only at the commit and dropped on
-abort, so a sink receives the same events either way. Details:
-[Large transactions](@/docs/connectors/postgres.md#large-transactions).
-
-With `stream_in_progress_transactions = false`, under `SqlPeek`, or on PostgreSQL 13 and older,
-the connector negotiates **`proto_version '1'`**. PostgreSQL then buffers the transaction
-**server-side** until it commits, writing the surplus past `logical_decoding_work_mem` under
-`pg_replslot/<slot>/`, and nothing is delivered until `COMMIT` — a bulk `UPDATE` over millions
-of rows means disk churn on the primary, then a burst. Observable:
+With streaming on, a transaction past the server's `logical_decoding_work_mem` is held by the
+connector, in memory and then on disk. Without it (option off, `SqlPeek`, or PostgreSQL 13), the
+primary spills it to its own disk and delivers nothing until the commit. Check with:
 
 ```sql
 SELECT slot_name, spill_txns, spill_bytes, stream_txns, stream_bytes
 FROM   pg_stat_replication_slots;   -- PostgreSQL 14+
 ```
 
-Either way a committed transaction is delivered as one unit, so its events are held in memory
-while it is. Keeping source transactions small is the only mitigation that removes that cost.
+A prepared transaction is decoded at `COMMIT PREPARED`. Details:
+[Large transactions](@/docs/connectors/postgres.md#large-transactions).
 
-Two-phase commit (v3) is not negotiated: a prepared transaction is decoded at `COMMIT PREPARED`.
+## Secrets
 
-### Secret Loading Patterns
-
-Connector passwords are `SecretString`, not `String`.
+Connector passwords are `SecretString`: a value, a `SecretProvider` reference or a callback.
+Deferred secrets are resolved when the connector validates or connects, and are redacted in `Debug`
+and `Display`.
 
 ```rust
 use rustcdc::{SecretProvider, SecretString};
@@ -721,11 +518,62 @@ let callback_secret = SecretString::from_callback("runtime-refresh", || {
 });
 ```
 
-Deferred secrets are resolved at validation/connect time and remain redacted in `Debug`/`Display` output.
+### AWS IAM database authentication for RDS and Aurora
 
-### Feature-Gated Encryption Transforms
+Supply the token through a callback that calls the AWS SDK, and set `auth_mode = AwsIamToken`,
+which refuses a plaintext transport:
 
-Enable the `encryption` feature to use field-level AES-GCM encryption and decryption through the existing `MaskHashTransform` surface.
+```rust,ignore
+// The callback runs per connection, so each one gets a token minted moments earlier.
+let password = SecretString::from_callback("rds-iam", || {
+    Ok(generate_rds_auth_token(&host, port, &user)?)   // your AWS SDK call
+});
+```
+
+| Connector | When the token is resolved |
+|---|---|
+| PostgreSQL | For every connection, replication reconnects included |
+| MySQL, MariaDB | For every connection; this mode turns connection pooling off |
+| SQL Server | No IAM mode. An Azure SQL Entra ID token goes in the password field and is resolved per connection |
+
+An expired token shows only at the next connection.
+
+## Transport security
+
+| Constructor | Behaviour |
+|---|---|
+| `TransportConfig::tls()` | TLS with the system trust store. The default with the `tls` feature |
+| `TransportConfig::tls_with_ca_cert_path(path)` | TLS with your CA bundle |
+| `TransportConfig::mtls(…)` | TLS with a client certificate |
+| `TransportConfig::tls_insecure_skip_verify()` | TLS without certificate and host name checks. Testing only |
+| `TransportConfig::plaintext()` | Credentials and data in clear. Local testing only |
+
+A server that refuses TLS fails the connection; there is no fallback to plaintext. The
+PostgreSQL, MySQL and SQL Server configs have `with_tls_transport()` and `with_plaintext_transport()`.
+
+```rust
+use rustcdc::TransportConfig;
+
+// Recommended: explicit CA bundle in production.
+let transport =
+    TransportConfig::tls_with_ca_cert_path(Some("/etc/ssl/certs/company-ca.pem".to_string()));
+
+// Also valid: rely on system trust store.
+let transport = TransportConfig::tls();
+
+// Testing/air-gapped fallback only: disable certificate + hostname verification.
+let transport = TransportConfig::tls_insecure_skip_verify();
+
+// Plaintext: only for trusted private networks or local integration testing.
+// Credentials and event data are transmitted unencrypted.
+let transport = TransportConfig::plaintext();
+```
+
+## Transforms
+
+### Feature-gated encryption transforms
+
+The `encryption` feature adds `MaskRule::Encrypt` and `MaskRule::Decrypt`:
 
 ```rust
 use rustcdc::{MaskHashConfig, MaskHashTransform, MaskRule, SecretString};
@@ -744,6 +592,8 @@ encrypt_rules.insert(
 
 let encrypt_transform = MaskHashTransform::new(MaskHashConfig {
   mask_rules: encrypt_rules,
+  // Applies to every field not named, so a table with a primary key needs a rule for its
+  // key columns: a rule that would destroy the key is refused.
   default_rule: MaskRule::Null,
 });
 
@@ -762,26 +612,24 @@ let decrypt_transform = MaskHashTransform::new(MaskHashConfig {
 });
 ```
 
-Encrypted fields are emitted as `enc:v1:<nonce_b64>:<ciphertext_b64>` strings and decrypted back into their original JSON values with the matching key. `v1` names the format generation.
+Encrypted fields are strings of the form `enc:v1:<nonce_b64>:<ciphertext_b64>`:
 
-Format and KDF:
-- AEAD: AES-256-GCM
-- Nonce: 12 random bytes (base64 encoded)
-- KDF: HKDF-SHA-256, 32-byte output, no salt
-- HKDF info label: `b"rustcdc-field-encryption"`
-- Associated data: `rustcdc/v1|<table>|<path>`, so a ciphertext moved to another table or field fails authentication
+| Property | Value |
+|---|---|
+| Cipher | AES-256-GCM with a random 12-byte nonce |
+| Key derivation | HKDF-SHA-256, 32 bytes, no salt, info `rustcdc-field-encryption` |
+| Associated data | `rustcdc/v1\|<table>\|<path>`, where `<table>` is `schema.table` |
 
-### Field Mapping Transform
+A ciphertext moved to another table or field does not decrypt; one swapped between two rows of the
+same column does. Encryption is **non-deterministic**, so a replay produces different bytes. Where
+a consumer compares or deduplicates on the field, use `HmacSha256`.
 
-Use `FieldMappingTransform` for high-value schema-alignment operations without
-custom code:
+A mask rule that would destroy a key column (`Redact`, `Null`, `Truncate`, `Encrypt`) returns
+`Error::ConfigError`.
 
-- copy fields (`copy`)
-- rename/move fields (`rename`)
-- inject static literals (`set_literals`)
-- remove fields (`remove`)
+### Field mapping transform
 
-Paths use dot notation (`profile.email`, `meta.source`).
+`FieldMappingTransform` copies, renames, sets and removes fields by dotted path:
 
 ```rust
 use rustcdc::{FieldMappingConfig, FieldMappingTransform};
@@ -799,299 +647,123 @@ let transform = FieldMappingTransform::new(FieldMappingConfig {
 # }
 ```
 
-`strict = true` fails fast when copy/rename/remove source paths are missing,
-which helps catch drift during schema evolution and replay.
-
-**Replay determinism caveat (important):**
-- `MaskRule::Encrypt` is intentionally nonce-based and therefore non-deterministic.
-- Replaying the same logical event will produce different ciphertext bytes.
-- Use encryption rules only when your downstream dedup/idempotency logic does not depend on byte-identical payload replay.
-- For replay-sensitive pipelines, prefer deterministic masking rules — `UnsaltedSha256`,
-  `HmacSha256` (keyed, and the GDPR-appropriate choice), `Redact`, `Truncate`, `Null` — on
-  fields that participate in replay comparisons. (There is no `MaskRule::Hash`.)
-
-**Transport Selection:**
-- `TransportConfig::tls()` (default with `tls` feature): TLS with system trust store
-- `TransportConfig::tls_with_ca_cert_path(path)`: TLS with explicit CA bundle
-- `TransportConfig::tls_insecure_skip_verify()`: TLS with certificate/hostname verification disabled (testing or tightly controlled air-gapped environments only)
-- `TransportConfig::plaintext()`: unencrypted transport — credentials and data transmitted in the clear
-
-Use TLS transport for all production connector configurations.
-`TransportConfig::plaintext()` is provided as an explicit escape hatch for trusted
-private networks and local integration testing only — never use it in production.
-
-**Connection Retry Policy:**
-
-Set `RuntimeOptions.connection_retry` to automatically retry recoverable source
-connection failures with truncated exponential backoff:
-
-```rust
-use rustcdc::{ConnectionRetryPolicy, RuntimeOptions};
-# use rustcdc::{checkpoint::InMemoryCheckpoint, schema_history::InMemorySchemaHistory,
-#     RuntimeConfig, RuntimeSourceConfig};
-# let (source, checkpoint, schema_history) = (
-#     RuntimeSourceConfig::Disabled,
-#     InMemoryCheckpoint::default(),
-#     InMemorySchemaHistory::default(),
-# );
-// `with_connection_retry` lives on `RuntimeOptions`, not on `RuntimeConfig`.
-let config = RuntimeConfig::new(source, checkpoint, schema_history)
-    .with_options(RuntimeOptions::new().with_connection_retry(
-        ConnectionRetryPolicy::new()
-            .with_max_retries(Some(5))    // None retries indefinitely
-            .with_initial_delay_ms(300)   // first retry after 300 ms
-            .with_max_delay_ms(10_000),   // backoff capped at 10 s
-    ));
-# let _ = config;
-```
-
-Retry applies to recoverable errors only: an unclassified `SourceError`, a `TimeoutError`,
-or a classified source error whose `SourceErrorKind` is recoverable
-(`NetworkTransient`, `QuotaExceeded`, `Unknown`). `AuthFailed`, `SchemaMismatch` and
-`SlotNotFound` are **not** retried — they need an operator, and retrying only delays the page.
-The PostgreSQL connector classifies by the server's SQLSTATE: a refused login (`28…`) or a role
-without `REPLICATION` is `AuthFailed`; a dropped slot or publication (`42704`) is
-`SlotNotFound`; too many connections (`53…`) is `QuotaExceeded`; a server shutting down or a
-broken connection is `NetworkTransient`. Anything else stays unclassified and is retried.
-Fatal errors (`ConfigError`, `ValidationError`, `Unrecoverable`) propagate immediately.
-
-**`max_retries: None` retries forever**, so a dead source never surfaces as an error from
-`poll_event_batch`. Alert on rising `replication_lag_ms` or on `total_events_polled` going flat
-instead, or use `Some(N)` and let the orchestrator restart the process.
-
-### Connector-Specific Post-Commit Confirmation Semantics
-
-`commit_ack()` has a uniform API but connector confirmation semantics are intentionally connector-specific:
-
-- PostgreSQL:
-  - Runtime confirms durable progress via replication-slot LSN confirmation.
-  - Post-commit confirmation failures are governed by `PostCommitSourceConfirmPolicy`.
-- MySQL:
-  - Runtime durability is checkpoint-first.
-  - `confirm_lsn` is a connector compatibility hook and does not provide PostgreSQL-style slot advancement semantics.
-- SQL Server:
-  - Runtime durability is checkpoint-first.
-  - `confirm_lsn` is a connector compatibility hook and does not provide PostgreSQL-style slot advancement semantics.
-
-Operationally, all connectors remain at-least-once at the runtime boundary; downstream idempotency remains mandatory.
-
-**Resumable Snapshot Cursoring:**
-- Snapshot resume uses primary-key keyset cursoring (not `ctid`).
-- Tables configured for resumable snapshots must expose a primary key.
-- Tables without a primary key are rejected for resumable snapshots.
-- This prevents physical tuple cursor instability during long-running snapshots with concurrent writes.
-
----
+With `strict`, a missing source path in a complete row is an error; key-only `before` images, schema
+changes and unavailable columns are not. Renaming a primary-key column to another top-level name
+renames it in `Event::primary_key`. `TransformPipeline` refuses a stage that otherwise removes or
+changes the key.
 
 ## Column type mapping
 
-Every event payload is JSON, so each source type is rendered into a JSON value. Where the
-mapping is not obvious — or where getting it wrong produces a *plausible* wrong value rather
-than an error — it is pinned by the type-fidelity integration suites
-(`tests/{postgres,mysql,sqlserver}_type_fidelity_integration.rs`), which assert exact decoded
-values against real databases.
+**Every scalar is a JSON string**, so no precision is lost to a JSON number. Read it with
+`value.as_str()` and parse it by the column's type, which every row carries in
+[`Event::shape`](@/docs/schema-evolution.md#every-row-carries-its-shape).
 
-### The general rules
-
-| Source shape | JSON | Note |
+| Source type | JSON | Note |
 |---|---|---|
-| Integers, of any width | string | Including values inside `i64`. One rule beats a width-dependent one: a consumer must not have to know whether a column crossed 2^53 to know how to read it. |
-| Exact numerics (`DECIMAL`, `NUMERIC`, `MONEY`) | string | A JSON number round-trips through a float and loses the low digits. |
-| Floating point | string | The source's own shortest round-trip rendering. |
-| Booleans | string | PostgreSQL sends `"t"`/`"f"`; MySQL `TINYINT(1)` sends `"1"`/`"0"`. The source's form is preserved rather than normalised, because normalising would discard the distinction between a real `BOOLEAN` and a `TINYINT` used as one. |
+| Integers | string | Of any width |
+| `DECIMAL`, `NUMERIC`, `MONEY` | string | Exact |
+| Floating point | string | The source's shortest exact form |
+| Booleans | string | As the source sends them: PostgreSQL `"t"`/`"f"`, MySQL `TINYINT(1)` `"1"`/`"0"` |
 | Text | string | |
-| Binary (`BYTEA`, `VARBINARY`, `BLOB`) | string | Encoded, never transcoded — lossy UTF-8 transcoding would deliver a replacement character as though it were the stored value. **The encoding differs per connector**; see below. |
-| JSON / JSONB | string | A string containing JSON — not a nested object. PostgreSQL's own text; MySQL and MariaDB's compact form, the same from snapshot and binlog. Parse it if you need the structure. |
-| `NULL` | `null` | Present as a key with a null value — **not** an absent key. |
-| Value the source could not supply | *key absent* | Listed in `unavailable_columns`; see [partial payloads](@/docs/api.md#partial-payloads-read-this-before-writing-a-sink). |
+| Binary | string | Encoded [per connector](#binary-column-encoding-per-connector) |
+| JSON, JSONB | string | JSON text, not a nested object |
+| `NULL` | `null` | The key is present |
+| Value the source did not supply | *key absent* | Listed in `unavailable_columns`; see [partial payloads](@/docs/api.md#partial-payloads-read-this-before-writing-a-sink) |
 
-> **Every scalar is a JSON string.** That is the whole rule, and it is why the table has no
-> `number` or `boolean` row. A JSON number is an IEEE-754 double by the time most consumers see
-> it, so `numeric(38,4)` and `bigint` past 2^53 do not survive one — and a representation that
-> depended on the value's magnitude would be undecodable without inspecting each value first.
-> Read with `value.as_str()` and parse — integers and floats arrive **quoted**, to keep the
-> full source precision that a JSON number would round.
+> A missing key means "no information"; `null` means "the value is NULL". Do not treat them alike.
 
-> **A value does not depend on the server's session settings.** Every PostgreSQL connection
-> pins `DateStyle = ISO`, `IntervalStyle = postgres`, `TimeZone = UTC`, `bytea_output = hex`
-> and `extra_float_digits = 3`, so a role's or server's own settings do not change the text. A
-> SQL Server snapshot row keeps its null columns, as a streamed row does.
-
-> **You do not have to know the types in advance.** Every row carries its table's shape in
-> `Event::shape` — each column's `data_type` in the source's own syntax, modifier included,
-> and `nullable` read from the catalogue. See
-> [Schema Evolution](@/docs/schema-evolution.md#every-row-carries-its-shape) for the paths
-> that carry none.
+PostgreSQL sessions pin `DateStyle`, `IntervalStyle`, `TimeZone` (UTC), `bytea_output` and
+`extra_float_digits`, so server and role settings do not change the text.
 
 ### Binary column encoding, per connector
 
-There is no single form, because each connector's lossless path produces a different one. The
-encoding is a property of the **connector**, not of the value, so a consumer picks one decoder
-per source and never inspects a value to decide:
-
-| Connector | Form | Example for the bytes `DE AD BE EF` |
+| Connector | Form | The bytes `DE AD BE EF` |
 |---|---|---|
-| PostgreSQL | PostgreSQL's own hex output, `\x`-prefixed | `"\\xdeadbeef"` |
+| PostgreSQL | hex with a `\x` prefix | `"\\xdeadbeef"` |
 | MySQL / MariaDB | lowercase hex, no prefix | `"deadbeef"` |
-| SQL Server | whatever `FOR JSON PATH` emits for `varbinary`, which the connector passes through unaltered | asserted by `tests/sqlserver_type_fidelity_integration.rs` rather than restated here |
+| SQL Server | what `FOR JSON PATH` produces for `varbinary` | |
 
-**MySQL's form is decided by charset metadata, not by the value.** The binlog's collation
-(`63` is `binary`) is what distinguishes binary from text, and a column *type* alone cannot:
-`BLOB` and `TEXT` share one, `VARBINARY` and `VARCHAR` another. Deciding per value would mean
-a column whose bytes happen to be valid UTF-8 arrives as text while its other rows arrive as
-hex — leaving no single decoder correct for the column.
-
-The last two rows are the distinction that matters most: a missing key means "no information",
-a `null` means "the value is NULL". Collapsing them is the classic CDC corruption.
+The form never depends on the value, so use one decoder per source.
 
 ### MySQL and MariaDB temporal and enumerated types
 
-The binlog stores these in encodings that do not survive a naive read, so the connector
-consults the table-map metadata rather than the value alone.
-
-| Column type | JSON | Why it needs the metadata |
+| Column type | JSON | Note |
 |---|---|---|
-| `DATE` | `"2026-07-20"` | The binlog value is a full timestamp tuple shared with `DATETIME`. Rendering by value alone reports a midnight time the source never carried; truncating whenever the time is zero would instead strip the time from a `DATETIME` that genuinely falls at midnight. Only the column type separates them. |
-| `DATETIME` | `"2026-07-20T12:34:56"` or `...T12:34:56.789012` | No zone: a `DATETIME` is a wall-clock value. Fractional seconds appear only when the column declares them; a fixed width would fabricate or truncate precision. |
-| `TIMESTAMP` | `"2026-07-20T12:34:56Z"` or `...T12:34:56.789000Z` | An instant, in UTC with `Z`, the same from snapshot (session pinned to UTC) and binlog (epoch seconds). |
-| `TIME` | `"26:03:04.500000"`, `"-838:59:59"` | A duration of up to ±838 hours, not wrapped at 24 — it is not a clock time. |
-| `BIT(n)` | `"255"` | The unsigned value as a decimal string, whatever its bytes. |
-| `ENUM` | the **label**, e.g. `"happy"` | The binlog carries the 1-based ordinal. Forwarding it delivers `1` where the row holds `'happy'` — a plausible integer that silently means something different as soon as the enum's declaration order changes. The labels come from the table-map optional metadata. |
-| `SET` | comma-joined labels, e.g. `"read,write"` | The binlog carries a little-endian bitmask in raw bytes. Reading those bytes as text yields control characters that are valid UTF-8, so the wrong reading fails *silently*. |
+| `DATE` | `"2026-07-20"` | |
+| `DATETIME` | `"2026-07-20T12:34:56"` | No zone. Fractional seconds only when the column declares them |
+| `TIMESTAMP` | `"2026-07-20T12:34:56Z"` | UTC |
+| `TIME` | `"26:03:04.500000"`, `"-838:59:59"` | A duration, not a clock time |
+| `BIT(n)` | `"255"` | Unsigned decimal |
+| `ENUM` | the label, `"happy"` | MySQL's invalid value (ordinal 0) is the empty string |
+| `SET` | labels, `"read,write"` | |
 
-Both `ENUM` and `SET` labels require `binlog_row_metadata=FULL`, which rustcdc already demands
-for column names and key flags. Without it the values fall back to the raw ordinal and mask.
-
-> **ENUM ordinal `0`** is MySQL's "invalid value" slot, produced by a non-strict-mode insert of
-> an unlisted value. It maps to the empty string, as MySQL itself displays it — not to the
-> first variant.
-
-### SQL Server
-
-`DECIMAL`, `NUMERIC`, `MONEY`, `DATETIME2`, `DATETIMEOFFSET`, `TIME`, `UNIQUEIDENTIFIER`,
-`VARBINARY` and `XML` all decode to their exact values; the fidelity suite asserts non-null on
-every `NOT NULL` column, so a value decoded as `null` fails it.
-
-## MySQL Source Configuration
-
-### Required server configuration
-
-`MysqlConnection::connect()` validates these and **fails loud** if they are unsuitable. Each
-unsuitable value would otherwise cause *silent* corruption rather than an error at decode time,
-so none of them can be downgraded to a warning.
-
-| Variable | Required | MySQL 8 default | Why |
-|---|---|---|---|
-| `log_bin` | `ON` | `ON` | No binlog, no CDC. |
-| `binlog_format` | `ROW` | `ROW` | Statement-based logging cannot identify which rows changed. |
-| `binlog_row_metadata` | **`FULL`** | ⚠️ **`MINIMAL`** | Under `MINIMAL` the binlog carries **no column names and no primary-key flags**. Events would be emitted with positional placeholder keys (`@0`, `@1`, …) instead of real column names, and `primary_key: None` — which additionally disables snapshot/stream duplicate suppression and incremental-snapshot override suppression. |
-| `binlog_row_image` | **`FULL`** | `FULL` | Under `MINIMAL`/`NOBLOB` the binlog records only a subset of columns, so UPDATE after-images are emitted as if complete while silently missing columns. A consumer performing an upsert would erase them. |
-| `binlog_row_value_options` | **empty** | empty | `PARTIAL_JSON` makes the server write JSON *diffs* instead of complete values. rustcdc cannot apply those diffs, and the failure recurs on every restart because it precedes the checkpoint advance — stalling the pipeline permanently. |
-
-```sql
-SET GLOBAL binlog_row_metadata     = FULL;
-SET GLOBAL binlog_row_image        = FULL;
-SET GLOBAL binlog_row_value_options = '';
-```
-
-Persist these in `my.cnf` so they survive a restart. Note `binlog_row_metadata` only affects binlog
-events written **after** the change — existing binlog content keeps the old encoding.
-
-> **MariaDB** requires full row metadata and images. The JSON diff check is omitted when the server does not expose `binlog_row_value_options`.
-
-### Binlog transaction compression
-
-`binlog_transaction_compression = ON` (MySQL 8.0.20+) is **supported and needs no
-configuration change.** The server writes each transaction as a single zstd
-`Transaction_payload_event`; the connector reads it transparently and emits the same events
-it would for an uncompressed transaction.
-
-The one thing worth knowing is the resume coordinate. Events unpacked from a compressed
-payload carry no position of their own — they were never written to the binlog file
-individually — so the coordinate for every row inside a compressed transaction is the **end
-position of the payload event**, exactly as MySQL specifies for `START REPLICA … UNTIL` and
-`sql_replica_skip_counter`. Several rows therefore share one `source.offset`, which is
-already true of any multi-row transaction.
-
-Evidence: `tests/mysql_binlog_compression_integration.rs` runs against the newest tested MySQL with
-compression enabled and asserts both that every event carries a resumable position and that a
-stream restarted from a position captured inside a compressed transaction picks up the changes
-that follow it.
-
-### GTID positioning
-
-When `gtid_mode_enabled` is set, the connector resumes by **GTID set** rather than by
-binlog file+position. This matters for failover: binlog coordinates are *server-local*, so
-`binlog.000042:88371` addresses an unrelated point on a promoted replica. GTIDs are globally
-meaningful, which is the reason they exist.
-
-The checkpoint accumulates a full executed set (`uuid:1-500,uuid2:1-7`), coalescing adjacent
-intervals so it stays compact over a long-running stream. Encoding of the
-`COM_BINLOG_DUMP_GTID` packet is delegated to `mysql_common`, so the text form written to the
-checkpoint and the bytes sent to the server cannot drift apart.
-
-> **The checkpoint must be a set, never a single GTID.** Resuming from a bare `uuid:501`
-> tells the server the replica has executed only transaction 501, and it replays 1–500.
-
-### Binlog retention and resume safety
-
-On resume, the connector verifies the server still retains everything the checkpointed
-position has not consumed, using `GTID_SUBSET(@@GLOBAL.gtid_purged, <checkpoint position>)`.
-If the check fails it stops with an `Unrecoverable` error naming the exact purged-but-unread
-transactions, rather than letting the server fail with a generic *"could not find first log
-file"* that says nothing about how much was lost.
-
-Set `binlog_expire_logs_seconds` so retention comfortably exceeds your maximum expected
-connector downtime. MySQL 8.4 and later reject `expire_logs_days` at startup.
-
-> The subset direction matters and is easy to invert. The correct test is "everything the
-> server purged, I already consumed". The intuitive inverse — "my position is a subset of
-> what the server executed" — **fails open**: it reports available in precisely the gap case.
+## MySQL source configuration
 
 | Field | Type | Default | Purpose |
 |---|---|---|---|
-| `host` | `String` | — | Host FQDN or IP. |
+| `host` | `String` | required | Host name or IP |
 | `port` | `u16` | 3306 | |
-| `user` | `String` | — | Needs `REPLICATION CLIENT` and `SELECT`. |
-| `password` | `SecretString` | — | |
-| `auth_mode` | `DatabaseAuthMode` | `Password` | `AwsIamToken` requires TLS. |
-| `database` | `String` | — | Database to replicate from. |
-| `server_id` | `u32` | `0` — **invalid on purpose** | Replication server id for the binlog client. MySQL treats `0` as unassigned and `validate()` rejects it, so you must set a unique id per connector instance. |
-| `server_flavor` | `ServerFlavor` | `Mysql` | Set `MariaDb` when connecting to MariaDB: `source_type()` then returns `"mariadb"` and checkpoints use a separate `checkpoint_mariadb.json`. |
-| `gtid_mode_enabled` | `bool` | `false` | Enable MySQL GTID set positioning. Requires MySQL gtid_mode=ON. Leave false for MariaDB. |
-| `binlog_format_check` | `bool` | `true` | Validate `binlog_format = ROW` before streaming. |
-| `table_include_list` | `Vec<String>` | `[]` | Allowlist of `"schema.table"` [glob patterns](#table-filter-patterns); takes precedence over the exclude list. |
-| `table_exclude_list` | `Vec<String>` | `[]` | Blocklist of `"schema.table"` [glob patterns](#table-filter-patterns). |
+| `user` | `String` | required | Needs `REPLICATION SLAVE`, `REPLICATION CLIENT`, `SELECT`, and `LOCK TABLES` for snapshots |
+| `password` | `SecretString` | required | See [Secrets](#secrets) |
+| `auth_mode` | `DatabaseAuthMode` | `Password` | `AwsIamToken` needs TLS |
+| `database` | `String` | required | Database to capture |
+| `server_id` | `u32` | `0`, which is rejected | Unique id among all replication clients. Two clients with one id disconnect each other |
+| `server_flavor` | `ServerFlavor` | `Mysql` | `MariaDb` for MariaDB; `MariaDbSourceConfig` sets it |
+| `gtid_mode_enabled` | `bool` | `false` | Resume by GTID set. Needs `gtid_mode = ON`; must be `false` for MariaDB |
+| `binlog_format_check` | `bool` | `true` | Check `binlog_format = ROW` before streaming |
+| `table_include_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to capture |
+| `table_exclude_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to leave out |
 | `transport` | `TransportConfig` | TLS | |
-| `conn_timeout_secs` | `u64` | 30 | Range 1–300. |
-| `stream_poll_interval_ms` | `u64` | 50 | Range 1–60 000. |
-| `max_events_per_poll` | `usize` | 1 000 | Range 1–100 000. |
-| `transaction_buffer_bytes` | `u64` | 268 435 456 | One transaction's events held until its XID, by estimated serialized size. Past it they are released with `total_events: None`; a checkpoint inside the transaction records how much was delivered. Must be > 0. See [Large transactions](@/docs/connectors/mysql.md#large-transactions). |
-| `handoff_overlap_drain_budget_ms` | `u64` | `stream_poll_interval_ms * 8` | Wall-clock budget for draining overlap events during snapshot-to-stream handoff. `0` disables the budget (unlimited drain). |
+| `conn_timeout_secs` | `u64` | 30 | 1–300 |
+| `stream_poll_interval_ms` | `u64` | 50 | 1–60 000 |
+| `max_events_per_poll` | `usize` | 1 000 | 1–100 000 |
+| `transaction_buffer_bytes` | `u64` | 268 435 456 | Events of one transaction held until its commit. Past it they are released early with `total_events: None`. Must be > 0. See [Large transactions](@/docs/connectors/mysql.md#large-transactions) |
 
-**Why `server_id` has no usable default:** two readers sharing a `server_id` make the server
-evict one, which surfaces only as a generic disconnect, so a generated id that could collide is
-worse than an explicit choice.
+### Required server configuration
 
-**Why the handoff drain has a time budget.** A poll-count cap can be exhausted by large batches
-before the overlap is drained. The budget is wall-clock, and exhausting it emits a `WARN` naming
-the residual count.
+`MysqlConnection::connect()` fails when one of these is wrong:
 
+| Variable | Required | MySQL 8 default | Otherwise |
+|---|---|---|---|
+| `log_bin` | `ON` | `ON` | There is no binlog to read |
+| `binlog_format` | `ROW` | `ROW` | Changed rows cannot be identified |
+| `binlog_row_metadata` | **`FULL`** | **`MINIMAL`** | Events have no column names and no key |
+| `binlog_row_image` | `FULL` | `FULL` | Updates silently miss columns |
+| `binlog_row_value_options` | empty | empty | JSON columns arrive as diffs that cannot be applied |
 
-### MySQL GTID String Format
-
-```text
-GTID Set Format: "source_id:interval[, ...]"
-Example: "3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5"
+```sql
+SET GLOBAL binlog_row_metadata      = FULL;
+SET GLOBAL binlog_row_image         = FULL;
+SET GLOBAL binlog_row_value_options = '';
 ```
 
----
+Persist them in `my.cnf`. Events logged before `binlog_row_metadata` was changed keep the old form.
+**MariaDB** also needs `log_bin_compress = OFF`.
 
-## MariaDB Source Configuration
+### Binlog transaction compression
 
-MariaDB uses the same MySQL-protocol transport stack, but rustcdc exposes it as a first-class source identity through [`MariaDbSourceConfig`] and `RuntimeSourceConfig::mariadb(...)`.
+`binlog_transaction_compression = ON` (MySQL 8.0.20+) works without configuration. All rows of a
+compressed transaction share one `source.offset`, the end of its payload event.
 
-Use MariaDB when you need distinct checkpoint naming, source labeling, or runtime routing while keeping the same underlying binlog transport semantics as MySQL.
+### GTID positioning
+
+With `gtid_mode_enabled`, the connector resumes by GTID set instead of file and position. Use it
+when the source can fail over, because binlog coordinates are valid on one server only.
+
+The checkpoint holds the full executed set, such as
+`3E11FA47-71CA-11E1-9E33-C80AA9429562:1-500`. A seeded checkpoint must also be a set: a single
+`uuid:501` makes the server replay transactions 1 to 500.
+
+### Binlog retention and resume safety
+
+If the server has purged transactions the checkpoint has not consumed, resuming stops with an
+`Unrecoverable` error naming them. Set `binlog_expire_logs_seconds` longer than your longest
+expected downtime.
+
+## MariaDB source configuration
+
+`MariaDbSourceConfig` wraps `MysqlSourceConfig` with the same options. Events report the source type
+`mariadb`, and checkpoints use their own file name.
 
 ```rust
 use rustcdc::{MariaDbSourceConfig, RuntimeSourceConfig};
@@ -1110,130 +782,52 @@ let runtime_source = RuntimeSourceConfig::mariadb(source);
 # let _ = runtime_source;
 ```
 
-MariaDB requires `gtid_mode_enabled = false` for file-and-position resume. It emits `source_type() == "mariadb"` and uses MariaDB-specific checkpoint identifiers.
+`gtid_mode_enabled` must stay `false`: MariaDB resumes by file and position, and its transaction ids
+are not MySQL GTID sets. Verify binlog continuity before switching servers.
 
-Use `RuntimeSourceConfig::mariadb(...)` and a dedicated checkpoint namespace.
-MariaDB transaction IDs such as `0-1-12345` cannot be used as MySQL GTID sets.
-Verify binlog continuity before switching servers.
-
----
-
-## SQL Server Source Configuration
+## SQL Server source configuration
 
 | Field | Type | Default | Purpose |
 |---|---|---|---|
-| `host` | `String` | — | Host FQDN or IP. |
+| `host` | `String` | required | Host name or IP |
 | `port` | `u16` | 1433 | |
-| `user` | `String` | — | See [reader grants](@/docs/connectors/sqlserver.md). |
-| `password` | `SecretString` | — | |
-| `database` | `String` | — | CDC must be enabled on this database. |
-| `instance_name` | `Option<String>` | `None` | Named instance; `None` uses the default instance. |
-| `cdc_enabled` | `bool` | `true` | Require CDC to be enabled on the database, and fail connect if it is not. |
-| `table_include_list` | `Vec<String>` | `[]` | Allowlist of `"schema.table"` [glob patterns](#table-filter-patterns); takes precedence over the exclude list. |
-| `table_exclude_list` | `Vec<String>` | `[]` | Blocklist of `"schema.table"` [glob patterns](#table-filter-patterns). |
+| `user` | `String` | required | See [reader grants](@/docs/connectors/sqlserver.md) |
+| `password` | `SecretString` | required | See [Secrets](#secrets) |
+| `database` | `String` | required | CDC must be enabled on it |
+| `instance_name` | `Option<String>` | `None` | Named instance |
+| `cdc_enabled` | `bool` | `true` | Fail to connect when CDC is not enabled on the database |
+| `table_include_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to capture |
+| `table_exclude_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to leave out |
 | `transport` | `TransportConfig` | TLS | |
-| `conn_timeout_secs` | `u64` | 30 | Range 1–300. |
-| `prereq_pool_size` | `usize` | 4 | Concurrent connections used by prerequisite checks. Range 1–64. |
-| `stream_poll_interval_ms` | `u64` | 5 000 | Range 1–60 000. **See the latency note below.** |
-| `max_events_per_poll` | `usize` | 10 000 | Range 1–100 000. Per **capture instance**, not per poll; see below. |
+| `conn_timeout_secs` | `u64` | 30 | 1–300 |
+| `prereq_pool_size` | `usize` | 4 | Connections for prerequisite checks, 1–64 |
+| `stream_poll_interval_ms` | `u64` | 5 000 | 1–60 000. Bounds the latency, see below |
+| `max_events_per_poll` | `usize` | 10 000 | 1–100 000, per **capture instance** |
 
-> **⚠️ SQL Server CDC is polling-based, not event-driven.** p99 latency is approximately
-> `stream_poll_interval_ms` plus the CDC capture agent's own delay. Reduce the interval to
-> 500–1 000 ms for latency-sensitive workloads, and do not compare SQL Server latency numbers
-> against the log-based connectors as though they measured the same thing.
+> **SQL Server CDC is polling-based, not event-driven.** p99 latency is about
+> `stream_poll_interval_ms` plus the capture agent's own delay. For latency-sensitive workloads,
+> lower the interval to 500–1 000 ms.
 
-SQL Server rejects TRUNCATE on CDC-enabled tables. The connector installs no triggers.
+With *n* capture instances, one poll can buffer up to *n* × `max_events_per_poll` events. A very low
+value costs extra round trips but loses nothing.
 
-### How the LSN window is read across capture instances
-
-The connector reads one LSN window at a time and queries **every** capture instance in that
-window with its own `TOP (max_events_per_poll)`. Two consequences:
-
-* **Instances truncate at different positions.** When any instance returns a full page, the
-  window still holds rows the connector has not read. The only globally safe stopping point is
-  the *minimum* last-row position across the truncated instances; rows beyond it are dropped
-  from the batch and re-read on the next poll. The window is not advanced until the whole
-  window has actually been read, so a crash mid-window costs at most one window of duplicate
-  delivery — never a gap.
-* **A window can therefore yield more events than one poll returns.** With *n* capture
-  instances a single fill can buffer up to *n × max_events_per_poll* events, delivered a page
-  at a time. Setting `max_events_per_poll` very low relative to your write rate makes this the
-  normal case rather than the exception, which costs extra round trips.
-
-Evidence: `tests/sqlserver_window_truncation_integration.rs` drives two capture instances with
-`max_events_per_poll = 5` and asserts every row arrives.
+SQL Server rejects `TRUNCATE` on CDC-enabled tables.
 
 ### Adding a table to a running pipeline
 
-`sys.sp_cdc_enable_table` may be run at any time. Capture instances do not all begin at the
-same LSN, so a newly enabled one has a **capture floor** later than the stream's current
-position; the connector reads each instance from `max(window_start, its own floor)` and skips
-an instance entirely for windows that end before its floor. The next metadata refresh emits a
-`CREATE_TABLE` schema-change event for it.
+Run `sys.sp_cdc_enable_table` at any time. The connector reads the new capture instance from its
+first change and emits a `CREATE_TABLE` schema-change event at the next metadata refresh.
 
-This is not retention loss, though SQL Server raises the same error 313 (*"An insufficient
-number of arguments were supplied for the procedure or function"*) for both. A new instance's
-floor is handled silently; a floor that has advanced past a window the connector had not read
-means changes were purged, and is an `Unrecoverable` error naming the capture instance. See
-[Troubleshooting](@/docs/troubleshooting.md).
+If an instance's cleanup removes changes the connector has not read, the stream stops with an
+`Unrecoverable` error naming the instance. See [Troubleshooting](@/docs/troubleshooting.md).
 
-### AWS IAM database authentication for RDS and Aurora
+## Snowflake source configuration
 
-rustcdc does **not** depend on the AWS SDK. IAM auth works by supplying the token as a
-deferred secret: `SecretString::from_callback` (or a `SecretProvider`) mints one with
-`rds:generate-db-auth-token` — or `aws_config` + `aws_sdk_rds::auth` — and the connector
-resolves it when it needs a password.
+`SnowflakeSourceConfig` (feature `snowflake`) reads tables through the `CHANGES` clause; see
+[the Snowflake page](@/docs/snowflake.md).
 
-```rust,ignore
-// The callback runs per connection, so each one gets a token minted moments earlier.
-let password = SecretString::from_callback("rds-iam", || {
-    Ok(generate_rds_auth_token(&host, port, &user)?)   // your AWS SDK call
-});
-```
-
-Set `auth_mode = AwsIamToken` as well: it makes TLS mandatory (`connect()` refuses a plaintext
-transport), because the token is a bearer credential an observer could replay.
-
-How each connector re-resolves the token:
-
-- **PostgreSQL** resolves the secret for *every* connection, including each replication
-  reconnect. Nothing to configure.
-- **MySQL / MariaDB**: `mysql_async` has no per-connection credential hook, so a pool would
-  reuse the password it was built with. `auth_mode = AwsIamToken` therefore **disables
-  pooling** and opens a freshly authenticated connection per request (logged at INFO). The
-  cost is a handshake per connection, small at a CDC connector's request rate. A static
-  password keeps the pool.
-- **SQL Server** has no IAM mode: RDS for SQL Server does not offer IAM database
-  authentication. Azure SQL's Entra ID tokens go in the password field as an ordinary deferred
-  secret, resolved per connection.
-
-The token is checked only when a connection is **established**, so an expired token surfaces
-at the next reconnect, not on a timer.
-
-### SQL Server Connection String Format
-
-```text
-sqlserver://user:password@host:port;database=dbname;TrustServerCertificate=no;Encrypt=yes
-```
-
----
-
-## Snowflake Source Configuration
-
-`SnowflakeSourceConfig` — feature `snowflake`. Reads through the **`CHANGES` clause**, not
-through Snowflake Streams; [the Snowflake page](@/docs/snowflake.md) has the reasoning, which
-comes down to Streams requiring a write to the source account to advance and turning a crash
-into silent data loss.
-
-Two things are unlike every other connector here.
-
-**You supply the transport.** Snowflake speaks no wire protocol this crate could implement,
-so `SnowflakeSource::new` takes an `Arc<dyn SnowflakeQueryExecutor>` — your HTTPS + key-pair
-JWT client, or an existing driver. The feature adds **no dependencies**.
-
-**There is no `RuntimeSourceConfig::Snowflake`.** That enum holds fully serializable
-configuration, and a transport object is not. Register the source instead, which is the same
-path a third-party connector takes and gets the same runtime guarantees:
+You supply the transport as an `Arc<dyn SnowflakeQueryExecutor>`, such as an HTTPS client or an
+existing driver, and register the source instead of using a `RuntimeSourceConfig` variant:
 
 ```rust,ignore
 // Needs a live Snowflake account and your own executor, so it cannot run as a doctest.
@@ -1243,81 +837,48 @@ runtime.register_source(Box::new(SnowflakeSource::new(snowflake_config, executor
 
 | Field | Type | Default | Purpose |
 |---|---|---|---|
-| `database` | `String` | — | Database holding the tracked tables. |
-| `schema` | `String` | — | Schema holding the tracked tables. |
-| `tables` | `Vec<String>` | `[]` | Tables to capture, named within `schema`. Each needs `CHANGE_TRACKING = TRUE`. |
-| `primary_keys` | `HashMap<String, Vec<String>>` | `{}` | Key columns per table. Required for a snapshot; without one, events carry no key. |
-| `append_only` | `bool` | `false` | Use `INFORMATION => APPEND_ONLY` — cheaper, but deletes and updates are silently absent. |
-| `poll_interval_ms` | `u64` | 30 000 | Window length. A **cost** dial as much as a latency one; see below. |
-| `max_events_per_poll` | `usize` | 10 000 | Soft cap: warns rather than truncating, because a truncated window would skip tables. |
-| `snapshot_chunk_size` | `usize` | 10 000 | Rows per keyset-paginated snapshot chunk. |
-| `table_include_list` | `Vec<String>` | `[]` | Allowlist of `"schema.table"` [glob patterns](#table-filter-patterns). An excluded table is never queried at all. |
-| `table_exclude_list` | `Vec<String>` | `[]` | Blocklist of `"schema.table"` [glob patterns](#table-filter-patterns). |
-| `source_name` | `String` | `"snowflake"` | `Event::source.source_name` for this connector's events. |
+| `database` | `String` | required | Database with the tables |
+| `schema` | `String` | required | Schema with the tables |
+| `tables` | `Vec<String>` | required | Table names within `schema`, at least one. Each needs `CHANGE_TRACKING = TRUE` |
+| `primary_keys` | `HashMap<String, Vec<String>>` | `{}` | Key columns per table. Required for a snapshot; without them events carry no key |
+| `append_only` | `bool` | `false` | Cheaper, but updates and deletes are silently absent |
+| `poll_interval_ms` | `u64` | 30 000 | Shortest time between two reads. Must be > 0. See below |
+| `max_events_per_poll` | `usize` | 10 000 | Logs a warning past this; it does not truncate |
+| `snapshot_chunk_size` | `usize` | 10 000 | Rows per snapshot chunk |
+| `table_include_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to capture. Other tables are not queried |
+| `table_exclude_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to leave out |
+| `source_name` | `String` | `"snowflake"` | `Event::source.source_name` |
 
-### Identifiers are used exactly as written
+**Identifiers are used as written.** Snowflake stores an unquoted name in upper case, so a table
+created as `orders` is `"ORDERS"` here. The same applies to `primary_keys`.
 
-Snowflake folds an unquoted identifier to **upper** case, and this connector quotes whatever
-you configure. A table created as `orders` is `ORDERS` on the server, so `tables = ["ORDERS"]`
-finds it and `tables = ["orders"]` does not. The same applies to `primary_keys` columns, which
-are matched against result-set column names — also folded.
-
-### Prerequisites
+**Enable change tracking first**, with a retention longer than the longest outage and the whole
+snapshot:
 
 ```sql
 ALTER TABLE analytics.public.orders SET CHANGE_TRACKING = TRUE;
--- Retention must exceed the longest outage the pipeline has to survive.
 ALTER TABLE analytics.public.orders SET DATA_RETENTION_TIME_IN_DAYS = 7;
 ```
 
-Change tracking only records changes made **after** it is enabled, and a window whose start
-has fallen outside retention makes the query fail. rustcdc reports that as data loss with the
-remedy named, rather than restarting from the current time and hiding it.
+A read that starts outside the retention fails as data loss; it never restarts from the current
+time.
 
-### The poll interval is a cost and a fidelity dial
+**`poll_interval_ms` sets cost and detail.** Every poll uses a billed warehouse. `CHANGES` reports
+the net effect of an interval: a row updated three times yields one event, and a row inserted and
+deleted yields none.
 
-Every poll runs queries on a warehouse that bills by the second it is awake — unlike the
-log-based connectors, where an idle stream costs nothing. The interval also decides how much
-detail survives: `CHANGES` reports the **net effect** of the window, so a row updated three
-times inside one window yields one event, and a row inserted and then deleted inside it yields
-none at all. Shorter windows report more; they also cost more.
+*Limits:* no transaction metadata, no source order within an interval, no truncate events and no
+schema-change events.
 
-### What the event stream cannot carry
+## Checkpoint configuration
 
-| | |
+| Store | Use it for |
 |---|---|
-| `Event::transaction` | always `None` — `CHANGES` has no transaction id and no commit grouping |
-| Intermediate row versions | collapsed within a window; see above |
-| Source order within a window | none exists; events are sorted by `METADATA$ROW_ID` so a re-read is byte-identical |
-| `Operation::Truncate` | not reported |
-| Schema-change events | not reported — this connector does no DDL capture |
-
-### Snapshot and handoff
-
-The initial load reads `SELECT … AT(TIMESTAMP => T)` in keyset-paginated chunks and the stream
-opens its first window at the same `T`. Because Snowflake's time travel serves every chunk from
-one table version, the two phases meet exactly: there is **no overlap window and no watermark
-bracket**, which every other connector in this crate needs. The trade is that `T` must stay
-inside retention for the whole snapshot.
-
----
-
-## Checkpoint Configuration
-
-### InMemoryCheckpoint
-
-**Use Case:** Development, testing, single-machine deployments (volatile)
-
-```rust
-use rustcdc::checkpoint::InMemoryCheckpoint;
-
-let checkpoint = InMemoryCheckpoint::default();
-// Keeps checkpoint in memory; lost on process restart
-```
+| `InMemoryCheckpoint` | Tests. Lost on restart |
+| `FileCheckpoint` | One machine with a persistent disk |
+| Your own `Checkpoint` implementation | High availability or central state |
 
 ### FileCheckpoint
-
-**Use Case:** Local machine deployments; single-machine production (persistent but not HA)
 
 ```rust
 use rustcdc::checkpoint::FileCheckpoint;
@@ -1327,19 +888,10 @@ let checkpoint = FileCheckpoint::new("/var/rustcdc/checkpoints");
 // Stores checkpoint in JSON file; atomically updated via write-rename.
 ```
 
-File permissions are enforced at load time: if the checkpoint file on disk has
-mode bits accessible to group or other (e.g. 0o644), the load is rejected with
-a `CheckpointError`. This protects connection credentials embedded in the
-checkpoint from unauthorized access. Do not set a mode wider than 0o600.
+The file is `checkpoint_<source_type>.json` in that directory, for example
+`checkpoint_postgres.json`. It is replaced atomically. A file that group or others can access (mode
+wider than `0o600`) is rejected with a `CheckpointError`.
 
-**File Location Format:**
-```text
-/var/rustcdc/checkpoints/checkpoint_postgres.json
-/var/rustcdc/checkpoints/checkpoint_mysql.json
-/var/rustcdc/checkpoints/checkpoint_sqlserver.json
-```
-
-**File Content Example:**
 ```json
 {
   "checkpoint_format_version": 1,
@@ -1353,24 +905,9 @@ checkpoint from unauthorized access. Do not set a mode wider than 0o600.
 }
 ```
 
-**Checkpoint Format Version Policy:**
-- `checkpoint_format_version = 1` is the current write format.
-- `checkpoint_format_version` is required for all file checkpoints.
-- Unknown or missing versions are rejected at load time.
-- rustcdc intentionally enforces fail-closed checkpoint decoding for format safety.
-
-**Integrity:**
-
-`content_checksum` is a SHA-256 over the other fields. It is verified on every load, and a
-mismatch is a hard error rather than a resume.
-
-This matters because checkpoint corruption is otherwise **silent**. A flipped bit in an LSN
-or binlog position does not fail to parse — it resumes capture from a *wrong* position,
-skipping events with no error raised anywhere.
-
-The practical consequence: **checkpoint files cannot be edited or generated by hand.** For
-disaster recovery use the bundled seeding tool, which computes the checksum, writes
-atomically, applies the required file mode and fsyncs the parent directory:
+A missing or unknown `checkpoint_format_version`, or a wrong checksum, fails the load, because a
+corrupt position would silently skip events. Checkpoints therefore **cannot be edited by hand**. To
+seed one for disaster recovery, use the example tool or `FileCheckpoint::restore_from_record`:
 
 ```bash
 cargo run --example seed_checkpoint --features postgres -- \
@@ -1380,36 +917,15 @@ cargo run --example seed_checkpoint --features postgres -- \
   --offset '{"lsn": 281474976711680, "slot_name": "rustcdc_postgres_new"}'
 ```
 
-Programmatically, the same operation is `FileCheckpoint::restore_from_record`.
+### Custom durable checkpoint backend
 
-### Custom Durable Checkpoint Backend
+Implement the `Checkpoint` trait. A shared store must reject stale writes atomically. Implement
+`ensure_active` as a local, non-blocking check to stop polling and confirming after ownership is
+lost; a request already in flight can still finish.
 
-A shared checkpoint store can implement `Checkpoint::ensure_active` to stop new polls
-and source confirmations after ownership loss. Keep this check local and nonblocking.
-The store must also reject stale writes atomically. An in-flight request can still finish.
+## Observability configuration
 
-**Use Case:** High-availability or centralized checkpoint management
-
-rustcdc ships `FileCheckpoint` and `InMemoryCheckpoint`.
-For HA or centralized state, implement the `Checkpoint` trait against your
-own storage backend (for example PostgreSQL, Redis, object storage, or a
-platform metadata service).
-
----
-
-## Observability Configuration
-
-### NoOp Observability (Default)
-
-```rust,ignore
-use rustcdc::{RuntimeConfig, RuntimeObservability};
-
-// Metrics and tracing are disabled by default via explicit runtime observability options.
-let config = RuntimeConfig::new(...)
-  .with_observability(RuntimeObservability::default());
-```
-
-### OpenTelemetry Observability
+Nothing is exported by default. With the `metrics` feature, export through OpenTelemetry:
 
 ```rust,ignore
 // Requires --features metrics. `RuntimeConfig::new(...)` stands in for your own
@@ -1435,161 +951,66 @@ let config = RuntimeConfig::new(...)
   );
 ```
 
-### Runtime Admin Metrics (`CdcRuntime::admin_metrics_prometheus()`)
+`runtime.admin_snapshot()`, `admin_snapshot_json()` and `admin_metrics_prometheus()` expose state,
+counters and Prometheus text for your own endpoints.
+
+### Runtime admin metrics (`CdcRuntime::admin_metrics_prometheus()`)
 
 | Metric | Type | Description |
-|--------|------|-------------|
-| `rustcdc_runtime_readiness` | Gauge | Runtime readiness (1 ready, 0 not ready) |
-| `rustcdc_runtime_liveness` | Gauge | Runtime liveness (1 alive, 0 stopped) |
-| `rustcdc_runtime_buffer_depth` | Gauge | Buffered events waiting for delivery |
-| `rustcdc_runtime_in_flight_events` | Gauge | Delivered but uncommitted events |
-| `rustcdc_runtime_events_polled_total` | Counter | Total events delivered by runtime batches |
-| `rustcdc_runtime_events_committed_total` | Counter | Total acknowledged and checkpointed events |
-| `rustcdc_runtime_events_deduplicated_total` | Counter | Total events suppressed by idempotency guard |
-| `rustcdc_runtime_events_skipped_total` | Counter | Events permanently dropped by `TransformErrorPolicy::Skip`. **Any non-zero value means data was lost** — the checkpoint advances past skipped events, so they are never replayed. Alert on any increase. |
-| `rustcdc_runtime_idempotency_evictions_total` | Counter | Fingerprints evicted because the idempotency window filled. Growing steadily means the window is too small for this deployment's replay distance; raise `IdempotencyOptions::capacity`. |
-| `rustcdc_runtime_idempotency_unidentifiable_total` | Counter | Events passed through undeduplicated because they carry neither transaction metadata nor a resolvable primary key. Expected for keyless tables. |
-| `rustcdc_transform_rules_unmatched` | Gauge | Configured transform rules that have never matched an event, one series per rule (`transform`, `kind`, `rule` labels). **Emitted only when a rule is unmatched**, so its absence is the healthy state and `rustcdc_transform_rules_unmatched > 0` is a complete alert rule. A masking rule that never fires means a column is shipping in clear text; a routing rule that never fires means events are going to the default destination. Only meaningful after real traffic — every rule is unmatched before the first event. |
-| `rustcdc_runtime_health` | Gauge | Derived health verdict, one series per `verdict` label. **`rustcdc_runtime_health{verdict="stalled"} == 1` is the alert rule** — `state` alone cannot distinguish healthy-idle from stalled. |
-| `rustcdc_runtime_checkpoint_age_ms` | Gauge | Age of last durable checkpoint |
-| `rustcdc_runtime_replication_lag_ms` | Gauge | Estimated source lag in milliseconds |
-| `rustcdc_replication_slot_lag_bytes` | Gauge | PostgreSQL replication slot WAL lag (`pg_current_wal_lsn - confirmed_flush_lsn`). **The single most operationally critical PostgreSQL signal**: a monotonically growing value means the slot is pinning WAL on the primary until the disk fills. Page on sustained growth. Sampled on a timer that does **not** depend on the pipeline being caught up — a sampler tied to the idle-advance path would go stale exactly while the pipeline was behind, which is when the value matters most. The cadence follows `slot_idle_advance_interval_ms`, or 15 s when idle advance is disabled, unless `slot_state_sample_interval_ms` is set. |
-| `rustcdc_replication_slot_wal_status` | Gauge | The slot's `wal_status`, one-hot over `status` = `reserved`, `extended`, `unreserved`, `lost`. Page on `unreserved`: the slot is lost at the next checkpoint unless the pipeline catches up. Kept across a reconnect; `lost` once the source refuses the slot. |
-| `rustcdc_replication_slot_safe_wal_size_bytes` | Gauge | The slot's `safe_wal_size`; negative once `unreserved`, absent when `max_slot_wal_keep_size` is unlimited. |
-| `rustcdc_replication_slot_spill_transactions_total` | Counter | Transactions decoding for the slot spilled to the primary's disk (`pg_stat_replication_slots.spill_txns`), read with each slot sample. The server's cumulative value, reset by `pg_stat_reset_replication_slot`. |
-| `rustcdc_replication_slot_spill_bytes_total` | Counter | Bytes decoding for the slot spilled to the primary's disk (`spill_bytes`). |
-| `rustcdc_replication_slot_stream_transactions_total` | Counter | In-progress transactions the primary streamed instead of spilling (`stream_txns`). |
-| `rustcdc_replication_slot_stream_bytes_total` | Counter | Bytes of in-progress transactions streamed (`stream_bytes`). |
-| `rustcdc_replication_slot_memory_exceeded_total` | Counter | Times decoding outgrew `logical_decoding_work_mem` (`mem_exceeded_count`). PostgreSQL 19+; absent before. |
-| `rustcdc_runtime_source_capability` | Gauge | Connector capability flags, one series per `capability` label |
+|---|---|---|
+| `rustcdc_runtime_readiness` | Gauge | 1 when ready |
+| `rustcdc_runtime_liveness` | Gauge | 1 when alive, 0 when stopped |
+| `rustcdc_runtime_health` | Gauge | One series per `verdict`. **Alert on `{verdict="stalled"} == 1`** |
+| `rustcdc_runtime_stall_cause` | Gauge | Present only while stalled. `cause` is `source_position_lost`, `unconfirmed_source_position`, `delivery_failing`, `poll_loop_not_turning` or `consumer_not_acknowledging` |
+| `rustcdc_runtime_poll_age_ms` | Gauge | Time since the last poll returned |
+| `rustcdc_runtime_delivery_age_ms` | Gauge | Time since the last delivery |
+| `rustcdc_runtime_checkpoint_age_ms` | Gauge | Age of the last durable checkpoint |
+| `rustcdc_runtime_replication_lag_ms` | Gauge | Estimated source lag |
+| `rustcdc_runtime_buffer_depth` | Gauge | Events waiting for delivery |
+| `rustcdc_runtime_in_flight_events` | Gauge | Events delivered but not committed |
+| `rustcdc_runtime_events_polled_total` | Counter | Events delivered in batches |
+| `rustcdc_runtime_events_committed_total` | Counter | Events acknowledged and checkpointed |
+| `rustcdc_runtime_events_deduplicated_total` | Counter | Events suppressed as duplicates |
+| `rustcdc_runtime_events_skipped_total` | Counter | Events dropped by `TransformErrorPolicy::Skip` or `ValidationErrorPolicy::Quarantine`. **Any increase is data loss** |
+| `rustcdc_runtime_idempotency_evictions_total` | Counter | Fingerprints evicted. Steady growth means `IdempotencyOptions::capacity` is too small |
+| `rustcdc_runtime_idempotency_unidentifiable_total` | Counter | Events passed without a duplicate check, as for tables without a key |
+| `rustcdc_transform_rules_unmatched` | Gauge | One series per transform rule that never matched (`transform`, `kind`, `rule`). Alert on `> 0` after real traffic: an unmatched mask rule can mean a column in clear text |
+| `rustcdc_streamed_transactions_open` | Gauge | Streamed transactions waiting for their commit |
+| `rustcdc_streamed_transaction_bytes` | Gauge | Bytes they hold, by `store` (`memory`, `disk`) |
+| `rustcdc_replication_slot_lag_bytes` | Gauge | WAL the PostgreSQL slot retains. **Page on sustained growth**: the primary's disk fills |
+| `rustcdc_replication_slot_wal_status` | Gauge | One series per `status`: `reserved`, `extended`, `unreserved`, `lost`. Page on `unreserved` |
+| `rustcdc_replication_slot_safe_wal_size_bytes` | Gauge | WAL left before the slot is lost; negative once `unreserved`, absent without `max_slot_wal_keep_size` |
+| `rustcdc_replication_slot_spill_transactions_total` | Counter | Transactions the primary spilled to disk |
+| `rustcdc_replication_slot_spill_bytes_total` | Counter | Bytes it spilled |
+| `rustcdc_replication_slot_stream_transactions_total` | Counter | Transactions it streamed instead |
+| `rustcdc_replication_slot_stream_bytes_total` | Counter | Bytes it streamed |
+| `rustcdc_replication_slot_memory_exceeded_total` | Counter | Times decoding exceeded `logical_decoding_work_mem` (PostgreSQL 19+) |
+| `rustcdc_runtime_source_capability` | Gauge | One series per `capability` |
 
-### OpenTelemetry Exported Metrics (`OTelMetricsCollector`)
+### OpenTelemetry exported metrics (`OTelMetricsCollector`)
 
 | Metric | Type | Description |
-|--------|------|-------------|
-| `rustcdc.events.processed` | Counter | Total events successfully processed |
-| `rustcdc.events.filtered` | Counter | Events dropped by transform pipeline |
-| `rustcdc.errors` | Counter | Total errors encountered |
-| `rustcdc.checkpoint.committed_count` | Counter | Total events committed to checkpoint |
-| `rustcdc.replication_lag_ms` | Gauge | Estimated replication lag in milliseconds |
-| `rustcdc.replication_lag_events` | Gauge | Estimated events not yet consumed |
-| `rustcdc.checkpoint_offset` | Gauge | Current checkpoint offset (source-specific encoding) |
-| `rustcdc.buffer_size` | Gauge | Current buffered event count |
-| `rustcdc.snapshot_progress` | Gauge | Current snapshot completion percentage |
-| `rustcdc.event_processing_duration` | Histogram | Event processing latency (ms) |
-| `rustcdc.checkpoint_commit_duration` | Histogram | Checkpoint commit latency (ms) |
+|---|---|---|
+| `rustcdc.runtime.events_polled` | Counter | Events polled |
+| `rustcdc.runtime.events_committed` | Counter | Events committed to the checkpoint |
+| `rustcdc.runtime.errors` | Counter | Errors |
+| `rustcdc.runtime.replication_lag_ms` | Gauge | Estimated lag |
+| `rustcdc.runtime.replication_lag_events` | Gauge | Estimated events not yet consumed |
+| `rustcdc.replication_slot_lag_bytes` | Gauge | WAL the PostgreSQL slot retains |
+| `rustcdc.runtime.event_processing_duration_ms` | Histogram | Event processing time |
+| `rustcdc.runtime.checkpoint_commit_duration_ms` | Histogram | Checkpoint commit time |
 
 ### Logging
 
-The library logs through [`tracing`](https://docs.rs/tracing) and installs no subscriber: your
-application's subscriber decides the format (text or JSON) and the filter. With
+The library logs through [`tracing`](https://docs.rs/tracing) and installs no subscriber. With
 `tracing-subscriber`'s `EnvFilter`:
 
 ```bash
 export RUST_LOG=rustcdc=info,rustcdc::source=debug
 ```
 
----
+### Which values should I tune first?
 
-## Production Recommendations
-
-### Checkpoint Store Selection
-
-| Scenario | Recommendation | Rationale |
-|----------|---|----------|
-| Single machine, restarts acceptable | FileCheckpoint | Simple, no external dependencies |
-| HA cluster, centralized state | Custom `Checkpoint` backend | Integrates with your existing HA metadata store |
-| Development/testing | InMemoryCheckpoint | Fast iteration; ephemeral OK |
-
-### Buffer Size Tuning
-
-```text
-Throughput-Focused (High Latency Acceptable):
-  max_buffer_size = 100_000
-  max_poll_wait_ms = 5_000
-  → Batches large groups; fewer commits
-
-Latency-Focused (Lower Throughput):
-  max_buffer_size = 10_000
-  max_poll_wait_ms = 1_000
-  → Frequent commits; sub-second latency
-
-Balanced:
-  max_buffer_size = 50_000
-  max_poll_wait_ms = 2_000
-```
-
-These profiles are starting points, not measurements; [Performance](@/docs/performance.md)
-measures the pipeline end to end.
-
-### Connector Scaling Envelopes
-
-Use these as baseline production profiles, then tune with real workload evidence.
-
-**SQL Server connector tuning (`SqlServerSourceConfig`):**
-
-| Profile | `prereq_pool_size` | `stream_poll_interval_ms` | `max_events_per_poll` | Suggested Use |
-|---|---:|---:|---:|---|
-| Low-latency | 4 | 250 | 5000 | Near-real-time dashboards, lower throughput |
-| Balanced (default-ish) | 4-8 | 1000 | 10000-20000 | General production workloads |
-| Throughput-heavy | 8-16 | 2000-5000 | 20000-50000 | Backfills, bursty write workloads |
-
-**PostgreSQL connector tuning (`PostgresSourceConfig`):**
-
-| Profile | `stream_poll_interval_ms` | `max_events_per_poll` | Suggested Use |
-|---|---:|---:|---|
-| Low-latency | 10-25 | 250-500 | Interactive workloads where update freshness is prioritized |
-| Balanced (default-ish) | 50-250 | 1000-5000 | General production workloads |
-| Throughput-heavy | 250-1000 | 5000-20000 | Backfills, high sustained ingest |
-
-**MySQL connector tuning (`MysqlSourceConfig`):**
-
-| Profile | `stream_poll_interval_ms` | `max_events_per_poll` | Suggested Use |
-|---|---:|---:|---|
-| Low-latency | 10-25 | 250-500 | Interactive workloads where update freshness is prioritized |
-| Balanced (default-ish) | 50-250 | 1000-5000 | General production workloads |
-| Throughput-heavy | 250-1000 | 5000-20000 | Backfills, high sustained ingest |
-
-For sustained saturation, combine connector tuning with runtime delivery controls (`RuntimeOptions.max_buffer_size`, `RuntimeOptions.max_poll_wait_ms`) and horizontal partitioning.
-
-### TLS Best Practices
-
-```rust
-use rustcdc::TransportConfig;
-
-// Recommended: explicit CA bundle in production.
-let transport =
-    TransportConfig::tls_with_ca_cert_path(Some("/etc/ssl/certs/company-ca.pem".to_string()));
-
-// Also valid: rely on system trust store.
-let transport = TransportConfig::tls();
-
-// Testing/air-gapped fallback only: disable certificate + hostname verification.
-let transport = TransportConfig::tls_insecure_skip_verify();
-
-// Plaintext: only for trusted private networks or local integration testing.
-// Credentials and event data are transmitted unencrypted.
-let transport = TransportConfig::plaintext();
-```
-
-Connector config helpers provide explicit transport selection APIs:
-
-```rust,ignore
-// Requires the mysql, postgres and sqlserver features together.
-let mysql_cfg = MysqlSourceConfig::default().with_plaintext_transport();
-let pg_cfg = PostgresSourceConfig::default().with_plaintext_transport();
-let mssql_cfg = SqlServerSourceConfig::default().with_plaintext_transport();
-
-let mysql_tls = mysql_cfg.with_tls_transport();
-```
-
-### Monitoring Checklist
-
-- [ ] Alert on `rustcdc_runtime_replication_lag_ms > 30000` (30s)
-- [ ] Alert on `rustcdc_runtime_liveness == 0`
-- [ ] Alert on `rustcdc_runtime_checkpoint_age_ms > 10000`
-- [ ] Alert on `rustcdc_runtime_events_polled_total` trend deviation > 20%
-- [ ] Dashboard: Replication lag trend over 24h
-- [ ] Dashboard: Event processing rate (events/sec)
-- [ ] Dashboard: Checkpoint commit latency distribution
-
+Raise `max_buffer_size` and the source's `max_events_per_poll` for throughput; lower
+`max_poll_wait_ms` and the source's `stream_poll_interval_ms` for latency.
+[Performance](@/docs/performance.md) has measurements.

@@ -1,28 +1,21 @@
-//! Confluent Schema Registry integration for rustcdc, backed by the [`schemreg`] crate.
+//! Schema registry codecs, backed by the [`schemreg`] crate.
 //!
-//! # Overview
+//! | Encoder | Decoder | Wire format |
+//! |---|---|---|
+//! | [`ConfluentAvroEncoder`] | [`ConfluentAvroDecoder`] | Confluent-framed Avro |
+//! | [`ConfluentJsonSchemaEncoder`] | [`ConfluentJsonSchemaDecoder`] | Confluent-framed JSON Schema |
+//! | [`ConfluentProtobufEncoder`] | [`ConfluentProtobufDecoder`] | Confluent-framed Protobuf |
 //!
-//! This module provides two rustcdc-specific adapters on top of `schemreg`:
+//! The `apicurio` feature adds the configuration for an Apicurio registry, and the `glue` feature
+//! adds codecs for AWS Glue Schema Registry. The HTTP client, caching, wire format and subject
+//! naming come from `schemreg`; the types needed to configure them are re-exported here.
 //!
-//! | Type | Purpose |
-//! |---|---|
-//! | [`ConfluentAvroEncoder`] | Implements [`EventEncoder`] — serialises a CDC [`Event`] to Confluent-framed Avro |
-//! | [`ConfluentAvroDecoder`] | Deserialises Confluent-framed Avro bytes back to a CDC [`Event`] |
+//! # Avro keys
 //!
-//! Everything else (HTTP client, caching, wire format, subject naming) is provided directly by
-//! `schemreg` and re-exported here for convenience.
-//!
-//! # Debezium compatibility
-//!
-//! Debezium's Avro converter registers a **separate key schema** per topic
-//! (`{topic}-key`) using a record with a single `key: ["null", "string"]` field.
-//! [`ConfluentAvroEncoder`] mirrors this exactly:
-//!
-//! - The **value** subject is resolved via [`SubjectNameStrategy`].
-//! - The **key** subject uses the same strategy with [`EncodeTarget::Key`], carrying
-//!   the [`KEY_AVRO_SCHEMA`] constant.
-//!
-//! Both are registered (or looked up) at encoder construction time.
+//! [`ConfluentAvroEncoder`] registers or looks up two schemas when it is built: the value schema,
+//! and [`KEY_AVRO_SCHEMA`] under the subject the same [`SubjectNameStrategy`] gives for
+//! [`EncodeTarget::Key`] (`{topic}-key` by default). The key record has one field, `key`, which
+//! holds the primary key as JSON text.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,8 +47,8 @@ const CONFLUENT_CONTENT_TYPE: &str = "application/vnd.kafka+avro";
 
 /// Avro schema for the primary-key envelope produced by [`ConfluentAvroEncoder::encode_key`].
 ///
-/// Mirrors Debezium\'s key schema: a record with a single `key` field that is
-/// a nullable string carrying the JSON-encoded primary key.
+/// A record with one nullable string field, `key`, that holds the primary key as JSON text. It is
+/// not the schema Debezium registers, which has one field per key column.
 pub const KEY_AVRO_SCHEMA: &str = r#"{
   "type": "record",
   "name": "EventKey",
@@ -523,10 +516,8 @@ impl SchemaRegistryConfig {
     /// Constructs the underlying HTTP client and wraps it with an in-memory LRU
     /// cache. Does **not** make any network connections.
     pub fn build(&self) -> Result<CachedSchemaRegistry<ConfluentSchemaRegistry>> {
-        // Exhaustive destructuring — no `..` rest pattern. Adding a field to
-        // `SchemaRegistryConfig` breaks the build here until it is either wired into the
-        // client or explicitly bound to `_` with a reason. A transport option that silently
-        // stops taking effect is the same defect `as_schema_registry_config` shipped with.
+        // Exhaustive destructuring, no `..`: a field added to `SchemaRegistryConfig` breaks the
+        // build here until it is wired into the client or bound to `_` with a reason.
         let Self {
             url,
             // Encoder-side, not transport: subject naming and registration policy are read
@@ -643,9 +634,8 @@ struct SchemaSet {
 ///
 /// # Errors
 ///
-/// [`Error::ConfigError`] for a format rustcdc has no schemas for. `SchemaType` is
-/// `#[non_exhaustive]` in `schemreg`, and quietly falling back to the Avro schemas is
-/// precisely the defect this indirection exists to prevent.
+/// [`Error::ConfigError`] for a format rustcdc has no schemas for: `SchemaType` is
+/// `#[non_exhaustive]` in `schemreg`, and the Avro schemas would be a silent wrong answer.
 fn schema_set_for(schema_type: SchemaType) -> Result<SchemaSet> {
     Ok(match schema_type {
         SchemaType::Avro => SchemaSet {
@@ -692,31 +682,13 @@ fn resolution_for(auto_register: bool) -> ::schemreg::SchemaResolution {
     }
 }
 
-/// Enforce `auto_register = false` for an encoder whose subject resolution registers.
+/// Enforce `auto_register = false` for an encoder whose subject resolution is `schemreg`'s.
 ///
-/// # Why this exists
-///
-/// `SchemaRegistryConfig::auto_register = false` means *"require the schemas to already
-/// exist"*. [`ConfluentAvroEncoder`] has always honoured it, because it resolves both
-/// subjects itself at construction. The JSON Schema and Protobuf encoders delegate subject
-/// resolution to `schemreg`, which through 0.4 had no lookup-only mode — its resolution
-/// path was `register_schema` unconditionally — so the setting was **silently ignored** by
-/// both. An operator who set it got schemas registered anyway, and none of the
-/// schema-identity checking the setting exists to buy.
-///
-/// **schemreg 0.5 closed the registration half.** Both encoders are now built with
-/// [`SchemaResolution::LookupOnly`](::schemreg::SchemaResolution::LookupOnly), so no
-/// registration is attempted at all and the encoder needs only `Subject:Read`. A
-/// read-only producer principal is now a supported configuration rather than something
-/// the setting merely appeared to offer.
-///
-/// This check remains, and is deliberately *stronger* than lookup-only resolution. Lookup
-/// asks the registry "is this content registered?" and takes the id it reports; this
-/// additionally asserts that the schema stored under the subject is byte-identical to the
-/// one rustcdc will write. That is the silent-corruption path worth closing: Avro binary
-/// is positional and untagged, so a consumer resolving a stamped id to a *different*
-/// schema does not get an error — it gets shifted fields and plausible-looking wrong
-/// values. Failing at startup, naming the subject, is the whole point.
+/// [`SchemaResolution::LookupOnly`](::schemreg::SchemaResolution::LookupOnly) already keeps
+/// the encoder from registering, so it needs only `Subject:Read`. This is stronger: it asserts that
+/// the schema stored under the subject is the one rustcdc will write. A consumer that resolves a
+/// stamped id to a different schema can get plausible wrong values instead of an error, so the
+/// mismatch fails at startup and names the subject.
 async fn assert_subjects_preregistered<C>(
     registry: &C,
     config: &SchemaRegistryConfig,
@@ -903,27 +875,16 @@ fn is_not_found(error: &::schemreg::SchemaRegError) -> bool {
 
 /// Reject a registry schema that is not the one the encoder will write with.
 ///
-/// # Why this is not optional
+/// The Confluent wire format stamps a *schema id*; the payload bytes are whatever the producer
+/// encoded. **Avro binary carries no field names or types**, so decoding it with a different schema
+/// does not fail: it yields shifted fields and plausible values.
 ///
-/// The Confluent wire format stamps a *schema id*; the payload bytes are whatever the
-/// producer actually encoded. If the two disagree, a consumer resolves the id to the
-/// registry's schema and decodes the producer's bytes with it.
+/// Comparison tolerates representation but not structure:
 ///
-/// **Avro binary carries no field names or types** — it is positional and untagged. A
-/// mismatch therefore does not fail to decode. It silently yields shifted fields and
-/// values that look entirely plausible, which is the worst possible outcome and one that
-/// surfaces arbitrarily far downstream.
-///
-/// Comparison is per format, and in each case tolerant of representation but not of
-/// structure:
-///
-/// - **Avro** — the **parsing canonical form** (RFC-style: strips docs, aliases and
-///   default values, normalises ordering), so a registry copy differing only in formatting
-///   or in field ordering within the JSON is accepted.
-/// - **JSON Schema** — parsed to `serde_json::Value` and compared structurally, so
-///   whitespace and key ordering do not matter.
-/// - **Protobuf** — the registry stores `.proto` source, so comparison is on the source
-///   with comments and redundant whitespace stripped.
+/// - **Avro** — the **parsing canonical form** (strips docs, aliases and default values, normalises
+///   ordering).
+/// - **JSON Schema** — parsed to `serde_json::Value` and compared structurally.
+/// - **Protobuf** — the `.proto` source with comments and redundant whitespace stripped.
 fn assert_registry_schema_matches(
     subject: &str,
     registry_schema: &str,
@@ -1213,39 +1174,26 @@ impl EventEncoder for ConfluentAvroEncoder {
 
     /// Encode the primary key as Confluent-framed Avro bytes (key channel).
     ///
-    /// Always returns `Ok(Some(bytes))` — a framed `EventKey` record. Keyless events
-    /// (TRUNCATE, SCHEMA_CHANGE, tables with no primary key) produce
-    /// `EventKey { key: null }`, matching Debezium's behaviour, rather than no key at all:
-    /// the framing is uniform so a consumer decodes every record the same way.
+    /// `None` for an event without a key (TRUNCATE, SCHEMA_CHANGE, a table with no primary key),
+    /// like every other encoder: a framed `{"key": null}` would be one real key shared by every
+    /// such event, and a tombstone for it would erase them all under compaction.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::SerializationError`] if the key cannot be rendered.
-    ///
-    /// Neither failure may be swallowed with `.ok()`: that turns an encoding failure into
-    /// `None` — indistinguishable from "this event has no key" — and a keyed sink then
-    /// publishes the record **unkeyed**, with round-robin partitioning, ordering for that row
-    /// lost, log compaction no longer collapsing it, and nothing to see. Neither path is
-    /// reachable today (the key schema is fixed and single-field, and `serde_json` cannot fail
-    /// on a `Map<String, Value>`), which is exactly why swallowing them would stay invisible
-    /// if one ever became reachable.
+    /// Returns [`Error::SerializationError`] if the key cannot be rendered. Do not turn it into
+    /// `None`: the record would be published unkeyed.
     fn encode_key(&self, event: &Event) -> Result<Option<Vec<u8>>> {
-        let key_json = match event.primary_key_values() {
-            Some(value) => Some(serde_json::to_string(&value)?),
-            None => None,
+        let Some(key) = event.primary_key_values() else {
+            return Ok(None);
         };
-
         let avro_value = apache_avro::types::Value::Record(vec![(
             "key".to_string(),
-            match key_json {
-                Some(s) => apache_avro::types::Value::Union(
-                    1,
-                    Box::new(apache_avro::types::Value::String(s)),
-                ),
-                None => {
-                    apache_avro::types::Value::Union(0, Box::new(apache_avro::types::Value::Null))
-                }
-            },
+            apache_avro::types::Value::Union(
+                1,
+                Box::new(apache_avro::types::Value::String(serde_json::to_string(
+                    &key,
+                )?)),
+            ),
         )]);
 
         let avro_bytes =
@@ -1264,7 +1212,7 @@ impl EventEncoder for ConfluentAvroEncoder {
 
 /// Decodes Confluent Schema Registry-framed Avro bytes back to a CDC [`Event`].
 ///
-/// Works with output from [`ConfluentAvroEncoder`] or Debezium\'s Avro converter.
+/// Reads what [`ConfluentAvroEncoder`] writes, not Debezium's Avro envelope.
 ///
 /// # Decoding steps
 ///
@@ -1626,10 +1574,8 @@ where
     }
 
     async fn new_inner(registry: C, config: &SchemaRegistryConfig, validate: bool) -> Result<Self> {
-        // `auto_register = false` was silently ignored here through 0.8: `schemreg`'s JSON
-        // encoder resolves subjects by registering them, with no lookup-only mode, so the
-        // setting bought nothing. Verifying up front is what it can be made to mean — see
-        // `assert_subjects_preregistered` for exactly what that does and does not enforce.
+        // With `auto_register = false`, verify up front; see `assert_subjects_preregistered` for
+        // what that does and does not enforce.
         if !config.auto_register {
             assert_subjects_preregistered(&registry, config, SchemaType::Json).await?;
         }
@@ -1645,9 +1591,7 @@ where
             .schema(EVENT_JSON_SCHEMA)
             .record_name("io.rustcdc.Event")
             .strategy(config.strategy.clone())
-            // Carried through, like the Avro and Protobuf encoders already did. Dropping
-            // them made registration fail against a subject namespace whose referenced
-            // types cannot be resolved — the failure `references` exists to prevent.
+            // Without these, registration fails when the subject refers to types of another subject.
             .references(config.references.clone())
             .validate(validate)
             .resolution(resolution_for(config.auto_register))
@@ -1860,19 +1804,9 @@ where
 {
     use futures_util::StreamExt as _;
 
-    // Any `SchemaRegistryClient`, not `CachedSchemaRegistry<C>` specifically. Requiring the
-    // concrete cache type made this unusable behind `Arc<dyn DynSchemaRegistryClient>` —
-    // and erasure is exactly what a deployment with several registry backends needs, since
-    // the encoders are generic over the client and every variant would otherwise exist
-    // twice. Warming matters most in precisely those multi-registry, many-subject
-    // deployments, so the two features could not be used together.
-    //
-    // `?Sized` so `&dyn DynSchemaRegistryClient` passes directly.
-    //
-    // Fetching through the trait warms the same cache: `CachedSchemaRegistry`'s
-    // `get_schema_by_id` is the cache-populating path, which is what `warm_cache` calls
-    // internally. Against a client with **no** cache this issues the round-trips and
-    // retains nothing — a wasted warm rather than a wrong one.
+    // Any `SchemaRegistryClient`, `&dyn DynSchemaRegistryClient` included, so a deployment with
+    // several registry backends can warm them all. `CachedSchemaRegistry`'s `get_schema_by_id`
+    // populates its cache; a client without one makes the round-trips and retains nothing.
     let unique: std::collections::BTreeSet<SchemaId> = schema_ids.into_iter().collect();
     if unique.is_empty() {
         return Ok(());
@@ -1935,14 +1869,8 @@ const EVENT_PROTO_SOURCE: &str = include_str!("../../proto/event.proto");
 /// The `.proto` source registered under the **key** subject by
 /// [`ConfluentProtobufEncoder::encode_event_key`].
 ///
-/// The Protobuf counterpart of [`KEY_AVRO_SCHEMA`] and [`KEY_JSON_SCHEMA`], and the third
-/// leg of a three-format key story that was missing one: through 0.8, `ConfluentAvroEncoder`
-/// had `encode_key` and `ConfluentJsonSchemaEncoder` had `encode_event_key`, but the
-/// Protobuf encoder had no key path at all, so a fan-out mixing codecs silently paired a
-/// registry-framed value with an unframed compact-JSON key and nothing in the API said so.
-///
-/// Carries the same payload as the other two: the primary key as a JSON object encoded in
-/// a string, absent for keyless events.
+/// The Protobuf counterpart of [`KEY_AVRO_SCHEMA`] and [`KEY_JSON_SCHEMA`], with the same payload:
+/// the primary key as a JSON object encoded in a string, absent for keyless events.
 pub const KEY_PROTO_SCHEMA: &str = include_str!("../../proto/event_key.proto");
 
 /// Load the `rustcdc.Event` message descriptor from the compiled descriptor set.
@@ -2055,9 +1983,7 @@ where
     where
         C: Clone,
     {
-        // See `ConfluentJsonSchemaEncoder::new_inner`: `schemreg`'s Protobuf encoder also
-        // resolves subjects by registering them, so `auto_register = false` was silently
-        // ignored here too.
+        // See `ConfluentJsonSchemaEncoder::new_inner`.
         if !config.auto_register {
             assert_subjects_preregistered(&registry, config, SchemaType::Protobuf).await?;
         }
@@ -2085,6 +2011,7 @@ where
             .descriptor(event_key_message_descriptor()?)
             .strategy(config.strategy.clone())
             .cache_capacity(config.max_cache_entries.unwrap_or(1_000))
+            .resolution(resolution_for(config.auto_register))
             .build()
             .map_err(|error| {
                 Error::ConfigError(format!("confluent protobuf key encoder build: {error}"))
@@ -2478,29 +2405,19 @@ impl ApicurioRegistryConfig {
 
     /// The equivalent [`SchemaRegistryConfig`], for the encoder constructors.
     ///
-    /// The encoders take a `SchemaRegistryConfig` for subject naming and registration
-    /// policy; the transport comes from the client passed alongside it. This keeps the two
-    /// consistent rather than asking a caller to restate the topic and strategy.
+    /// The encoders take a `SchemaRegistryConfig` for subject naming and registration policy; the
+    /// transport comes from the client passed alongside it.
     ///
-    /// **Every field this type has is carried over.** The body destructures `self`
-    /// exhaustively, so adding a field to [`ApicurioRegistryConfig`] without deciding how
-    /// it maps is a compile error rather than a setting that quietly stops taking effect —
-    /// which is how `auth`, both timeouts, `max_cache_entries` and `retry_policy` were
-    /// silently dropped before 0.9.
+    /// Every field is carried over, with two that have no Apicurio counterpart:
     ///
-    /// Two things do *not* carry over, because they have no Apicurio counterpart:
-    ///
-    /// - [`SchemaRegistryConfig::normalize_schemas`] is a Confluent query parameter
-    ///   (`?normalize=true`) on `POST /subjects/{subject}/versions`. Apicurio's native v3
-    ///   API has no equivalent, so this stays `false`. Apicurio canonicalises content for
-    ///   its own `IfExists` de-duplication instead.
-    /// - `url` is copied verbatim, and for this type that is the Apicurio **server root**,
-    ///   not a Confluent API root. Do not call [`SchemaRegistryConfig::build`] on the
-    ///   result — it would target `/subjects` under the v3 root and 404. Use
-    ///   [`ApicurioRegistryConfig::build`] for the client, and this config only for the
-    ///   policy half of an encoder constructor. (Apicurio's Confluent-compatible endpoint
-    ///   lives at `{root}/apis/ccompat/v7`; point a `SchemaRegistryConfig` there directly
-    ///   if that is what you want.)
+    /// - [`SchemaRegistryConfig::normalize_schemas`] is a Confluent query parameter, so this stays
+    ///   `false`. Apicurio canonicalises content for its own `IfExists` de-duplication instead.
+    /// - `url` is copied verbatim, and for this type that is the Apicurio **server root**, not a
+    ///   Confluent API root. Do not call [`SchemaRegistryConfig::build`] on the result — it would
+    ///   target `/subjects` under the v3 root and 404. Use
+    ///   [`ApicurioRegistryConfig::build`] for the client. (Apicurio's Confluent-compatible endpoint
+    ///   lives at `{root}/apis/ccompat/v7`; point a `SchemaRegistryConfig` there directly if that is
+    ///   what you want.)
     pub fn as_schema_registry_config(&self) -> SchemaRegistryConfig {
         // Exhaustive destructuring — no `..` rest pattern. This is the gate: a new field on
         // `ApicurioRegistryConfig` breaks the build here until it is mapped or explicitly
@@ -2548,13 +2465,6 @@ impl ApicurioRegistryConfig {
     }
 
     /// Run [`preflight_schema_registry`] against an Apicurio client using this config.
-    ///
-    /// Preflight was Confluent-only in practice through 0.8 — not because the check needed
-    /// a Confluent client (it has always been generic over [`SchemaRegistryClient`], and
-    /// `ApicurioSchemaRegistry` implements it) but because it took a
-    /// [`SchemaRegistryConfig`] and there was no obvious way to get one from here. An
-    /// Apicurio deployment therefore silently got no startup check while a Confluent one
-    /// did.
     ///
     /// Subject names come from [`ApicurioRegistryConfig::strategy`], including
     /// [`SubjectNameStrategy::ApicurioGroupRecordName`], so a group-scoped artifact is
@@ -2699,14 +2609,6 @@ pub mod glue {
 
     /// CDC [`Event`] → AWS Glue-framed Avro encoder.
     ///
-    /// # Why this exists
-    ///
-    /// Through 0.8 the `glue` feature re-exported `schemreg`'s Glue types and nothing else,
-    /// while the feature description promised "the AWS Glue Schema Registry as a backend".
-    /// An embedder got no `Event` encoder at all and had to write the Avro conversion, the
-    /// registration and the framing by hand — the work every other registry backend does
-    /// for them.
-    ///
     /// # Framing
     ///
     /// Glue does **not** use the Confluent 5-byte header:
@@ -2715,15 +2617,15 @@ pub mod glue {
     /// [0x03 version][compression byte][16-byte schema-version UUID][avro payload]
     /// ```
     ///
-    /// 18 bytes, a UUID rather than an integer id, and an optional ZLIB payload. A consumer
-    /// must know which framing to expect, or call
+    /// 18 bytes, a UUID rather than an integer id, and an optional ZLIB payload. A consumer must
+    /// know which framing to expect, or call
     /// [`detect_wire_format`](super::detect_wire_format) per message.
     ///
     /// # Schema identity
     ///
-    /// The payload is the same [`AVRO_SCHEMA`](crate::codec::avro::AVRO_SCHEMA) the
-    /// Confluent Avro encoder writes, so a consumer that already decodes rustcdc's Avro
-    /// envelope needs only the framing changed.
+    /// The payload is the same [`AVRO_SCHEMA`](crate::codec::avro::AVRO_SCHEMA) the Confluent Avro
+    /// encoder writes, so a consumer that already decodes rustcdc's Avro envelope needs only the
+    /// framing changed.
     pub struct GlueAvroEncoder<C> {
         registry: Arc<C>,
         avro: crate::codec::avro::AvroEncoder,
@@ -3449,10 +3351,7 @@ mod tests {
     #[cfg(feature = "apicurio")]
     #[test]
     fn apicurio_config_carries_every_overlapping_field_over() {
-        // Set every field to a non-default value, then assert each one survives. The
-        // conversion silently dropped auth, both timeouts, max_cache_entries and
-        // retry_policy through 0.8 — a caller who set a retry policy got the
-        // `SchemaRegistryConfig::new` default with no indication it had been discarded.
+        // Every field differs from its default, so a dropped one cannot pass unnoticed.
         let apicurio = ApicurioRegistryConfig::new("http://apicurio:8080/", "orders")
             .with_strategy(SubjectNameStrategy::RecordName)
             .with_auth(SchemaRegistryAuth::Basic {
@@ -3826,6 +3725,84 @@ mod tests {
         assert!(error.to_string().contains("auto_register"));
     }
 
+    /// A registry that holds rustcdc's Protobuf schemas and counts attempts to write.
+    #[derive(Clone, Default)]
+    struct ReadOnlyRegistry(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl SchemaRegistryClient for ReadOnlyRegistry {
+        async fn get_schema_by_id(
+            &self,
+            id: ::schemreg::SchemaId,
+        ) -> ::schemreg::Result<Arc<::schemreg::Schema>> {
+            Err(SchemaRegError::not_supported(id.to_string()))
+        }
+
+        async fn get_latest_schema(
+            &self,
+            subject: &str,
+        ) -> ::schemreg::Result<Arc<::schemreg::Schema>> {
+            let schema = if subject.ends_with("-key") {
+                KEY_PROTO_SCHEMA
+            } else {
+                EVENT_PROTO_SOURCE
+            };
+            Ok(Arc::new(::schemreg::Schema::new(
+                7,
+                SchemaType::Protobuf,
+                schema,
+            )))
+        }
+
+        async fn get_schema_by_version(
+            &self,
+            subject: &str,
+            _version: ::schemreg::SchemaVersion,
+        ) -> ::schemreg::Result<Arc<::schemreg::Schema>> {
+            SchemaRegistryClient::get_latest_schema(self, subject).await
+        }
+
+        async fn register_schema(
+            &self,
+            _subject: &str,
+            _schema: &str,
+            _schema_type: SchemaType,
+            _references: &[::schemreg::SchemaReference],
+        ) -> ::schemreg::Result<::schemreg::SchemaId> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(SchemaRegError::not_supported("read-only"))
+        }
+
+        async fn lookup_schema(
+            &self,
+            subject: &str,
+            _schema: &str,
+            _schema_type: SchemaType,
+            _references: &[::schemreg::SchemaReference],
+        ) -> ::schemreg::Result<Option<Arc<::schemreg::Schema>>> {
+            SchemaRegistryClient::get_latest_schema(self, subject)
+                .await
+                .map(Some)
+        }
+    }
+
+    #[tokio::test]
+    async fn protobuf_encoder_with_auto_register_off_never_writes_to_the_registry() {
+        let cfg =
+            SchemaRegistryConfig::new("http://127.0.0.1:1", "orders").with_auto_register(false);
+        let registry = ReadOnlyRegistry::default();
+        let encoder = ConfluentProtobufEncoder::new(registry.clone(), &cfg)
+            .await
+            .unwrap();
+        let event = Event::builder("orders", crate::core::Operation::Insert)
+            .after(serde_json::json!({"id": "1"}))
+            .primary_key(["id"])
+            .ts(1)
+            .build();
+        encoder.encode(&event).await.unwrap();
+        encoder.encode_event_key(&event).await.unwrap();
+        assert_eq!(registry.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn json_schema_encoder_without_validation_constructs() {
         let cfg = SchemaRegistryConfig::new("http://localhost:8081", "orders");
@@ -3880,10 +3857,9 @@ mod tests {
 
     #[test]
     fn a_structurally_different_registry_schema_is_rejected() {
-        // The bug this prevents: with `auto_register = false` the encoder took the
-        // registry's schema *id* but encoded with its own schema. Avro binary is
-        // positional and untagged, so a consumer resolving that id to a different schema
-        // does not get an error — it gets shifted fields and plausible wrong values.
+        // With `auto_register = false` the encoder takes the registry's schema *id* but encodes
+        // with its own schema. Avro binary is positional and untagged, so a consumer resolving that
+        // id to a different schema gets shifted fields and plausible wrong values.
         let foreign = r#"{
           "type": "record",
           "name": "Event",

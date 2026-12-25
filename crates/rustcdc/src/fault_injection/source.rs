@@ -280,10 +280,6 @@ impl StreamHandle for FaultInjectingStreamHandle {
         self.inner.save_position(checkpoint).await
     }
 
-    async fn requeue_events(&mut self, events: Vec<Event>) -> Result<()> {
-        self.inner.requeue_events(events).await
-    }
-
     async fn confirm_lsn(&mut self, lsn: u64) -> Result<()> {
         self.inner.confirm_lsn(lsn).await
     }

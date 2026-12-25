@@ -1522,7 +1522,7 @@ mod tests {
         cfg.compression = KafkaCompression::Snappy;
         cfg.compression_level = Some(3);
         let err = cfg.validate().expect_err("must reject");
-        assert!(err.contains("has no level"), "unexpected: {err}");
+        assert!(err.contains("takes no level"), "unexpected: {err}");
     }
 
     #[test]
@@ -1531,7 +1531,10 @@ mod tests {
         cfg.compression = KafkaCompression::Gzip;
         cfg.compression_level = Some(12);
         let err = cfg.validate().expect_err("must reject");
-        assert!(err.contains("out of range for gzip"), "unexpected: {err}");
+        assert!(
+            err.contains("out of range for codec Gzip"),
+            "unexpected: {err}"
+        );
 
         cfg.compression = KafkaCompression::Zstd;
         cfg.compression_level = Some(12);

@@ -138,7 +138,7 @@ async fn replayed_after_clean_restart(flavor: ServerFlavor, tag: &str) -> rustcd
         .split_once(':')
         .map(|(f, pos)| {
             let pos = pos
-                .parse::<u32>()
+                .parse::<u64>()
                 .unwrap_or_else(|_| panic!("mysql offset position in {resume:?}"));
             (f.to_string(), pos)
         })

@@ -166,8 +166,12 @@ impl PgSnapshotFence {
     /// PostgreSQL's own rule: `xid >= xmax || xip.contains(xid)`. Both halves matter — `xmax` is
     /// `latestCompletedXid + 1`, so a lone in-flight transaction sits *at* `xmax` and never
     /// appears in `xip`.
+    ///
+    /// `>=` is PostgreSQL's `TransactionIdFollowsOrEquals`: 32-bit ids form a circle, and the
+    /// half after `xmax` follows it.
     fn was_invisible(&self, xid: u64) -> bool {
-        self.present && (xid >= self.xmax || self.xip.contains(&xid))
+        let follows_xmax = (xid as u32).wrapping_sub(self.xmax as u32) < 1 << 31;
+        self.present && (follows_xmax || self.xip.contains(&(xid & u64::from(u32::MAX))))
     }
 }
 
@@ -209,7 +213,7 @@ pub struct PostgresSnapshotBackend {
 impl IncrementalSnapshotBackend for PostgresSnapshotBackend {
     type Position = PgWatermark;
 
-    async fn describe_table(&mut self, table_ref: &str) -> Result<SnapshotTable> {
+    async fn describe_table(&mut self, table_ref: &str) -> Result<Option<SnapshotTable>> {
         let (schema, name) = parse_table_reference(table_ref)?;
         let (pk_columns, pk_types) =
             query_primary_key_columns_and_types(&self.query_client, &schema, &name).await?;
@@ -217,7 +221,10 @@ impl IncrementalSnapshotBackend for PostgresSnapshotBackend {
         // Needed for the row projection: the payload is built column by column so its text
         // matches what pgoutput produces. See `query::row_as_text_json`.
         let columns = query_all_columns(&self.query_client, &schema, &name).await?;
-        Ok(SnapshotTable {
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(SnapshotTable {
             // Filled in by the driver from `IncrementalSnapshotConfig::table_conditions`.
             condition: None,
             shape: None,
@@ -227,7 +234,7 @@ impl IncrementalSnapshotBackend for PostgresSnapshotBackend {
             pk_columns,
             pk_types,
             columns,
-        })
+        }))
     }
 
     async fn describe_shape(
@@ -278,14 +285,13 @@ impl IncrementalSnapshotBackend for PostgresSnapshotBackend {
     ///
     /// # Why the position test alone is wrong
     ///
-    /// Committing is not atomic with respect to the WAL. PostgreSQL writes the commit record
-    /// (advancing `pg_current_wal_lsn()`), flushes it, and only *then* clears the transaction
-    /// from the proc array — which is what makes it visible to new snapshots. So a transaction
-    /// can sit at commit LSN 500 with a low watermark of 600 and still be invisible to the chunk
-    /// `SELECT`: the chunk holds its pre-image, `position > low` is false, nothing is suppressed,
-    /// and the stale value is emitted over the newer one.
+    /// PostgreSQL writes the commit record (advancing `pg_current_wal_lsn()`), flushes it, and only
+    /// *then* clears the transaction from the proc array, which is what makes it visible to new
+    /// snapshots. So a transaction can sit at commit LSN 500 with a low watermark of 600 and still
+    /// be invisible to the chunk `SELECT`: the chunk holds its pre-image, and nothing suppresses
+    /// it.
     ///
-    /// # The rule, which is PostgreSQL's own
+    /// # The rule
     ///
     /// A snapshot is `(xmin, xmax, xip)`, and a transaction is **invisible** to it exactly when
     ///
@@ -293,27 +299,20 @@ impl IncrementalSnapshotBackend for PostgresSnapshotBackend {
     /// xid >= xmax  ||  xip.contains(xid)
     /// ```
     ///
-    /// Both halves are needed, and getting that wrong is not academic: `xmax` is
-    /// `latestCompletedXid + 1`, so an in-flight transaction whose xid is the highest assigned —
-    /// which is the common case for one mid-commit — sits **at or above `xmax` and is therefore
-    /// absent from `xip`**. An earlier version of this connector tested `xip` alone and so missed
-    /// precisely the transactions the bracket exists to catch. `pg_current_snapshot()` on a
-    /// single-writer database reports `733:733:` with 733 in flight: empty `xip`, and the whole
-    /// answer in `xmax`.
+    /// Both halves are needed: `xmax` is `latestCompletedXid + 1`, so a lone transaction mid-commit
+    /// sits **at `xmax` and is absent from `xip`**.
     ///
     /// # Why this closes the window
     ///
-    /// The snapshot is read **after** the low watermark and **before** the chunk read. Let `S` be
-    /// the chunk read's snapshot and `S₀` the one recorded here. Any transaction invisible to `S`
-    /// is invisible to `S₀` — `S₀` is earlier — so by the rule above it is either at/above
-    /// `S₀.xmax` or in `S₀.xip`, and either way this test flags it. Nothing that the chunk could
-    /// not see escapes.
+    /// The snapshot is read **after** the low watermark and **before** the chunk read. Any
+    /// transaction invisible to the chunk read's snapshot is invisible to this earlier one, so
+    /// nothing that the chunk could not see escapes.
     ///
-    /// Over-suppression in the other direction is harmless: the chunk row is dropped and the
-    /// stream event carries the same or a newer value.
+    /// Over-suppression in the other direction is harmless: the chunk row is dropped and the stream
+    /// event carries the same or a newer value.
     ///
-    /// The upper bound stays the LSN, because "did this commit after the chunk read finished?" is
-    /// a question about log position and the high watermark is one.
+    /// The upper bound stays the LSN, because "did this commit after the chunk read finished?" is a
+    /// question about log position.
     fn event_in_bracket(
         &self,
         event: &Event,
@@ -495,5 +494,35 @@ mod tests {
         let error = decode_pk_cursor(&[json!({ "a": 1 })], 1, "public.t")
             .expect_err("object cursor must be rejected");
         assert!(error.to_string().contains("non-scalar"), "got: {error}");
+    }
+
+    /// Transaction ids are compared in a circle: the fence and the event may sit on either
+    /// side of a wraparound.
+    #[test]
+    fn the_visibility_fence_holds_across_an_xid_wraparound() {
+        let epoch = 1_u64 << 32;
+        let before = PgSnapshotFence::parse(&format!("{0}:{0}:", epoch - 5)).unwrap();
+        assert!(before.was_invisible(3), "assigned after the wraparound");
+        assert!(!before.was_invisible(epoch - 6));
+
+        let after = PgSnapshotFence::parse(&format!("{0}:{0}:", epoch + 5)).unwrap();
+        assert!(!after.was_invisible(epoch - 6), "completed before it");
+        assert!(after.was_invisible(5));
+    }
+
+    /// The checkpoint names a table by its quoted form, which must resolve to the same table.
+    #[test]
+    fn a_quoted_table_reference_parses_back() {
+        for (schema, table) in [("public", "my-table"), ("Sales.EU", "a\"b"), ("s", "größe")] {
+            for reference in [
+                qualified_table_name(schema, table),
+                super::super::parser::table_reference(schema, table),
+            ] {
+                assert_eq!(
+                    parse_table_reference(&reference).unwrap(),
+                    (schema.to_string(), table.to_string())
+                );
+            }
+        }
     }
 }

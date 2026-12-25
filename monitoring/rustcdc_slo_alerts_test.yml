@@ -1,0 +1,129 @@
+# Unit tests for the rules whose expression is easy to get wrong: each one must fire on its
+# condition and clear, or stay silent on the healthy state next to it.
+# Run with scripts/check-alert-rules.sh.
+rule_files:
+  - rustcdc_slo_alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: an idle source does not page for its checkpoint age, a busy one does
+    interval: 1m
+    input_series:
+      - series: rustcdc_slo_checkpoint_age_seconds{job="cdc",instance="idle"}
+        values: 1000+60x20
+      - series: rustcdc_runtime_health{job="cdc",instance="idle",source_type="postgres",verdict="idle"}
+        values: 1x20
+      - series: rustcdc_slo_checkpoint_age_seconds{job="cdc",instance="busy"}
+        values: 1000+60x20
+      - series: rustcdc_runtime_health{job="cdc",instance="busy",source_type="postgres",verdict="idle"}
+        values: 0x20
+    promql_expr_test:
+      - expr: ALERTS{alertname="RUSTCDCCheckpointAgeHigh",alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="RUSTCDCCheckpointAgeHigh",alertstate="firing",instance="busy",job="cdc",severity="warning"}'
+            value: 1
+
+  - name: admin latency clears once requests are fast again
+    interval: 1m
+    input_series:
+      - series: rustcdc_slo_admin_api_latency_seconds_histogram_bucket{le="0.1"}
+        values: 0x20 0+100x60
+      - series: rustcdc_slo_admin_api_latency_seconds_histogram_bucket{le="5"}
+        values: 0+100x80
+      - series: rustcdc_slo_admin_api_latency_seconds_histogram_bucket{le="+Inf"}
+        values: 0+100x80
+    promql_expr_test:
+      - expr: ALERTS{alertname="RUSTCDCAdminAPILatencyHigh",alertstate="firing"}
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="RUSTCDCAdminAPILatencyHigh",alertstate="firing",severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="RUSTCDCAdminAPILatencyHigh",alertstate="firing"}
+        eval_time: 60m
+        exp_samples: []
+
+  - name: a slow restart is reported and then clears
+    interval: 1m
+    input_series:
+      - series: rustcdc_slo_restart_recovery_seconds
+        values: 0 90x120
+    promql_expr_test:
+      - expr: ALERTS{alertname="RUSTCDCRestartRecoverySlow",alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="RUSTCDCRestartRecoverySlow",alertstate="firing",severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="RUSTCDCRestartRecoverySlow",alertstate="firing"}
+        eval_time: 90m
+        exp_samples: []
+
+  - name: a dead process pages, another job's dead target does not
+    interval: 1m
+    input_series:
+      - series: up{job="cdc",instance="a"}
+        values: 1x10 0x20
+      - series: rustcdc_admin_control_plane_up{job="cdc",instance="a"}
+        values: 1x10
+      - series: up{job="other",instance="b"}
+        values: 0x30
+    promql_expr_test:
+      - expr: ALERTS{alertname="RUSTCDCAdminControlPlaneDown",alertstate="firing"}
+        eval_time: 8m
+        exp_samples: []
+      - expr: ALERTS{alertname="RUSTCDCAdminControlPlaneDown",alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="RUSTCDCAdminControlPlaneDown",alertstate="firing",instance="a",job="cdc",severity="critical"}'
+            value: 1
+
+  # The test clock starts at the epoch, so this process recovered, and started, at 2 h.
+  - name: a startup recovery already counted at the first scrape is still reported
+    interval: 1m
+    input_series:
+      - series: rustcdc_admin_reconciliation_recovery_last_unix_seconds{instance="recovered"}
+        values: _x120 7200x120
+      - series: rustcdc_admin_reconciliation_recovery_last_unix_seconds{instance="clean"}
+        values: _x120 -1x120
+    promql_expr_test:
+      - expr: ALERTS{alertname="RUSTCDCReconciliationRecoveryDetected",alertstate="firing"}
+        eval_time: 125m
+        exp_samples:
+          - labels: 'ALERTS{alertname="RUSTCDCReconciliationRecoveryDetected",alertstate="firing",instance="recovered",severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertname="RUSTCDCReconciliationRecoveryDetected",alertstate="firing"}
+        eval_time: 200m
+        exp_samples: []
+
+  - name: duplicates alert once per sink and clear after a replay
+    interval: 1m
+    input_series:
+      - series: rustcdc_data_duplicates_total{sink="kafka"}
+        values: 0+5x15 75x60
+      - series: rustcdc_data_duplicates_total{sink="kafka",stream="public.orders"}
+        values: 0+5x15 75x60
+    promql_expr_test:
+      - expr: ALERTS{alertname="RUSTCDCDataCorrectnessDegradation",alertstate="firing"}
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="RUSTCDCDataCorrectnessDegradation",alertstate="firing",severity="warning",sink="kafka"}'
+            value: 1
+      - expr: ALERTS{alertname="RUSTCDCDataCorrectnessDegradation",alertstate="firing"}
+        eval_time: 60m
+        exp_samples: []
+
+  - name: orphaned files alert when they appear and clear
+    interval: 1m
+    input_series:
+      - series: rustcdc_iceberg_orphaned_data_files_total{sink="iceberg"}
+        values: 0x5 3x200
+    promql_expr_test:
+      - expr: ALERTS{alertname="CDCIcebergOrphanedFiles",alertstate="firing"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="CDCIcebergOrphanedFiles",alertstate="firing",severity="critical",sink="iceberg"}'
+            value: 1
+      - expr: ALERTS{alertname="CDCIcebergOrphanedFiles",alertstate="firing"}
+        eval_time: 120m
+        exp_samples: []

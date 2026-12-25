@@ -23,7 +23,12 @@ pub fn router(state: AdminState, console: bool) -> Router {
         .route("/status", get(status_authed))
         .route("/config", get(config_authed))
         .route("/metrics", get(metrics))
-        .route("/signals", post(signal_action))
+        .route(
+            "/signals",
+            post(signal_action).layer(axum::extract::DefaultBodyLimit::max(
+                SIGNAL_INGRESS_MAX_LINE_BYTES,
+            )),
+        )
         .route("/notifications", get(notifications_authed))
         .route(
             "/notifications/cloudevents",

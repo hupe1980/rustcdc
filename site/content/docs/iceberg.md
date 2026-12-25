@@ -1,17 +1,15 @@
 +++
 title = "Iceberg sink"
-description = "Write CDC changes to typed Apache Iceberg tables with rustcdc: table layouts, column type mapping, outbox JSON Schema, dead-letter table, effectively-once delivery."
+description = "Write CDC changes to typed Apache Iceberg tables with rustcdc: table layouts, type mapping, outbox JSON Schema, dead letters and delivery guarantees."
 weight = 55
 +++
 
-The rustcdc Iceberg sink writes captured changes into Apache Iceberg tables through a REST
-catalog or AWS S3 Tables. By default each captured table gets **its own typed table**: the
-source's columns as Iceberg columns, plus six change columns. An outbox event type is typed by
-the JSON Schema you give it. A row that cannot be typed goes to a **dead-letter table** with the
-reason; it is never dropped and never blocks the pipeline.
+The rustcdc Iceberg sink writes changes to Apache Iceberg tables through a REST catalog or AWS S3 Tables. By
+default each captured table gets its own typed table: the source's columns plus six change columns. A row that
+cannot be typed goes to a dead-letter table with the reason.
 
-The connection settings — catalog, storage, authentication, table properties, snapshot
-expiry — are in the [configuration reference](@/docs/configuration.md#apache-iceberg).
+For catalog, storage, authentication and snapshot expiry, see the
+[configuration reference](@/docs/configuration.md#apache-iceberg).
 
 ## Which layout should I choose?
 
@@ -36,26 +34,20 @@ token = { env = "ICEBERG_TOKEN" }
 | `table_per_source` | One typed table per captured table or outbox event type, named by `table`. Rows that cannot be typed go to `dead_letter_table` | You query the data: columns are columns, with their types |
 | `event_log` | One table, named by `table`, holding every event as JSON next to its metadata | You keep a raw change log for replay or audit and type it downstream |
 
-Both are **append-only change logs, not mirrors**. An update is a new row with `_cdc_op =
-"update"`; nothing merges it into the previous one. The current state of a row is a `MERGE` or
-a window over `_cdc_source_offset` on the reader's side.
+Both layouts are **append-only change logs, not mirrors**. An update is a new row with `_cdc_op = "update"`. To get
+the current state, use a `MERGE` or a window over `_cdc_source_offset` in your query engine.
 
-`table_per_source` needs the columns of each event. It refuses `runtime.row_shape = "id"`, which
-delivers only a reference to them, at load.
+`table_per_source` refuses `runtime.row_shape = "id"`, because it needs the columns of each event.
 
 ## How are tables named?
 
-`table` is a template. `${schema}` and `${table}` are the captured table's schema and name; for
-an outbox event, `${table}` is the event type. Every character outside `[A-Za-z0-9_]` becomes
-`_`, so `order.placed` becomes `order_placed`. A template that names `${schema}` stops the
-pipeline at an event that has no schema; `${table}` alone is the usual outbox template.
+`table` is a template. `${schema}` and `${table}` are the captured table's schema and name; for an outbox event
+`${table}` is the event type. Characters outside `[A-Za-z0-9_]` become `_`. A template with `${schema}` stops the
+pipeline at an event that has no schema, so use `${table}` for outbox events.
 
-Two source tables share one Iceberg table when the template says so: `table = "${table}"`
-merges `sales.orders` and `archive.orders` into `orders`, on purpose. Two that meet **only**
-because characters were replaced, such as `order.placed` and `order_placed`, stop the pipeline
-with an error naming both, rather than mixing their rows. The check sees the names one run
-meets: a table that appears only after a restart is compared with the names that run has
-seen, not with the tables already in the catalog.
+A template can merge tables on purpose: `"${table}"` writes `sales.orders` and `archive.orders` to `orders`. Two
+names that become equal only through replaced characters, such as `order.placed` and `order_placed`, stop the
+pipeline. **Limit:** the check compares the names seen since the start, not the tables already in the catalog.
 
 ## What does a typed table contain?
 
@@ -71,29 +63,22 @@ then the change columns:
 | `_cdc_source_table` | string | `schema.table` as captured, or as a transform renamed it |
 | `_cdc_key_only` | boolean | `true` when a delete carried only the key: the other columns are absent, not NULL in the source |
 
-The primary key's columns are required and declared as the table's identifier fields. Every
-other source column is optional. A delete writes its pre-image. An insert, update or snapshot
-read writes its post-image.
+Primary-key columns are required and are the table's identifier fields; all other source columns are optional. A
+delete contains the old row, every other operation the new one.
 
-**Schema evolution.** A column that appears in the source is added to the table as an optional
-column at the next row that carries it. A column the source drops stays in the table and is
-NULL from then on. A column is **never retyped**: a row whose column now has another type than
-the table's is dead-lettered as `column_conflict`, and the table keeps its type. Change the type
-in the table yourself, with your engine's `ALTER TABLE`, then the rows flow again.
+| Change at the source | Effect on the table |
+|---|---|
+| New column | Added as optional with the first row that has it |
+| Dropped column | Stays, and is NULL from then on |
+| Changed type | **Never applied.** Rows go to the dead-letter table as `column_conflict` until you run `ALTER TABLE` in your engine |
+| DDL statement | Not written. Use `layout = "event_log"` to keep it |
 
-A table you create yourself is used as it is, with its own partition spec and file properties:
-the columns it lacks are added as optional, and a row whose column has another type in the table
-is dead-lettered as `column_conflict`.
-
-**DDL is not written.** A schema-change event carries no row; the table follows the rows that
-carry the new columns. Keep the DDL itself with `layout = "event_log"`.
+A table you create yourself keeps its partitioning and properties. Missing columns are added to it.
 
 ### How are source column types mapped to Iceberg?
 
-The sink maps each column's declared type, as the source reports it, to an Iceberg type. A value
-is converted exactly or not at all: a decimal that would lose digits, a date that does not
-exist, a number that overflows the column is dead-lettered as `value_mismatch`, never rounded or
-clamped. A type with no exact Iceberg counterpart is written as its text.
+A value is converted exactly or dead-lettered as `value_mismatch`; it is never rounded or clamped. A type without an
+exact Iceberg counterpart is written as text.
 
 | Source | Declared type | Iceberg type |
 |---|---|---|
@@ -148,21 +133,16 @@ clamped. A type with no exact Iceberg counterpart is written as its text.
 | SQL Server | `rowversion` | `binary` |
 | SQL Server | `uniqueidentifier` | `string` |
 
-MariaDB maps as MySQL. A source the sink has no mapping for writes every column as `string`.
+MariaDB maps like MySQL. For a source without a mapping, every column is a `string`. PostgreSQL `numeric` without a
+scale and MySQL `time`, a duration of up to 838 hours, have no exact counterpart and are text.
 
-Why some are text: an unconstrained PostgreSQL `numeric` has no scale to store at; MySQL `time`
-is a duration of up to 838 hours, not a time of day; arrays, JSON, ranges, enums and
-geometry have no Iceberg primitive that holds them exactly.
-
-**Precision.** Iceberg stores time to the microsecond. SQL Server `time(7)`, `datetime2(7)` and
-`datetimeoffset(7)` carry 100 ns; the seventh digit is truncated. A `timestamptz` is stored in
-UTC; the source's offset is applied, not kept.
+**Precision.** Iceberg stores microseconds, so the seventh digit of SQL Server's `time(7)`, `datetime2(7)` and
+`datetimeoffset(7)` is cut off. A `timestamptz` is stored in UTC without the original offset.
 
 ## How are outbox events typed by JSON Schema? {#outbox-events-and-json-schema}
 
-An outbox event has no columns to read: after the [outbox transform](@/docs/configuration.md#outbox-unwrap-the-transactional-outbox-pattern) its
-row is the application's payload, keyed by `aggregate_id`. Give each event type a JSON Schema,
-and its rows are typed by it:
+After the [outbox transform](@/docs/configuration.md#outbox-unwrap-the-transactional-outbox-pattern) an event is the
+application's JSON payload, without declared columns. Give each event type a JSON Schema:
 
 ```toml
 [[pipeline.transforms]]
@@ -193,16 +173,14 @@ table     = "${table}"
 }
 ```
 
-The key is the event type, as the transform writes it to the event's table. A schema keyed by a
-captured table's name types that table instead of its columns. The file path is relative to
-the configuration file; the schema is read and checked at load, and a schema the sink cannot map
-is refused there, naming its key and the keyword.
+The key is the event type, or the name of a captured table whose types you want to override. The file path is relative
+to the config file. A schema the sink cannot map fails the start.
 
 | JSON Schema | Iceberg type |
 |---|---|
 | `"type": "integer"` | `long` |
 | `"type": "number"` | `double` |
-| `"type": "string", "format": "decimal", "multipleOf": 0.01` | `decimal(38,2)`: the scale is the number of places in `multipleOf`; the value may be a string or a number |
+| `"type": "string", "format": "decimal", "multipleOf": 0.01` | `decimal(38,2)`, with the scale of `multipleOf`. The value is a string, or a number of at most 15 significant digits |
 | `"type": "boolean"` | `boolean` |
 | `"type": "string"` | `string` |
 | `"type": "string", "format": "date-time"` | `timestamptz`, from an RFC 3339 time with an offset |
@@ -211,23 +189,15 @@ is refused there, naming its key and the keyword.
 | `"type": "string", "contentEncoding": "base64"` | `binary` |
 | `"type": "object"` or `"array"` | `string`: the value's JSON text |
 
-A property in `required` is a required column; a value of `null` for it is dead-lettered as
-`missing_required`. `"type": ["string", "null"]` admits null for a property that is not
-required. `aggregate_id` is added as a required string column when the schema does not declare
-it.
-
-**What the sink refuses.** `$ref` anywhere, composition (`oneOf`, `anyOf`, `allOf`, `not`,
-`if`), `patternProperties`, `additionalProperties` other than `false`, and any keyword not
-listed here. The sink never fetches anything a schema names. A field the schema does not
-declare is dead-lettered as `unknown_field`, whatever `additionalProperties` says.
-
-**What the sink does not check.** `enum`, `const`, `minimum`, `maximum`, `exclusiveMinimum`,
-`exclusiveMaximum`, `minLength`, `maxLength`, `pattern`, `minProperties`, `maxProperties` and
-`contentMediaType` are accepted, so a schema you also use elsewhere loads unchanged, and they
-are **not enforced**: a value outside them is written. The sink checks only that a value
-converts exactly to its column's type.
-
-An event type with no schema is dead-lettered as `no_shape`; no table is created for it.
+| Rule | |
+|---|---|
+| `required` | The column is required; a missing or `null` value is dead-lettered as `missing_required` |
+| `"type": ["string", "null"]` | Allows `null` for a property that is not required |
+| `aggregate_id` | Added as a required string column unless the schema declares it |
+| Undeclared field | Dead-lettered as `unknown_field`, whatever `additionalProperties` says |
+| Event type without a schema | Dead-lettered as `no_shape` |
+| Refused at load | `$ref`, `oneOf`, `anyOf`, `allOf`, `not`, `if`, `patternProperties`, `additionalProperties` other than `false`, and unknown keywords |
+| Accepted but **not enforced** | `enum`, `const`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minLength`, `maxLength`, `pattern`, `minProperties`, `maxProperties`, `contentMediaType` |
 
 ## What goes to the dead-letter table? {#the-dead-letter-table}
 
@@ -249,40 +219,27 @@ as the rows around it:
 |---|---|
 | `no_shape` | The event has no columns and no JSON Schema is configured for it |
 | `no_row` | The event carries no row: a truncate, a logical decoding message, a delete without a pre-image |
-| `unavailable_columns` | The source withheld a column's value, such as an unchanged PostgreSQL TOAST value. Writing NULL would claim a value the row never had |
+| `unavailable_columns` | The source withheld a column's value, such as an unchanged PostgreSQL TOAST value. |
 | `value_mismatch` | A value does not convert exactly to its column's type |
 | `missing_required` | A required column has no value |
 | `unknown_field` | The event has a field its JSON Schema does not declare |
 | `column_conflict` | The table's column has another type than the event's, or a source column has a change column's name |
 
-`rustcdc_iceberg_dead_letter_rows_total{sink, reason}` counts them; the shipped alert
-`CDCIcebergDeadLetterRows` fires on any increase. A dead-lettered row counts as delivered: the
-checkpoint moves past it, and replaying it is a query over `event_json`.
+The alert `CDCIcebergDeadLetterRows` fires when `rustcdc_iceberg_dead_letter_rows_total{sink, reason}` increases. A
+dead-lettered row counts as delivered and the checkpoint moves past it. To repair it, fix the cause and rewrite the
+row from `event_json` with your query engine.
 
 ## How does the sink deliver effectively once?
 
-Every table committed in one flush carries the same commit id and this writer's position in its
-snapshot summary, each table at its own last row. A restart reads each table's newest marker of
-this writer and skips, per table, what that table already holds. A crash after some tables of a
-flush committed and before the others did therefore delivers the rest once, and a crash after
-all committed and before the checkpoint moved delivers nothing twice. `delivery_contract =
-"effectively_once"` is accepted with no Kafka anywhere.
-
-The markers, their resume cases and their limits are in the [configuration
-reference](@/docs/configuration.md#apache-iceberg).
+Each commit stores the writer's position in the table's snapshot summary. After a crash or an uncertain commit, the
+sink reads that position and skips what each table already holds. `delivery_contract = "effectively_once"` therefore
+works without Kafka. The limits are in the [configuration reference](@/docs/configuration.md#apache-iceberg).
 
 ## Limits of the Iceberg sink
 
-- **The change log is not a current-state table.** There is no upsert, no equality delete, no
-  merge on write.
-- **A column is never retyped or dropped by the sink.** Evolving a type is an `ALTER TABLE` on
-  your side.
-- **JSON Schema validation keywords are not enforced**, only types (see above).
-- **Sub-microsecond time is truncated** (SQL Server's seventh digit).
-- **A table renamed at the source** becomes a new table under its new name; the old one stops
-  receiving rows.
-- **A table retyped by another engine between a crash and the restart** can dead-letter a
-  replayed row that already landed before the retype: the row then appears in its table and in
-  the dead-letter table.
-- **Lineage counts a dead-lettered row under its target table**, as an output of the table it
-  was meant for.
+- No upserts, equality deletes or merge on write.
+- Column types are never changed and columns are never dropped.
+- A table renamed at the source becomes a new Iceberg table.
+- If another engine changes a column's type between a crash and the restart, a replayed row can appear both in its table
+  and in the dead-letter table.
+- Lineage counts a dead-lettered row under the table it was meant for.

@@ -11,7 +11,7 @@ use crate::{
 use super::{
     PostgresConnection, PostgresSnapshot, PostgresSnapshotHandle, TableSnapshot,
     TableSnapshotState, now_millis, parse_table_reference, qualified_table_name,
-    query_current_wal_lsn, query_primary_key_columns_and_types,
+    query_primary_key_columns_and_types, query_slot_confirmed_lsn,
 };
 
 pub(super) async fn start_postgres_snapshot_internal(
@@ -24,15 +24,26 @@ pub(super) async fn start_postgres_snapshot_internal(
         ));
     }
 
-    let client = {
-        let state = connection.state.lock().await;
-        state.client.clone().ok_or_else(|| {
-            Error::StateError("postgres connection must be established before snapshot".into())
-        })?
-    };
+    let client = connected_client(connection).await?;
+    // A snapshot abandoned on this connection leaves its transaction open, and this one would
+    // then read from that older point in time. Outside a transaction this only warns.
+    client
+        .batch_execute("ROLLBACK")
+        .await
+        .map_err(PgError::from)
+        .map_err(|error| {
+            Error::SourceError(format!("failed to reset the postgres session: {error}"))
+        })?;
 
-    // The anchor exports the snapshot and reads the watermark in one statement; every reader
-    // transaction, the first and any reopened after a failed chunk, imports that snapshot.
+    // Read before the snapshot is taken, and from the slot, which holds every change that is not
+    // confirmed. The WAL head will not do, even read with the snapshot: a transaction's commit
+    // record is written before the transaction becomes visible — under synchronous replication,
+    // long before — so the head can be past a commit the snapshot does not see.
+    let slot_name = connection.config.replication_slot_name.clone();
+    let watermark = query_slot_confirmed_lsn(&client, &slot_name).await?;
+
+    // Every reader transaction, the first and any reopened after a failed chunk, imports the
+    // snapshot the anchor exports.
     let mut anchor = match SnapshotAnchor::open(connection).await {
         Ok(anchor) => Some(anchor),
         Err(error) => {
@@ -49,10 +60,9 @@ pub(super) async fn start_postgres_snapshot_internal(
     begin_snapshot_transaction(&client, &mut anchor).await?;
 
     let start_ts = now_millis();
-    let watermark = anchor.as_ref().map(|anchor| anchor.watermark);
-    let setup_result = build_snapshot_setup(&client, tables, start_ts, watermark).await;
+    let setup_result = build_snapshot_setup(&client, tables, start_ts).await;
 
-    let (snapshot, states, snapshot_watermark) = match setup_result {
+    let (snapshot, states) = match setup_result {
         Ok(value) => value,
         Err(error) => {
             let _ = client.batch_execute("ROLLBACK").await;
@@ -66,16 +76,24 @@ pub(super) async fn start_postgres_snapshot_internal(
         states,
         Some(client),
         true,
-        snapshot_watermark,
-    );
+        watermark,
+    )?;
+    handle.slot_name = Some(slot_name);
     handle.anchor = anchor;
 
     {
         let mut state = connection.state.lock().await;
         state.snapshot_watermark = Some(handle.snapshot_watermark);
+        state.slot_created = false;
     }
 
     Ok(handle)
+}
+
+async fn connected_client(connection: &PostgresConnection) -> Result<Arc<Client>> {
+    connection.state.lock().await.client.clone().ok_or_else(|| {
+        Error::StateError("postgres connection must be established before snapshot".into())
+    })
 }
 
 pub(super) async fn start_postgres_snapshot_from_checkpoint(
@@ -92,6 +110,17 @@ pub(super) async fn start_postgres_snapshot_from_checkpoint(
         )));
     }
 
+    if let Some(offset) = resume_from {
+        // Before the remaining tables are read, not at the handoff after them.
+        let state: super::state::SnapshotCheckpointState =
+            crate::source::snapshot_offset::decode_snapshot_checkpoint(
+                &offset.encode()?,
+                "postgres",
+            )?;
+        let client = connected_client(connection).await?;
+        super::stream_start::refuse_missing_history(connection, &client, state.snapshot_watermark)
+            .await?;
+    }
     let mut handle = start_postgres_snapshot_internal(connection, tables).await?;
 
     if let Some(offset) = resume_from {
@@ -107,12 +136,7 @@ async fn build_snapshot_setup(
     client: &Arc<Client>,
     tables: &[&str],
     start_ts: u64,
-    anchor_watermark: Option<u64>,
-) -> Result<(PostgresSnapshot, Vec<TableSnapshotState>, u64)> {
-    let snapshot_watermark = match anchor_watermark {
-        Some(watermark) => watermark,
-        None => query_current_wal_lsn(client).await?,
-    };
+) -> Result<(PostgresSnapshot, Vec<TableSnapshotState>)> {
     let snapshot_id: String = client
         .query_one("SELECT txid_current_snapshot()::text", &[])
         .await
@@ -152,11 +176,7 @@ async fn build_snapshot_setup(
 
         states.push(TableSnapshotState {
             snapshot: TableSnapshot {
-                table: if schema == "public" {
-                    name.clone()
-                } else {
-                    format!("{schema}.{name}")
-                },
+                table: super::parser::table_reference(&schema, &name),
                 total_rows: u64::try_from(total_rows).map_err(|_| {
                     Error::SourceError(format!(
                         "negative row count returned for table '{schema}.{name}'"
@@ -186,7 +206,7 @@ async fn build_snapshot_setup(
         snapshot.snapshot_end_ts = start_ts;
     }
 
-    Ok((snapshot, states, snapshot_watermark))
+    Ok((snapshot, states))
 }
 
 /// The connection holding a snapshot open for the snapshot's readers to import.
@@ -197,7 +217,6 @@ pub(super) struct SnapshotAnchor {
     _client: Client,
     task: tokio::task::JoinHandle<()>,
     snapshot_id: String,
-    pub(super) watermark: u64,
 }
 
 impl SnapshotAnchor {
@@ -208,19 +227,15 @@ impl SnapshotAnchor {
                 .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .await
                 .map_err(PgError::from)?;
-            // One statement: the watermark and the snapshot are taken together.
             let row = client
-                .query_one(
-                    "SELECT pg_current_wal_lsn()::text, pg_export_snapshot()",
-                    &[],
-                )
+                .query_one("SELECT pg_export_snapshot()", &[])
                 .await
                 .map_err(PgError::from)?;
-            Ok::<_, PgError>((row.get::<_, String>(0), row.get::<_, String>(1)))
+            Ok::<_, PgError>(row.get::<_, String>(0))
         }
         .await;
-        let (lsn, snapshot_id) = match anchor {
-            Ok(values) => values,
+        let snapshot_id = match anchor {
+            Ok(snapshot_id) => snapshot_id,
             Err(error) => {
                 task.abort();
                 return Err(Error::SourceError(format!(
@@ -243,7 +258,6 @@ impl SnapshotAnchor {
             _client: client,
             task,
             snapshot_id,
-            watermark: super::parser::parse_pg_lsn(&lsn)?,
         })
     }
 }

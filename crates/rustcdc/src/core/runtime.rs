@@ -39,8 +39,8 @@ use super::runtime_offsets::parse_mysql_stream_offset;
 use super::runtime_offsets::parse_postgres_lsn;
 use super::runtime_utils::{normalize_source_timestamp_ms, now_millis};
 use super::{
-    Error, Event, EventIdempotencyGuard, EventTracer, MetricsCollector, NoOpEventTracer,
-    NoOpMetricsCollector, Offset, Result,
+    Error, Event, EventIdempotencyGuard, EventTracer, Fingerprints, MetricsCollector,
+    NoOpEventTracer, NoOpMetricsCollector, Offset, Result,
 };
 
 mod runtime_commit;
@@ -2239,6 +2239,12 @@ pub struct CdcRuntime {
     snapshot: Option<Box<dyn SnapshotHandle>>,
     stream: Option<Box<dyn StreamHandle>>,
     handoff_complete: bool,
+    /// The open handles may have moved past events nobody received, so the next read opens
+    /// the source again from the durable checkpoint.
+    reopen_source: bool,
+    /// The encoded stream position the durable checkpoint covers, as far as a poll without
+    /// events has looked; see `checkpoint_quiet_position`.
+    quiet_position: Option<Vec<u8>>,
     started_at_ms: Option<u64>,
     last_poll_at_ms: Option<u64>,
     /// Local clock at the last poll that handed over at least one event.
@@ -2275,6 +2281,8 @@ pub struct CdcRuntime {
     last_checkpoint_saved_at_ms: Option<u64>,
     transform_pipeline: TransformPipeline,
     idempotency_guard: Option<EventIdempotencyGuard>,
+    /// Events read but not delivered yet, which the guard must not remember if they are lost.
+    queued_fingerprints: Fingerprints,
     /// Registered sink that is closed (with the configured timeout) during
     /// [`stop`](CdcRuntime::stop), [`force_stop`](CdcRuntime::force_stop), and
     /// [`drain_and_stop`](CdcRuntime::drain_and_stop).
@@ -2296,6 +2304,9 @@ pub struct CdcRuntime {
     /// which is what breaks the loop. If it cannot be confirmed, the runtime reports
     /// not-ready and fails loud rather than idling.
     pending_confirmation_lsn: Option<u64>,
+    /// Source position of a checkpoint written into a transaction that has not committed yet;
+    /// see [`CdcRuntime::confirm_external_commit`]. Never told to the source before it has.
+    awaiting_external_commit: Option<u64>,
     /// Consecutive polls that produced events but had every one suppressed by the
     /// idempotency guard while `pending_confirmation_lsn` was set.
     unconfirmed_stall_polls: u32,
@@ -2535,6 +2546,8 @@ impl CdcRuntime {
             snapshot: None,
             stream: None,
             handoff_complete: false,
+            reopen_source: false,
+            quiet_position: None,
             started_at_ms: None,
             last_poll_at_ms: None,
             last_delivery_at_ms: None,
@@ -2551,11 +2564,13 @@ impl CdcRuntime {
             total_events_skipped: 0,
             last_checkpoint_saved_at_ms: None,
             pending_confirmation_lsn: None,
+            awaiting_external_commit: None,
             unconfirmed_stall_polls: 0,
             deferred: DeferredCheckpoint::new(),
             recorded_shapes: std::collections::HashMap::new(),
             transform_pipeline: TransformPipeline::default(),
             idempotency_guard,
+            queued_fingerprints: Fingerprints::default(),
             registered_sink: None,
             control: control::ControlEndpoint::new(),
         })
@@ -2660,11 +2675,15 @@ impl CdcRuntime {
     /// # Checkpoint offsets
     ///
     /// The runtime derives the checkpoint offset from the delivered event for the
-    /// connectors it knows. For a custom source it falls back to persisting
-    /// `Event::source.offset` verbatim, so that field must be a complete, resumable
-    /// position — the same string your `start_stream(resume_from)` is able to resume
-    /// from. Implement [`StreamHandle::position_offset`](crate::source::StreamHandle::position_offset)
-    /// if you need richer state.
+    /// connectors it knows. For a custom source it persists `Event::source.offset` verbatim
+    /// under [`Source::source_type`](crate::source::Source::source_type), so that field must
+    /// be a complete, resumable position — the same string your `start_stream(resume_from)`
+    /// is able to resume from.
+    ///
+    /// Implement [`StreamHandle::position_offset`](crate::source::StreamHandle::position_offset)
+    /// if a stream started without a position begins at the live head of the log. The runtime
+    /// saves it before the first read; without it, a run that commits nothing leaves no
+    /// record of where it began, and the next one skips what was written in between.
     pub fn register_source(&mut self, source: Box<dyn crate::source::Source>) {
         self.source = RuntimeSource::Custom(source);
     }
@@ -2681,6 +2700,7 @@ mod runtime_admin;
 mod runtime_lifecycle;
 mod runtime_poll;
 mod runtime_shapes;
+mod runtime_source;
 
 pub use control::RuntimeControl;
 pub use runtime_admin::write_runtime_metrics_prometheus;
@@ -3274,11 +3294,8 @@ mod tests {
 
     #[test]
     fn a_transaction_whose_rest_has_not_arrived_yet_is_held_back() {
-        // The load-bearing case, and the one the previous implementation got wrong: the
-        // queue behind the cut is *empty*, which means "I have not seen the rest yet" —
-        // not "there is no rest". Treating the two as the same delivered a partial
-        // transaction whenever one spanned two polls, which for a streaming source is
-        // the common case rather than the exception.
+        // The queue behind the cut is empty, which means "the rest has not arrived", not "there is
+        // no rest". A streaming source meets this whenever a transaction spans two polls.
         let mut runtime =
             transaction_boundary_runtime(TransactionBoundaryPolicy::PreserveTransactions, 16);
         let queued = vec![tx_event(11, 0, "o0"), tx_event(11, 1, "o1")];
@@ -3645,6 +3662,40 @@ mod tests {
         );
     }
 
+    /// A stage that is misconfigured fails on every event: skipping them one by one would
+    /// skip the table.
+    #[tokio::test]
+    async fn transform_error_policy_skip_halts_on_a_configuration_error() {
+        #[derive(Debug)]
+        struct Misconfigured;
+
+        impl Transform for Misconfigured {
+            fn apply(&self, _event: &mut Event) -> crate::core::Result<bool> {
+                Err(Error::ConfigError("no such rule".into()).context("stage 1"))
+            }
+
+            fn name(&self) -> &str {
+                "misconfigured"
+            }
+        }
+
+        let mut config = RuntimeConfig::new(
+            RuntimeSourceConfig::Disabled,
+            InMemoryCheckpoint::default(),
+            InMemorySchemaHistory::default(),
+        )
+        .with_transform_error_policy(TransformErrorPolicy::Skip);
+        config.options = config
+            .options
+            .with_dead_letter_handler(|_, _| panic!("no event is at fault"));
+        let mut runtime = CdcRuntime::new(config).unwrap();
+        runtime.add_transform(Box::new(Misconfigured));
+
+        let error = runtime.apply_transforms(vec![event()]).await.unwrap_err();
+        assert!(matches!(error.root_cause(), Error::ConfigError(_)));
+        assert_eq!(runtime.admin_snapshot().total_events_skipped, 0);
+    }
+
     // ─── Mock source infrastructure ─────────────────────────────────────────
 
     use std::collections::VecDeque as TestDeque;
@@ -3654,10 +3705,9 @@ mod tests {
         confirmed_lsns: Arc<Mutex<Vec<u64>>>,
         /// Shared so a test can clear it mid-run, simulating the source recovering.
         confirm_lsn_error: Arc<Mutex<Option<String>>>,
-        /// When `Some`, replay this batch on every `next_events` call until
-        /// `confirm_lsn` succeeds — simulates a Postgres replication slot that
-        /// is stuck at a fixed position because `pg_replication_slot_advance`
-        /// was never called (BUG-5 scenario).
+        /// When `Some`, replay this batch on every `next_events` call until `confirm_lsn` succeeds:
+        /// a PostgreSQL replication slot stuck at a fixed position because
+        /// `pg_replication_slot_advance` was never called.
         replay_batch: Option<Vec<Event>>,
     }
 
@@ -3780,6 +3830,14 @@ mod tests {
             Ok(())
         }
 
+        fn stream_start(&self) -> Option<Box<dyn crate::core::Offset>> {
+            let source_type = self.checkpoint_source_type.strip_suffix("_snapshot")?;
+            Some(Box::new(crate::checkpoint::GenericOffset::new(
+                source_type,
+                b"1".to_vec(),
+            )))
+        }
+
         async fn finish(&mut self) -> crate::core::Result<crate::source::SnapshotEnd> {
             self.done = true;
             Ok(crate::source::SnapshotEnd { snapshot_end_ts: 1 })
@@ -3797,9 +3855,8 @@ mod tests {
         snapshot_checkpoint_error: Option<String>,
         snapshot_checkpoint_payload: Option<Vec<u8>>,
         snapshot_checkpoint_source_type: String,
-        /// When set, `start_stream` produces a handle that replays this batch on
-        /// every `next_events` call until `confirm_lsn` succeeds.  Used to
-        /// simulate a stuck Postgres replication slot (BUG-5).
+        /// When set, `start_stream` produces a handle that replays this batch on every
+        /// `next_events` call until `confirm_lsn` succeeds, like a stuck replication slot.
         replay_batch: Option<Vec<Event>>,
     }
 
@@ -3851,10 +3908,8 @@ mod tests {
             Arc::clone(&self.confirm_lsn_error)
         }
 
-        /// Configure the mock stream to replay a fixed batch on every `next_events`
-        /// call until `confirm_lsn` succeeds.  Simulates a Postgres replication slot
-        /// that is stuck at a fixed WAL position because the advance query failed
-        /// (BUG-5 scenario).
+        /// Configure the mock stream to replay a fixed batch on every `next_events` call until
+        /// `confirm_lsn` succeeds, like a replication slot whose advance query failed.
         #[cfg(feature = "postgres")]
         fn with_replay_stream(mut self, batch: Vec<Event>) -> Self {
             // Set the replay_batch field; start_stream wires this into
@@ -3920,6 +3975,7 @@ mod tests {
             resume_from: Option<&dyn crate::core::Offset>,
         ) -> crate::core::Result<Box<dyn crate::source::SnapshotHandle>> {
             let resume_source = resume_from.map(|offset| offset.source_type().to_string());
+            let resumed_type = resume_source.clone();
             let resume_payload = if let Some(offset) = resume_from {
                 Some(offset.encode()?)
             } else {
@@ -3941,7 +3997,7 @@ mod tests {
                 self.snapshot_chunks.clone(),
                 self.snapshot_checkpoint_error.clone(),
                 self.snapshot_checkpoint_payload.clone(),
-                self.snapshot_checkpoint_source_type.clone(),
+                resumed_type.unwrap_or_else(|| self.snapshot_checkpoint_source_type.clone()),
             )))
         }
 
@@ -3996,6 +4052,85 @@ mod tests {
                 truncate: false,
                 incremental_snapshot: false,
             }
+        }
+    }
+
+    /// A checkpoint written into the sink's transaction, as the Kafka state topic does under
+    /// `effectively_once`.
+    #[cfg(feature = "postgres")]
+    #[derive(Default)]
+    struct TransactionalCheckpoint {
+        inner: InMemoryCheckpoint,
+        joined: bool,
+    }
+
+    #[cfg(feature = "postgres")]
+    #[async_trait]
+    impl Checkpoint for TransactionalCheckpoint {
+        async fn save(
+            &mut self,
+            offset: &dyn crate::core::Offset,
+            committed_event_count: u64,
+        ) -> crate::core::Result<()> {
+            self.joined = true;
+            self.inner.save(offset, committed_event_count).await
+        }
+        async fn load(&self) -> crate::core::Result<Option<Box<dyn crate::core::Offset>>> {
+            self.inner.load().await
+        }
+        async fn get_committed_count(&self) -> crate::core::Result<u64> {
+            self.inner.get_committed_count().await
+        }
+        fn awaits_external_commit(&self) -> bool {
+            self.joined
+        }
+        async fn external_commit_succeeded(&mut self) -> crate::core::Result<()> {
+            self.joined = false;
+            Ok(())
+        }
+    }
+
+    /// PostgreSQL recycles WAL up to the confirmed position. Confirming it while the
+    /// transaction holding both the batch and its checkpoint can still abort leaves the batch
+    /// neither delivered nor readable again.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn the_source_is_confirmed_only_after_the_sinks_transaction_commits() {
+        for interval in [
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(3600),
+        ] {
+            let mut batch = event();
+            batch.source.source_name = "postgres".into();
+            batch.source.offset = "16/001A0000".into();
+            let source = MockSource::stream_only(vec![vec![batch]]);
+            let confirmed = source.confirmed_lsns();
+            let config = RuntimeConfig::new(
+                RuntimeSourceConfig::Disabled,
+                TransactionalCheckpoint::default(),
+                InMemorySchemaHistory::default(),
+            )
+            .with_checkpoint_interval(interval);
+            let mut runtime = CdcRuntime::new(config).unwrap();
+            runtime.inject_mock_source(Box::new(source));
+            runtime.start().await.unwrap();
+
+            let batch = runtime.poll_event_batch().await.unwrap();
+            assert_eq!(batch.len(), 1);
+            runtime.commit_ack(batch.ack_mode()).await.unwrap();
+            // Under an interval the write itself is still owed.
+            if interval.is_zero() {
+                let _ = runtime.poll_event_batch().await.unwrap();
+            } else {
+                runtime.flush_checkpoint().await.unwrap();
+            }
+            assert!(
+                confirmed.lock().unwrap().is_empty(),
+                "confirmed while the transaction could still abort"
+            );
+
+            runtime.confirm_external_commit().await.unwrap();
+            assert_eq!(confirmed.lock().unwrap().len(), 1);
         }
     }
 
@@ -4219,7 +4354,7 @@ mod tests {
 
         let mut rules = HashMap::new();
         rules.insert(
-            "id".to_string(),
+            "email".to_string(),
             MaskRule::Encrypt(crate::core::SecretString::new("state-of-the-art-test-key")),
         );
         runtime.add_transform(Box::new(
@@ -4231,16 +4366,18 @@ mod tests {
         ));
 
         runtime.start().await.unwrap();
-        runtime.enqueue_event(event()).unwrap();
-        runtime.enqueue_event(event()).unwrap();
+        let mut row = event();
+        row.after = Some(json!({"id": 1, "email": "a@example.com"}));
+        runtime.enqueue_event(row.clone()).unwrap();
+        runtime.enqueue_event(row).unwrap();
 
         let batch = runtime.poll_event_batch().await.unwrap();
         assert_eq!(batch.len(), 1);
 
-        let encrypted_id = batch.events()[0].after.as_ref().unwrap()["id"]
+        let encrypted = batch.events()[0].after.as_ref().unwrap()["email"]
             .as_str()
             .expect("encrypted payload should be string");
-        assert!(encrypted_id.starts_with("enc:"));
+        assert!(encrypted.starts_with("enc:"));
 
         runtime.commit_ack(batch.ack_mode()).await.unwrap();
         let admin = runtime.admin_snapshot();
@@ -4757,6 +4894,102 @@ mod tests {
             .unwrap()
     }
 
+    /// A stream at a shared position, delivering whatever is queued.
+    #[cfg(feature = "postgres")]
+    struct MovingStream {
+        lsn: Arc<AtomicU64>,
+        events: Arc<Mutex<TestDeque<Event>>>,
+        confirmed: Arc<Mutex<Vec<u64>>>,
+    }
+
+    #[cfg(feature = "postgres")]
+    #[async_trait::async_trait]
+    impl crate::source::StreamHandle for MovingStream {
+        async fn next_events(&mut self, _timeout_ms: u64) -> crate::core::Result<Vec<Event>> {
+            Ok(self
+                .events
+                .lock()
+                .unwrap()
+                .pop_front()
+                .into_iter()
+                .collect())
+        }
+
+        async fn save_position(
+            &self,
+            _checkpoint: &mut dyn crate::checkpoint::Checkpoint,
+        ) -> crate::core::Result<()> {
+            Ok(())
+        }
+
+        fn position_offset(&self) -> Option<Box<dyn crate::core::Offset>> {
+            Some(Box::new(crate::checkpoint::PostgresOffset::new(
+                self.lsn.load(Ordering::SeqCst),
+                "slot",
+            )))
+        }
+
+        async fn confirm_lsn(&mut self, lsn: u64) -> crate::core::Result<()> {
+            self.confirmed.lock().unwrap().push(lsn);
+            Ok(())
+        }
+    }
+
+    /// The log moves past quiet tables. Without a checkpoint that follows it, retention
+    /// overtakes the last delivered event and the next start is refused.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_stream_makes_its_position_durable_and_only_when_nothing_is_owed() {
+        let (mut runtime, _, _) = cadence_runtime(&[], std::time::Duration::ZERO, 10).await;
+        let lsn = Arc::new(AtomicU64::new(100));
+        let events: Arc<Mutex<TestDeque<Event>>> = Arc::default();
+        let confirmed: Arc<Mutex<Vec<u64>>> = Arc::default();
+        runtime.stream = Some(Box::new(MovingStream {
+            lsn: Arc::clone(&lsn),
+            events: Arc::clone(&events),
+            confirmed: Arc::clone(&confirmed),
+        }));
+        runtime.quiet_position = Some(
+            crate::core::Offset::encode(&crate::checkpoint::PostgresOffset::new(100, "slot"))
+                .unwrap(),
+        );
+        async fn stored(runtime: &CdcRuntime) -> String {
+            let offset = runtime.config.checkpoint.load().await.unwrap().unwrap();
+            String::from_utf8(offset.encode().unwrap()).unwrap()
+        }
+        let interval = std::time::Duration::from_secs(30);
+
+        // Where it opened is what the checkpoint already says, perhaps in more detail.
+        tokio::time::advance(interval).await;
+        assert!(runtime.poll_event_batch().await.unwrap().is_empty());
+        assert_eq!(stored(&runtime).await, "o");
+
+        lsn.store(200, Ordering::SeqCst);
+        assert!(runtime.poll_event_batch().await.unwrap().is_empty());
+        assert!(stored(&runtime).await.contains("200"));
+        assert_eq!(*confirmed.lock().unwrap(), vec![200], "after it is durable");
+
+        // Not more often than the interval.
+        lsn.store(300, Ordering::SeqCst);
+        assert!(runtime.poll_event_batch().await.unwrap().is_empty());
+        assert!(stored(&runtime).await.contains("200"));
+
+        // An event in the consumer's hands: the position covers it, so it is not written.
+        events.lock().unwrap().push_back(postgres_event("0/190"));
+        tokio::time::advance(interval).await;
+        let batch = runtime.poll_event_batch().await.unwrap();
+        assert!(!batch.is_empty());
+        lsn.store(500, Ordering::SeqCst);
+        assert!(!runtime.poll_event_batch().await.unwrap().is_empty());
+        runtime.checkpoint_quiet_position().await.unwrap();
+        assert!(stored(&runtime).await.contains("200"));
+
+        runtime.commit_ack(batch.ack_mode()).await.unwrap();
+        tokio::time::advance(interval).await;
+        assert!(runtime.poll_event_batch().await.unwrap().is_empty());
+        assert!(stored(&runtime).await.contains("500"));
+    }
+
     #[cfg(feature = "postgres")]
     #[tokio::test(start_paused = true)]
     async fn unknown_save_blocks_confirmation() {
@@ -4988,17 +5221,12 @@ mod tests {
         assert_eq!(runtime.admin_snapshot().in_flight_events, 0);
     }
 
-    /// Regression test for BUG-5 (cdc-server report): when `confirm_lsn` fails after a durable
-    /// commit under the default `FailFast` policy, the slot is never advanced.  On the next poll,
-    /// the source replays the same events.  With the runtime idempotency guard active, all replayed
-    /// events are deduplicated → `EventBatch::empty()` → the caller's `commit_ack` is a no-op →
-    /// the slot stays unadvanced forever.
+    /// When `confirm_lsn` fails after a durable commit under the default `FailFast` policy, the
+    /// slot is not advanced and the source replays the same events. With the idempotency guard they
+    /// would all be suppressed, and the slot would stay where it is without anybody knowing.
     ///
-    /// This test verifies that the runtime correctly surfaces `PostCommitConfirmFailed` on the
-    /// first attempt so the caller has a chance to handle it (e.g. retry or reconnect), and that
-    /// a second call to `poll_event_batch` after the error returns the same events again (replay)
-    /// when the idempotency guard is disabled — proving the source is still live and not silently
-    /// stuck.
+    /// So the first attempt must surface `PostCommitConfirmFailed`, and without the guard a second
+    /// `poll_event_batch` returns the same events: the source is live, not stuck.
     #[cfg(feature = "postgres")]
     #[tokio::test]
     async fn bug5_confirm_lsn_failure_surfaces_error_for_caller_to_handle() {
@@ -6107,15 +6335,16 @@ mod tests {
         let _delivered = runtime.poll_event_batch().await.unwrap();
         // Deliberately no commit_ack.
 
-        // Backdate the last commit past the stall threshold to simulate elapsed time
-        // without sleeping.
-        runtime.last_commit_at_ms = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or_default()
-                .saturating_sub(10 * 60 * 1000),
-        );
+        // A pipeline that last committed long ago, and was handed this batch just now, is
+        // quiet rather than stuck.
+        let long_ago = Some(super::now_millis().saturating_sub(10 * 60 * 1000));
+        runtime.last_commit_at_ms = long_ago;
+        assert_eq!(runtime.admin_snapshot().health, HealthVerdict::Healthy);
+        runtime.last_commit_at_ms = None;
+        assert_eq!(runtime.admin_snapshot().health, HealthVerdict::Healthy);
+
+        // The same batch, still unacknowledged ten minutes later.
+        runtime.last_delivery_at_ms = long_ago;
 
         let health = runtime.admin_snapshot().health;
         match &health {
@@ -6126,7 +6355,7 @@ mod tests {
                     "the reason must name the remedy: {reason}"
                 );
                 assert!(
-                    reason.contains("not committed"),
+                    reason.contains("none acknowledged"),
                     "the reason must name the condition: {reason}"
                 );
             }

@@ -2,7 +2,8 @@
 //!
 //! A row a logical-replication subscriber applies carries the origin it came from. With
 //! `origin = none` the slot leaves those out, on either WAL transport. A wrong password is an
-//! operator's problem, and the error says so by its kind rather than its text.
+//! operator's problem, and the error says so by its kind rather than its text. RDS grants
+//! replication through a role membership, which counts like the attribute.
 #![cfg(feature = "postgres")]
 
 #[path = "support/matrix.rs"]
@@ -184,5 +185,38 @@ async fn a_refused_password_is_an_auth_failure_not_a_retry() -> rustcdc::Result<
     );
     assert!(!error.is_recoverable(), "{error}");
     assert!(error.to_string().contains("28P01"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn membership_in_rds_replication_counts_as_the_replication_right() -> rustcdc::Result<()> {
+    if std::env::var("CDC_RS_RUN_DOCKER_TESTS").as_deref() != Ok("1") {
+        eprintln!("skipping postgres role test (set CDC_RS_RUN_DOCKER_TESTS=1)");
+        return Ok(());
+    }
+    let (_container, host, port) = start_postgres().await?;
+    let (admin, connection) = tokio_postgres::connect(
+        &format!("host={host} port={port} user=postgres password=postgres dbname=cdc"),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .map_err(source_error)?;
+    tokio::spawn(connection);
+    admin
+        .batch_execute("CREATE ROLE rds_replication; CREATE ROLE capture LOGIN PASSWORD 'capture'")
+        .await
+        .map_err(source_error)?;
+
+    let mut source = config(&host, port, "role_slot");
+    source.user = "capture".into();
+    source.password = "capture".into();
+    let source = rustcdc::PostgresConnection::new(source);
+    assert_eq!(source.prerequisites().await?.replication, Some(false));
+
+    admin
+        .batch_execute("GRANT rds_replication TO capture")
+        .await
+        .map_err(source_error)?;
+    assert_eq!(source.prerequisites().await?.replication, Some(true));
     Ok(())
 }

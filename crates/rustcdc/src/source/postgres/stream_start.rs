@@ -6,12 +6,15 @@ use crate::{
 };
 
 use super::decoder::LivePgOutputMessageProvider;
-use super::parser::{SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE, classify_slot_failure};
+use super::parser::{
+    SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE, classify_slot_failure, format_pg_lsn,
+};
+use super::pg_error::PgError;
 use super::streaming::StreamingPgOutputProvider;
 use super::wire::{OpenError, ServerError};
 use super::{
     PostgresConnection, PostgresStream, PostgresStreamHandle, StreamState, WalTransport,
-    decode_stream_resume_lsn, query_current_wal_lsn, reconcile_stream_resume_lsn_with_retry,
+    decode_stream_resume_lsn, reconcile_stream_resume_lsn_with_retry,
 };
 
 pub(super) async fn start_postgres_stream(
@@ -52,6 +55,7 @@ pub(super) async fn start_postgres_stream(
             decode_stream_resume_lsn(connection.source_type(), &stream.slot_name, offset)?;
         stream.lsn_position = lsn;
         resume_within = within;
+        refuse_missing_history(connection, &client, lsn).await?;
 
         // Reconciling a checkpoint that sits ahead of the slot's `confirmed_flush_lsn` is a
         // SQL-peek concern only, and doing it under streaming replication is both
@@ -76,7 +80,10 @@ pub(super) async fn start_postgres_stream(
             .await?;
         }
     } else {
-        stream.lsn_position = query_current_wal_lsn(&client).await?;
+        // The slot, not the WAL head: what it holds between the two is delivered first, and a
+        // checkpoint taken before that must not skip it.
+        stream.lsn_position = super::query_slot_confirmed_lsn(&client, &stream.slot_name).await?;
+        connection.state.lock().await.slot_created = false;
     }
 
     stream.replication_status = StreamState::Streaming;
@@ -84,30 +91,6 @@ pub(super) async fn start_postgres_stream(
         let mut state = connection.state.lock().await;
         state.stream_start_watermark = Some(stream.lsn_position);
     }
-    // When resuming from a checkpoint the checkpoint LSN is the last durably
-    // confirmed WAL position, so it is the correct lower bound for skip-guard.
-    // When starting fresh (no checkpoint) stream.lsn_position was set to
-    // query_current_wal_lsn() — a value HIGHER than the slot's current
-    // confirmed_flush_lsn.  If we pass that high value as confirmed_lsn, every
-    // confirm_lsn call for historical events (which have lower LSNs) hits the
-    // `lsn <= self.confirmed_lsn` guard and returns without advancing the slot,
-    // causing an infinite replay loop.  Use 0 on fresh start so the slot is
-    // advanced as historical batches are acknowledged.
-    let initial_confirmed_lsn = if resume_from.is_some() {
-        stream.lsn_position
-    } else {
-        0
-    };
-    // Where the stream itself starts, which is where a transaction's earlier events may
-    // resume from. With a checkpoint that is the checkpoint. Without one, `lsn_position` is
-    // the WAL head (kept as the snapshot watermark above), but the stream starts at the
-    // slot's `confirmed_flush_lsn`: a transaction the slot already holds commits between the
-    // two, and resuming from the head would skip its undelivered rows.
-    let resume_floor = if resume_from.is_some() {
-        stream.lsn_position
-    } else {
-        super::query_slot_confirmed_lsn(&client, &stream.slot_name).await?
-    };
     // Cloned before the SqlPeek branch can move `client` into the provider. Under that
     // transport the reselect shares the provider's connection rather than opening a second
     // one; under streaming replication the WAL has its own socket and this is the only
@@ -123,7 +106,7 @@ pub(super) async fn start_postgres_stream(
             WalTransport::StreamingReplication => {
                 match StreamingPgOutputProvider::connect(
                     &connection.config,
-                    initial_confirmed_lsn,
+                    stream.lsn_position,
                     client.clone(),
                 )
                 .await
@@ -156,36 +139,97 @@ pub(super) async fn start_postgres_stream(
                     client,
                     slot_name: stream.slot_name.clone(),
                     publication_name: stream.publication_name.clone(),
-                    confirmed_lsn: initial_confirmed_lsn,
+                    confirmed_lsn: stream.lsn_position,
                     capture_logical_messages: connection.config.capture_logical_messages,
                     local_origin_only: connection.config.origin == super::PostgresOrigin::None,
                     transaction_buffer_bytes: connection.config.transaction_buffer_bytes,
                 })
             }
         };
-    Ok(Box::new(
-        PostgresStreamHandle::new(
-            connection.source_type().to_string(),
-            stream,
-            provider,
-            connection.max_events_per_poll,
-            connection.stream_poll_interval_ms,
-            connection.slot_idle_advance_interval_ms,
-            connection.config.table_include_list.clone(),
-            connection.config.table_exclude_list.clone(),
-            catalog_primary_keys,
-            catalog_columns,
-            reselect_client,
+    let mut handle = PostgresStreamHandle::new(
+        connection.source_type().to_string(),
+        stream,
+        provider,
+        connection.max_events_per_poll,
+        connection.stream_poll_interval_ms,
+        connection.slot_idle_advance_interval_ms,
+        connection.config.table_include_list.clone(),
+        connection.config.table_exclude_list.clone(),
+        catalog_primary_keys,
+        catalog_columns,
+        reselect_client,
+    )
+    .with_transaction_buffer(connection.config.transaction_buffer_bytes)
+    .with_resume_within(
+        resume_within,
+        connection.config.capture_filter_fingerprint(),
+    )
+    .with_slot_state_sample_interval_ms(connection.config.slot_state_sample_interval_ms)
+    .with_relation_catalog(Box::new(relation_catalog));
+    // The first reading is what every later one is compared with.
+    handle.check_publication_coverage().await?;
+    Ok(Box::new(handle))
+}
+
+/// Refuse a checkpoint whose following changes this server or this slot cannot have.
+///
+/// PostgreSQL accepts both cases and skips: a slot created after the checkpoint starts at its own
+/// position, and a server restored to before it sends nothing until its WAL has passed it.
+pub(super) async fn refuse_missing_history(
+    connection: &PostgresConnection,
+    client: &tokio_postgres::Client,
+    checkpoint: u64,
+) -> Result<()> {
+    let slot_name = &connection.config.replication_slot_name;
+    let (confirmed, wal_end) = super::query::query_slot_and_wal_end(client, slot_name).await?;
+    // Taken: from here on the slot is in use, and moves past its checkpoint on its own.
+    let slot_created = std::mem::take(&mut connection.state.lock().await.slot_created);
+    let Some(problem) = missing_history(checkpoint, confirmed, wal_end, slot_created) else {
+        return Ok(());
+    };
+    let mut message = format!(
+        "postgres cannot resume slot '{slot_name}' from checkpoint {}: {problem}. Reconcile the \
+         checkpoint, the source and the destination, then take a new snapshot",
+        format_pg_lsn(checkpoint)
+    );
+    if slot_created {
+        // Left in place, it would pass for the original slot on the next start.
+        if let Err(error) = client
+            .execute(
+                "SELECT pg_catalog.pg_drop_replication_slot($1)",
+                &[slot_name],
+            )
+            .await
+        {
+            message.push_str(&format!(
+                ". Drop the slot before any restart; dropping it here failed: {}",
+                PgError::from(error)
+            ));
+        }
+    }
+    Err(Error::Unrecoverable(message))
+}
+
+fn missing_history(
+    checkpoint: u64,
+    confirmed: u64,
+    wal_end: u64,
+    slot_created: bool,
+) -> Option<String> {
+    if checkpoint > wal_end {
+        return Some(format!(
+            "the server's WAL ends at {}, before it. The server was restored to an earlier point \
+             or is a different one",
+            format_pg_lsn(wal_end)
+        ));
+    }
+    (slot_created && checkpoint < confirmed).then(|| {
+        format!(
+            "the slot did not exist and was created just now at {}, so the changes between are \
+             gone",
+            format_pg_lsn(confirmed)
         )
-        .with_resume_floor(resume_floor)
-        .with_transaction_buffer(connection.config.transaction_buffer_bytes)
-        .with_resume_within(
-            resume_within,
-            connection.config.capture_filter_fingerprint(),
-        )
-        .with_slot_state_sample_interval_ms(connection.config.slot_state_sample_interval_ms)
-        .with_relation_catalog(Box::new(relation_catalog)),
-    ))
+    })
 }
 
 /// The error for a refused `START_REPLICATION`: an invalidated slot when the slot's own
@@ -205,4 +249,25 @@ async fn classify_refusal(
     };
     classify_slot_failure(slot_name, refusal.code.as_deref(), slot_state.as_ref())
         .unwrap_or_else(|| OpenError::Refused(refusal).into_error())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::missing_history;
+
+    #[test]
+    fn a_checkpoint_past_the_end_of_the_wal_is_refused() {
+        let problem = missing_history(0x300, 0x100, 0x200, false).expect("must be refused");
+        assert!(problem.contains("0/00000200"), "{problem}");
+        assert_eq!(missing_history(0x200, 0x100, 0x200, false), None);
+    }
+
+    #[test]
+    fn a_checkpoint_older_than_a_slot_created_for_it_is_refused() {
+        assert!(missing_history(0x100, 0x180, 0x200, true).is_some());
+        // The handoff from a snapshot taken on the new slot.
+        assert_eq!(missing_history(0x180, 0x180, 0x200, true), None);
+        // An existing slot moves past its checkpoint on its own while idle.
+        assert_eq!(missing_history(0x100, 0x180, 0x200, false), None);
+    }
 }

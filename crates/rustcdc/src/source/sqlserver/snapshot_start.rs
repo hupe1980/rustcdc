@@ -3,10 +3,7 @@ use crate::{
     source::SnapshotHandle,
 };
 
-use super::{
-    SqlServerConnection, SqlServerSnapshot, SqlServerSnapshotHandle, lsn_hex_to_bytes, now_millis,
-    query,
-};
+use super::{SqlServerConnection, SqlServerSnapshot, SqlServerSnapshotHandle, now_millis, query};
 
 pub(super) async fn start_sqlserver_snapshot_internal(
     connection: &mut SqlServerConnection,
@@ -24,9 +21,9 @@ pub(super) async fn start_sqlserver_snapshot_internal(
 
     connection.ensure_connected().await?;
 
-    let lsn_start_hex = connection.query_max_lsn_hex().await?;
-    let lsn_start = lsn_hex_to_bytes(&lsn_start_hex)?;
+    // Before the view opens: whatever is harvested by now has committed, and the view has it.
     let mut snapshot_client = query::connect_client(&connection.config).await?;
+    let lsn_start = query::max_lsn(&mut snapshot_client).await?;
     let transaction_open =
         SqlServerConnection::begin_snapshot_transaction(&mut snapshot_client).await?;
 
@@ -37,7 +34,7 @@ pub(super) async fn start_sqlserver_snapshot_internal(
         Ok(states) => states,
         Err(error) => {
             if transaction_open {
-                let _ = snapshot_client.execute("ROLLBACK TRANSACTION", &[]).await;
+                let _ = query::run_batch(&mut snapshot_client, "ROLLBACK TRANSACTION").await;
             }
             return Err(error);
         }
@@ -57,7 +54,7 @@ pub(super) async fn start_sqlserver_snapshot_internal(
         table_states,
         Some(snapshot_client),
         transaction_open,
-    );
+    )?;
     let mut effective_lsn_start = lsn_start;
 
     if let Some(offset) = resume_from {

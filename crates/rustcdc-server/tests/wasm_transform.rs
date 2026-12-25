@@ -175,16 +175,10 @@ async fn wasm_drop_transform_returns_none() {
 
 /// A module carrying a **data segment** must load.
 ///
-/// The regression guard for a defect that made the entire WASM feature unusable: wasmtime
-/// evaluates the store's epoch deadline while initialising data segments, a fresh `Store`
-/// starts at deadline `0` — the engine's starting epoch — so arming the deadline after
-/// `linker.instantiate(..)` rejects every module carrying a data segment with
-/// `wasm trap: interrupt`. That is every module a real Rust, AssemblyScript or TinyGo build
-/// produces, since string literals and rodata land there.
-///
-/// A data-segment-free WAT fixture suite stays green while nothing real can load, so this
-/// module embeds the replacement event as a data segment and covers the class by
-/// construction.
+/// wasmtime evaluates the store's epoch deadline while initialising data segments, and a fresh
+/// `Store` starts at deadline `0`, so arming the deadline after `linker.instantiate(..)` rejects
+/// every module a real Rust, AssemblyScript or TinyGo build produces with `wasm trap: interrupt`.
+/// The other WAT fixtures carry no data segment and would not notice.
 #[tokio::test]
 async fn wasm_transform_can_mutate_event_table_name() {
     // This test uses a Rust-like approach: compile a WAT module that reads the
@@ -248,11 +242,8 @@ async fn wasm_transform_can_mutate_event_table_name() {
     );
 }
 
-/// The instance **pool** must also accept data-segment modules.
-///
-/// The 0.8 defect had two sites: the ABI probe and `create_instance_state`, which runs
-/// once per pool slot. A single-instance test would have passed against a fix applied
-/// only to the probe, so this drives several slots concurrently.
+/// The instance **pool** must also accept data-segment modules: every slot is instantiated on its
+/// own, so this drives several concurrently.
 #[tokio::test]
 async fn wasm_pool_slots_accept_a_data_segment_module() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -501,35 +492,17 @@ fn native_pipeline_filter_rule_drops_delete_events() {
     assert_eq!(kept.table, "orders");
 }
 
-/// **The pool must actually run transforms in parallel.**
-///
-/// `wasm.instance_pool_size` allocated N wasmtime instances while a single mutex around
-/// `WasmRuntime::transform` ensured exactly one could ever run — so the knob, and
-/// `runtime.prepare_parallelism` with it, did nothing at all in WASM mode. An operator
-/// tuning either measured no change.
-///
-/// The module below busy-spins for a fixed number of iterations, giving each transform
-/// a floor on its duration. If the pipeline were still serialised, N concurrent
-/// transforms would take N × that floor. Asserting wall-clock is the only way to
-/// distinguish real concurrency from a pool that merely exists — a test that just
-/// checked the outputs would pass equally well against the serialised version.
-///
-/// **`multi_thread` is required.** `#[tokio::test]` defaults to a current-thread
-/// runtime, where spawned tasks interleave but CPU-bound guest execution cannot
-/// overlap — the test would fail against a perfectly good pool. Production runs on a
-/// multi-threaded runtime, so this matches it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_wasm_pool_transforms_concurrently() {
-    const POOL: usize = 4;
+// ─────────────────────────────────────────────────────────────────────────────
+// Limits, and what one bad event leaves behind
+// ─────────────────────────────────────────────────────────────────────────────
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let module_path = compile_wasm(
-        &dir,
-        "spin.wasm",
-        r#"
-        (module
-          (memory (export "memory") 2 2)
+/// A module whose `transform` body is `body`, over a bump allocator that never frees.
+fn module_wat(pages: u32, extra: &str, body: &str) -> String {
+    format!(
+        r#"(module
+          (memory (export "memory") {pages})
           (global $heap (mut i32) (i32.const 8))
+          {extra}
           (func (export "alloc") (param $size i32) (result i32)
             (local $ptr i32)
             global.get $heap
@@ -540,111 +513,218 @@ async fn the_wasm_pool_transforms_concurrently() {
             local.get $ptr)
           (func (export "dealloc") (param i32) (param i32))
           (func (export "rustcdc_abi_version") (result i32) i32.const 2)
-          ;; The spin loop must do work the optimiser cannot remove.
-          ;;
-          ;; It used to be a bare counter with no side effect, which Cranelift deleted
-          ;; outright — so each transform took well under a millisecond and there was
-          ;; essentially nothing to run in parallel.
-          ;;
-          ;; Each iteration now loads a byte from the *input* buffer at a computed
-          ;; address and accumulates it, and the total is stored to scratch memory before
-          ;; returning. A load from a runtime-computed pointer cannot be folded to a
-          ;; constant and the store cannot be dropped, so the loop survives optimisation
-          ;; and the guest genuinely occupies a core long enough for `POOL` concurrent
-          ;; invocations to overlap.
           (func (export "transform") (param $ptr i32) (param $len i32) (result i64)
-            (local $i i32)
-            (local $acc i32)
-            i32.const 0
-            local.set $i
-            i32.const 0
-            local.set $acc
-            (block $done
-              (loop $spin
-                local.get $i
-                i32.const 40000000
-                i32.ge_s
-                br_if $done
-                ;; acc += input[ptr + (i & 7)]
-                local.get $acc
-                local.get $ptr
-                local.get $i
-                i32.const 7
-                i32.and
-                i32.add
-                i32.load8_u
-                i32.add
-                local.set $acc
-                local.get $i
-                i32.const 1
-                i32.add
-                local.set $i
-                br $spin))
-            ;; Offsets 0..8 are scratch: `alloc` hands out from 8 upwards and the result
-            ;; is written at 65536, so this cannot corrupt either.
-            i32.const 0
-            local.get $acc
-            i32.store
-            i32.const 65536
-            local.get $ptr
-            local.get $len
-            memory.copy
-            i32.const 65536
-            i64.extend_i32_u
-            i64.const 32
-            i64.shl
-            local.get $len
-            i64.extend_i32_u
-            i64.or))
-        "#,
+            {body}))"#
+    )
+}
+
+/// Returns its input in place.
+const ECHO: &str = "(i64.or (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32)) \
+                    (i64.extend_i32_u (local.get $len)))";
+
+fn defaults(path: PathBuf) -> TransformRuntimeConfig {
+    TransformRuntimeConfig {
+        mode: TransformRuntimeMode::Wasm,
+        wasm: WasmTransformConfig {
+            module_path: Some(path),
+            ..WasmTransformConfig::default()
+        },
+    }
+}
+
+/// `rustc --target wasm32-unknown-unknown` declares 17 pages for the smallest module: a
+/// 1 MiB shadow stack and a page of data.
+#[tokio::test]
+async fn a_default_built_rust_module_loads_under_the_default_limits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = compile_wasm(&dir, "m.wasm", &module_wat(17, "", ECHO));
+    let pipeline = TransformPipeline::from_config(defaults(path), vec![]).expect("loads");
+    let out = pipeline.apply(sample_event()).await.expect("apply");
+    assert_eq!(out.expect("kept").after, sample_event().after);
+}
+
+/// The event limit is its own setting, and names itself when it refuses.
+#[tokio::test]
+async fn an_event_over_max_event_bytes_is_refused_before_the_guest_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = compile_wasm(&dir, "m.wasm", &module_wat(17, "", ECHO));
+    let mut cfg = defaults(path);
+    cfg.wasm.max_event_bytes = 1024;
+    let pipeline = TransformPipeline::from_config(cfg, vec![]).expect("loads");
+    let mut event = sample_event();
+    event.after = Some(json!({"id": 1, "blob": "x".repeat(2048)}));
+    let error = pipeline.apply(event).await.expect_err("too large");
+    assert!(error.to_string().contains("max_event_bytes"), "{error}");
+}
+
+/// The guest marks itself broken before it traps, as a poisoned lock or a half-finished
+/// allocation would leave it. A healthy event after it must not meet that state.
+#[tokio::test]
+async fn a_trap_does_not_leave_a_broken_guest_for_the_next_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = format!(
+        "(if (global.get $broken) (then unreachable))
+         (if (i32.gt_u (local.get $len) (i32.const 2000))
+           (then (global.set $broken (i32.const 1)) unreachable))
+         {ECHO}"
     );
+    let wat = module_wat(17, "(global $broken (mut i32) (i32.const 0))", &body);
+    let path = compile_wasm(&dir, "m.wasm", &wat);
+    let pipeline = TransformPipeline::from_config(defaults(path), vec![]).expect("loads");
 
-    let mut cfg = wasm_cfg(module_path);
-    cfg.wasm.instance_pool_size = POOL;
-    cfg.wasm.timeout_ms = 30_000;
-    let pipeline =
-        std::sync::Arc::new(TransformPipeline::from_config(cfg, vec![]).expect("pool builds"));
-
-    // Warm every slot first. Each `WasmRuntime` initialises its guest lazily on first
-    // transform, and counting that one-off cost inside the measurement would understate
-    // the concurrency it is trying to detect.
-    for _ in 0..POOL {
-        pipeline
-            .apply(sample_event())
-            .await
-            .expect("warm-up transform")
-            .expect("event survives");
-    }
-
-    // Run `POOL` transforms concurrently, then ask the pool how many slots were ever
-    // busy at the same moment.
-    //
-    // Not wall-clock time: under a full `cargo test` the worker threads contend with every
-    // other test binary, so a timing comparison fails against a pool that is working. The
-    // high-water mark is the same property observed directly, and a busy machine cannot
-    // turn it into a false negative.
-    let mut handles = Vec::with_capacity(POOL);
-    for i in 0..POOL {
-        let pipeline = std::sync::Arc::clone(&pipeline);
-        handles.push(tokio::spawn(async move {
-            let mut event = sample_event();
-            event.ts += i as u64;
-            pipeline.apply(event).await.expect("transform").is_some()
-        }));
-    }
-    for handle in handles {
-        assert!(handle.await.expect("join"), "every event must survive");
-    }
-
-    let peak = pipeline
-        .wasm_pool_peak_in_use()
+    let mut poison = sample_event();
+    poison.after = Some(json!({"id": 1, "blob": "x".repeat(4000)}));
+    pipeline.apply(poison).await.expect_err("the guest traps");
+    pipeline
+        .apply(sample_event())
         .await
-        .expect("a wasm pipeline reports a pool high-water mark");
-    assert!(
-        peak > 1,
-        "the pool never had more than {peak} slot busy at once across {POOL} concurrent \
-         transforms, so it is running one guest at a time. An ideal {POOL}-slot pool \
-         reaches {POOL}; anything above 1 is what proves the slots are genuinely \
-         schedulable in parallel."
+        .expect("a healthy event after a trap")
+        .expect("kept");
+}
+
+/// A guest that never frees runs out of its own memory; that costs one event, not every
+/// event after it.
+#[tokio::test]
+async fn a_guest_that_exhausts_its_memory_recovers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = compile_wasm(&dir, "m.wasm", &module_wat(17, "", ECHO));
+    let pipeline = TransformPipeline::from_config(defaults(path), vec![]).expect("loads");
+    let mut event = sample_event();
+    event.after = Some(json!({"id": 1, "blob": "x".repeat(300_000)}));
+    let mut failures = 0;
+    for _ in 0..20 {
+        failures += u32::from(pipeline.apply(event.clone()).await.is_err());
+    }
+    // Three such events fit in 17 pages, so every fourth meets a full guest.
+    assert!((1..=5).contains(&failures), "{failures} of 20 failed");
+}
+
+/// Tables and further memories live outside linear memory, so the memory limit alone does
+/// not bound them.
+#[tokio::test]
+async fn a_guest_cannot_allocate_around_the_memory_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let grows_table = module_wat(
+        17,
+        "(table $t 0 funcref)",
+        "(if (i32.ne (table.grow $t (ref.null func) (i32.const 10000000)) (i32.const -1))
+           (then unreachable))
+         i64.const 0",
     );
+    let path = compile_wasm(&dir, "table.wasm", &grows_table);
+    let pipeline = TransformPipeline::from_config(defaults(path), vec![]).expect("loads");
+    let out = pipeline.apply(sample_event()).await;
+    assert!(out.expect("table.grow is refused, not granted").is_none());
+
+    let path = compile_wasm(
+        &dir,
+        "memories.wasm",
+        &module_wat(17, "(memory 100) (memory 100)", "i64.const 0"),
+    );
+    TransformPipeline::from_config(defaults(path), vec![])
+        .expect_err("a module may define one memory");
+
+    // `start` runs while the module loads.
+    let grows_at_start = module_wat(
+        17,
+        "(func $s (if (i32.ne (memory.grow (i32.const 1000)) (i32.const -1)) (then unreachable)))
+         (start $s)",
+        "i64.const 0",
+    );
+    let path = compile_wasm(&dir, "start.wasm", &grows_at_start);
+    TransformPipeline::from_config(defaults(path), vec![])
+        .expect("the start function meets the same limit as every later call");
+}
+
+/// Runs on its own thread so that a guest that is never interrupted fails the test instead
+/// of hanging it.
+#[test]
+fn an_endless_guest_times_out_on_a_current_thread_runtime() {
+    let (done, waited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = compile_wasm(
+            &dir,
+            "spin.wasm",
+            &module_wat(17, "", "(loop $l (br $l)) i64.const 0"),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let error = runtime.block_on(async {
+            let pipeline = TransformPipeline::from_config(defaults(path), vec![]).expect("loads");
+            pipeline.apply(sample_event()).await.expect_err("timeout")
+        });
+        let _ = done.send(error);
+    });
+    let error = waited
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the guest was never interrupted");
+    assert!(
+        matches!(error, rustcdc::Error::TimeoutError(_)),
+        "an interrupted guest is a timeout: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_output_length_beyond_guest_memory_is_an_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = compile_wasm(
+        &dir,
+        "m.wasm",
+        &module_wat(
+            17,
+            "",
+            "i64.const 0x0000000800000000 i64.const 0x7fffffff i64.or",
+        ),
+    );
+    let pipeline = TransformPipeline::from_config(defaults(path), vec![]).expect("loads");
+    pipeline
+        .apply(sample_event())
+        .await
+        .expect_err("out of bounds");
+}
+
+#[tokio::test]
+async fn a_fuel_yield_interval_is_usable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = compile_wasm(&dir, "m.wasm", &module_wat(17, "", ECHO));
+    let mut cfg = defaults(path);
+    cfg.wasm.fuel_yield_interval = Some(10_000);
+    let pipeline = TransformPipeline::from_config(cfg, vec![]).expect("loads");
+    let out = pipeline.apply(sample_event()).await.expect("apply");
+    assert_eq!(out.expect("kept").after, sample_event().after);
+}
+
+/// The prepare stage offers events from **one** task (`buffered`), so the pool has to run
+/// guests in parallel for a caller that does not spawn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pool_runs_guests_in_parallel_for_a_single_caller() {
+    use futures::StreamExt as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = format!(
+        "(local $i i32)
+         (loop $l
+           (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (local.get $i)))
+           (br_if $l (i32.lt_u
+             (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 40000000))))
+         {ECHO}"
+    );
+    let path = compile_wasm(&dir, "spin.wasm", &module_wat(17, "", &body));
+    let mut cfg = defaults(path);
+    cfg.wasm.instance_pool_size = 4;
+    cfg.wasm.timeout_ms = 30_000;
+    let pipeline = TransformPipeline::from_config(cfg, vec![]).expect("loads");
+    let results: Vec<_> = futures::stream::iter(0..8)
+        .map(|_| pipeline.apply(sample_event()))
+        .buffered(4)
+        .collect()
+        .await;
+    assert!(results.iter().all(Result::is_ok));
+    let peak = pipeline
+        .wasm_metrics()
+        .expect("wasm mode")
+        .instance_pool_peak_in_use;
+    assert!(peak > 1, "never more than {peak} guest ran at once");
 }

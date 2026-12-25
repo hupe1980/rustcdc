@@ -8,10 +8,8 @@
 # graph and the same allowlists.
 
 [graph]
-# Resolve the dependency graph with every feature enabled. Without this the graph is
-# built from default features only, and every optional dependency — the wasmtime JIT, the
-# crypto stack, mysql_async, tiberius, opentelemetry, apache-avro — is invisible to the
-# advisory, license and ban checks. An advisory against any of them would not fail the gate.
+# Otherwise every optional dependency (wasmtime, mysql_async, tiberius, apache-avro, …) is
+# invisible to the checks below.
 all-features = true
 targets = [
     "x86_64-unknown-linux-gnu",
@@ -22,35 +20,25 @@ targets = [
 
 # ── Advisories ────────────────────────────────────────────────────────────────
 [advisories]
-# Deny any crate with an unmitigated security advisory.
 version = 2
 db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = [
-    # RUSTSEC-2024-0436: paste is unmaintained (informational; no patched version). A
-    # proc-macro, so compile-time only. Reached only through parquet 58 — the server's
-    # direct dependency and iceberg 0.11's (`cargo tree -i paste -e normal,build`); rustcdc
-    # does not use it. Remove when parquet moves off it.
+    # paste is unmaintained. A proc-macro, so compile time only; reached only through
+    # parquet 58. Remove when parquet moves off it.
     { id = "RUSTSEC-2024-0436" },
 
-    # RUSTSEC-2023-0071: rsa 0.9 — Marvin timing side-channel; fixed in 0.10. Reached through
-    # reqsign (opendal 0.58's request signing) and the server's Snowflake JWT
-    # (`cargo tree -i rsa -e normal`, 2026-11-30). Every path signs a request the process
+    # rsa 0.9: Marvin timing side channel, fixed in 0.10. Reached through reqsign (opendal's
+    # request signing) and the server's Snowflake JWT. Every path signs a request the process
     # built; none decrypts. Moving the server alone would duplicate `rsa` and clear nothing.
     # Remove when reqsign moves to rsa 0.10, and move with it.
     { id = "RUSTSEC-2023-0071" },
 
-    # RUSTSEC-2026-0440: astral-tokio-tar is unmaintained (2026-11-03). Reached only through
-    # testcontainers, a dev-dependency of rustcdc (`cargo tree -i astral-tokio-tar -e all`),
-    # so it is in no published crate and no image. testcontainers 0.28 (current, the latest)
-    # still depends on it. Remove when testcontainers moves off it.
+    # astral-tokio-tar is unmaintained. Reached only through testcontainers, a dev-dependency,
+    # so it is in no published crate and no image. Remove when testcontainers moves off it.
     { id = "RUSTSEC-2026-0440" },
 
-    # RUSTSEC-2026-0543: chrono is unmaintained (2026-09-14). rustcdc does not use it: the
-    # server moved to jiff, and the library never depended on it. It is reached only
-    # through the Iceberg sink's Arrow stack — arrow-arith, arrow-array and arrow-cast 58,
-    # parquet 58, iceberg 0.11 and iceberg-catalog-rest 0.11
-    # (`cargo tree -i chrono -e normal --depth 1`). Informational; no advisory against its
-    # code. Remove when arrow and iceberg move off it.
+    # chrono is unmaintained; no advisory against its code. Reached only through the Iceberg
+    # sink's stack (arrow 58, parquet 58, iceberg 0.11). Remove when they move off it.
     { id = "RUSTSEC-2026-0543" },
 ]
 
@@ -59,8 +47,7 @@ ignore = [
 version = 2
 allow = [
     "MIT",
-    # MIT-0: MIT No Attribution (OSI approved; strictly more permissive than MIT).
-    # Used by borrow-or-share (via fluent-uri -> jsonschema -> schemreg -> rustcdc).
+    # borrow-or-share, through jsonschema.
     "MIT-0",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
@@ -70,175 +57,118 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
-    # CDLA-Permissive-2.0: Community Data License Agreement Permissive.
-    # Used by webpki-roots (trusted root CA certificates bundle).
-    # Permissive — permits use, reproduction, modification, and redistribution.
+    # The root certificate bundle in webpki-roots.
     "CDLA-Permissive-2.0",
-    # BSL-1.0: Boost Software License. OSI-approved and FSF Free/Libre; permissive,
-    # with no attribution requirement for binary distribution. Used by xxhash-rust
-    # (via redis <- opendal's Redis state backend).
+    # Boost, not the Business Source License. xxhash-rust, through redis.
     "BSL-1.0",
 ]
 
 # ── Bans ──────────────────────────────────────────────────────────────────────
 [bans]
-# Deny duplicate major versions of the same crate to prevent supply-chain
-# confusion; use `skip` to allow intentional duplication with justification.
 multiple-versions = "deny"
 wildcards = "deny"
 highlight = "all"
 
 # Crates that must never appear in the dependency graph.
 deny = [
-    # Deprecated / unmaintained TLS backends.
+    # TLS is rustls everywhere.
     { name = "native-tls" },
     { name = "openssl-sys" },
-    # Avoid the unsound `atty` crate (GHSA-g98v-hv3f-hcfr).
+    # Unsound (GHSA-g98v-hv3f-hcfr).
     { name = "atty" },
 ]
 
-# ── Skip justification guide ───────────────────────────────────────────────
-# To audit new duplicates:  cargo tree -d 2>/dev/null | grep '(*)'
-# To see why a crate is duplicated: cargo tree -d -i <crate-name>
-# Every skip entry must cite the root-cause dependency in a group comment.
-# Remove entries when the upstream diamond is resolved.
-# ──────────────────────────────────────────────────────────────────────────
+# Every entry names its root cause. Check one with
+# `cargo tree -i <crate>@<version> --target all -e normal,build`; remove it when only one
+# version is left.
 skip = [
-    # Root causes (verified 2026-11-09 with
-    # `cargo tree -i <crate>@<version> --target all -e normal,build`):
-    #   - zstd / zstd-safe 0.13 vs 0.14: apache-avro 0.21 (pinned by iceberg 0.11) vs krafka
-    #       0.29's `zstd` feature. Resolves when iceberg moves to apache-avro 0.22.
-    #   - strum / strum_macros 0.27 vs 0.28: apache-avro 0.21 (iceberg) vs jsonschema 0.64
-    #       (schemreg, rustlineage). Same trigger: resolves when iceberg moves to apache-avro 0.22.
-    #   - asyncband 0.6 vs 0.7: fastpool (opendal-service-redis) vs reqsign-azure-storage
-    #       (opendal-service-azblob) — inside opendal 0.58's own service crates.
-    #   - spin 0.9 vs 0.10: lazy_static <- num-bigint-dig <- rsa 0.9 <- reqsign-azure-storage,
-    #       vs crc-fast <- opendal-service-s3. Inside opendal 0.58; resolves with rsa 0.10
-    #       (the same trigger as RUSTSEC-2023-0071 above).
-    #   - jiff / jiff-core 0.2 vs 1.0: opendal-core 0.58 depends on jiff 0.2 directly while
-    #       its own reqsign-core 3.3.4 moved to 1.0; rustcdc-server is on 1.0. opendal is held
-    #       at 0.58 by iceberg-storage-opendal 0.11. Resolves when opendal-core moves to 1.0.
-    { name = "jiff" },
-    { name = "jiff-core" },
-    # jsonschema 0.64 vs 0.66: rustlineage 0.2.0 (the lineage client, its latest release)
-    #   requires 0.64; schemreg 0.12 moved to 0.66. Verified 2026-12-16 with
-    #   `cargo tree -i jsonschema@0.64.1 -e all`. Resolves when rustlineage moves to 0.66.
-    { name = "jsonschema" },
-    { name = "jsonschema-regex" },
-    { name = "jsonschema-value" },
-    { name = "fancy-regex" },
-    { name = "referencing" },
+    # ── Waiting for one upstream release ──
+    # apache-avro 0.21 (held by iceberg 0.11) and, for zstd, mysql_common and parquet, against
+    # krafka (zstd), jsonschema (strum) and flate2 (miniz_oxide).
     { name = "zstd" },
     { name = "zstd-safe" },
     { name = "strum" },
     { name = "strum_macros" },
+    { name = "miniz_oxide" },
+    # opendal 0.58 (held by iceberg-storage-opendal 0.11) against its own reqsign crates.
     { name = "asyncband" },
-    { name = "spin" },
-    # RustCrypto generation split: rustcdc is on the 0.11 RustCrypto generation
-    # (aes-gcm 0.11, sha2 0.11, hkdf 0.13) while iceberg 0.11 still pins aes-gcm 0.10
-    # for its Puffin/KMS encryption. Both are pure-Rust AEAD implementations of the
-    # same primitive; neither can move without its parent. Revisit when iceberg-rust
-    # upgrades aes-gcm.
+    { name = "jiff" },
+    { name = "jiff-core" },
+    { name = "quick-xml" },
+    # iceberg 0.11, the Zerobus SDK and rustcdc-server are on reqwest 0.12; opendal,
+    # opentelemetry-otlp, rustlineage and schemreg on 0.13. All are rustls-only.
+    { name = "reqwest" },
+    # redis is on num-bigint 0.5; arrow, parquet, apache-avro, mysql_common and jsonschema on 0.4.
+    { name = "num-bigint" },
+    # krafka holds lz4_flex 0.11 (parquet: 0.13) and socket2 0.5 (tokio and the rest: 0.6).
+    { name = "lz4_flex" },
+    { name = "socket2" },
+    # thiserror 1 through the Zerobus SDK and krafka's tokio-socks.
+    { name = "thiserror" },
+    { name = "thiserror-impl" },
+
+    # ── The RustCrypto 0.10 → 0.11 generation change ──
+    # Old side: rsa 0.9 (reqsign, the server's Snowflake JWT), sqlx 0.8, mysql_common,
+    # apache-avro, the Zerobus SDK, cranelift, and iceberg's aes-gcm 0.10. New side: rustcdc,
+    # krafka, ed25519-dalek 3, tokio-postgres and reqsign. rsa 0.10, the trigger of
+    # RUSTSEC-2023-0071 above, clears signature, pbkdf2 and const-oid.
     { name = "aead" },
     { name = "aes" },
     { name = "aes-gcm" },
-    { name = "cipher" },
-    { name = "ctr" },
-    { name = "ghash" },
-    { name = "hkdf" },
-    { name = "inout" },
-    { name = "polyval" },
-    { name = "universal-hash" },
-    # sha1: mysql_common 0.37 (rustcdc) uses 0.10; reqsign-aws-core 3.x (opendal S3
-    # signing) uses 0.11. SHA-1 here is protocol framing — MySQL native auth and AWS
-    # SigV4 canonicalisation — not a security decision either crate makes.
-    { name = "sha1" },
-    # reqwest: iceberg 0.11 pins 0.12; opendal-core 0.58 and schemreg 0.7 are on 0.13.
-    # All are configured rustls-only by their parents. Resolves when iceberg follows.
-    { name = "reqwest" },
-    # unicode-width: clap 4 uses 0.2; older diagnostics crates in the wasmtime tree
-    # use 0.1. Display-width tables only.
-    { name = "unicode-width" },
-    # Crypto version diamonds.
-    # Root causes (against the krafka 0.29 / iceberg 0.11 / tiberius 0.13 graph —
-    # `cargo tree -i <crate>@<version> --target all -e all`):
-    #   - webpki-roots / const-oid: 0.26 / 0.9 generation still reached through older
-    #       transitive crates alongside 1.x / 0.10
-    #   - base64: opendal/reqsign are on 0.23; older transitive crates on 0.21/0.22
-    #   - sha2 / hmac / md-5 / digest / block-buffer / crypto-common / cpufeatures:
-    #       the RustCrypto 0.10→0.11 generation change; rustcdc is on 0.11, while
-    #       krafka, mysql_common, sqlx, rsa, ed25519-dalek, wasmtime and the Zerobus SDK
-    #       are on 0.10
-    #   - rand / rand_chacha / rand_core / getrandom: 0.8 vs 0.9 split across the
-    #       database drivers and the newer crates
-    #   - hashbrown: dashmap 6 on 0.14, sqlx and petgraph 0.8 on 0.15, wasmtime's gimli
-    #       on 0.16, arrow and opendal on 0.17
-    { name = "base64" },
     { name = "block-buffer" },
+    { name = "cipher" },
     { name = "const-oid" },
     { name = "cpufeatures" },
     { name = "crypto-common" },
+    { name = "ctr" },
     { name = "digest" },
-    { name = "getrandom" },
-    { name = "hashbrown" },
+    { name = "ghash" },
+    { name = "hkdf" },
     { name = "hmac" },
+    { name = "inout" },
     { name = "md-5" },
+    { name = "pbkdf2" },
+    { name = "polyval" },
+    { name = "sha1" },
+    { name = "sha2" },
+    { name = "signature" },
+    { name = "universal-hash" },
+
+    # ── Splits across several parents ──
+    # base64 0.22: arrow, iceberg, krafka, mysql_common, sqlx, tonic. 0.23: rustcdc, opendal,
+    # tokio-postgres, schemreg.
+    { name = "base64" },
+    # rand 0.8: rsa and sqlx 0.8. 0.9: apache-avro, iceberg, krafka, the Zerobus SDK,
+    # opentelemetry_sdk. 0.10: mysql_async, tokio-postgres, redis. getrandom follows, and ring
+    # holds 0.2.
     { name = "rand" },
     { name = "rand_chacha" },
     { name = "rand_core" },
-    { name = "sha2" },
-    # signature 2 vs 3, pbkdf2 0.12 vs 0.13: the same RustCrypto generation change.
-    # rsa 0.9 (reqsign, and the server's Snowflake JWT) is on signature 2 and, through
-    # pkcs8 -> pkcs5, pbkdf2 0.12; ed25519-dalek 3 (rustcdc-server, required for
-    # curve25519-dalek >= 5.1, RUSTSEC-2026-0620) is on signature 3, and krafka 0.32.1's
-    # SCRAM on pbkdf2 0.13. Resolves with rsa 0.10, the trigger of RUSTSEC-2023-0071 above.
-    { name = "signature" },
-    { name = "pbkdf2" },
+    { name = "getrandom" },
+    # hashbrown 0.14: dashmap. 0.15: sqlx 0.8, petgraph. 0.16: gimli. 0.17: arrow, wasmtime,
+    # indexmap. foldhash follows it.
+    { name = "hashbrown" },
+    { name = "foldhash" },
+    # sqlx 0.8 is on webpki-roots 0.26 and whoami 1; the rest on 1.x and 2.
     { name = "webpki-roots" },
-    # Miscellaneous minor version diamonds in shared utilities.
-    # Root causes:
-    #   - darling / darling_core / darling_macro: proc-macro crates used by both
-    #       old and new serde/derive crates in the graph
-    #   - itertools / ordered-float: iceberg-rust and opendal disagree on the minor
-    #   - quick-xml: opendal-core 0.58 is on 0.41 while another branch of the graph
-    #       is already on 0.42
-    #   - socket2: older tokio vs newer tokio/hyper version split
-    #   - thiserror / thiserror-impl: 1.x through the Zerobus SDK and krafka
-    #       (tokio-socks); everything else is on 2.x
-    #   - foldhash: hashbrown 0.15 uses 0.1, hashbrown 0.17 uses 0.2
+    { name = "whoami" },
+    # spin 0.9 through lazy_static; 0.10 through crc-fast (S3 checksums).
+    { name = "spin" },
+    # ordered-float 3 through parquet's thrift; 4 through iceberg.
+    { name = "ordered-float" },
+    # itertools 0.13: iceberg. 0.14: wasmtime. 0.15: prost.
+    { name = "itertools" },
+    # unicode-width 0.1 through miette (protox, build time); 0.2 through annotate-snippets
+    # (rustlineage).
+    { name = "unicode-width" },
+
+    # ── Compile time only ──
+    # The proc-macro ecosystem's move from syn 2 to 3, and the code generators above it.
+    { name = "syn" },
     { name = "darling" },
     { name = "darling_core" },
     { name = "darling_macro" },
-    { name = "foldhash" },
-    { name = "itertools" },
-    { name = "ordered-float" },
-    { name = "quick-xml" },
-    { name = "socket2" },
-    { name = "thiserror" },
-    { name = "thiserror-impl" },
-    # Compression diamond: lz4_flex is pulled at different minors by krafka's LZ4 codec
-    # and iceberg's parquet; whoami by two independent telemetry paths.
-    { name = "lz4_flex" },
-    { name = "whoami" },
-    # miniz_oxide: apache-avro 0.21 depends on 0.8 directly for its deflate codec, while
-    # every other DEFLATE user in the tree — krafka, parquet, iceberg, mysql_common,
-    # schemreg — reaches 0.9 through flate2 1.1. One pure-Rust implementation of one format
-    # at two minors. Resolves when apache-avro follows flate2.
-    { name = "miniz_oxide" },
-    # syn 2.x vs 3.x: proc-macro ecosystem mid-transition; both versions are
-    # compile-time only.
-    { name = "syn" },
-    # prettyplease: the same transition one layer up. 0.2 arrives through prost-build and
-    # tonic-build, which run in the Zerobus SDK's build script; 0.3 through bon-macros via
-    # apache-avro. It pretty-prints generated code at build time and no part of either
-    # copy is linked into the binary.
     { name = "prettyplease" },
-    # num-bigint: redis 1.7 — reached through opendal's `services-redis`, which backs the
-    # Redis state store — moved to 0.5 while the rest of the tree is still on 0.4:
-    # arrow-buffer and parquet, apache-avro through bigdecimal, mysql_common, and
-    # jsonschema through schemreg. Arbitrary-precision integer arithmetic, no unsafe
-    # surface on either side. Resolves when those follow redis.
-    { name = "num-bigint" },
 ]
 
 # ── Sources ───────────────────────────────────────────────────────────────────

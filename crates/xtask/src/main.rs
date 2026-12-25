@@ -81,6 +81,11 @@ const TASKS: &[Task] = &[
         run: pipeline_bench,
     },
     Task {
+        name: "alert-rules",
+        about: "Check the shipped Prometheus rules and run their unit tests (promtool, or Docker).",
+        run: |args| script("check-alert-rules.sh", args),
+    },
+    Task {
         name: "pull-images",
         about: "Pre-pull the database images the integration matrix uses.",
         run: |args| script("ci-pull-relational-images.sh", args),

@@ -14,7 +14,7 @@ use crate::{
     core::{Error, Event, Offset, Result, SecretString, StructuredLogger, TransportConfig},
     source::{
         ConnectorCapabilities, DatabaseAuthMode, HandoffResult, IncrementalSnapshotConfig,
-        SnapshotHandle, Source, StreamHandle, helpers::now_millis,
+        SnapshotHandle, SnapshotOffsetKey, Source, StreamHandle, helpers::now_millis,
     },
 };
 
@@ -101,6 +101,8 @@ pub struct PostgresStreamHandle {
     /// Resolves what a `RELATION` message does not carry. `None` only in unit tests, which
     /// then describe types from the wire OID alone.
     relation_catalog: Option<Box<dyn relation_catalog::RelationCatalog>>,
+    /// What the publication covered at the last sample; `None` before the first.
+    publication_coverage: Option<relation_catalog::PublicationCoverage>,
     /// `format_type(oid, typmod)` per pair already resolved, so a type is asked for once.
     type_names: HashMap<(u32, i32), String>,
     /// Real primary key of each published table, by `(schema, table)`, read from the catalog
@@ -138,6 +140,12 @@ pub struct PostgresStreamHandle {
     /// released only after its commit record — so resuming from it replays such a
     /// transaction, and since it only rises, no resume position falls behind an earlier one.
     resume_floor: u64,
+    /// `resume_floor` as it stood when events were last handed to the caller: everything before
+    /// it has been returned, so this is the position a checkpoint of the stream may hold.
+    returned_position: u64,
+    /// A poll ended while it was decoding, by an error or by being cancelled. What it had
+    /// decoded is gone, and polling on would step over it.
+    interrupted: bool,
     /// Boundaries of transactions released to the consumer but not yet confirmed.
     ///
     /// `end_lsn` is the pgoutput COMMIT message's end position — the LSN **after** the
@@ -215,6 +223,71 @@ impl PostgresStreamHandle {
             .unwrap_or(true)
     }
 
+    /// Sample the slot's lag and state and the publication's coverage, on a timer.
+    ///
+    /// Not only while the slot is caught up: lag is the early warning for losing the slot, so it
+    /// has to be current when the pipeline is behind. A `lost` slot is raised here as well as
+    /// from a failed read, for a pipeline whose reads keep succeeding.
+    async fn sample_slot_if_due(&mut self) -> Result<()> {
+        if !self.slot_lag_sample_due() {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        self.last_slot_sample_at = Some(now);
+        if let Some(lag_bytes) = self.provider.measure_slot_lag().await? {
+            self.last_slot_lag_bytes = lag_bytes;
+            self.last_slot_lag_at = Some(now);
+        }
+        if let Some(state) = self.provider.sample_slot_state().await? {
+            let lost = parser::classify_slot_failure(&self.stream.slot_name, None, Some(&state));
+            self.last_slot_state = Some(state);
+            if let Some(error) = lost {
+                return Err(error);
+            }
+        }
+        self.check_publication_coverage().await
+    }
+
+    /// Fail when the publication stopped sending something this stream captures.
+    ///
+    /// pgoutput says nothing about it: the changes are simply absent from then on.
+    async fn check_publication_coverage(&mut self) -> Result<()> {
+        let Some(catalog) = &self.relation_catalog else {
+            return Ok(());
+        };
+        let publication = &self.stream.publication_name;
+        let known = self
+            .publication_coverage
+            .as_ref()
+            .map_or(&[][..], |coverage| &coverage.tables);
+        let mut now = catalog.publication_coverage(publication, known).await?;
+        if let Some(loss) = self
+            .publication_coverage
+            .as_ref()
+            .and_then(|before| before.lost_in(&now))
+        {
+            return Err(Error::source_error(
+                crate::core::SourceErrorKind::SchemaMismatch,
+                format!(
+                    "postgres publication '{publication}' covers less than when this stream \
+                     started: {loss}. Changes made since are not in the stream. Restore the \
+                     publication and re-snapshot what was missed, or restart to accept it"
+                ),
+            ));
+        }
+        now.tables.retain(|table| {
+            table.published
+                && crate::source::table_is_allowed(
+                    Some(&table.schema),
+                    &table.name,
+                    &self.table_include_list,
+                    &self.table_exclude_list,
+                )
+        });
+        self.publication_coverage = Some(now);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         source_name: String,
@@ -237,6 +310,7 @@ impl PostgresStreamHandle {
             relation_map: HashMap::new(),
             relation_shapes: HashMap::new(),
             relation_catalog: None,
+            publication_coverage: None,
             type_names: HashMap::new(),
             catalog_primary_keys,
             catalog_columns,
@@ -249,6 +323,8 @@ impl PostgresStreamHandle {
             ),
             current_tx_start: 0,
             resume_floor,
+            returned_position: resume_floor,
+            interrupted: false,
             committed_tx_ends: std::collections::VecDeque::new(),
             pending_resume: None,
             capture_filter: String::new(),
@@ -268,16 +344,6 @@ impl PostgresStreamHandle {
             reselect_client,
             reselect_column_types: reselect::ColumnTypeCache::new(),
         }
-    }
-
-    /// Where the stream really starts, when that is not its `lsn_position`.
-    ///
-    /// Without a checkpoint `lsn_position` is the WAL head (the snapshot watermark), but the
-    /// stream itself starts at the slot's `confirmed_flush_lsn`; a transaction the slot
-    /// already holds commits between the two.
-    fn with_resume_floor(mut self, lsn: u64) -> Self {
-        self.resume_floor = lsn;
-        self
     }
 
     fn with_transaction_buffer(mut self, limit_bytes: u64) -> Self {
@@ -357,7 +423,11 @@ pub struct PostgresSnapshotHandle {
     tables: Vec<TableSnapshotState>,
     client: Option<Arc<Client>>,
     transaction_open: bool,
+    /// Where the stream must start: at or before every change the snapshot cannot see.
     snapshot_watermark: u64,
+    /// The slot `snapshot_watermark` belongs to; `None` for an offline snapshot.
+    slot_name: Option<String>,
+    offset_key: SnapshotOffsetKey,
     /// Holds the exported snapshot every reader transaction imports; `None` once it is gone.
     anchor: Option<snapshot_start::SnapshotAnchor>,
     current_table: usize,
@@ -374,20 +444,22 @@ impl PostgresSnapshotHandle {
         client: Option<Arc<Client>>,
         transaction_open: bool,
         snapshot_watermark: u64,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             source_name,
             snapshot,
             tables,
             client,
             transaction_open,
             snapshot_watermark,
+            slot_name: None,
+            offset_key: SnapshotOffsetKey::generate()?,
             anchor: None,
             current_table: 0,
             next_chunk_index: 0,
             emitted_rows: 0,
             emitted_in_run: 0,
-        }
+        })
     }
 
     fn is_complete(&self) -> bool {
@@ -438,7 +510,8 @@ impl PostgresSnapshotHandle {
     }
 
     fn resume_from_checkpoint_payload(mut self, payload: &[u8]) -> Result<Self> {
-        let state: SnapshotCheckpointState = serde_json::from_slice(payload)?;
+        let state: SnapshotCheckpointState =
+            crate::source::snapshot_offset::decode_snapshot_checkpoint(payload, "postgres")?;
         if state.tables.len() != self.tables.len() {
             return Err(Error::CheckpointError(
                 "postgres snapshot checkpoint table count does not match snapshot handle".into(),
@@ -449,6 +522,7 @@ impl PostgresSnapshotHandle {
         self.snapshot.snapshot_start_ts = state.snapshot_start_ts;
         self.snapshot.snapshot_end_ts = state.snapshot_end_ts;
         self.snapshot_watermark = state.snapshot_watermark;
+        self.offset_key = state.offset_key;
         self.next_chunk_index = state.next_chunk_index;
         self.emitted_rows = 0;
         self.emitted_in_run = 0;
@@ -961,7 +1035,7 @@ pub enum PostgresFailoverStatus {
 #[derive(Debug, Default, Clone, Copy)]
 #[non_exhaustive]
 pub struct PostgresPrerequisites {
-    /// Current role has REPLICATION or SUPERUSER.
+    /// The role has `REPLICATION`, is a superuser, or is a member of `rds_replication`.
     pub replication: Option<bool>,
     /// Configured publication exists in this database.
     pub publication: Option<bool>,
@@ -1097,12 +1171,13 @@ impl PostgresConnection {
 
         self.config.transport.warn_if_insecure("postgres");
         let (client, connection_task) = self.open_client().await?;
-        self.validate_connected_client(&client).await?;
+        let slot_created = self.validate_connected_client(&client).await?;
         let client = Arc::new(client);
         let heartbeat_task = self.start_heartbeat(client.clone());
         {
             let mut state = self.state.lock().await;
             state.client = Some(client);
+            state.slot_created |= slot_created;
             state.connection_task = Some(connection_task);
             state.heartbeat_task = Some(heartbeat_task);
         }
@@ -1182,7 +1257,7 @@ impl PostgresConnection {
         Ok(Box::new(handle))
     }
 
-    async fn validate_connected_client(&self, client: &Client) -> Result<()> {
+    async fn validate_connected_client(&self, client: &Client) -> Result<bool> {
         validate_connected_postgres_client(&self.config, client).await
     }
 
@@ -1323,6 +1398,13 @@ impl SnapshotHandle for PostgresSnapshotHandle {
     async fn finish(&mut self) -> Result<crate::source::SnapshotEnd> {
         finish_postgres_snapshot(self).await
     }
+
+    fn stream_start(&self) -> Option<Box<dyn Offset>> {
+        Some(Box::new(PostgresOffset::new(
+            self.snapshot_watermark,
+            self.slot_name.clone()?,
+        )))
+    }
 }
 
 #[async_trait]
@@ -1334,8 +1416,22 @@ impl StreamHandle for PostgresStreamHandle {
             ));
         }
 
+        if self.interrupted {
+            return Err(Error::SourceError(
+                "a poll of this postgres stream ended while it was decoding, so changes it had \
+                 read were not delivered. Restart the stream from the last checkpoint"
+                    .into(),
+            ));
+        }
+
         let started = std::time::Instant::now();
         let timeout = Duration::from_millis(timeout_ms);
+
+        // A poll that returns events ends before the sample below, so a stream that always has
+        // some would never take one. Here nothing has been read that an error could lose.
+        if self.events_polled > 0 {
+            self.sample_slot_if_due().await?;
+        }
 
         loop {
             // What this budget means depends on the transport; see
@@ -1408,6 +1504,7 @@ impl StreamHandle for PostgresStreamHandle {
                 self.last_idle_advance_at = Some(std::time::Instant::now());
 
                 let lsn_before = self.stream.lsn_position;
+                self.interrupted = true;
                 let mut events = self.process_messages(xlog_data).await?;
                 // Fill unchanged-TOAST holes before the batch leaves the connector, so
                 // every downstream stage — transforms, the idempotency fingerprint, the
@@ -1431,6 +1528,9 @@ impl StreamHandle for PostgresStreamHandle {
                         );
                     }
                 }
+                // Nothing awaits between here and the return, so the batch cannot be lost.
+                self.interrupted = false;
+                self.returned_position = self.resume_floor;
                 if !events.is_empty() {
                     tracing::debug!(
                         target: "rustcdc::source::postgres",
@@ -1451,34 +1551,7 @@ impl StreamHandle for PostgresStreamHandle {
                 }
             }
 
-            // Sample lag on a timer, independent of whether the slot is caught up.
-            //
-            // `rustcdc_replication_slot_lag_bytes` is the early warning for WAL exhaustion
-            // and for slot invalidation via `max_slot_wal_keep_size` — both data-loss
-            // events — so it has to be current precisely when the pipeline is *behind*.
-            // Sampling it only from the idle-advance branch meant it refreshed only when
-            // the pipeline was caught up, and not at all when idle advance was disabled.
-            //
-            // The slot's state rides the same sample. `unreserved` is the warning that still
-            // leaves time to act; `lost` is raised here as well as from a failed read, so a
-            // pipeline whose reads keep succeeding — or that has reconnects disabled — still
-            // gets the verdict.
-            if self.slot_lag_sample_due() {
-                let now = std::time::Instant::now();
-                self.last_slot_sample_at = Some(now);
-                if let Some(lag_bytes) = self.provider.measure_slot_lag().await? {
-                    self.last_slot_lag_bytes = lag_bytes;
-                    self.last_slot_lag_at = Some(now);
-                }
-                if let Some(state) = self.provider.sample_slot_state().await? {
-                    let lost =
-                        parser::classify_slot_failure(&self.stream.slot_name, None, Some(&state));
-                    self.last_slot_state = Some(state);
-                    if let Some(error) = lost {
-                        return Err(error);
-                    }
-                }
-            }
+            self.sample_slot_if_due().await?;
 
             if !had_data && slot_is_caught_up && self.slot_idle_advance_interval_ms > 0 {
                 // The slot is provably caught up: the poll completed and returned no
@@ -1531,13 +1604,13 @@ impl StreamHandle for PostgresStreamHandle {
         &self,
         checkpoint: &mut dyn crate::checkpoint::Checkpoint,
     ) -> Result<()> {
-        let offset = PostgresOffset::new(self.stream.lsn_position, self.stream.slot_name.clone());
+        let offset = PostgresOffset::new(self.returned_position, self.stream.slot_name.clone());
         checkpoint.save(&offset, self.events_polled).await
     }
 
     fn position_offset(&self) -> Option<Box<dyn crate::core::Offset>> {
         Some(Box::new(PostgresOffset::new(
-            self.stream.lsn_position,
+            self.returned_position,
             self.stream.slot_name.clone(),
         )))
     }
@@ -1695,10 +1768,6 @@ async fn reconcile_stream_resume_lsn_with_retry(
     .await
 }
 
-async fn query_current_wal_lsn(client: &Client) -> Result<u64> {
-    query::query_current_wal_lsn(client).await
-}
-
 async fn query_slot_confirmed_lsn(client: &Client, slot_name: &str) -> Result<u64> {
     query::query_slot_confirmed_lsn(client, slot_name).await
 }
@@ -1719,14 +1788,6 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-
-    fn reconcile_stream_resume_lsn(
-        checkpoint_lsn: u64,
-        slot_confirmed_lsn: u64,
-        slot_name: &str,
-    ) -> crate::core::Result<u64> {
-        super::parser::reconcile_stream_resume_lsn(checkpoint_lsn, slot_confirmed_lsn, slot_name)
-    }
 
     use async_trait::async_trait;
     use tokio::sync::Mutex;
@@ -2675,11 +2736,53 @@ mod tests {
         );
     }
 
-    /// Without a checkpoint `lsn_position` is the WAL head, past a transaction the slot already
-    /// holds. A zero-frame schema event must not carry that position — into its own checkpoint
-    /// or into the resume floor — or the transaction's earlier events resume past its commit.
+    fn position_of(handle: &PostgresStreamHandle) -> u64 {
+        let encoded = handle.position_offset().unwrap().encode().unwrap();
+        PostgresOffset::from_bytes(&encoded).unwrap().lsn
+    }
+
+    /// The runtime checkpoints a chunk of an incremental snapshot at this position. Before the
+    /// slot's backlog is read it must be the slot's own, not the WAL head.
     #[tokio::test]
-    async fn a_zero_frame_schema_event_does_not_carry_the_wal_head_past_a_backlogged_transaction() {
+    async fn the_position_before_the_first_poll_is_where_the_slot_stands() {
+        let provider = MockPgOutputProvider::new(vec![vec![
+            xlog(100, build_relation(16384, "public", "t", &[("id", true)])),
+            xlog(200, build_begin(900, 0, 7)),
+            xlog(300, build_insert(16384, &[Some("1")])),
+            xlog(900, build_commit(900, 950, 0)),
+            // Open when the batch ends: nothing of it has been returned.
+            xlog(960, build_begin(1200, 0, 8)),
+            xlog(970, build_insert(16384, &[Some("2")])),
+        ]]);
+        let mut handle = make_stream_handle(50, provider);
+        assert_eq!(position_of(&handle), 50);
+        assert_eq!(handle.next_events(100).await.unwrap().len(), 1);
+        assert_eq!(position_of(&handle), 950);
+    }
+
+    /// A poll that decoded a transaction and then failed returned none of it.
+    #[tokio::test]
+    async fn the_position_does_not_cover_events_a_failed_poll_decoded() {
+        let provider = MockPgOutputProvider::new(vec![vec![
+            xlog(100, build_relation(16384, "public", "t", &[("id", true)])),
+            xlog(200, build_begin(900, 0, 7)),
+            xlog(300, build_insert(16384, &[Some("1")])),
+            xlog(900, build_commit(900, 950, 0)),
+            xlog(960, build_begin(1200, 0, 8)),
+            xlog(970, build_insert(4711, &[Some("2")])),
+        ]]);
+        let mut handle = make_stream_handle(50, provider);
+        handle
+            .next_events(100)
+            .await
+            .expect_err("a row of an unknown relation");
+        assert_eq!(position_of(&handle), 50);
+    }
+
+    /// A zero-frame schema event stands at the position the stream started from, which is
+    /// before every transaction the slot already holds.
+    #[tokio::test]
+    async fn a_zero_frame_schema_event_stands_before_a_backlogged_transaction() {
         let provider = MockPgOutputProvider::new(vec![vec![
             xlog(0, build_relation(16384, "public", "t", &[("id", true)])),
             xlog(
@@ -2691,8 +2794,7 @@ mod tests {
             xlog(400, build_insert(16384, &[Some("2"), Some("b")])),
             xlog(900, build_commit(900, 950, 0)),
         ]]);
-        // The stream starts at the slot (50); the WAL head (0x4000) is past the commit.
-        let mut handle = make_stream_handle(0x4000, provider).with_resume_floor(50);
+        let mut handle = make_stream_handle(50, provider);
         let events = handle.next_events(100).await.unwrap();
         let lsn = |value: u64| super::parser::format_pg_lsn(value);
         let schema = events
@@ -2734,7 +2836,7 @@ mod tests {
             frames.push(xlog(end - 1, build_commit(end - 1, end, 0)));
         }
         let provider = MockPgOutputProvider::new(vec![frames]);
-        let mut handle = make_stream_handle(1 << 32, provider).with_resume_floor(50);
+        let mut handle = make_stream_handle(50, provider);
         let events = handle.next_events(100).await.unwrap();
         let schema = events
             .iter()
@@ -2901,6 +3003,50 @@ mod tests {
                 "an unchanged-TOAST update must still merge; it wrote nothing when the \
                  unavailable column was treated as part of the key: {:?}",
                 events[0].row_write()
+            );
+        }
+
+        /// The snapshot reads the key in index order. The flags come in table order, and a key
+        /// in another order is another key to a compacted topic.
+        #[tokio::test]
+        async fn a_composite_key_is_reported_in_index_order_under_the_default_identity() {
+            let provider = MockPgOutputProvider::new(vec![vec![
+                xlog(
+                    100,
+                    build_relation(OID, "public", "toasty", &[("id", true), ("tenant", true)]),
+                ),
+                xlog(100, build_begin(200, 0, 10)),
+                xlog(150, build_insert(OID, &[Some("1"), Some("a")])),
+                xlog(200, build_commit(200, 250, 0)),
+            ]]);
+            let mut handle = make_stream_handle_with_keys(0, provider, catalog(&["tenant", "id"]));
+            let events = rows_only(handle.next_events(50).await.unwrap());
+            assert_eq!(
+                events[0].primary_key,
+                Some(vec!["tenant".to_string(), "id".to_string()])
+            );
+        }
+
+        /// `USING INDEX` flags the index's columns, which need not be the primary key. The
+        /// old image then carries only those, so they are what identifies the row.
+        #[tokio::test]
+        async fn another_index_as_identity_is_reported_as_flagged() {
+            let provider = MockPgOutputProvider::new(vec![vec![
+                xlog(
+                    100,
+                    build_relation(OID, "public", "toasty", &[("id", false), ("email", true)]),
+                ),
+                xlog(100, build_begin(200, 0, 10)),
+                xlog(150, build_delete(OID, &[None, Some("a@x")])),
+                xlog(200, build_commit(200, 250, 0)),
+            ]]);
+            let mut handle = make_stream_handle_with_keys(0, provider, catalog(&["id"]));
+            let events = rows_only(handle.next_events(50).await.unwrap());
+            assert_eq!(events[0].primary_key, Some(vec!["email".to_string()]));
+            assert_eq!(
+                events[0].before.row(),
+                Some(&serde_json::json!({"email": "a@x"})),
+                "pgoutput sends NULL for a column it does not log; that is not its value"
             );
         }
 
@@ -3409,6 +3555,8 @@ mod tests {
     /// Answers what a `RELATION` message leaves open from fixed maps, as the server would.
     #[derive(Default)]
     struct FakeRelationCatalog {
+        /// One reading per sample; the last one stands.
+        coverage: std::sync::Mutex<VecDeque<super::relation_catalog::PublicationCoverage>>,
         types: std::collections::HashMap<(u32, i32), String>,
         tables: std::collections::HashMap<
             (String, String),
@@ -3441,6 +3589,19 @@ mod tests {
                 .get(&(schema.to_string(), table.to_string()))
                 .cloned()
                 .unwrap_or_default())
+        }
+
+        async fn publication_coverage(
+            &self,
+            _publication: &str,
+            _known: &[super::relation_catalog::CoveredTable],
+        ) -> crate::core::Result<super::relation_catalog::PublicationCoverage> {
+            let mut readings = self.coverage.lock().unwrap();
+            Ok(if readings.len() > 1 {
+                readings.pop_front().unwrap()
+            } else {
+                readings.front().cloned().unwrap_or_default()
+            })
         }
     }
 
@@ -3566,6 +3727,7 @@ mod tests {
             catalog_columns,
         )
         .with_relation_catalog(Box::new(FakeRelationCatalog {
+            coverage: Default::default(),
             types: items_types(),
             ..FakeRelationCatalog::default()
         }));
@@ -3647,6 +3809,7 @@ mod tests {
             catalog_columns.clone(),
         )
         .with_relation_catalog(Box::new(FakeRelationCatalog {
+            coverage: Default::default(),
             types: items_types(),
             tables: std::collections::HashMap::from([(
                 ("public".to_string(), "items".to_string()),
@@ -3733,6 +3896,7 @@ mod tests {
             )]),
         )
         .with_relation_catalog(Box::new(FakeRelationCatalog {
+            coverage: Default::default(),
             types: items_types(),
             tables: std::collections::HashMap::from([(
                 key,
@@ -4187,22 +4351,6 @@ mod tests {
     }
 
     #[test]
-    fn stream_resume_alignment_accepts_exact_match() {
-        assert_eq!(reconcile_stream_resume_lsn(42, 42, "slot").unwrap(), 42);
-    }
-
-    #[test]
-    fn stream_resume_alignment_accepts_checkpoint_behind_slot() {
-        assert_eq!(reconcile_stream_resume_lsn(41, 42, "slot").unwrap(), 41);
-    }
-
-    #[test]
-    fn stream_resume_alignment_rejects_checkpoint_ahead_of_slot() {
-        let error = reconcile_stream_resume_lsn(43, 42, "slot").unwrap_err();
-        assert!(matches!(error, crate::core::Error::CheckpointError(_)));
-    }
-
-    #[test]
     fn config_validation_rejects_empty_fields() {
         let config = PostgresSourceConfig::default();
         assert!(config.validate().is_err());
@@ -4487,6 +4635,194 @@ mod tests {
             error.source_kind(),
             Some(crate::core::SourceErrorKind::SlotInvalidated)
         );
+    }
+
+    /// Every poll returns a transaction, as on a stream that is behind.
+    struct BusyLostSlotProvider {
+        polls: u64,
+    }
+
+    #[async_trait]
+    impl PgOutputMessageProvider for BusyLostSlotProvider {
+        async fn poll_xlog_data(
+            &mut self,
+            _max: usize,
+            _poll_timeout: std::time::Duration,
+        ) -> crate::core::Result<PollOutcome> {
+            self.polls += 1;
+            let at = self.polls * 100;
+            Ok(PollOutcome::Data(vec![
+                xlog(at, build_begin(at + 10, 0, self.polls as u32)),
+                xlog(at, build_relation(1, "public", "users", &[("id", true)])),
+                xlog(at + 5, build_insert(1, &[Some("1")])),
+                xlog(at + 10, build_commit(at + 10, at + 20, 0)),
+            ]))
+        }
+
+        async fn confirm_lsn(&mut self, _lsn: u64) -> crate::core::Result<()> {
+            Ok(())
+        }
+
+        async fn sample_slot_state(
+            &mut self,
+        ) -> crate::core::Result<Option<super::parser::SlotState>> {
+            Ok(Some(super::parser::SlotState {
+                wal_status: Some(crate::core::SlotWalStatus::Lost),
+                ..Default::default()
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_always_has_events_still_samples_its_slot() {
+        let mut handle = slot_state_handle(super::parser::SlotState::default());
+        handle.provider = Box::new(BusyLostSlotProvider { polls: 0 });
+        assert!(!handle.next_events(10).await.unwrap().is_empty());
+        let error = handle
+            .next_events(10)
+            .await
+            .expect_err("the sample is due and the slot is lost");
+        assert_eq!(
+            error.source_kind(),
+            Some(crate::core::SourceErrorKind::SlotInvalidated)
+        );
+    }
+
+    mod publication_coverage_tests {
+        use super::super::relation_catalog::{CoveredTable, PublicationCoverage};
+        use super::*;
+
+        fn table(oid: u32, name: &str) -> CoveredTable {
+            CoveredTable {
+                oid,
+                schema: "public".into(),
+                name: name.into(),
+                published: true,
+                is_partition: false,
+                row_filter: None,
+            }
+        }
+
+        fn coverage(tables: &[CoveredTable]) -> PublicationCoverage {
+            PublicationCoverage {
+                operations: vec!["insert", "update", "delete", "truncate"],
+                tables: tables.to_vec(),
+            }
+        }
+
+        /// Samples `readings` one poll at a time and returns the first error.
+        async fn stream_over(
+            include: &[&str],
+            readings: Vec<PublicationCoverage>,
+        ) -> Option<crate::core::Error> {
+            let polls = readings.len();
+            let mut handle = slot_state_handle(super::super::parser::SlotState::default())
+                .with_slot_state_sample_interval_ms(Some(0))
+                .with_relation_catalog(Box::new(FakeRelationCatalog {
+                    coverage: std::sync::Mutex::new(readings.into()),
+                    ..Default::default()
+                }));
+            handle.table_include_list = include.iter().map(ToString::to_string).collect();
+            for _ in 0..polls {
+                if let Err(error) = handle.next_events(0).await {
+                    return Some(error);
+                }
+            }
+            None
+        }
+
+        async fn assert_fails(readings: Vec<PublicationCoverage>, expected: &str) {
+            let error = stream_over(&["public.users"], readings)
+                .await
+                .unwrap_or_else(|| panic!("must fail: {expected}"));
+            assert_eq!(
+                error.source_kind(),
+                Some(crate::core::SourceErrorKind::SchemaMismatch)
+            );
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+
+        #[tokio::test]
+        async fn a_captured_table_that_leaves_the_publication_fails_the_stream() {
+            let mut gone = table(1, "users");
+            gone.published = false;
+            assert_fails(
+                vec![coverage(&[table(1, "users")]), coverage(&[gone])],
+                "table 'public.users' left it",
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_table_recreated_under_its_name_without_being_published_fails_the_stream() {
+            let mut recreated = table(2, "users");
+            recreated.published = false;
+            assert_fails(
+                vec![coverage(&[table(1, "users")]), coverage(&[recreated])],
+                "table 'public.users' left it",
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_table_published_after_the_start_is_watched_too() {
+            let mut gone = table(1, "users");
+            gone.published = false;
+            assert_fails(
+                vec![
+                    coverage(&[]),
+                    coverage(&[table(1, "users")]),
+                    coverage(&[gone]),
+                ],
+                "left it",
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn an_operation_no_longer_published_fails_the_stream() {
+            let mut fewer = coverage(&[table(1, "users")]);
+            fewer.operations.retain(|operation| *operation != "delete");
+            assert_fails(
+                vec![coverage(&[table(1, "users")]), fewer],
+                "no longer publishes delete",
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_new_row_filter_fails_the_stream_and_a_removed_one_does_not() {
+            let mut filtered = table(1, "users");
+            filtered.row_filter = Some("(id > 5)".into());
+            assert_fails(
+                vec![
+                    coverage(&[table(1, "users")]),
+                    coverage(std::slice::from_ref(&filtered)),
+                ],
+                "row filter",
+            )
+            .await;
+            let removed = vec![coverage(&[filtered]), coverage(&[table(1, "users")])];
+            assert!(stream_over(&[], removed).await.is_none());
+        }
+
+        #[tokio::test]
+        async fn a_dropped_table_a_detached_partition_and_an_uncaptured_one_are_no_loss() {
+            let dropped = vec![coverage(&[table(1, "users")]), coverage(&[])];
+            assert!(stream_over(&[], dropped).await.is_none());
+
+            let mut partition = table(1, "users_2024");
+            partition.is_partition = true;
+            let mut detached = table(1, "users_2024");
+            detached.published = false;
+            let detach = vec![coverage(&[partition]), coverage(&[detached])];
+            assert!(stream_over(&[], detach).await.is_none());
+
+            let mut gone = table(2, "audit");
+            gone.published = false;
+            let uncaptured = vec![coverage(&[table(2, "audit")]), coverage(&[gone])];
+            assert!(stream_over(&["public.users"], uncaptured).await.is_none());
+        }
     }
 
     #[tokio::test]
@@ -4791,7 +5127,8 @@ mod tests {
             None,
             false,
             0,
-        );
+        )
+        .unwrap();
 
         let first = handle.next_chunk(2).await.unwrap();
         assert_eq!(first.len(), 2);
@@ -4840,12 +5177,68 @@ mod tests {
             None,
             false,
             0,
-        );
+        )
+        .unwrap();
 
         handle.next_chunk(1).await.unwrap();
         let mut checkpoint = InMemoryCheckpoint::default();
         handle.checkpoint(&mut checkpoint, 7).await.unwrap();
         assert!(checkpoint.load().await.unwrap().is_some());
+    }
+
+    /// The offset outlives any transform that masks the key, and a row read again after a
+    /// restart must carry the one it had.
+    #[tokio::test]
+    async fn a_snapshot_offset_hides_the_key_and_survives_a_resume() {
+        fn handle() -> PostgresSnapshotHandle {
+            let table = TableSnapshot {
+                table: "public.users".into(),
+                total_rows: 2,
+                rows_processed: 0,
+                cursor_position: None,
+                is_complete: false,
+            };
+            let snapshot = super::PostgresSnapshot {
+                tables: vec![table.clone()],
+                snapshot_id: "snap-1".into(),
+                snapshot_start_ts: 1,
+                snapshot_end_ts: 0,
+            };
+            let state = TableSnapshotState {
+                snapshot: table,
+                rows: vec![
+                    serde_json::json!({"email": "a@secret"}),
+                    serde_json::json!({"email": "b@secret"}),
+                ],
+                next_row: 0,
+                live_query: false,
+                primary_key_columns: vec!["email".into()],
+                primary_key_types: vec!["text".into()],
+                catalog_columns: Vec::new(),
+                shape: None,
+            };
+            PostgresSnapshotHandle::new("postgres".into(), snapshot, vec![state], None, false, 0)
+                .unwrap()
+        }
+
+        let mut first = handle();
+        let mut checkpoint = InMemoryCheckpoint::default();
+        first.checkpoint(&mut checkpoint, 0).await.unwrap();
+        let read = first.next_chunk(10).await.unwrap();
+        assert_eq!(read.len(), 2);
+        assert_ne!(read[0].source.offset, read[1].source.offset);
+
+        let saved = checkpoint.load().await.unwrap().unwrap().encode().unwrap();
+        let mut resumed = handle().resume_from_checkpoint_payload(&saved).unwrap();
+        let again = resumed.next_chunk(10).await.unwrap();
+        for (before, after) in read.iter().zip(&again) {
+            assert_eq!(before.source.offset, after.source.offset);
+            assert!(
+                !before.source.offset.contains("secret"),
+                "{}",
+                before.source.offset
+            );
+        }
     }
 
     #[test]
@@ -4893,13 +5286,15 @@ mod tests {
             None,
             false,
             0,
-        );
+        )
+        .unwrap();
 
         let state = super::SnapshotCheckpointState {
             snapshot_id: "snap-1".into(),
             snapshot_start_ts: 1,
             snapshot_end_ts: 0,
             snapshot_watermark: 10,
+            offset_key: crate::source::SnapshotOffsetKey::generate().unwrap(),
             current_table: 0,
             next_chunk_index: 2,
             tables: vec![TableSnapshot {
@@ -4962,7 +5357,8 @@ mod tests {
             None,
             false,
             0,
-        );
+        )
+        .unwrap();
 
         assert!(handle.next_chunk(10).await.unwrap().is_empty());
         assert!(handle.finish().await.unwrap().snapshot_end_ts > 0);
@@ -5009,7 +5405,8 @@ mod tests {
             None,
             false,
             0,
-        );
+        )
+        .unwrap();
 
         let mut seen = std::collections::HashSet::new();
         for chunk in [2_usize, 1_usize, 10_usize] {
@@ -5061,7 +5458,8 @@ mod tests {
             None,
             false,
             0,
-        );
+        )
+        .unwrap();
 
         let events = handle.next_chunk(10).await.unwrap();
         assert_eq!(events.len(), 3);

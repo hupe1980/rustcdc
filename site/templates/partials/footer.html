@@ -7,18 +7,18 @@
 
     <nav class="footer-links" aria-label="Documentation">
       <h2>Documentation</h2>
-      <a href="{{ get_url(path='/docs/getting-started/') }}">Getting started</a>
-      <a href="{{ get_url(path='/docs/concepts/') }}">Core concepts</a>
-      <a href="{{ get_url(path='/docs/configuration/') }}">Configuration</a>
-      <a href="{{ get_url(path='/docs/transforms/') }}">WASM transforms</a>
+      <a href="{{ get_url(path='/docs/getting-started/', trailing_slash=true) }}">Getting started</a>
+      <a href="{{ get_url(path='/docs/concepts/', trailing_slash=true) }}">Core concepts</a>
+      <a href="{{ get_url(path='/docs/configuration/', trailing_slash=true) }}">Configuration</a>
+      <a href="{{ get_url(path='/docs/transforms/', trailing_slash=true) }}">WASM transforms</a>
     </nav>
 
     <nav class="footer-links" aria-label="Connectors">
       <h2>Connectors</h2>
-      <a href="{{ get_url(path='/docs/connectors/postgres/') }}">PostgreSQL</a>
-      <a href="{{ get_url(path='/docs/connectors/mysql/') }}">MySQL / MariaDB</a>
-      <a href="{{ get_url(path='/docs/connectors/sqlserver/') }}">SQL Server</a>
-      <a href="{{ get_url(path='/docs/iceberg/') }}">Iceberg sink</a>
+      <a href="{{ get_url(path='/docs/connectors/postgres/', trailing_slash=true) }}">PostgreSQL</a>
+      <a href="{{ get_url(path='/docs/connectors/mysql/', trailing_slash=true) }}">MySQL / MariaDB</a>
+      <a href="{{ get_url(path='/docs/connectors/sqlserver/', trailing_slash=true) }}">SQL Server</a>
+      <a href="{{ get_url(path='/docs/iceberg/', trailing_slash=true) }}">Iceberg sink</a>
     </nav>
 
     <nav class="footer-links" aria-label="Project">
@@ -26,8 +26,8 @@
       <a href="{{ config.extra.repo }}" rel="noopener">GitHub</a>
       <a href="{{ config.extra.ghcr }}" rel="noopener">Container image</a>
       <a href="{{ config.extra.repo }}/issues" rel="noopener">Issues</a>
-      <a href="{{ get_url(path='/docs/runbook/') }}">Runbook</a>
-      <a href="{{ get_url(path='/docs/security/') }}">Security</a>
+      <a href="{{ get_url(path='/docs/runbook/', trailing_slash=true) }}">Runbook</a>
+      <a href="{{ get_url(path='/docs/security/', trailing_slash=true) }}">Security</a>
       <a href="{{ get_url(path='llms.txt') }}">llms.txt</a>
     </nav>
   </div>

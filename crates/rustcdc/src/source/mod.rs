@@ -14,6 +14,7 @@ pub mod incremental_snapshot;
 // has no callers and every item in it is dead code.
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver"))]
 pub(crate) mod schema_catalog;
+mod snapshot_offset;
 pub mod snapshot_progress;
 pub mod snapshot_tracker;
 pub mod snapshot_validator;
@@ -29,6 +30,7 @@ pub use incremental_snapshot::{
     IncrementalSnapshotState, IncrementalSnapshotTableState,
     state_from_offset as incremental_snapshot_state_from_offset,
 };
+pub use snapshot_offset::SnapshotOffsetKey;
 pub use snapshot_progress::{SnapshotCheckpointHelper, SnapshotProgress, TableProgress};
 pub use snapshot_tracker::{SnapshotProgressTracker, SnapshotTrackerConfig, SnapshotTrackerReport};
 pub use snapshot_validator::{SnapshotValidationResult, SnapshotValidator};
@@ -515,6 +517,21 @@ pub trait SnapshotHandle: Send + Sync {
         committed_event_count: u64,
     ) -> Result<()>;
 
+    /// The log position streaming starts from once this snapshot is done.
+    ///
+    /// The view the snapshot reads was taken at some position; every change after it has to
+    /// come from the stream, so a stream opened anywhere later has a gap. The runtime opens
+    /// the stream here, and writes this as the checkpoint when the handoff completes. A
+    /// snapshot resumed from its checkpoint must return the position that checkpoint
+    /// recorded, not the current one.
+    ///
+    /// The offset is the one [`Source::start_stream`] accepts, under the **stream's** source
+    /// type. The default is `None`: the stream starts wherever `start_stream(None)` does, and
+    /// a snapshot checkpoint cannot be resumed.
+    fn stream_start(&self) -> Option<Box<dyn Offset>> {
+        None
+    }
+
     /// Release snapshot resources and report when the snapshot's view ended.
     async fn finish(&mut self) -> Result<SnapshotEnd>;
 }
@@ -536,14 +553,18 @@ pub trait StreamHandle: Send + Sync {
     /// barrier instead. An implementation carrying state beyond the log position (an
     /// incremental-snapshot cursor, say) must persist that here too, or an explicit
     /// shutdown forfeits it.
-    async fn save_position(&self, checkpoint: &mut dyn Checkpoint) -> Result<()>;
-    /// Requeue events so they are returned by a subsequent `next_events` call.
     ///
-    /// This is used by snapshot-to-stream handoff to prefetch overlap events,
-    /// apply deduplication, and preserve forward delivery order.
-    async fn requeue_events(&mut self, _events: Vec<Event>) -> Result<()> {
-        Ok(())
+    /// The default saves [`position_offset`](Self::position_offset) and fails when there is
+    /// none, so a missing position is never mistaken for a saved one.
+    async fn save_position(&self, checkpoint: &mut dyn Checkpoint) -> Result<()> {
+        let offset = self.position_offset().ok_or_else(|| {
+            crate::core::Error::NotImplemented(
+                "this stream reports no position_offset, so there is no position to save".into(),
+            )
+        })?;
+        checkpoint.save(offset.as_ref(), 0).await
     }
+
     /// Add tables to an in-flight incremental snapshot.
     ///
     /// This is the library equivalent of Debezium's `execute-snapshot` signal: it backfills a
@@ -691,8 +712,14 @@ pub trait StreamHandle: Send + Sync {
     }
 
     /// Confirm that all messages up to `lsn` have been durably consumed.
-    /// Prevents WAL retention bloat on replication slots.
-    async fn confirm_lsn(&mut self, lsn: u64) -> Result<()>;
+    ///
+    /// Override it when the source retains its log for this consumer, as a PostgreSQL
+    /// replication slot does: until it is told, it keeps the log for ever. The default does
+    /// nothing, for a log that is retained by time or size.
+    async fn confirm_lsn(&mut self, _lsn: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// Return the most recently observed replication slot WAL lag in bytes.
     ///
     /// Populated by the idle-advance path (`pg_current_wal_lsn - confirmed_flush_lsn`)
@@ -749,6 +776,11 @@ pub trait StreamHandle: Send + Sync {
     /// runtime then records a non-persistent barrier entry, which advances the
     /// committed count without moving the durable source position.
     ///
+    /// It is also written while the stream has nothing to deliver, for the source types whose
+    /// positions [`compares_stream_position`](crate::checkpoint::compares_stream_position)
+    /// knows. It must therefore cover only what `next_events` has returned: never a
+    /// transaction that is still being received.
+    ///
     /// Implementations that run an incremental snapshot **must** return an offset
     /// here, and that offset must carry
     /// [`IncrementalSnapshotState`] — otherwise a restart mid-snapshot re-reads every
@@ -773,14 +805,26 @@ pub trait StreamHandle: Send + Sync {
 /// register it with [`crate::CdcRuntime::register_source`]. Everything the runtime
 /// provides — commit barrier, checkpointing, transforms, the idempotency guard, health
 /// verdicts, metrics — applies unchanged.
+///
+/// A source that only streams implements [`start_stream`](Self::start_stream) and
+/// [`source_type`](Self::source_type), and on its handle
+/// [`next_events`](StreamHandle::next_events) and
+/// [`position_offset`](StreamHandle::position_offset). Check it with
+/// `rustcdc::testkit::verify_source` (feature `test-harnesses`).
 pub trait Source: Send + Sync {
     /// Begin a blocking bulk snapshot of `tables`.
-    async fn start_snapshot(&mut self, tables: &[&str]) -> Result<Box<dyn SnapshotHandle>>;
+    ///
+    /// The default refuses, for a source that only streams.
+    async fn start_snapshot(&mut self, _tables: &[&str]) -> Result<Box<dyn SnapshotHandle>> {
+        Err(crate::core::Error::NotImplemented(format!(
+            "source '{}' does not support snapshots; remove the snapshot tables",
+            self.source_type()
+        )))
+    }
+
     /// Start snapshot capture from a previously persisted snapshot checkpoint.
     ///
-    /// Default implementation falls back to `start_snapshot`, which preserves
-    /// backwards behavior for source implementations that do not need explicit
-    /// resume handling.
+    /// The default starts the snapshot again, which repeats rows but loses none.
     async fn start_snapshot_from_checkpoint(
         &mut self,
         tables: &[&str],
@@ -788,6 +832,7 @@ pub trait Source: Send + Sync {
     ) -> Result<Box<dyn SnapshotHandle>> {
         self.start_snapshot(tables).await
     }
+
     /// Begin streaming changes, resuming from `resume_from` when supplied.
     ///
     /// `None` means "start from the current head of the log". **Never substitute `None`
@@ -803,11 +848,17 @@ pub trait Source: Send + Sync {
     /// The stream must resume at or before the snapshot's consistent view: resuming after
     /// it loses every change in between. Overlap is the safe direction — it produces
     /// duplicates, which the delivery contract already permits.
+    ///
+    /// The runtime opens the stream at [`SnapshotHandle::stream_start`], so the default only
+    /// has to finish the snapshot. Override it to remove the overlap.
     async fn perform_handoff(
         &mut self,
         snapshot: &mut dyn SnapshotHandle,
-        stream: &mut dyn StreamHandle,
-    ) -> Result<HandoffResult>;
+        _stream: &mut dyn StreamHandle,
+    ) -> Result<HandoffResult> {
+        snapshot.finish().await?;
+        Ok(HandoffResult::default())
+    }
 
     /// Stable connector identifier, e.g. `"postgres"`.
     ///
@@ -1010,10 +1061,44 @@ mod tests {
         }
     }
 
+    /// A source that only streams, with nothing but the required methods.
+    struct Bare;
+
+    #[async_trait]
+    impl Source for Bare {
+        fn source_type(&self) -> &str {
+            "bare"
+        }
+
+        async fn start_stream(
+            &mut self,
+            _resume_from: Option<&dyn Offset>,
+        ) -> crate::core::Result<Box<dyn StreamHandle>> {
+            Ok(Box::new(Bare))
+        }
+    }
+
+    #[async_trait]
+    impl StreamHandle for Bare {
+        async fn next_events(&mut self, _timeout_ms: u64) -> crate::core::Result<Vec<Event>> {
+            Ok(Vec::new())
+        }
+    }
+
     #[tokio::test]
-    async fn stream_default_requeue_is_noop_success() {
-        let mut stream = MockStream;
-        stream.requeue_events(vec![sample_event()]).await.unwrap();
+    async fn an_inherited_method_that_cannot_do_its_work_says_what_is_missing() {
+        let error = Bare.start_snapshot(&["users"]).await.err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("'bare' does not support snapshots"),
+            "{error}"
+        );
+
+        let stream = Bare.start_stream(None).await.unwrap();
+        let mut checkpoint = InMemoryCheckpoint::default();
+        let error = stream.save_position(&mut checkpoint).await.unwrap_err();
+        assert!(error.to_string().contains("position_offset"), "{error}");
     }
 
     #[tokio::test]

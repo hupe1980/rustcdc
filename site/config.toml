@@ -1,17 +1,7 @@
-# Zola configuration for the rustcdc documentation site.
-#
-# One site, one documentation section. The server and the library are one product at one
-# version, so the pages are grouped by task rather than by artefact — a reader should not
-# have to pick a side before knowing which one they want.
-#
-# Build:  zola --root site build
-# Serve:  zola --root site serve
-# Check:  zola --root site check   (validates every internal and external link)
-#
-# `base_url` must match where the site is actually served, because it is what the
-# canonical URL, the sitemap and the Open Graph tags are built from — all three are
-# silently wrong if it drifts. Change it here and nowhere else; no template hard-codes
-# a host. For a custom domain, set it here and add `static/CNAME`.
+# Zola configuration for the documentation site. Build, serve and check: site/README.md.
+
+# Canonical URLs, the sitemap and the Open Graph tags are built from this. Keep the
+# `Sitemap:` line in static/robots.txt and the links in static/llms.txt on the same host.
 base_url = "https://hupe1980.github.io/rustcdc"
 
 title = "rustcdc"
@@ -21,43 +11,34 @@ default_language = "en"
 
 compile_sass = true
 
-# Powers the client-side documentation search. Zola emits an elasticlunr index at
-# build time, so search needs no server, no third-party service and no request that
-# leaves the reader's browser.
+# The elasticlunr index the client-side search reads.
 build_search_index = true
 
 # Content is not Tera-templated: code samples contain `{{` (getzola/zola#3263).
 skip_content_templating = ["**/*.md"]
 
-# Every `@/…md` link is resolved at build time, so a renamed page fails the build
-# instead of shipping a 404. This is the whole reason internal links use that syntax
-# rather than plain relative paths.
+# A broken `@/…md` link fails the build.
 [link_checker]
 internal_level = "error"
 external_level = "warn"
 
 [markdown]
-# Heading anchors are how deep links into the reference pages stay stable.
 insert_anchor_links = "heading"
-# Off: the reference pages are full of ASCII operators and quoted TOML, and turning
-# `"` into typographic quotes inside prose that discusses literal syntax is a hazard.
+# Off: prose here quotes literal syntax, which typographic quotes would change.
 smart_punctuation = false
-# `> [!NOTE]` and friends render as callouts, which several pages already use in spirit.
 github_alerts = true
 external_links_target_blank = false
 external_links_no_referrer = true
 
 [markdown.highlighting]
-# Solarized-dark reads well against both the light and dark page themes, which keeps one
-# highlighting theme rather than shipping two stylesheets and switching between them.
+# Readable on the light and the dark page theme, so one theme is enough.
 theme = "solarized-dark"
 
 [search]
 include_title = true
 include_description = true
 include_path = true
-# Truncated, not omitted: the full body of `configuration.md` alone would dominate the
-# index and make the first load noticeably slower on a phone.
+# Keeps the index small enough for a phone.
 truncate_content_length = 400
 
 [extra]
@@ -67,34 +48,45 @@ ghcr = "https://github.com/hupe1980/rustcdc/pkgs/container/rustcdc-server"
 crate_url = "https://crates.io/crates/rustcdc"
 docs_rs_url = "https://docs.rs/rustcdc"
 license = "MIT OR Apache-2.0"
-# Shown in the header and in the structured data. Checked against the workspace
-# manifest by `crates/rustcdc-server/tests/architecture.rs`, so it cannot drift.
-version = "0.28.0"
+# In the structured data. `crates/rustcdc-server/tests/architecture.rs` holds both versions to
+# the workspace manifest.
+version = "0.29.0"
 rust_version = "1.97.0"
-# Used for the Open Graph and Twitter card images.
 og_image = "/og.png"
 author = "hupe1980"
 
-# Visible FAQ and JSON-LD share these plain-text answers.
+# The landing page and its FAQPage JSON-LD both render these plain-text answers.
+[[extra.faq]]
+q = "What is rustcdc?"
+a = "rustcdc is open-source change data capture (CDC) software written in Rust. It reads row inserts, updates and deletes from PostgreSQL, MySQL, MariaDB and SQL Server and delivers them as events. Run it as a server with one TOML file, or embed it in a Rust application as a crate."
+
+[[extra.faq]]
+q = "Is rustcdc an alternative to Debezium?"
+a = "For PostgreSQL, MySQL, MariaDB and SQL Server, yes: both capture row changes, take snapshots and resume after a restart. rustcdc needs no JVM. Debezium supports more databases, such as Oracle, MongoDB and Db2. rustcdc has its own event format; its Debezium-compatible JSON for PostgreSQL rows is experimental."
+
+[[extra.faq]]
+q = "Can I stream database changes without Kafka?"
+a = "Yes. rustcdc needs no Kafka, Kafka Connect or JVM. The server writes to Apache Kafka, Apache Iceberg, Snowflake, Databricks, HTTP endpoints, JSON Lines files or stdout, and keeps its position in local files, PostgreSQL, Redis or a Kafka topic."
+
 [[extra.faq]]
 q = "Which databases can rustcdc read?"
-a = "rustcdc reads PostgreSQL logical replication, MySQL and MariaDB binlogs, and SQL Server CDC tables. MySQL can resume by GTID. MariaDB resumes by file and position. The Rust library also reads Snowflake through CHANGES."
+a = "PostgreSQL through logical replication, MySQL and MariaDB through the binlog, and SQL Server through its CDC change tables. The Rust library also reads Snowflake through the CHANGES clause, with a query client you supply."
 
 [[extra.faq]]
-q = "Where can rustcdc send change events?"
-a = "The server writes to Apache Kafka, Apache Iceberg, Snowflake, Databricks, HTTP endpoints, rotating JSON Lines files or stdout. Embed the library to supply your own sink."
+q = "Does rustcdc deliver events exactly once?"
+a = "Not by default. With at_least_once, events since the last saved position can arrive again after a crash. With effectively_once, a batch and its position commit together. That works with Iceberg, Snowflake, or transactional Kafka that also stores the position on the same cluster and is read with read_committed."
 
 [[extra.faq]]
-q = "Can rustcdc replay events after a crash?"
-a = "Yes. With the default at_least_once contract, all events since the durable checkpoint can replay. The checkpoint interval is a scheduling target. For effectively_once, use transactional Kafka with same-cluster checkpoint storage, Snowflake or Iceberg. SQL Server can replay a split transaction from its start."
+q = "Can rustcdc copy existing rows before streaming changes?"
+a = "Yes. A blocking snapshot copies the tables first. An incremental snapshot reads them in chunks while changes keep streaming, resumes after a restart and writes nothing to the source. On MariaDB, and on MySQL without GTID mode, a row changed while its chunk is read can end up with its older value."
 
 [[extra.faq]]
-q = "How do I check a CDC pipeline before starting capture?"
-a = "Run rustcdc validate-config -c cdc.toml for local validation. Run rustcdc doctor pipeline -c cdc.toml --json to check live prerequisites. Review unknown results before starting capture."
+q = "What happens when a table's schema changes?"
+a = "Rows keep flowing, and each one carries its table's columns, types and primary key. A schema-change event reports the change where the source exposes it. The typed Iceberg sink adds new columns but never changes a column's type. SQL Server needs a new capture instance to include an added column."
 
 [[extra.faq]]
-q = "Does rustcdc require Kafka Connect or a JVM?"
-a = "No. Run rustcdc-server as a standalone binary or container, or embed the rustcdc crate in a Rust application using Tokio."
+q = "How do I test a CDC pipeline before starting it?"
+a = "Run rustcdc validate-config to check the configuration, rustcdc test to check offline where a row goes and which columns are masked, and rustcdc doctor pipeline to check the live source and destinations. None of them starts capture."
 
 [[extra.nav]]
 title = "Start"
@@ -167,6 +159,9 @@ path = "/docs/wasm-conformance-contract/"
 [[extra.nav.pages]]
 title = "Writing a sink"
 path = "/docs/adapter-sdk/"
+[[extra.nav.pages]]
+title = "Writing a source"
+path = "/docs/source-sdk/"
 
 [[extra.nav]]
 title = "Run it"

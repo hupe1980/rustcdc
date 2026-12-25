@@ -167,6 +167,26 @@ impl PostgresStreamHandle {
         Ok((serde_json::Value::Object(map), unavailable))
     }
 
+    /// The row a `K` old tuple carries: the replica identity's columns and nothing else.
+    ///
+    /// The tuple has a slot for every column and sends NULL in the ones it does not log, so a
+    /// NULL there is not the column's value.
+    fn key_tuple_to_json(
+        &self,
+        relation_oid: u32,
+        values: &[PgValue],
+    ) -> Result<serde_json::Value> {
+        let (mut row, _) = self.tuple_to_json(relation_oid, values)?;
+        if let (Some(row), Some(relation)) =
+            (row.as_object_mut(), self.relation_map.get(&relation_oid))
+        {
+            for column in relation.columns.iter().filter(|column| !column.is_key()) {
+                row.remove(&column.name);
+            }
+        }
+        Ok(row)
+    }
+
     /// The **bare** table name, never schema-qualified.
     ///
     /// `Event::schema` carries the namespace separately and
@@ -218,13 +238,24 @@ impl PostgresStreamHandle {
             return (!key.is_empty()).then(|| key.clone());
         }
 
-        let keys: Vec<String> = relation
+        let flagged: Vec<String> = relation
             .columns
             .iter()
             .filter(|c| c.is_key())
             .map(|c| c.name.clone())
             .collect();
-        if keys.is_empty() { None } else { Some(keys) }
+        // The flags come in table order. When they name the primary key, its own order is the
+        // one the snapshot reports, and one row must have one key.
+        let catalog = self
+            .catalog_primary_keys
+            .get(&(relation.namespace.clone(), relation.name.clone()));
+        if let Some(key) = catalog
+            && key.len() == flagged.len()
+            && key.iter().all(|column| flagged.contains(column))
+        {
+            return Some(key.clone()).filter(|key| !key.is_empty());
+        }
+        (!flagged.is_empty()).then_some(flagged)
     }
 
     fn tx_meta(&self) -> Option<TransactionMetadata> {
@@ -296,7 +327,7 @@ impl PostgresStreamHandle {
                 // hole list — reporting them as TOAST holes would conflate two different
                 // kinds of absence.
                 Some(tuple) => {
-                    BeforeImage::key_only(self.tuple_to_json(update.relation_oid, tuple)?.0)
+                    BeforeImage::key_only(self.key_tuple_to_json(update.relation_oid, tuple)?)
                 }
                 // Neither: REPLICA IDENTITY DEFAULT with no key column in the SET list.
                 // There is genuinely no pre-image. This is the ordinary shape of an UPDATE
@@ -334,7 +365,7 @@ impl PostgresStreamHandle {
             }
             None => match delete.key_tuple.as_deref() {
                 Some(tuple) => {
-                    BeforeImage::key_only(self.tuple_to_json(delete.relation_oid, tuple)?.0)
+                    BeforeImage::key_only(self.key_tuple_to_json(delete.relation_oid, tuple)?)
                 }
                 // PostgreSQL refuses UPDATE and DELETE on a published table with
                 // REPLICA IDENTITY NOTHING, so this arm is unreachable in practice —
@@ -476,10 +507,8 @@ impl PostgresStreamHandle {
     ///
     /// # Offset
     ///
-    /// The **transaction's** LSN, not the message's own. `resume_offset_for` checkpoints a
-    /// transaction end position, and a message LSN sits inside the transaction; resuming
-    /// from it would restart mid-transaction. The message's own LSN is carried in the
-    /// payload for anyone who needs it.
+    /// The message's own LSN. A transactional message resumes where its transaction does, which
+    /// `resume_offset_for` answers; one outside any transaction checkpoints at this offset.
     fn build_logical_message_event(&self, message: &PgLogicalMessage, lsn: u64) -> Event {
         let (content, content_encoding) = match std::str::from_utf8(&message.content) {
             Ok(text) => (text.to_string(), "utf8"),
@@ -534,8 +563,6 @@ impl PostgresStreamHandle {
         //
         // The resume floor is the answer: the highest position a checkpoint of this stream can
         // already hold, so it cannot rewind, and never past a transaction not yet delivered.
-        // `lsn_position` is not: without a checkpoint it starts at the WAL head, past any
-        // transaction the slot already holds, and a checkpoint there would skip its rows.
         let lsn = if lsn == 0 { self.resume_floor } else { lsn };
         let captured = CapturedDdl {
             ddl_type: "ALTER_TABLE".to_string(),
@@ -706,6 +733,10 @@ impl PostgresStreamHandle {
                     // changed one can change the shape its rows are captured under.
                     if !(first_sight || changed) {
                         continue;
+                    }
+                    if changed {
+                        self.reselect_column_types
+                            .remove(&(rel.namespace.clone(), rel.name.clone()));
                     }
                     self.resolve_relation_catalog(&rel, changed).await?;
                     let table_schema = self

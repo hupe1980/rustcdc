@@ -1,0 +1,13 @@
+{
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {%- for path in ancestors %}
+          {%- set parent = get_section(path=path, metadata_only=true) %}
+          {%- if loop.first %}{% set name = "Home" %}{% else %}{% set name = parent.title %}{% endif %}
+          { "@type": "ListItem", "position": {{ loop.index }}, "name": {{ name | json_encode | safe }},
+            "item": {{ parent.permalink | json_encode | safe }} },
+          {%- endfor %}
+          { "@type": "ListItem", "position": {{ ancestors | length + 1 }}, "name": {{ current_title | json_encode | safe }},
+            "item": {{ current_url | json_encode | safe }} }
+        ]
+      }

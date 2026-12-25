@@ -1,11 +1,6 @@
 //! [`AsyncTransform`]-trait adapter for `WasmRuntime`.
-//!
-//! WASM is the one stage in the crate that genuinely must `await`: guest execution runs
-//! behind an async mutex. Everything rustcdc ships otherwise implements the synchronous
-//! [`crate::transform::Transform`], which avoids a boxed future per event.
 
 use async_trait::async_trait;
-use tokio::sync::Mutex;
 
 use crate::{
     core::{Event, Result},
@@ -13,46 +8,52 @@ use crate::{
     wasm::{TransformResult, WasmConfig, WasmRuntime},
 };
 
-/// A `Transform` implementation that delegates to an embedded WASM module.
+/// A transform stage that runs each event through a WASM module.
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use rustcdc::wasm::{WasmConfig, WasmTransform};
+/// ```rust,no_run
 /// use rustcdc::transform::TransformPipeline;
+/// use rustcdc::wasm::{WasmConfig, WasmTransform};
 ///
+/// # fn example() -> rustcdc::Result<()> {
 /// let transform = WasmTransform::new(WasmConfig {
 ///     module_path: "my_transform.wasm".into(),
-///     timeout_ms: 10,
-///     memory_limit_mb: 16,
-///     instance_pool_size: 1,
-///     fuel_async_yield_interval: None,
-/// }).await?;
+///     ..WasmConfig::default()
+/// })?;
 /// let mut pipeline = TransformPipeline::default();
-/// pipeline.add_transform(Box::new(transform));
+/// pipeline.add_async_transform(Box::new(transform));
+/// # Ok(())
+/// # }
 /// ```
 pub struct WasmTransform {
-    runtime: Mutex<WasmRuntime>,
-    /// Human-readable name derived from the module path, used in transform
-    /// error messages and tracing spans.
+    runtime: WasmRuntime,
+    /// The module's file name, for error messages and tracing spans.
     name: String,
 }
 
 impl WasmTransform {
-    /// Create and initialise a new `WasmTransform` from the given config.
-    pub async fn new(config: WasmConfig) -> Result<Self> {
+    /// Load the module and build its instances.
+    ///
+    /// # Errors
+    ///
+    /// As [`WasmRuntime::new_with_config`].
+    pub fn new(config: WasmConfig) -> Result<Self> {
         let name = config
             .module_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("wasm")
             .to_string();
-        let mut rt = WasmRuntime::new_with_config(config)?;
-        rt.init().await?;
         Ok(Self {
-            runtime: Mutex::new(rt),
+            runtime: WasmRuntime::new_with_config(config)?,
             name,
         })
+    }
+
+    /// The runtime behind this stage, for its metrics and shutdown.
+    pub fn runtime(&self) -> &WasmRuntime {
+        &self.runtime
     }
 }
 
@@ -67,8 +68,7 @@ impl std::fmt::Debug for WasmTransform {
 #[async_trait]
 impl AsyncTransform for WasmTransform {
     async fn apply(&self, event: &mut Event) -> Result<bool> {
-        let mut guard = self.runtime.lock().await;
-        match guard.transform(event).await? {
+        match self.runtime.transform(event).await? {
             TransformResult::Ok(transformed) => {
                 *event = *transformed;
                 // A module can rewrite any value under any name; no name comparison sees it.
@@ -81,33 +81,6 @@ impl AsyncTransform for WasmTransform {
 
     fn name(&self) -> &str {
         &self.name
-    }
-
-    /// Acquire the runtime lock **once for the batch** rather than once per event.
-    ///
-    /// The default implementation would re-take the async mutex for every event. That
-    /// mutex serialises all callers for the duration of guest execution, so re-taking it
-    /// per event multiplies the contention by the batch size for no benefit — the guest
-    /// is single-threaded either way.
-    async fn apply_batch(&self, events: &mut Vec<Event>) -> Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
-
-        let mut guard = self.runtime.lock().await;
-        let mut kept = Vec::with_capacity(events.len());
-        for mut event in std::mem::take(events) {
-            match guard.transform(&event).await? {
-                TransformResult::Ok(transformed) => {
-                    event = *transformed;
-                    event.shape = None;
-                    kept.push(event);
-                }
-                TransformResult::Filtered => {}
-            }
-        }
-        *events = kept;
-        Ok(())
     }
 }
 
@@ -150,7 +123,7 @@ mod tests {
             i64.or))
     "#;
 
-    async fn pass_through() -> (tempfile::TempDir, WasmTransform) {
+    fn pass_through() -> (tempfile::TempDir, WasmTransform) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pass_through.wasm");
         std::fs::write(&path, wat::parse_str(PASS_THROUGH_WAT).unwrap()).unwrap();
@@ -158,7 +131,6 @@ mod tests {
             module_path: path,
             ..WasmConfig::default()
         })
-        .await
         .unwrap();
         (dir, transform)
     }
@@ -182,7 +154,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_module_s_output_carries_no_shape() {
-        let (_dir, transform) = pass_through().await;
+        let (_dir, transform) = pass_through();
         let mut event = shaped("1");
         assert!(transform.apply(&mut event).await.unwrap());
         assert_eq!(
@@ -194,14 +166,5 @@ mod tests {
             event.shape.is_none(),
             "a module's output is not the table's row"
         );
-    }
-
-    #[tokio::test]
-    async fn a_module_s_batch_output_carries_no_shape() {
-        let (_dir, transform) = pass_through().await;
-        let mut events = vec![shaped("1"), shaped("2")];
-        transform.apply_batch(&mut events).await.unwrap();
-        assert_eq!(events.len(), 2);
-        assert!(events.iter().all(|event| event.shape.is_none()));
     }
 }

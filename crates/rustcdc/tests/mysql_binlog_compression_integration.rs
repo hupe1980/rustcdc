@@ -1,24 +1,15 @@
 //! Capture correctness with `binlog_transaction_compression = ON`.
 //!
-//! MySQL 8.0.20 added transaction compression: the server writes a whole transaction as
-//! a single zstd `Transaction_payload_event` instead of a sequence of individual events.
-//! The driver decompresses it transparently and hands back the inner `BEGIN` /
-//! `TABLE_MAP` / rows / `XID` events — but those inner headers carry `log_pos = 0`,
-//! because they were never written to the binlog file individually and so have no
-//! position of their own. MySQL's own rule is that the resume coordinate for anything
-//! inside a compressed transaction is the **end position of the payload event**.
-//!
-//! Taking the inner zero at face value made every commit inside a compressed transaction
-//! checkpoint at `<file>:0`. That is not a coordinate the server will accept — it
-//! rejects a dump request below position 4 outright — so a restart after any compressed
-//! transaction could not resume at all. The checkpoint's monotonicity guard did not catch
-//! it either, because the committed-event count still advanced.
+//! MySQL writes a whole transaction as a single zstd `Transaction_payload_event`. The driver hands
+//! back the inner events with `log_pos = 0`: they have no position of their own, and the resume
+//! coordinate for anything inside is the **end position of the payload event**. A checkpoint at
+//! `<file>:0` is one the server refuses.
 //!
 //! Two properties are asserted here, both against a live server:
 //!
 //! 1. Every captured event carries a usable binlog position (`> 0`).
-//! 2. A fresh stream resumed from a position captured inside a compressed transaction
-//!    picks up the changes that follow it — no gap, no failure to start.
+//! 2. A fresh stream resumed from a position captured inside a compressed transaction picks up the
+//!    changes that follow it — no gap, no failure to start.
 
 #![cfg(feature = "mysql")]
 
@@ -65,7 +56,7 @@ async fn connect_admin_pool(dsn: &str) -> rustcdc::Result<sqlx::MySqlPool> {
 }
 
 /// Split `"<file>:<pos>"` (optionally followed by `#gtid=...`) into its parts.
-fn parse_offset(offset: &str) -> (String, u32) {
+fn parse_offset(offset: &str) -> (String, u64) {
     let coordinate = offset.split_once("#gtid=").map_or(offset, |(head, _)| head);
     let (file, position) = coordinate
         .rsplit_once(':')
@@ -186,8 +177,8 @@ async fn compressed_transactions_keep_a_resumable_binlog_position() -> rustcdc::
         password: "rootpass".to_string().into(),
         database: "cdc".to_string(),
         server_id: 231,
-        // Deliberately file+position, not GTID: that is the default, and the coordinate
-        // the defect corrupted. A GTID-positioned stream was shielded by its GTID set.
+        // Deliberately file+position, not GTID: that is the default, and a GTID set would hide a
+        // wrong position.
         gtid_mode_enabled: false,
         transport: TransportConfig::tls_insecure_skip_verify(),
         conn_timeout_secs: 30,

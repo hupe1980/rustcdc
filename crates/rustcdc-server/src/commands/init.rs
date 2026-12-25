@@ -112,7 +112,7 @@ fn render_dev_template(args: &InitArgs) -> String {
 host = "localhost"
 port = 5432
 user = "cdc_user"
-password = {{ env = "CDC_SOURCE__POSTGRES__PASSWORD" }}
+password = {{ env = "POSTGRES_PASSWORD" }}
 database = "mydb"
 replication_slot_name = "cdc_slot"
 publication_name = "cdc_pub"
@@ -169,7 +169,7 @@ fn render_prod_template(args: &InitArgs) -> String {
 host = "db.internal.example"
 port = 5432
 user = "cdc_user"
-password = {{ env = "CDC_SOURCE__POSTGRES__PASSWORD" }}
+password = {{ env = "POSTGRES_PASSWORD" }}
 database = "mydb"
 replication_slot_name = "cdc_slot"
 publication_name = "cdc_pub"
@@ -183,9 +183,9 @@ create_replication_slot_if_missing = false
 failover_slot = false
 conn_timeout_secs = 10
 # `START_REPLICATION ... LOGICAL` over the streaming replication protocol — the
-# server pushes WAL as it is written. Needs the REPLICATION role attribute and a
-# direct connection. Switch to "sql_peek" only if the environment cannot grant
-# either; it re-decodes from the slot's restart_lsn on every poll.
+# server pushes WAL as it is written. Needs the REPLICATION role attribute, as
+# "sql_peek" does, and a direct connection. Switch to "sql_peek" only behind a
+# pooler; it re-decodes from the slot's restart_lsn on every poll.
 wal_transport = "streaming_replication"
 stream_poll_interval_ms = 100
 max_events_per_poll = 1000
@@ -358,10 +358,10 @@ mod tests {
         );
     }
 
-    /// The prod template defers its password to `CDC_SOURCE__POSTGRES__PASSWORD`, which no test
+    /// The prod template defers its password to `POSTGRES_PASSWORD`, which no test
     /// exports: point it at the fixture `.cargo/config.toml` sets for every test instead.
     fn with_test_secret(rendered: &str) -> String {
-        rendered.replace("CDC_SOURCE__POSTGRES__PASSWORD", "CDC_TEST_SOURCE_PASSWORD")
+        rendered.replace("POSTGRES_PASSWORD", "CDC_TEST_SOURCE_PASSWORD")
     }
 
     /// Stand in for the operator's step 2: point `[admin.tls]` at files that exist.

@@ -22,7 +22,7 @@ use crate::{
 
 use super::{
     parser::{parse_mysql_source_offset, quoted_mysql_identifier, split_table_reference},
-    query::mysql_json_value_to_param,
+    query::{KeyColumn, cursor_params, key_cursor},
     state::compare_binlog_position,
 };
 
@@ -66,7 +66,7 @@ pub struct BinlogPos {
     /// Binlog file name, e.g. `binlog.000042`.
     pub file: String,
     /// Byte offset within the file.
-    pub position: u32,
+    pub position: u64,
     /// `Executed_Gtid_Set` as of this watermark, when the server reports one.
     ///
     /// Empty for an **event's** position — an event carries one transaction, not a set — and
@@ -152,19 +152,22 @@ fn condition_clause(table: &SnapshotTable, lead_in: &str) -> String {
 impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
     type Position = BinlogPos;
 
-    async fn describe_table(&mut self, table_ref: &str) -> Result<SnapshotTable> {
+    async fn describe_table(&mut self, table_ref: &str) -> Result<Option<SnapshotTable>> {
         let (schema_opt, name) = split_table_reference(table_ref)?;
         let schema = schema_opt.unwrap_or_else(|| self.default_database.clone());
 
         let mut conn = self.pool.get_conn().await.map_err(|error| {
             error.context("incremental snapshot: failed to acquire mysql connection")
         })?;
-        let pk_columns: Vec<String> = conn
-            .exec(
-                "SELECT COLUMN_NAME \
-                 FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE \
-                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_NAME = 'PRIMARY' \
-                 ORDER BY ORDINAL_POSITION",
+        let (pk_columns, pk_types): (Vec<String>, Vec<String>) = conn
+            .exec::<(String, String), _, _>(
+                "SELECT k.COLUMN_NAME, c.COLUMN_TYPE \
+                 FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE k \
+                 JOIN INFORMATION_SCHEMA.COLUMNS c \
+                   ON c.TABLE_SCHEMA = k.TABLE_SCHEMA AND c.TABLE_NAME = k.TABLE_NAME \
+                  AND c.COLUMN_NAME = k.COLUMN_NAME \
+                 WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? AND k.CONSTRAINT_NAME = 'PRIMARY' \
+                 ORDER BY k.ORDINAL_POSITION",
                 (&schema, &name),
             )
             .await
@@ -172,14 +175,34 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
                 Error::ConfigError(format!(
                     "incremental snapshot: PK query failed for '{schema}.{name}': {error}"
                 ))
-            })?;
+            })?
+            .into_iter()
+            .unzip();
+
+        if pk_columns.is_empty() {
+            let exists: Option<u8> = conn
+                .exec_first(
+                    "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                    (&schema, &name),
+                )
+                .await
+                .map_err(|error| {
+                    Error::SourceError(format!(
+                        "incremental snapshot: table query failed for '{schema}.{name}': {error}"
+                    ))
+                })?;
+            if exists.is_none() {
+                return Ok(None);
+            }
+        }
 
         let qualified = format!(
             "{}.{}",
             quoted_mysql_identifier(&schema),
             quoted_mysql_identifier(&name)
         );
-        Ok(SnapshotTable {
+        Ok(Some(SnapshotTable {
             // Filled in by the driver from `IncrementalSnapshotConfig::table_conditions`.
             condition: None,
             shape: None,
@@ -187,9 +210,9 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
             name,
             qualified,
             pk_columns,
-            pk_types: Vec::new(),
+            pk_types,
             columns: Vec::new(),
-        })
+        }))
     }
 
     async fn describe_shape(
@@ -209,100 +232,38 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
         ))
     }
 
-    /// The server's current binlog coordinate **and** its executed-GTID set.
+    /// The server's current binlog coordinate **and** its executed-GTID set, from one row of `SHOW
+    /// MASTER STATUS` / `SHOW BINARY LOG STATUS`.
     ///
-    /// # Why the GTID set is part of the watermark
-    ///
-    /// The coordinate alone cannot bracket a chunk read correctly. With
-    /// `binlog_order_commits = ON` (the default) a transaction is written to the binlog in the
-    /// **flush** stage and engine-committed afterwards, and `File`/`Position` advance at the
-    /// flush. So a transaction can sit *below* the low watermark and still have been invisible to
-    /// a chunk `SELECT` that started next — the chunk holds its pre-image, the ordinal test finds
-    /// nothing to suppress, and the stale value is emitted over the newer one.
-    ///
-    /// `Executed_Gtid_Set` is updated **after** the engine commit, so a GTID present in it
-    /// belongs to a transaction whose rows are already visible. Bracketing by set difference
-    /// asks exactly the right question, and
-    /// [`event_in_bracket`](Self::event_in_bracket) does. This is the mechanism Debezium's
-    /// read-only incremental snapshot uses, and it requires `gtid_mode = ON`.
-    ///
-    /// The set comes from the same row as the coordinate — it is the last column of
-    /// `SHOW MASTER STATUS` / `SHOW BINARY LOG STATUS` — so it costs no extra round trip.
+    /// The coordinate alone cannot bracket a chunk read; see the `gtid` module.
     ///
     /// # Without GTID mode
     ///
     /// The set is empty and the bracket falls back to the ordinal test, whose residual window is
-    /// one commit's flush-to-engine-commit gap and matters only for a row *both* modified inside
-    /// it *and* present in the chunk being read. Enable `gtid_mode` to close it; failing that,
+    /// one commit's flush-to-engine-commit gap and matters only for a row *both* modified inside it
+    /// *and* present in the chunk being read. Enable `gtid_mode` to close it; failing that,
     /// snapshot from a quiesced replica or restrict the snapshot with
     /// [`IncrementalSnapshotConfig::table_conditions`](crate::source::IncrementalSnapshotConfig::table_conditions).
     ///
     /// # On MariaDB
     ///
-    /// **Always the ordinal bracket.** The set is read from the last column of
-    /// `SHOW MASTER STATUS`, and MariaDB has no such column before 12.3 — so the value is absent,
-    /// the set is empty, and the fallback above applies to every MariaDB incremental snapshot.
-    /// That is safe rather than merely tolerable: the fallback is chosen because the watermarks
-    /// carry no set, not because a parse guessed.
-    ///
-    /// `@@gtid_binlog_pos` looks like the missing piece and is not. MariaDB advances it when the
-    /// event group is **written to the binlog** — the same flush-stage timing that makes
-    /// file-and-position unsound here. What makes the set-based bracket correct is that
-    /// `Executed_Gtid_Set` is updated *after* the engine commit, which is a property of MySQL's
-    /// implementation rather than of GTIDs as such. Debezium's read-only incremental snapshot is
-    /// MySQL-only for the same reason.
-    ///
-    /// The bracket test itself lives in
-    /// [`event_in_bracket`](crate::source::IncrementalSnapshotBackend::event_in_bracket), which
-    /// this backend overrides to compare GTID sets. An earlier design instead reported in-flight
-    /// *transaction ids* to the driver; that could not work on MySQL, because no in-flight id is
-    /// available on a scale a binlog event shares — returning InnoDB ids would have looked
-    /// plausible and matched nothing. The GTID set closes the same gap without needing one.
+    /// **Always the ordinal bracket.** MariaDB has no `Executed_Gtid_Set`, and `@@gtid_binlog_pos`
+    /// is no substitute: it advances when the event group is **written to the binlog**, before the
+    /// engine commit, exactly as file-and-position does.
     async fn current_position(&mut self) -> Result<BinlogPos> {
         let mut conn = self
             .pool
             .get_conn()
             .await
             .map_err(|error| error.context("incremental snapshot: failed to get mysql conn"))?;
-        // `SHOW MASTER STATUS` was removed in MySQL 8.4 in favour of
-        // `SHOW BINARY LOG STATUS`. Try the historical spelling first — it is what
-        // every supported MariaDB and MySQL 8.0 understands — and fall back on error
-        // rather than gating on a version probe.
-        let mut row: mysql_async::Row = match conn.query_first("SHOW MASTER STATUS").await {
-            Ok(Some(row)) => row,
-            Ok(None) => {
-                return Err(Error::SourceError(
-                    "incremental snapshot: SHOW MASTER STATUS returned no row".into(),
-                ));
-            }
-            Err(primary_error) => conn
-                .query_first("SHOW BINARY LOG STATUS")
-                .await
-                .map_err(|fallback_error| {
-                    Error::SourceError(format!(
-                        "incremental snapshot: failed to read mysql binary log status (SHOW MASTER STATUS error: {primary_error}; SHOW BINARY LOG STATUS error: {fallback_error})"
-                    ))
-                })?
-                .ok_or_else(|| {
-                    Error::SourceError(
-                        "incremental snapshot: SHOW BINARY LOG STATUS returned no row".into(),
-                    )
-                })?,
-        };
-        let file: String = row.take(0).unwrap_or_default();
-        let raw_position: u64 = row.take(1).unwrap_or(4);
-        let position = u32::try_from(raw_position).map_err(|_| {
-            Error::SourceError(format!(
-                "incremental snapshot: mysql binlog position exceeds u32: {raw_position}"
-            ))
-        })?;
+        let super::stream_start::BinlogStatus {
+            file,
+            position,
+            executed_gtids: raw_gtids,
+        } = super::stream_start::binlog_status(&mut conn).await?;
 
-        // Read by name, not position: MariaDB 12.3 puts `Gtid_Binlog_Pos` where MySQL puts
-        // `Executed_Gtid_Set`, and it is no watermark — it advances at the binlog flush, before
-        // the engine commit. Absent (every MariaDB) or empty (`gtid_mode = OFF`) means the
-        // ordinal bracket; a *malformed* value is an error rather than an empty set, because
-        // silently shrinking a watermark is the failure this mechanism exists to avoid.
-        let raw_gtids: String = row.take("Executed_Gtid_Set").unwrap_or_default();
+        // Empty means the ordinal bracket. A *malformed* value is an error rather than an empty
+        // set, because silently shrinking a watermark is the failure this mechanism avoids.
         let executed_gtids = super::gtid::GtidSet::parse(&raw_gtids).map_err(|error| {
             Error::SourceError(format!(
                 "incremental snapshot: could not parse Executed_Gtid_Set '{raw_gtids}': {error}. \
@@ -318,37 +279,18 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
         })
     }
 
-    /// Classify a live event using **executed-GTID set membership** when the server provides it.
-    ///
-    /// This is what closes the commit-visibility race on MySQL. `SHOW MASTER STATUS`'s
-    /// file-and-position advances at the binlog **flush** stage, before the InnoDB engine commit
-    /// that makes rows visible — so a transaction can sit below the low watermark and still have
-    /// been invisible to the chunk read, leaving its chunk row unsuppressed and the stale value
-    /// emitted over the newer one.
-    ///
-    /// `Executed_Gtid_Set` is updated **after** the engine commit, so a GTID present in it
-    /// belongs to a transaction whose rows are already visible. Bracketing by set difference —
-    /// inside iff in `high` and not in `low` — therefore asks exactly the right question. It is
-    /// the mechanism Debezium's read-only incremental snapshot uses.
-    ///
-    /// # Both bounds come from the set, deliberately
-    ///
-    /// Mixing a set-based lower bound with an ordinal upper bound is unsound and easy to reach by
-    /// accident: an event inside the ordinal high bound but absent from `high`'s set committed
-    /// *after* that read, so suppressing it would discard the newer value. `After` is therefore
-    /// decided by set membership too.
+    /// Classify a live event using **executed-GTID set membership** when the server provides it:
+    /// inside iff in `high` and not in `low`, and after when not in `high`. See the
+    /// `gtid` module for why both bounds come from the set.
     ///
     /// # When it falls back
     ///
-    /// Two cases defer to the default ordinal test, which is the pre-0.12 behaviour and its
-    /// documented residual window:
+    /// Two cases defer to the default ordinal test and its documented residual window:
     ///
-    /// - **`gtid_mode = OFF`**, so the watermarks carry no set. There is nothing to be done here;
-    ///   the residual window is inherent to file-and-position watermarks.
+    /// - **`gtid_mode = OFF`**, so the watermarks carry no set.
     /// - **An event with no GTID** while the watermarks do have sets. With GTID mode on every
-    ///   transaction has one, so this is a non-transactional or synthetic event rather than a
-    ///   normal row change. Falling back is conservative: treating a missing GTID as "not in
-    ///   `high`" would defer the event past the chunk on no evidence.
+    ///   transaction has one, so this is a synthetic event rather than a row change. Treating a
+    ///   missing GTID as "not in `high`" would defer the event past the chunk on no evidence.
     fn event_in_bracket(
         &self,
         event: &Event,
@@ -384,12 +326,13 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
         limit: usize,
     ) -> Result<Vec<ChunkRow>> {
         let table_ref = &table.qualified;
-        let order_expr = table
+        let keys: Vec<KeyColumn> = table
             .pk_columns
             .iter()
-            .map(|column| quoted_mysql_identifier(column))
-            .collect::<Vec<_>>()
-            .join(", ");
+            .zip(&table.pk_types)
+            .map(|(name, declared)| KeyColumn::new(name, declared))
+            .collect();
+        let (order_expr, placeholders) = KeyColumn::lists(&keys);
 
         let mut conn = self.pool.get_conn().await.map_err(|error| {
             Error::SourceError(format!(
@@ -401,16 +344,12 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
         let rows: Vec<mysql_async::Row> = if let Some(cursor) = cursor {
             // MySQL supports the row-value constructor `(pk1, pk2) > (?, ?)`, so a
             // composite key needs no manual expansion into an OR-chain.
-            let placeholders = cursor.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
             let sql = format!(
                 "SELECT * FROM {table_ref} AS t WHERE ({order_expr}) > ({placeholders}){filter} \
                  ORDER BY {order_expr} LIMIT {limit}",
                 filter = condition_clause(table, " AND "),
             );
-            let params: Vec<mysql_async::Value> = cursor
-                .iter()
-                .map(mysql_json_value_to_param)
-                .collect::<Result<Vec<_>>>()?;
+            let params = cursor_params(cursor)?;
             conn.exec(sql, params).await
         } else {
             let sql = format!(
@@ -428,27 +367,8 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
 
         let mut decoded = Vec::with_capacity(rows.len());
         for row in rows {
-            // The row a consumer sees is rendered by the connector's one typed rule, as the
-            // stream and the bulk snapshot are. The cursor is bound back into the next
-            // chunk's `WHERE`, so it keeps the untyped form `mysql_json_value_to_param` reads.
-            let json = super::query::mysql_row_to_json(&row);
-            let untyped = untyped_row(&row);
-            let cursor: Vec<serde_json::Value> = table
-                .pk_columns
-                .iter()
-                .map(|column| {
-                    untyped
-                        .get(column)
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null)
-                })
-                .collect();
-            if cursor.iter().any(serde_json::Value::is_null) {
-                return Err(Error::SourceError(format!(
-                    "incremental snapshot: NULL primary-key column for '{}'",
-                    table.qualified
-                )));
-            }
+            let json = super::query::mysql_row_to_json(&row)?;
+            let cursor = key_cursor(&row, &table.pk_columns, &table.qualified)?;
             decoded.push(ChunkRow { cursor, row: json });
         }
         Ok(decoded)
@@ -481,32 +401,12 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
     }
 }
 
-// ─── Row decoding ─────────────────────────────────────────────────────────────
-
-fn untyped_row(row: &mysql_async::Row) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    for (idx, col) in row.columns_ref().iter().enumerate() {
-        let name = col.name_str().to_string();
-        let value = match row.as_ref(idx) {
-            Some(v) => mysql_value_to_json(v),
-            None => serde_json::Value::Null,
-        };
-        map.insert(name, value);
-    }
-    serde_json::Value::Object(map)
-}
-
-/// Convert a chunk-read value using the connector's single shared rule.
-///
-/// Not a local copy: two paths of the same connector could then drift on something as
-/// load-bearing as the JSON type of a column.
-use super::query::mysql_value_to_json;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::mysql::query::mysql_value_to_json;
 
-    fn pos(file: &str, position: u32) -> BinlogPos {
+    fn pos(file: &str, position: u64) -> BinlogPos {
         BinlogPos {
             file: file.to_string(),
             position,
@@ -551,7 +451,7 @@ mod gtid_bracket_tests {
 
     const A: &str = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
 
-    fn watermark(file: &str, position: u32, gtids: &str) -> BinlogPos {
+    fn watermark(file: &str, position: u64, gtids: &str) -> BinlogPos {
         BinlogPos {
             file: file.to_string(),
             position,
@@ -560,7 +460,7 @@ mod gtid_bracket_tests {
     }
 
     /// An event as the connector renders it: `<file>:<pos>#gtid=<uuid:seqno>`.
-    fn event_at(file: &str, position: u32, gtid: Option<&str>) -> Event {
+    fn event_at(file: &str, position: u64, gtid: Option<&str>) -> Event {
         let offset = match gtid {
             Some(gtid) => format!("{file}:{position}#gtid={gtid}"),
             None => format!("{file}:{position}"),
@@ -665,7 +565,7 @@ mod gtid_bracket_tests {
     fn without_gtid_mode_the_ordinal_bracket_is_used_unchanged() {
         let backend = backend();
         for (position, expected) in [
-            (500u32, BracketPosition::Before),
+            (500u64, BracketPosition::Before),
             (700, BracketPosition::Inside),
             (950, BracketPosition::After),
         ] {

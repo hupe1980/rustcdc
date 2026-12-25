@@ -1,25 +1,17 @@
 //! The Zerobus sink's contract, driven against an in-process fake of the gRPC service.
 //!
-//! # Why a fake, and why this one is trustworthy
+//! The SDK generates both halves from the canonical `zerobus_service.proto`, and the fake
+//! implements the public server trait `databricks::zerobus::zerobus_server::Zerobus`. If Databricks
+//! changes the contract, this stops compiling.
 //!
-//! A workspace cannot be reached from a test, and an account-gated suite that never runs
-//! reports success. The usual objection to faking a gRPC service — that you test your own
-//! restatement of someone else's contract — does not apply: the SDK's `build.rs` generates
-//! **both** halves from the canonical `zerobus_service.proto`, and the fake below
-//! implements the public server trait `databricks::zerobus::zerobus_server::Zerobus`. If
-//! Databricks changes the contract, this stops compiling.
-//!
-//! # What it asserts
-//!
-//! Each property needs the server to misbehave on demand, which a real workspace cannot be
-//! asked to do:
+//! Each property needs the server to misbehave on demand:
 //!
 //! * `flush()` does not return until the durability acknowledgement covers the batch;
-//! * an acknowledgement that never arrives **fails** the flush, so the checkpoint cannot
-//!   advance past records that are not durable;
+//! * an acknowledgement that never arrives **fails** the flush, so the checkpoint cannot advance
+//!   past records that are not durable;
 //! * records arrive as JSON, in order, exactly once per send;
-//! * the sink reports `at_least_once` — Zerobus streams are ephemeral, so there is no
-//!   durable offset to resume from and `effectively_once` would be a lie.
+//! * the sink reports `at_least_once`, because Zerobus streams have no durable offset to resume
+//!   from.
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -336,4 +328,22 @@ async fn the_sink_advertises_at_least_once_not_effectively_once() {
         "there is no durable offset to deduplicate against"
     );
     assert!(!binding.transactional_checkpoint_barrier_capable());
+}
+
+/// An oversized row is that row's fault, so a dead-letter queue takes it and the pipeline
+/// goes on.
+#[tokio::test]
+async fn an_oversized_event_is_dead_letterable() {
+    let addr = start_fake(Shared::default()).await;
+    let mut binding = rustcdc_server::sink::build_binding(
+        &sink_config(addr),
+        &rustcdc_server::sink::SinkBuildContext::new(64),
+    )
+    .await
+    .expect("zerobus binding");
+    let error = binding
+        .send_event(&event(1))
+        .await
+        .expect_err("over the limit");
+    assert!(error.is_dead_letterable(), "{error:?}");
 }

@@ -1,37 +1,20 @@
-//! Databricks Zerobus Ingest — push events straight into a Unity Catalog Delta table.
+//! Databricks Zerobus Ingest: push events straight into a Unity Catalog Delta table.
 //!
-//! # Why this sink is thin
-//!
-//! Databricks ships an official Rust SDK (`databricks-zerobus-ingest-sdk`, Apache-2.0), so
-//! unlike the Snowflake sink — which is hand-rolled over REST — the protocol, the OAuth
-//! exchange, back-pressure and stream recovery are all upstream. What is left here is the
-//! part that is *this project's* problem: deciding when a flush is durable, and saying
-//! honestly what contract that buys.
+//! Databricks' SDK (`databricks-zerobus-ingest-sdk`) owns the protocol, the OAuth exchange,
+//! back-pressure and stream recovery. This module decides when a flush is durable.
 //!
 //! # `at_least_once`, and why not more
 //!
-//! The Snowflake sink reaches `effectively_once` because a Snowpipe Streaming channel's
-//! offset token is a **durable, queryable, destination-side** record of what has been
-//! committed — so after a crash the sink can ask, and skip what landed.
+//! `flush()` returns only when `IngestRecordResponse.durability_ack_up_to_offset` covers the last
+//! record it queued, so nothing is lost. A replayed batch is ingested again: Zerobus streams are
+//! *ephemeral* (`zerobus_service.proto` documents reopening a stream by `stream_id` as `NOT
+//! SUPPORTED`), so after a crash there is nowhere to ask what landed.
 //!
-//! Zerobus has no such thing. Its streams are *ephemeral*: `zerobus_service.proto` reserves
-//! `last_offset_id` and documents reopening a stream by `stream_id` as `NOT SUPPORTED`.
-//! Offsets are meaningful only inside one stream's lifetime, so a replayed batch is
-//! re-ingested and there is nowhere to look to find out.
+//! # The flush timeout
 //!
-//! What the acknowledgement *does* buy is the absence of loss.
-//! `IngestRecordResponse.durability_ack_up_to_offset` means every record at or below that
-//! offset is durable, and `flush()` does not return until the last record it queued is
-//! covered. That is precisely `at_least_once` — duplicates possible, loss not — and it is
-//! reported as such rather than dressed up.
-//!
-//! # The trap this inherits
-//!
-//! `flush()` blocking on a durability acknowledgement is the same shape as the Snowflake
-//! commit wait, and it inherits the same failure: `runtime.sink_flush_timeout_ms` wraps the
-//! whole flush, so if the sink's own `ack_timeout_ms` is not comfortably below it the
-//! runtime cancels the wait *after* the records are queued. The loader refuses that
-//! combination — see `validate_zerobus_ack_wait_fits_the_flush_timeout`.
+//! `runtime.sink_flush_timeout_ms` wraps the whole flush. If the sink's own `ack_timeout_ms` is not
+//! below it, the runtime cancels the wait *after* the records are queued. The loader refuses that
+//! combination; see `validate_zerobus_ack_wait_fits_the_flush_timeout`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -181,13 +164,7 @@ impl ZerobusSink {
         // Enforced on the bytes that go on the wire. This sink produces the transmitted
         // payload itself, so `SinkBinding` does not encode a second copy to measure — see
         // `BuiltSink::enforces_own_size_limit`.
-        if row.len() > self.max_event_bytes {
-            return Err(RtError::ConfigError(format!(
-                "encoded event payload size {} exceeds runtime.max_event_bytes {}",
-                row.len(),
-                self.max_event_bytes
-            )));
-        }
+        super::enforce_size_limit(row.len(), self.max_event_bytes)?;
 
         let stream = self.stream.as_ref().ok_or_else(|| {
             RtError::StateError(

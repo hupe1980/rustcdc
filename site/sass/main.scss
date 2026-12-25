@@ -261,7 +261,7 @@ img, svg { max-width: 100%; height: auto; }
 
 .hero-badges {
   display: flex; gap: 0.5rem; justify-content: center; flex-wrap: wrap;
-  list-style: none; margin: 0; padding: 0;
+  list-style: none; margin: 1.25rem 0 0; padding: 0;
   li {
     font-size: 0.8rem; font-weight: 600; color: var(--fg-muted);
     padding: 0.28rem 0.7rem; border: 1px solid var(--border);
@@ -277,7 +277,7 @@ img, svg { max-width: 100%; height: auto; }
 }
 .section-sub { color: var(--fg-muted); max-width: 62ch; margin: 0 0 2rem; }
 
-.flow, .features, .config-demo, .cta-final { padding: clamp(3rem, 6vw, 5rem) 0; }
+.paths, .flow, .features, .config-demo, .cta-final { padding: clamp(3rem, 6vw, 5rem) 0; }
 // ── The two surfaces ─────────────────────────────────────────────────────────
 // The landing page's first job is telling a reader which of the two artefacts they
 // want, so this sits directly under the hero.
@@ -288,7 +288,7 @@ img, svg { max-width: 100%; height: auto; }
   strong { color: var(--fg); font-weight: 650; }
 }
 
-.paths { text-align: center; }
+.paths { text-align: center; .section-sub { margin-inline: auto; } }
 
 .path-grid {
   display: grid; gap: 1.1rem; margin-top: 2rem; text-align: left;
@@ -528,14 +528,11 @@ img, svg { max-width: 100%; height: auto; }
   ul, ol { padding-inline-start: 1.4rem; }
   li { margin-bottom: 0.35rem; }
 
-  // Heading anchors: present for deep links, revealed on hover so they do not clutter.
+  // The anchor wraps the heading's text, so it looks like the heading.
   .zola-anchor {
-    margin-inline-start: 0.4rem; color: var(--fg-faint);
-    text-decoration: none; opacity: 0; transition: opacity 0.12s ease;
-    font-weight: 400;
+    color: inherit; text-decoration: none;
+    &:hover { text-decoration: underline; text-decoration-color: var(--fg-faint); }
   }
-  h2:hover .zola-anchor, h3:hover .zola-anchor,
-  h4:hover .zola-anchor, .zola-anchor:focus { opacity: 1; }
 
   blockquote {
     margin: 1.5rem 0; padding: 0.85rem 1.15rem;

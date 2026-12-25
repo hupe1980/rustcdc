@@ -198,6 +198,43 @@ field = "document"
     assert_eq!(records[0]["event"], Value::Null);
 }
 
+/// A rule that is wrong for the whole table is no bad row: recording each one would empty
+/// the table into the DLQ, so it stops the pipeline whatever the policy.
+#[tokio::test]
+async fn dead_letter_halts_on_a_rule_that_can_never_apply() {
+    let run = Run::new(
+        r#"
+[sink]
+type = "file_jsonl"
+path = "{change_log}"
+
+[runtime]
+transform_error_policy = "dead_letter"
+
+[dlq]
+enabled = true
+type = "file"
+path = "{dlq}"
+
+[[pipeline.transforms]]
+name = "mask_everything"
+[[pipeline.transforms.actions]]
+type = "mask"
+rules = { id = { type = "redact" } }
+"#,
+    );
+    let error = run
+        .deliver(vec![event("orders", "0/1", json!({"id": 1}))])
+        .await
+        .expect_err("halt");
+    assert!(
+        error.to_string().contains("mask_everything")
+            || format!("{error:?}").contains("destroy the primary key"),
+        "{error:?}"
+    );
+    assert!(run.file("dlq.jsonl").is_empty(), "nothing quarantined");
+}
+
 /// The same failure under `halt` stops the batch, and the DLQ is not touched.
 #[tokio::test]
 async fn halt_stops_on_a_failing_rule() {

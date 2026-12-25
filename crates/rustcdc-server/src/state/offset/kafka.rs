@@ -115,6 +115,8 @@ pub(crate) struct KafkaTopicStateWriter {
     producer: StateProducer,
     topic: String,
     last_checkpoint: tokio::sync::Mutex<Option<KafkaTopicCheckpointRecord>>,
+    /// Written into the sink's transaction, which has not committed yet.
+    joined_checkpoint: tokio::sync::Mutex<Option<KafkaTopicCheckpointRecord>>,
     last_schema_history_bytes: tokio::sync::Mutex<Option<Vec<u8>>>,
     /// Set when schema history has changed since the last Kafka publish.
     schema_history_dirty: AtomicBool,
@@ -152,6 +154,7 @@ impl KafkaTopicStateWriter {
             producer,
             topic: config.topic.clone(),
             last_checkpoint: tokio::sync::Mutex::new(None),
+            joined_checkpoint: tokio::sync::Mutex::new(None),
             last_schema_history_bytes: tokio::sync::Mutex::new(None),
             schema_history_dirty: AtomicBool::new(false),
         }
@@ -321,12 +324,20 @@ impl KafkaTopicStateWriter {
             .await?;
         // The mirror is what `/status` reports as checkpoint age. Updating it for a record
         // still inside an uncommitted transaction would report a freshness the cluster has
-        // not confirmed; if the commit then fails the process exits, so the mirror is never
-        // observed to be stale for long.
-        if !joined {
-            *self.last_checkpoint.lock().await = Some(checkpoint_record);
-        }
+        // not confirmed, so that one waits for `joined_checkpoint_committed`.
+        let mirror = if joined {
+            &self.joined_checkpoint
+        } else {
+            &self.last_checkpoint
+        };
+        *mirror.lock().await = Some(checkpoint_record);
         Ok(joined)
+    }
+
+    async fn joined_checkpoint_committed(&self) {
+        if let Some(record) = self.joined_checkpoint.lock().await.take() {
+            *self.last_checkpoint.lock().await = Some(record);
+        }
     }
 
     /// Publish schema history only when the dirty flag is set, avoiding
@@ -387,6 +398,8 @@ pub(crate) struct KafkaTopicCheckpoint {
     /// fencing on the state topic is what makes an in-memory copy sound: a second writer
     /// for the same transactional id is fenced out before it can publish.
     last: Option<StoredCheckpointRecord>,
+    /// The last save is inside the sink's transaction and that has not committed.
+    joined: bool,
 }
 
 impl KafkaTopicCheckpoint {
@@ -399,6 +412,7 @@ impl KafkaTopicCheckpoint {
             inner,
             writer,
             last,
+            joined: false,
         }
     }
 }
@@ -434,7 +448,8 @@ impl Checkpoint for KafkaTopicCheckpoint {
             saved_at_unix_ms: now_unix_ms(),
         };
 
-        self.writer
+        self.joined = self
+            .writer
             .update_checkpoint(record)
             .await
             .map_err(|e| rustcdc::core::Error::StateError(e.to_string()))?;
@@ -454,6 +469,16 @@ impl Checkpoint for KafkaTopicCheckpoint {
 
     async fn get_committed_count(&self) -> rustcdc::core::Result<u64> {
         self.inner.get_committed_count().await
+    }
+
+    fn awaits_external_commit(&self) -> bool {
+        self.joined
+    }
+
+    async fn external_commit_succeeded(&mut self) -> rustcdc::core::Result<()> {
+        self.writer.joined_checkpoint_committed().await;
+        self.joined = false;
+        Ok(())
     }
 }
 
@@ -963,24 +988,10 @@ pub(crate) fn validate_topic_config_entries(
 
 /// Build the compacted-topic scanner used to rebuild local state from the topic.
 ///
-/// **The isolation level is the whole reason this needs saying.**
-///
 /// Under `effectively_once` the checkpoint record is published *inside the sink's Kafka
-/// transaction*, precisely so an aborted batch leaves neither the data nor the position
-/// describing it. A `read_uncommitted` scanner sees the record anyway: on restart after a
-/// crash, `build_both` would rebuild the local checkpoint from a transaction that was
-/// aborted (or was still open and would be), and the pipeline would resume past events
-/// that were never published. That is the exact data-loss window the shared transaction
-/// exists to close, reopened by the reader.
-///
-/// `an_aborted_batch_publishes_neither_data_nor_checkpoint` cannot catch that: it reads
-/// the topic through its own `read_committed` consumer rather than through this path, so
-/// it asserts the broker's behaviour, not the server's.
-///
-/// `from_consumer_builder` takes the real `ConsumerBuilder` and *imposes* `ReadCommitted`,
-/// `Earliest` and no auto-commit — requirements of materialising a table, not preferences —
-/// then does the metadata refresh and partition assignment itself. Reading committed-only
-/// is what makes the scan correct: an aborted checkpoint must never be read back as durable.
+/// transaction*. A `read_uncommitted` scanner would see the record of an aborted batch, and
+/// `build_both` would resume past events that were never published. `from_consumer_builder` imposes
+/// `ReadCommitted`, `Earliest` and no auto-commit.
 async fn build_state_scanner(
     config: &KafkaTopicStateConfig,
 ) -> Result<CompactedTopicConsumer, AppError> {
@@ -1284,19 +1295,13 @@ mod tests {
 
     /// **The reader must honour the transaction too.**
     ///
-    /// `an_aborted_batch_publishes_neither_data_nor_checkpoint` proves the broker hides an
-    /// aborted checkpoint from a `read_committed` consumer — but it builds that consumer
-    /// itself. Production rebuilds local state through `load_records`, and that path used
-    /// the compacted-topic *builder*, which offers no isolation level and therefore scanned
-    /// at krafka's `read_uncommitted` default.
+    /// `an_aborted_batch_publishes_neither_data_nor_checkpoint` reads through a consumer it builds
+    /// itself; production rebuilds local state through `load_records`. A scan at krafka's
+    /// `read_uncommitted` default would restore the aborted checkpoint and resume past events that
+    /// were never published.
     ///
-    /// So the aborted checkpoint was hidden from the test and visible to the server. After
-    /// a crash, `build_both` would restore it and the pipeline would resume past events
-    /// that were never published — the exact loss the shared transaction exists to prevent,
-    /// reintroduced by the reader.
-    ///
-    /// Dropping `.isolation_level(IsolationLevel::ReadCommitted)` from `build_state_scanner`
-    /// fails this test.
+    /// Dropping `.isolation_level(IsolationLevel::ReadCommitted)` from `build_state_scanner` fails
+    /// this test.
     #[tokio::test]
     async fn the_state_readback_does_not_see_an_aborted_checkpoint() {
         let broker = krafka::testing::FakeBroker::start()
@@ -1353,14 +1358,9 @@ mod tests {
         );
     }
 
-    /// **The crash window, closed.** An aborted batch must leave *neither* the data nor
-    /// the checkpoint that describes it visible.
-    ///
-    /// This is the case the old design could not handle. The checkpoint went through its
-    /// own producer and its own transaction, so it committed independently of the batch: a
-    /// crash after the sink's commit and before the checkpoint replayed the batch, and a
-    /// crash the other way round advanced the position past data that was never published.
-    /// Sharing one transaction removes both, and this asserts the first.
+    /// **The crash window, closed.** An aborted batch must leave *neither* the data nor the
+    /// checkpoint that describes it visible. Two transactions would leave a window between them in
+    /// both directions; the shared one has none.
     #[tokio::test]
     async fn an_aborted_batch_publishes_neither_data_nor_checkpoint() {
         let broker = krafka::testing::FakeBroker::start()

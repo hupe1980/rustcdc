@@ -1,209 +1,125 @@
-use ahash::AHashMap as HashMap;
-
 use mysql_common::{
     binlog::events::TableMapEvent,
     binlog::row::BinlogRow,
+    collations::{Collation, CollationId},
     constants::{ColumnFlags, ColumnType},
     row::Row as MysqlRow,
     value::Value as MysqlValue,
 };
 
-use crate::core::{Error, Event, Result};
-pub(super) fn mysql_json_value_to_param(value: &serde_json::Value) -> Result<MysqlValue> {
-    match value {
-        serde_json::Value::Null => Err(Error::CheckpointError(
-            "mysql snapshot cursor does not support NULL primary key values".into(),
-        )),
-        serde_json::Value::Bool(flag) => Ok(MysqlValue::Int(if *flag { 1 } else { 0 })),
-        serde_json::Value::Number(number) => {
-            if let Some(value) = number.as_i64() {
-                Ok(MysqlValue::Int(value))
-            } else if let Some(value) = number.as_u64() {
-                Ok(MysqlValue::UInt(value))
-            } else if let Some(value) = number.as_f64() {
-                Ok(MysqlValue::Double(value))
-            } else {
-                Err(Error::CheckpointError(
-                    "mysql snapshot cursor contains unsupported numeric value".into(),
-                ))
-            }
-        }
-        serde_json::Value::String(text) => Ok(MysqlValue::Bytes(text.clone().into_bytes())),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => Err(Error::CheckpointError(
-            "mysql snapshot cursor contains unsupported composite value".into(),
-        )),
-    }
-}
+use super::parser::quoted_mysql_identifier;
+use crate::core::{Error, Result};
 
-pub(super) fn mysql_event_pk_fingerprint(event: &Event) -> Option<String> {
-    let pk_columns = event.primary_key.as_ref()?;
-    if pk_columns.is_empty() {
-        return None;
-    }
-
-    let row = event.after.as_ref().or(event.before.row())?.as_object()?;
-
-    let mut fingerprint = String::with_capacity(64);
-    fingerprint.push_str(&event.table);
-    for column in pk_columns {
-        let value = row.get(column)?;
-        fingerprint.push('|');
-        fingerprint.push_str(column);
-        fingerprint.push('=');
-        fingerprint.push_str(&value.to_string());
-    }
-    Some(fingerprint)
-}
-
-pub(super) fn dedup_overlap_events_by_pk(events: Vec<Event>) -> (Vec<Event>, u64) {
-    let mut deduped = Vec::with_capacity(events.len());
-    let mut last_index_by_pk: HashMap<String, usize> = HashMap::new();
-    let mut duplicates = 0_u64;
-
-    for event in events {
-        if let Some(pk) = mysql_event_pk_fingerprint(&event) {
-            if let Some(index) = last_index_by_pk.get(&pk).copied() {
-                deduped[index] = event;
-                duplicates = duplicates.saturating_add(1);
-            } else {
-                last_index_by_pk.insert(pk, deduped.len());
-                deduped.push(event);
-            }
-        } else {
-            deduped.push(event);
-        }
-    }
-
-    (deduped, duplicates)
-}
-
-pub(super) fn format_gtid(sid: [u8; 16], gno: u64) -> String {
-    let sid = format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        sid[0],
-        sid[1],
-        sid[2],
-        sid[3],
-        sid[4],
-        sid[5],
-        sid[6],
-        sid[7],
-        sid[8],
-        sid[9],
-        sid[10],
-        sid[11],
-        sid[12],
-        sid[13],
-        sid[14],
-        sid[15],
-    );
-    format!("{sid}:{gno}")
-}
-
-/// Merge a single GTID into a GTID **set**, returning the union.
+/// How a chunk read orders by one primary-key column and binds the cursor back against it.
 ///
-/// This is the difference between a resumable checkpoint and a catastrophic one.
-///
-/// Assigning `stream.gtid = <single gtid>` on every `GtidEvent` would **overwrite** the
-/// executed set read at startup, so a connector that began at `uuid:1-500` and processed
-/// one more transaction would checkpoint `uuid:501`. Resuming from that tells the server
-/// the replica has executed *only* transaction 501, and it replays 1–500: a silent mass
-/// duplication of everything before the restart point.
-///
-/// Intervals are coalesced so the set stays compact over a long-running stream —
-/// consecutive transactions collapse into one range rather than accumulating one entry
-/// per transaction.
-///
-/// Renders in MySQL's canonical form: single values as `m`, ranges as `m-n`. MySQL
-/// requires `n > m` strictly in the range form, so a one-transaction interval must be
-/// written `11`, never `11-11`.
-pub(super) fn merge_gtid_into_set(set: &str, gtid: &str) -> String {
-    // `gtid` is parsed as a *set* rather than a single `uuid:gno`. A GtidEvent carries
-    // one GTID, but accepting a set costs nothing and avoids a silent-loss failure mode:
-    // a single-GTID parser handed `uuid:100-120` would fail to parse `100-120` as a
-    // number and drop the whole thing, leaving the checkpoint empty.
-    let mut parsed = parse_gtid_set_intervals(set);
-
-    for (uuid, intervals) in parse_gtid_set_intervals(gtid) {
-        parsed.entry(uuid).or_default().extend(intervals);
-    }
-
-    render_gtid_set(parsed)
+/// Both sides of `(k1, k2) > (?, ?)` must compare exactly as `ORDER BY k1, k2` sorts, or a
+/// chunk skips or repeats rows. The cursor travels as text, and MySQL compares text with a
+/// number as doubles, text with an `ENUM` by label where it sorts by ordinal, and takes a
+/// binary key's hex for the key itself.
+pub(super) struct KeyColumn {
+    pub(super) order_by: String,
+    pub(super) placeholder: String,
 }
 
-/// Parse `uuid:m-n:p,uuid2:q` into `uuid -> [(start, end_inclusive)]`.
-///
-/// Unparseable fragments are skipped rather than failing: this runs on the hot path
-/// during streaming, and a checkpoint that loses one malformed fragment is recoverable
-/// (at worst a replay) whereas erroring here would stall the pipeline.
-fn parse_gtid_set_intervals(set: &str) -> std::collections::BTreeMap<String, Vec<(u64, u64)>> {
-    let mut parsed: std::collections::BTreeMap<String, Vec<(u64, u64)>> = Default::default();
+/// Not `UNSIGNED`: the server types the parameter of such a cast as a signed integer, and a
+/// key above its maximum is clamped to it. The cursor then never moves past that key.
+const UNSIGNED: &str = "DECIMAL(20)";
 
-    for uuid_set in set.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let mut parts = uuid_set.split(':').map(str::trim);
-        let Some(uuid) = parts.next().filter(|uuid| !uuid.is_empty()) else {
-            continue;
-        };
-        let entry = parsed.entry(uuid.to_ascii_lowercase()).or_default();
-        for interval in parts.filter(|part| !part.is_empty()) {
-            match interval.split_once('-') {
-                Some((start, end)) => {
-                    if let (Ok(start), Ok(end)) =
-                        (start.trim().parse::<u64>(), end.trim().parse::<u64>())
-                    {
-                        entry.push((start, end.max(start)));
-                    }
-                }
-                None => {
-                    if let Ok(value) = interval.parse::<u64>() {
-                        entry.push((value, value));
-                    }
-                }
-            }
-        }
-    }
-
-    parsed
-}
-
-/// Coalesce and render back to MySQL's canonical GTID-set text form.
-fn render_gtid_set(parsed: std::collections::BTreeMap<String, Vec<(u64, u64)>>) -> String {
-    let mut uuid_sets = Vec::with_capacity(parsed.len());
-
-    for (uuid, mut intervals) in parsed {
-        if intervals.is_empty() {
-            continue;
-        }
-        intervals.sort_unstable();
-
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
-        for (start, end) in intervals {
-            match merged.last_mut() {
-                // Overlapping *or adjacent* (`end + 1 == start`) — adjacency matters,
-                // otherwise sequential transactions never coalesce and the set grows
-                // one entry per transaction forever.
-                Some(last) if start <= last.1.saturating_add(1) => {
-                    last.1 = last.1.max(end);
-                }
-                _ => merged.push((start, end)),
-            }
-        }
-
-        let rendered = merged
-            .into_iter()
-            .map(|(start, end)| {
-                if start == end {
-                    start.to_string()
+impl KeyColumn {
+    /// `declared` is `information_schema.COLUMNS.COLUMN_TYPE`.
+    pub(super) fn new(name: &str, declared: &str) -> Self {
+        let column = quoted_mysql_identifier(name);
+        let declared = declared.to_ascii_lowercase();
+        let base = declared.split(['(', ' ']).next().unwrap_or_default();
+        let (order_by, placeholder) = match base {
+            "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => {
+                let target = if declared.contains("unsigned") {
+                    UNSIGNED
                 } else {
-                    format!("{start}-{end}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(":");
-        uuid_sets.push(format!("{uuid}:{rendered}"));
+                    "SIGNED"
+                };
+                (column, format!("CAST(? AS {target})"))
+            }
+            "bit" => (column, format!("CAST(? AS {UNSIGNED})")),
+            "decimal" => {
+                let precision = declared
+                    .split_once('(')
+                    .and_then(|(_, rest)| rest.split_once(')'))
+                    .map_or("65,30", |(precision, _)| precision);
+                (column, format!("CAST(? AS DECIMAL({precision}))"))
+            }
+            "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
+                (column, "UNHEX(?)".to_string())
+            }
+            // Costs the index: the primary key sorts by ordinal.
+            "enum" | "set" => (format!("CAST({column} AS CHAR)"), "?".to_string()),
+            _ => (column, "?".to_string()),
+        };
+        Self {
+            order_by,
+            placeholder,
+        }
     }
 
-    uuid_sets.join(",")
+    /// `ORDER BY` list and placeholder list of a composite key.
+    pub(super) fn lists(keys: &[Self]) -> (String, String) {
+        let join = |part: fn(&Self) -> &str| keys.iter().map(part).collect::<Vec<_>>().join(", ");
+        (join(|key| &key.order_by), join(|key| &key.placeholder))
+    }
+}
+
+/// A row's key as the cursor that [`KeyColumn`]'s placeholders read back.
+pub(super) fn key_cursor(
+    row: &MysqlRow,
+    key_columns: &[String],
+    table: &str,
+) -> Result<Vec<serde_json::Value>> {
+    key_columns
+        .iter()
+        .map(|name| {
+            let index = row
+                .columns_ref()
+                .iter()
+                .position(|column| column.name_str() == name.as_str())
+                .ok_or_else(|| {
+                    Error::SerializationError(format!(
+                        "mysql snapshot primary key column '{name}' missing from row for table \
+                         '{table}'"
+                    ))
+                })?;
+            let column = &row.columns_ref()[index];
+            match row.as_ref(index) {
+                Some(value @ MysqlValue::Bytes(_))
+                    if column.column_type() == ColumnType::MYSQL_TYPE_BIT
+                        || is_binary_column(column.column_type(), column.character_set()) =>
+                {
+                    mysql_value_to_json_for_column(
+                        value,
+                        column.column_type(),
+                        column.character_set(),
+                    )
+                }
+                // Untyped: a rendered `TIMESTAMP` ends in `Z`, which MySQL does not read.
+                Some(value) if *value != MysqlValue::NULL => Ok(mysql_value_to_json(value)),
+                _ => Err(Error::SourceError(format!(
+                    "mysql snapshot primary key column '{name}' is NULL in table '{table}'"
+                ))),
+            }
+        })
+        .collect()
+}
+
+/// A cursor's values as statement parameters.
+pub(super) fn cursor_params(cursor: &[serde_json::Value]) -> Result<Vec<MysqlValue>> {
+    cursor
+        .iter()
+        .map(|value| match value {
+            serde_json::Value::String(text) => Ok(MysqlValue::Bytes(text.clone().into_bytes())),
+            other => Err(Error::CheckpointError(format!(
+                "mysql snapshot cursor holds {other}, but its values are text"
+            ))),
+        })
+        .collect()
 }
 
 pub(super) fn binlog_row_to_mysql_row(row: BinlogRow) -> Result<MysqlRow> {
@@ -225,7 +141,7 @@ pub(super) fn primary_key_columns_from_row(row: &MysqlRow) -> Option<Vec<String>
     if keys.is_empty() { None } else { Some(keys) }
 }
 
-pub(super) fn mysql_row_to_json(row: &MysqlRow) -> serde_json::Value {
+pub(super) fn mysql_row_to_json(row: &MysqlRow) -> Result<serde_json::Value> {
     let mut object = serde_json::Map::new();
     for (index, column) in row.columns_ref().iter().enumerate() {
         let name = column.name_str().to_string();
@@ -234,10 +150,11 @@ pub(super) fn mysql_row_to_json(row: &MysqlRow) -> serde_json::Value {
             .map(|value| {
                 mysql_value_to_json_for_column(value, column.column_type(), column.character_set())
             })
+            .transpose()?
             .unwrap_or(serde_json::Value::Null);
         object.insert(name, value);
     }
-    serde_json::Value::Object(object)
+    Ok(serde_json::Value::Object(object))
 }
 
 pub(super) fn mysql_value_to_json(value: &MysqlValue) -> serde_json::Value {
@@ -292,13 +209,97 @@ pub(super) fn mysql_value_to_json_for_column(
     value: &MysqlValue,
     column_type: ColumnType,
     charset: u16,
-) -> serde_json::Value {
-    if let MysqlValue::Bytes(bytes) = value
-        && is_binary_column(column_type, charset)
-    {
-        return serde_json::Value::String(hex_encode(bytes));
+) -> Result<serde_json::Value> {
+    if let MysqlValue::Bytes(bytes) = value {
+        if is_binary_column(column_type, charset) {
+            return Ok(serde_json::Value::String(hex_encode(bytes)));
+        }
+        if column_type.is_character_type() {
+            return decode_text(bytes, charset).map(serde_json::Value::String);
+        }
     }
-    mysql_value_to_json_typed(value, Some(column_type))
+    Ok(mysql_value_to_json_typed(value, Some(column_type)))
+}
+
+/// Decode a text column's bytes from its own character set, given as a collation id.
+///
+/// The binlog carries text as stored; a result set arrives converted to the connection's
+/// `utf8mb4`. Without this a `latin1` `é` streams as something the snapshot never showed.
+///
+/// # Errors
+///
+/// A character set with no decoder here. Passing its bytes on as text or hex would look like
+/// a value.
+fn decode_text(bytes: &[u8], collation: u16) -> Result<String> {
+    use encoding_rs as enc;
+
+    // The ids of nearly every column, without the lookup.
+    if matches!(collation, 0 | 33 | 45 | 46 | 224..248 | 255..320 | 2048..2560) {
+        return Ok(utf8_or_hex(bytes));
+    }
+    let charset = charset_name(collation);
+    let encoding = match charset.as_str() {
+        "utf8" | "utf8mb3" | "utf8mb4" | "ascii" => return Ok(utf8_or_hex(bytes)),
+        "ucs2" | "utf16" => enc::UTF_16BE,
+        "utf16le" => enc::UTF_16LE,
+        "latin1" => enc::WINDOWS_1252,
+        "latin2" => enc::ISO_8859_2,
+        "latin5" => enc::WINDOWS_1254,
+        "latin7" => enc::ISO_8859_13,
+        "cp1250" => enc::WINDOWS_1250,
+        "cp1251" => enc::WINDOWS_1251,
+        "cp1256" => enc::WINDOWS_1256,
+        "cp1257" => enc::WINDOWS_1257,
+        "cp866" => enc::IBM866,
+        "greek" => enc::ISO_8859_7,
+        "hebrew" => enc::ISO_8859_8,
+        "koi8r" => enc::KOI8_R,
+        "koi8u" => enc::KOI8_U,
+        "tis620" => enc::WINDOWS_874,
+        "gb2312" | "gbk" => enc::GBK,
+        "gb18030" => enc::GB18030,
+        "big5" => enc::BIG5,
+        "sjis" | "cp932" => enc::SHIFT_JIS,
+        "ujis" | "eucjpms" => enc::EUC_JP,
+        "euckr" => enc::EUC_KR,
+        other => {
+            return Err(Error::Unrecoverable(format!(
+                "a captured column uses the character set '{other}' (collation id {collation}), \
+                 which this connector cannot decode. Convert the column to utf8mb4, or exclude \
+                 its table"
+            )));
+        }
+    };
+    let (text, malformed) = encoding.decode_without_bom_handling(bytes);
+    Ok(if malformed {
+        hex_encode(bytes)
+    } else {
+        text.into_owned()
+    })
+}
+
+/// The character set of a collation id, `unknown` when it has none.
+fn charset_name(collation: u16) -> String {
+    // `mysql_common` knows MySQL's ids. MariaDB numbers its own: UCA-14 collations in blocks
+    // of 256, `NOPAD` variants at the base collation's id plus 1024.
+    let name = match collation {
+        2048.. => ["utf8mb3", "utf8mb4", "ucs2", "utf16", "utf32"]
+            .get(usize::from((collation - 2048) / 256))
+            .copied()
+            .unwrap_or("unknown"),
+        1024..2048 => return charset_name(collation - 1024),
+        576..608 => "utf8mb3",
+        608..640 => "utf8mb4",
+        640..672 => "ucs2",
+        672..704 => "utf16",
+        736..768 => "utf32",
+        _ => {
+            return Collation::resolve(CollationId::from(collation))
+                .charset()
+                .to_string();
+        }
+    };
+    name.to_string()
 }
 
 /// Lowercase hex, no prefix — the form the configuration reference documents for MySQL.
@@ -412,10 +413,12 @@ fn fraction(micros: u32) -> String {
 }
 
 /// Text as text when it is UTF-8, hex when it is not.
+fn utf8_or_hex(bytes: &[u8]) -> String {
+    std::str::from_utf8(bytes).map_or_else(|_| hex_encode(bytes), str::to_string)
+}
+
 fn lossy(bytes: &[u8]) -> serde_json::Value {
-    serde_json::Value::String(
-        String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| hex_encode(bytes)),
-    )
+    serde_json::Value::String(utf8_or_hex(bytes))
 }
 
 /// `"1700000000.123000"` (seconds since the epoch) as `2023-11-14T22:13:20.123Z`.
@@ -499,8 +502,8 @@ mod temporal_tests {
 
     #[test]
     fn a_datetime_at_exactly_midnight_keeps_its_time_component() {
-        // This is why the fix keys off the column type rather than "is the time zero".
-        // Truncating on a zero time would silently turn a DATETIME into a DATE.
+        // Keyed off the column type rather than "is the time zero", which would silently turn a
+        // DATETIME into a DATE.
         assert_eq!(
             mysql_value_to_json_typed(
                 &date(2026, 7, 20, 0, 0, 0, 0),
@@ -665,8 +668,31 @@ impl EnumSetLabels {
     /// Returns empty labels rather than an error when the metadata is absent: values are
     /// then passed through as ordinals, which is what the connector did before. Failing
     /// the stream over presentation metadata would be a worse trade.
-    pub(super) fn from_table_map(table_map: &TableMapEvent<'_>) -> Self {
-        use mysql_common::binlog::events::OptionalMetadataField;
+    pub(super) fn from_table_map(table_map: &TableMapEvent<'_>) -> Result<Self> {
+        use mysql_common::binlog::events::{OptionalMetaExtractor, OptionalMetadataField};
+
+        // Labels are in their column's character set, listed over ENUM and SET columns
+        // together in table order.
+        let count = usize::try_from(table_map.columns_count()).unwrap_or(usize::MAX);
+        let metadata =
+            OptionalMetaExtractor::new(table_map.iter_optional_meta()).map_err(|error| {
+                Error::SourceError(format!("unreadable mysql table map metadata: {error}"))
+            })?;
+        let mut charsets = metadata.iter_enum_and_set_charset();
+        let (mut enum_charsets, mut set_charsets) = (Vec::new(), Vec::new());
+        for index in 0..count {
+            let of_kind = match table_map.get_column_type(index) {
+                Ok(Some(ColumnType::MYSQL_TYPE_ENUM)) => &mut enum_charsets,
+                Ok(Some(ColumnType::MYSQL_TYPE_SET)) => &mut set_charsets,
+                _ => continue,
+            };
+            of_kind.push(
+                charsets
+                    .next()
+                    .and_then(|charset| charset.ok())
+                    .unwrap_or(0),
+            );
+        }
 
         let mut labels = Self::default();
         for field in table_map.iter_optional_meta() {
@@ -675,31 +701,33 @@ impl EnumSetLabels {
                 OptionalMetadataField::EnumStrValue(values) => {
                     for column in values.iter_values() {
                         let Ok(column) = column else { continue };
+                        let charset = enum_charsets.get(labels.enums.len()).copied();
                         labels.enums.push(
                             column
                                 .values()
                                 .iter()
-                                .map(|value| value.value().into_owned())
-                                .collect(),
+                                .map(|value| decode_text(value.value_raw(), charset.unwrap_or(0)))
+                                .collect::<Result<_>>()?,
                         );
                     }
                 }
                 OptionalMetadataField::SetStrValue(values) => {
                     for column in values.iter_values() {
                         let Ok(column) = column else { continue };
+                        let charset = set_charsets.get(labels.sets.len()).copied();
                         labels.sets.push(
                             column
                                 .values()
                                 .iter()
-                                .map(|value| value.value().into_owned())
-                                .collect(),
+                                .map(|value| decode_text(value.value_raw(), charset.unwrap_or(0)))
+                                .collect::<Result<_>>()?,
                         );
                     }
                 }
                 _ => {}
             }
         }
-        labels
+        Ok(labels)
     }
 
     fn is_empty(&self) -> bool {
@@ -736,7 +764,7 @@ impl EnumSetLabels {
 pub(super) fn mysql_row_to_json_with_labels(
     row: &MysqlRow,
     labels: &EnumSetLabels,
-) -> serde_json::Value {
+) -> Result<serde_json::Value> {
     if labels.is_empty() {
         return mysql_row_to_json(row);
     }
@@ -771,15 +799,17 @@ pub(super) fn mysql_row_to_json_with_labels(
                     raw.map(|value| mysql_value_to_json_typed(value, Some(column_type)))
                 })
             }
-            _ => raw.map(|value| {
-                mysql_value_to_json_for_column(value, column_type, column.character_set())
-            }),
+            _ => raw
+                .map(|value| {
+                    mysql_value_to_json_for_column(value, column_type, column.character_set())
+                })
+                .transpose()?,
         }
         .unwrap_or(serde_json::Value::Null);
 
         object.insert(name, value);
     }
-    serde_json::Value::Object(object)
+    Ok(serde_json::Value::Object(object))
 }
 
 /// Read a value as an unsigned integer, whatever integral shape the binlog used.
@@ -905,17 +935,20 @@ mod enum_set_tests {
 mod binary_column_tests {
     use super::*;
 
+    fn mysql_value_to_json_for_column(
+        value: &MysqlValue,
+        column_type: ColumnType,
+        charset: u16,
+    ) -> serde_json::Value {
+        super::mysql_value_to_json_for_column(value, column_type, charset).unwrap()
+    }
+
     fn bytes(raw: &[u8]) -> MysqlValue {
         MysqlValue::Bytes(raw.to_vec())
     }
 
-    /// The bug this closes: rendering depended on the **value**, not the column.
-    ///
-    /// A `BLOB` holding `hello` came out as `"hello"` and the same column holding
-    /// `0xDEADBEEF` came out as `"deadbeef"`, with nothing in the event saying which. No
-    /// consumer can decode that: hex-decoding corrupts the first row, reading text corrupts
-    /// the second, and a `VARCHAR` containing the literal text `deadbeef` is
-    /// indistinguishable from a `VARBINARY` holding those four bytes.
+    /// Rendering depends on the column, never on the **value**: a `BLOB` that came out as text when
+    /// it happened to be UTF-8 and as hex otherwise could not be decoded by any consumer.
     #[test]
     fn a_binary_column_is_hex_encoded_whatever_its_bytes_happen_to_be() {
         // Valid UTF-8 in a binary column must not arrive as text.
@@ -1023,33 +1056,70 @@ mod binary_column_tests {
             serde_json::json!("2026-07-20")
         );
     }
+
+    /// The binlog carries text as stored, so the column's character set decides what it says.
+    #[test]
+    fn text_is_decoded_from_its_columns_character_set() {
+        let varchar = ColumnType::MYSQL_TYPE_VARCHAR;
+        for (collation, raw, expected) in [
+            (8, &[0x63, 0x61, 0x66, 0xe9][..], "café"), // latin1_swedish_ci
+            (1032, &[0x63, 0x61, 0x66, 0xe9], "café"),  // MariaDB latin1 NOPAD
+            (28, &[0xc4, 0xe3], "你"),                  // gbk_chinese_ci
+            (35, &[0x00, 0x63, 0x00, 0xe9], "cé"),      // ucs2_general_ci
+            (13, &[0x82, 0xa0], "あ"),                  // sjis_japanese_ci
+            (255, "é".as_bytes(), "é"),                 // utf8mb4_0900_ai_ci
+            (2304, "é".as_bytes(), "é"),                // MariaDB utf8mb4_uca1400
+            (2560, &[0x00, 0xe9], "é"),                 // MariaDB ucs2_uca1400
+        ] {
+            assert_eq!(
+                mysql_value_to_json_for_column(&bytes(raw), varchar, collation),
+                serde_json::json!(expected),
+                "collation {collation}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_in_an_undecodable_character_set_is_refused() {
+        // dec8_swedish_ci
+        let error = super::mysql_value_to_json_for_column(
+            &bytes(b"abc"),
+            ColumnType::MYSQL_TYPE_VARCHAR,
+            3,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("dec8"), "{error}");
+    }
+
+    #[test]
+    fn a_key_binds_its_cursor_as_its_own_type() {
+        for (declared, order_by, placeholder) in [
+            ("bigint unsigned", "`k`", "CAST(? AS DECIMAL(20))"),
+            ("int(11)", "`k`", "CAST(? AS SIGNED)"),
+            ("decimal(30,5)", "`k`", "CAST(? AS DECIMAL(30,5))"),
+            ("binary(16)", "`k`", "UNHEX(?)"),
+            ("enum('b','a')", "CAST(`k` AS CHAR)", "?"),
+            ("varchar(20)", "`k`", "?"),
+        ] {
+            let key = KeyColumn::new("k", declared);
+            assert_eq!(key.order_by, order_by, "{declared}");
+            assert_eq!(key.placeholder, placeholder, "{declared}");
+        }
+    }
 }
 
 /// Read every table's declared column types and nullability for one database.
 ///
 /// # Why `information_schema` and not the binlog's table map
 ///
-/// The TABLE_MAP event carries a protocol type code per column — `MYSQL_TYPE_NEWDECIMAL`,
-/// `MYSQL_TYPE_VAR_STRING` — plus a metadata block holding precision, scale, or a byte
-/// length. Reconstructing `decimal(12,4)` from that is possible: read the code, read the
-/// metadata, read the `SIGNEDNESS` optional-metadata field for the unsigned flag, divide
-/// the byte length by the charset's maximum character width.
-///
-/// It would also be **a second spelling**. The DDL-capture path already publishes
-/// `data_type` as the text of the statement MySQL executed, so a connector that
-/// synthesised types from the table map would describe one column two ways depending on
-/// whether the pipeline had seen its `CREATE TABLE` — and two implementations of one
-/// semantic drifting apart is the failure this tree has a standing rule against.
-///
-/// `information_schema.COLUMNS.COLUMN_TYPE` is the source's own spelling, complete:
-/// `decimal(12,4)`, `int unsigned`, `varchar(64)`, `enum('a','b')`. One read, one
-/// spelling.
+/// The table map carries type codes and metadata from which `decimal(12,4)` could be reconstructed,
+/// but that would be a second spelling: DDL capture publishes `data_type` as the text of the
+/// statement MySQL executed. `information_schema.COLUMNS.COLUMN_TYPE` is the source's own.
 ///
 /// # Why for the whole database, once
 ///
-/// The binlog decode path is synchronous and holds no SQL connection. Reading every table
-/// in the database at stream start costs one round trip and makes first sight a map
-/// lookup. A table created *after* the stream starts is absent — and needs nothing, because
+/// The binlog decode path is synchronous and holds no SQL connection. One round trip at stream
+/// start makes first sight a map lookup. A table created *after* that is absent and needs nothing:
 /// its `CREATE TABLE` arrives in the binlog as its own schema-change event.
 pub(super) async fn query_database_column_types<C>(
     connection: &mut C,

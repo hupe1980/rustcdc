@@ -143,17 +143,17 @@ pub struct WasmTransformConfig {
     pub module_path: Option<PathBuf>,
 
     /// Timeout in milliseconds for a single transform invocation.
-    /// Maps to `rustcdc::WasmConfig::timeout_ms`.
     #[serde(default = "default_wasm_timeout_ms")]
     pub timeout_ms: u64,
 
     /// Maximum allowed linear memory size for one transform instance (bytes).
-    /// Converted to megabytes when passed to `rustcdc::WasmConfig::memory_limit_mb`.
+    /// A Rust module needs a little over 1 MiB before it allocates anything.
     #[serde(default = "default_wasm_max_memory_bytes")]
     pub max_memory_bytes: usize,
 
-    /// Maximum accepted serialized event size passed to the wasm module (bytes).
-    /// Enforced by cdc-server before invoking the WASM runtime.
+    /// Maximum serialized event size passed to the module (bytes). A larger event is a
+    /// transform error. The guest holds the input, its parsed form and its output at once,
+    /// so keep this well under `max_memory_bytes`.
     #[serde(default = "default_wasm_max_event_bytes")]
     pub max_event_bytes: usize,
 
@@ -162,7 +162,6 @@ pub struct WasmTransformConfig {
     pub instance_pool_size: usize,
 
     /// Cooperative async yield interval in fuel units (`None` disables fuel).
-    /// Maps to `rustcdc::WasmConfig::fuel_async_yield_interval`.
     #[serde(default)]
     pub fuel_yield_interval: Option<u64>,
 }
@@ -277,9 +276,12 @@ pub struct TransformRuleConfig {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct TransformWhenConfig {
+    /// Table patterns, matched like `[[pipeline.routes]]`: a case-insensitive glob on
+    /// `schema.table`. A pattern without a schema matches the table in any schema.
     #[serde(default)]
     pub tables: Vec<String>,
 
+    /// Schema names, matched whole and ignoring case.
     #[serde(default)]
     pub schemas: Vec<String>,
 
@@ -292,10 +294,14 @@ pub struct TransformWhenConfig {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TransformActionConfig {
-    /// Replace `after` with `after[field]` when that value is an object.
+    /// Replace the row with the object in `field`, or the text of one.
+    ///
+    /// Applied to `after`, and to a full `before` image that has the document.
     Unwrap { field: String },
 
-    /// Merge object fields from `after[field]` into `after`.
+    /// Merge the fields of the object in `field`, or the text of one, into the row.
+    ///
+    /// Applied to `after`, and to a full `before` image that has the document.
     Flatten {
         field: String,
         #[serde(default)]
@@ -305,6 +311,7 @@ pub enum TransformActionConfig {
     /// Keep an event only when every include list matches (empty list = wildcard), and
     /// drop it when its operation is in `exclude_ops`.
     Filter {
+        /// Table patterns, matched like `when.tables`.
         #[serde(default)]
         include_tables: Vec<String>,
         #[serde(default)]
@@ -325,7 +332,9 @@ pub enum TransformActionConfig {
         schema: Option<String>,
     },
 
-    /// Project event metadata into `after[target_field]` object.
+    /// Project event metadata into the `after[target_field]` object.
+    ///
+    /// A delete or truncate has no `after` and passes unchanged.
     MetadataProjection {
         #[serde(default = "default_metadata_target_field")]
         target_field: String,
@@ -334,6 +343,8 @@ pub enum TransformActionConfig {
     },
 
     /// Materialize deterministic key material into `after[target_field]`.
+    ///
+    /// A delete or truncate has no `after` and passes unchanged.
     KeyShaping {
         #[serde(default = "default_key_target_field")]
         target_field: String,
@@ -357,8 +368,11 @@ pub enum TransformActionConfig {
     ///
     /// A trailing `.*` matches every child one level down — the only way to cover a
     /// variable-length array, since enumerating `emails.0`, `emails.1`, … leaks
-    /// whatever the operator did not guess. A rule on an object- or array-valued field
-    /// masks the whole subtree.
+    /// whatever the operator did not guess. A rule that matches an object or array masks
+    /// all of it.
+    ///
+    /// `redact`, `null`, `truncate` and `encrypt` are refused on a primary-key column, where
+    /// they would leave rows that cannot be told apart.
     Mask {
         /// Rules keyed by dotted JSON path.
         #[serde(default)]
@@ -378,6 +392,8 @@ pub enum TransformActionConfig {
     },
 
     /// Copy, rename, remove and set fields by dotted JSON path.
+    ///
+    /// Renaming a primary-key column to another top-level name renames the key with it.
     FieldMapping {
         /// `[from, to]` pairs; the source value is copied and left in place.
         #[serde(default)]
@@ -391,7 +407,9 @@ pub enum TransformActionConfig {
         /// Paths to delete.
         #[serde(default)]
         remove: Vec<String>,
-        /// Fail the event when a source or removal path is missing (default: `false`).
+        /// Fail the event when a source or removal path is missing from a complete row
+        /// (default: `false`). A key-only pre-image, a schema change and a column the source
+        /// reported as unavailable are not failures.
         ///
         /// Off, a renamed-away column silently produces no output field. On, it is a
         /// transform error routed through `runtime.transform_error_policy`.
@@ -409,7 +427,7 @@ pub enum TransformActionConfig {
     /// Only `INSERT` is treated as a domain event; an `UPDATE` or `DELETE` against the
     /// outbox table is a cleanup job's housekeeping and passes through untouched.
     Outbox {
-        /// The table outbox rows are written to, e.g. `outbox_events`.
+        /// The table outbox rows are written to, matched like `when.tables`.
         table: String,
     },
 }
@@ -454,11 +472,11 @@ pub enum MaskRuleConfig {
     /// AES-256-GCM encryption to `enc:v1:<nonce>:<ciphertext>`, reversible with
     /// `decrypt` and the same key.
     ///
-    /// Ciphertexts are bound to `table + JSON path` as associated data, so a value
-    /// relocated to another column fails authentication instead of decrypting as
-    /// authentic. **Non-deterministic** — a fresh nonce per call means the same input
-    /// encrypts differently every time, so never apply it to a primary-key column or
-    /// to any field a downstream deduplicates on.
+    /// Ciphertexts are bound to `table + JSON path` as associated data, so a value moved to
+    /// another table or column fails authentication; one swapped between two rows of the
+    /// same column does not. **Non-deterministic** — a fresh nonce per call means the same input
+    /// encrypts differently every time, so it is refused on a primary-key column and does
+    /// not suit any field a downstream deduplicates on.
     Encrypt { key: SecretString },
 
     /// Reverse `encrypt`.
@@ -501,6 +519,7 @@ impl TransformRuleConfig {
             ));
         }
         validate_operation_names(&self.name, "when.ops", &self.when.ops)?;
+        validate_table_patterns(&self.name, "when.tables", &self.when.tables)?;
 
         for action in &self.actions {
             match action {
@@ -545,10 +564,12 @@ impl TransformRuleConfig {
                     }
                 }
                 TransformActionConfig::Filter {
+                    include_tables,
                     include_ops,
                     exclude_ops,
                     ..
                 } => {
+                    validate_table_patterns(&self.name, "filter.include_tables", include_tables)?;
                     validate_operation_names(&self.name, "filter.include_ops", include_ops)?;
                     validate_operation_names(&self.name, "filter.exclude_ops", exclude_ops)?;
                     if !include_ops.is_empty() && !exclude_ops.is_empty() {
@@ -627,18 +648,35 @@ impl TransformRuleConfig {
                     }
                 }
                 TransformActionConfig::Outbox { table } => {
-                    if table.trim().is_empty() {
-                        return Err(format!(
-                            "transform rule '{}' outbox.table must not be empty",
-                            self.name
-                        ));
-                    }
+                    validate_table_patterns(
+                        &self.name,
+                        "outbox.table",
+                        std::slice::from_ref(table),
+                    )?;
                 }
             }
         }
 
         Ok(())
     }
+}
+
+/// Refuse a pattern no table can match. One that merely matches none of this pipeline's
+/// tables is reported at runtime instead, since an earlier rule may rename them.
+fn validate_table_patterns(rule: &str, field: &str, patterns: &[String]) -> Result<(), String> {
+    for pattern in patterns {
+        let (schema, table) = pattern.split_once('.').unwrap_or(("*", pattern));
+        if [schema, table]
+            .iter()
+            .any(|part| part.is_empty() || part.trim() != *part)
+        {
+            return Err(format!(
+                "transform rule '{rule}' {field}: {pattern:?} matches no table; write \
+                 \"table\", \"schema.table\" or a glob such as \"schema.audit_*\""
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A name that parses as no operation matches no event, so a typo silently disables a

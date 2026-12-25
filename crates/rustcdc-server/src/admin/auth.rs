@@ -258,25 +258,24 @@ impl AuthState {
         }
         self.last_refresh_attempt = Some(now_instant);
 
-        let current_mtime = file_modified_time(path).ok().flatten();
-        let reload_needed =
-            self.last_observed_mtime != current_mtime || self.last_reload_at.is_none();
-
-        if reload_needed {
-            match load_auth_tokens_from_manifest(path, trusted_public_keys) {
-                Ok((read_tokens, write_tokens)) => {
-                    self.read_tokens = read_tokens;
-                    self.write_tokens = write_tokens;
+        // Verified on every refresh, changed or not: staleness counts from the last time the
+        // file was checked, and a manifest nobody rotates must not lock the API out.
+        let mtime = file_modified_time(path).ok().flatten();
+        match load_auth_tokens_from_manifest(path, trusted_public_keys) {
+            Ok((read_tokens, write_tokens)) => {
+                if self.last_observed_mtime != mtime || self.last_reload_at.is_none() {
                     self.manifest_version = self.manifest_version.saturating_add(1);
-                    self.manifest_reload_ok = true;
-                    self.last_reload_at = Some(SystemTime::now());
-                    self.last_reload_error = None;
-                    self.last_observed_mtime = current_mtime;
                 }
-                Err(e) => {
-                    self.manifest_reload_ok = false;
-                    self.last_reload_error = Some(e.to_string());
-                }
+                self.read_tokens = read_tokens;
+                self.write_tokens = write_tokens;
+                self.manifest_reload_ok = true;
+                self.last_reload_at = Some(SystemTime::now());
+                self.last_reload_error = None;
+                self.last_observed_mtime = mtime;
+            }
+            Err(e) => {
+                self.manifest_reload_ok = false;
+                self.last_reload_error = Some(e.to_string());
             }
         }
 

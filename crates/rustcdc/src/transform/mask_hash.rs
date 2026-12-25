@@ -15,8 +15,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "encryption")]
-use crate::core::{Error, SecretString};
-use crate::core::{Event, Result};
+use crate::core::SecretString;
+use crate::core::{Error, Event, Operation, Result};
 
 use super::{Transform, UnmatchedRule};
 
@@ -41,7 +41,8 @@ pub enum MaskRule {
     /// Note this is indistinguishable downstream from a genuine `NULL`; use
     /// [`MaskRule::Redact`] when a consumer must be able to tell the two apart.
     Null,
-    /// Keep the first `n` characters of a string value; leave non-strings unchanged.
+    /// Keep the first `n` characters. A number, an object or an array is shortened as its JSON
+    /// text and becomes a string; `NULL` stays `NULL`.
     Truncate(usize),
     /// Leave the field value unchanged.
     ///
@@ -59,10 +60,12 @@ pub enum MaskRule {
     #[cfg(feature = "encryption")]
     /// AES-256-GCM encrypt to `enc:v1:<nonce>:<ciphertext>`.
     ///
-    /// Ciphertexts are bound to `table + JSON path` as associated data, so a value
-    /// relocated to another column or row fails authentication instead of decrypting as
-    /// authentic. **Non-deterministic** — a fresh nonce per call means the same input
-    /// encrypts differently every time, so never apply this to a primary-key column or to
+    /// Ciphertexts are bound to `table + JSON path` as associated data, so a value moved to
+    /// another table or field fails authentication. They are **not** bound to a row: whoever
+    /// can write to the sink can swap the same column between two rows, and both decrypt.
+    ///
+    /// **Non-deterministic** — a fresh nonce per call means the same input encrypts
+    /// differently every time, so it is refused on a primary-key column and does not suit
     /// any field a downstream deduplicates on.
     Encrypt(SecretString),
     #[cfg(feature = "encryption")]
@@ -81,7 +84,12 @@ pub struct MaskHashConfig {
     /// A trailing `.*` matches every child one level down, which is what makes
     /// variable-length arrays coverable — `emails.*` masks every element, whereas
     /// enumerating `emails.0`, `emails.1`, … leaks whatever the operator did not guess.
-    /// A rule on an object- or array-valued field masks the whole subtree.
+    /// A rule that matches an object or array, by name or by wildcard, masks all of it.
+    /// `Passthrough` leaves its fields to their own rules.
+    ///
+    /// A rule that would leave a primary-key column unable to identify its row (`Redact`,
+    /// `Null`, `Truncate`, `Encrypt`) fails the event: use `HmacSha256` or
+    /// `UnsaltedSha256`, or key the stream on another column.
     pub mask_rules: HashMap<String, MaskRule>,
     /// Rule applied to any field not present in `mask_rules`.
     ///
@@ -120,25 +128,19 @@ impl MaskHashConfig {
 
     /// Reject a configuration whose rules cannot do what they appear to.
     ///
-    /// Called by [`MaskHashTransform::new`], so a bad rule fails at construction rather
-    /// than producing plausible-looking output forever. Matches the validation
-    /// [`FilterProjectionConfig::validate`](crate::transform::FilterProjectionConfig::validate)
-    /// and [`RouteConfig::validate`](crate::transform::RouteConfig::validate) already do.
+    /// Called by [`MaskHashTransform::new`], so a bad rule fails at construction.
     ///
     /// # What is rejected, and why
     ///
-    /// - **`Truncate(0)`** produces an empty string, which is indistinguishable
-    ///   downstream from a genuinely empty column. It is almost always a typo for
-    ///   [`MaskRule::Redact`] or [`MaskRule::Null`], and unlike those two it leaves a
-    ///   consumer no way to tell that masking happened at all.
-    /// - **`Redact("")`** has the same defect for the same reason.
-    /// - **An empty rule path** can never match a field, so the rule silently does
-    ///   nothing — the failure mode the hit counters exist to surface, caught earlier.
+    /// - **`Truncate(0)`** and **`Redact("")`** produce an empty string, which is indistinguishable
+    ///   downstream from a genuinely empty column. Use a non-empty
+    ///   [`MaskRule::Redact`] or [`MaskRule::Null`].
+    /// - **An empty rule path** can never match a field, so the rule silently does nothing.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`](crate::core::Error::ConfigError) naming the offending
-    /// path and the rule to use instead.
+    /// Returns [`ConfigError`](crate::core::Error::ConfigError) naming the offending path and the
+    /// rule to use instead.
     pub fn validate(&self) -> Result<()> {
         let rules = self
             .mask_rules
@@ -331,26 +333,15 @@ impl MaskHashTransform {
         table: &str,
         masked: &mut bool,
     ) -> Result<()> {
-        // A rule targeting a container applies to the container as a whole.
-        //
-        // Otherwise a rule on an object- or array-valued field is accepted at
-        // construction and then does nothing — a silent PII leak in exactly the case
-        // operators most expect to be covered: a `jsonb` column such as `profile` holding
-        // `{"ssn": ..., "dob": ...}` masked with a rule on `"profile"`.
-        //
-        // Array elements address as `emails.0`, `emails.1`, … so per-element rules would
-        // require enumerating indices the operator cannot know in advance.
-        //
-        // Checking here first means a container rule masks the whole subtree; without a
-        // container rule the walk descends, so per-leaf rules still work.
-        if !path.is_empty()
-            && matches!(value, Value::Object(_) | Value::Array(_))
-            && let Some(rule) = self.config.mask_rules.get(path.as_str())
+        // A rule matching a container masks the whole subtree; descending instead would
+        // look its fields up under paths nobody wrote a rule for, and ship them in clear.
+        if matches!(value, Value::Object(_) | Value::Array(_))
+            && let Some((rule, rule_path)) = self.lookup_rule(path)
             && !matches!(rule, MaskRule::Passthrough)
         {
             *value = apply_rule(value, rule, &field_aad(table, path))?;
             *masked = true;
-            self.record_rule_hit(path.as_str());
+            self.record_rule_hit(rule_path);
             return Ok(());
         }
 
@@ -400,12 +391,13 @@ impl MaskHashTransform {
 
 /// Associated data binding a ciphertext to the field it came from.
 ///
-/// AES-GCM authenticates *integrity* but not *context*. Without AAD a ciphertext is
-/// valid anywhere under the same key, so an attacker with write access to the sink — a
-/// far weaker position than compromising the database — could copy the encrypted
-/// `salary` blob from one row into another, or move an `ssn` ciphertext into the
-/// `phone` column, and it would decrypt cleanly and be emitted as authentic. Binding
-/// table + JSON path makes both substitutions fail authentication.
+/// Without AAD a ciphertext is valid anywhere under the same key, so whoever can write to
+/// the sink could move an `ssn` ciphertext into the `phone` column and have it decrypt as
+/// authentic. Binding table and path makes that fail.
+///
+/// The row is not bound, so the same column swapped between two rows still decrypts. The
+/// primary key could not bind it soundly: a table may have none, an update may change it,
+/// and another rule may have masked it by the time the value is decrypted.
 #[cfg(feature = "encryption")]
 fn field_aad(table: &str, path: &str) -> String {
     format!("rustcdc/v1|{table}|{path}")
@@ -417,8 +409,55 @@ fn field_aad(_table: &str, _path: &str) -> String {
     String::new()
 }
 
+impl MaskHashTransform {
+    /// Refuse a rule that would leave a key column unable to identify its row.
+    ///
+    /// The column stays present, so no check of the finished event can see this: a constant
+    /// key collapses the table to one record under compaction, and an encrypted one gives
+    /// every event for a row a different key.
+    fn check_key(&self, event: &Event) -> Result<()> {
+        if event.op == Operation::SchemaChange {
+            return Ok(());
+        }
+        for column in event.primary_key.iter().flatten() {
+            let rule = self
+                .lookup_rule(column)
+                .map_or(&self.config.default_rule, |(rule, _)| rule);
+            if let Some(rule) = rule.loses_identity() {
+                // Every row of the table fails the same way, so this is the configuration's
+                // fault and must not be skippable as a bad row.
+                return Err(Error::ConfigError(format!(
+                    "mask rule {rule} on '{column}' would destroy the primary key of table \
+                     '{}': its rows could no longer be told apart. Use hmac_sha256 or \
+                     unsalted_sha256 for a key column",
+                    event.qualified_table_name()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl MaskRule {
+    /// The rule's name, when two different values can come out the same or one value can
+    /// come out different twice.
+    fn loses_identity(&self) -> Option<&'static str> {
+        match self {
+            Self::Redact(_) => Some("redact"),
+            Self::Null => Some("null"),
+            Self::Truncate(_) => Some("truncate"),
+            #[cfg(feature = "encryption")]
+            Self::Encrypt(_) => Some("encrypt"),
+            #[cfg(feature = "encryption")]
+            Self::HmacSha256(_) | Self::Decrypt(_) => None,
+            Self::Passthrough | Self::UnsaltedSha256 => None,
+        }
+    }
+}
+
 impl Transform for MaskHashTransform {
     fn apply(&self, event: &mut Event) -> Result<bool> {
+        self.check_key(event)?;
         // Bind ciphertexts to the table they came from — see `field_aad`.
         let table = event.qualified_table_name();
         let masked_before = self.apply_payload(event.before.row_mut(), &table)?;
@@ -463,7 +502,7 @@ fn apply_rule(value: &Value, rule: &MaskRule, aad: &str) -> Result<Value> {
         MaskRule::UnsaltedSha256 => {
             // See `fingerprint_event_stable`: RustCrypto 0.11 digests no longer implement
             // `LowerHex`, and the hex encoding here is externally visible data.
-            let digest = Sha256::digest(value_as_hash_input(value).as_bytes());
+            let digest = Sha256::digest(value_as_text(value).as_bytes());
             Value::String(digest.iter().map(|byte| format!("{byte:02x}")).collect())
         }
         #[cfg(feature = "encryption")]
@@ -473,16 +512,16 @@ fn apply_rule(value: &Value, rule: &MaskRule, aad: &str) -> Result<Value> {
             let resolved = secret.resolve()?;
             let mut mac = HmacSha256Instance::new_from_slice(resolved.as_bytes())
                 .map_err(|error| Error::TransformError(format!("HMAC key error: {error}")))?;
-            mac.update(value_as_hash_input(value).as_bytes());
+            mac.update(value_as_text(value).as_bytes());
             let tag = mac.finalize().into_bytes();
             Value::String(tag.iter().map(|b| format!("{b:02x}")).collect())
         }
         MaskRule::Redact(mask) => Value::String(mask.clone()),
         MaskRule::Null => Value::Null,
-        MaskRule::Truncate(count) => match value {
-            Value::String(string) => Value::String(string.chars().take(*count).collect()),
-            _ => value.clone(),
-        },
+        MaskRule::Truncate(_) if value.is_null() => Value::Null,
+        MaskRule::Truncate(count) => {
+            Value::String(value_as_text(value).chars().take(*count).collect())
+        }
         #[cfg(feature = "encryption")]
         MaskRule::Encrypt(secret) => encrypt_value(value, secret, aad)?,
         #[cfg(feature = "encryption")]
@@ -491,10 +530,10 @@ fn apply_rule(value: &Value, rule: &MaskRule, aad: &str) -> Result<Value> {
 }
 
 /// Encrypt/decrypt use the full JSON encoding intentionally so round-trips are
-/// lossless across all value types.  Hash/HMAC callers use this helper instead
+/// lossless across all value types.  The other rules use this helper instead
 /// so that `UnsaltedSha256("alice")` hashes the bare string `alice`, not the
 /// JSON-quoted form `"alice"`.
-fn value_as_hash_input(value: &Value) -> std::borrow::Cow<'_, str> {
+fn value_as_text(value: &Value) -> std::borrow::Cow<'_, str> {
     match value {
         Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
         other => std::borrow::Cow::Owned(other.to_string()),
@@ -749,7 +788,7 @@ mod tests {
             ts: 1,
             schema: Some("public".into()),
             table: "users".into(),
-            primary_key: Some(vec!["id".into()]),
+            primary_key: None,
             snapshot: None,
             transaction: None,
             envelope_version: EVENT_ENVELOPE_VERSION,
@@ -764,6 +803,35 @@ mod tests {
         event.before = BeforeImage::Unavailable;
         event.after = Some(payload);
         event
+    }
+
+    #[test]
+    fn a_rule_that_leaves_rows_with_one_key_is_refused_even_as_the_default() {
+        let apply = |rule: MaskRule, named: bool| {
+            let mut config = MaskHashConfig {
+                mask_rules: HashMap::new(),
+                default_rule: MaskRule::Passthrough,
+            };
+            if named {
+                config.mask_rules.insert("id".into(), rule);
+            } else {
+                config.default_rule = rule;
+            }
+            let mut event = event();
+            event.primary_key = Some(vec!["id".into()]);
+            mask_transform(config).apply(&mut event)
+        };
+        for named in [true, false] {
+            for rule in [
+                MaskRule::Null,
+                MaskRule::Redact("***".into()),
+                MaskRule::Truncate(1),
+            ] {
+                let error = apply(rule, named).expect_err("a destroyed key").to_string();
+                assert!(error.contains("primary key"), "{error}");
+            }
+            apply(MaskRule::UnsaltedSha256, named).expect("equal keys keep equal tags");
+        }
     }
 
     #[tokio::test]
@@ -1020,6 +1088,31 @@ mod tests {
             .expect_err("a ciphertext moved to another table must not decrypt");
     }
 
+    /// What cannot be shortened as a string must not pass in clear.
+    #[test]
+    fn truncate_shortens_numbers_and_containers_too() {
+        let transform = mask_transform(MaskHashConfig {
+            mask_rules: ["card", "profile", "tags.*", "gone"]
+                .map(|path| (path.to_string(), MaskRule::Truncate(4)))
+                .into(),
+            default_rule: MaskRule::Passthrough,
+        });
+        let mut event = event();
+        event.after = Some(json!({
+            "id": 1,
+            "card": 4111_1111_1111_1111_u64,
+            "profile": {"ssn": "123-45-6789"},
+            "tags": ["secret-tag"],
+            "gone": null,
+        }));
+        assert!(transform.apply(&mut event).unwrap());
+        assert_eq!(
+            event.after.unwrap(),
+            json!({"id": 1, "card": "4111", "profile": "{\"ss", "tags": ["secr"], "gone": null})
+        );
+        assert!(transform.unmatched_rule_paths().is_empty());
+    }
+
     #[cfg(feature = "encryption")]
     #[tokio::test]
     async fn hmac_sha256_is_deterministic_and_keyed() {
@@ -1208,7 +1301,7 @@ mod tests {
 
     #[test]
     fn redacting_to_an_empty_string_is_rejected() {
-        // Same defect as Truncate(0), reached a different way.
+        // As ambiguous as `Truncate(0)`, reached a different way.
         let mut rules: HashMap<String, MaskRule> = HashMap::new();
         rules.insert("ssn".into(), MaskRule::Redact(String::new()));
         let error = MaskHashTransform::new(MaskHashConfig {

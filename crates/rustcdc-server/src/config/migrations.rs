@@ -176,9 +176,8 @@ fn normalize_state(mut raw: serde_json::Value) -> Result<serde_json::Value, Conf
                 stray.sort();
                 return Err(ConfigError::Invalid(format!(
                     "unrecognised key(s) under [state]: {}. The flat [state] table \
-                     accepts only `dir` and `backend`; anything else was previously \
-                     dropped without a word. If you meant a top-level setting, move it \
-                     above the [state] header.",
+                     accepts only `dir` and `backend`. Move a top-level setting above the \
+                     [state] header.",
                     stray.join(", ")
                 )));
             }

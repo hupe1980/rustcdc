@@ -1,86 +1,54 @@
 //! Source-agnostic DBLog incremental snapshot.
 //!
-//! # Why this is one implementation and not three
-//!
-//! The watermark algorithm is identical for every log-based source; only the
-//! *position type* and the *SQL dialect* differ, and per-connector copies drift. A
-//! connector supplies [`IncrementalSnapshotBackend`] — six methods of genuinely
-//! database-specific work — and inherits the state machine, the override window, cursor
-//! persistence and the [`StreamHandle`] contract unchanged.
-//!
-//! This is also the extension point for third-party connectors: an `impl Source`
-//! that implements the backend gets non-blocking snapshots without reimplementing
-//! the correctness-critical part.
+//! The watermark algorithm is identical for every log-based source; only the *position type* and
+//! the *SQL dialect* differ. A connector supplies [`IncrementalSnapshotBackend`] and inherits the
+//! state machine, the override window, cursor persistence and the
+//! [`StreamHandle`] contract. So does a third-party `impl Source`.
 //!
 //! # The algorithm
 //!
 //! For each chunk the driver:
-//! 1. Captures a **low watermark** position before the `SELECT`.
-//! 2. Captures the set of **transactions still in flight**, which closes the
-//!    commit-visibility race described below.
-//! 3. Reads `chunk_size` rows using keyset pagination, outside any transaction.
-//! 4. Captures a **high watermark** position after the `SELECT`.
-//! 5. Keeps polling the live stream, recording the primary key of every event for
-//!    the snapshotted table that the `SELECT` could not have seen — either its position
-//!    falls in `(low, high]`, or it belongs to one of the in-flight transactions.
-//! 6. Once the stream advances past the high watermark, emits snapshot `Read`
-//!    events only for chunk rows whose primary key was **not** in that override set.
+//! 1. Captures a **low watermark** position before the `SELECT`, with whatever the backend needs to
+//!    tell which transactions the `SELECT` cannot see.
+//! 2. Reads `chunk_size` rows using keyset pagination, outside any transaction.
+//! 3. Captures a **high watermark** position after the `SELECT`.
+//! 4. Keeps polling the live stream, recording the primary key of every event for the snapshotted
+//!    table that the `SELECT` could not have seen.
+//! 5. Once the stream advances past the high watermark, emits snapshot `Read` events only for chunk
+//!    rows whose primary key was **not** in that override set.
 //!
-//! The live stream passes through to the consumer unchanged in every phase, so the
-//! consumer sees one continuous, gap-free feed with snapshot rows interleaved. No
-//! long-held transaction is ever opened, so the source accumulates no transaction-ID
-//! backlog and the stream never pauses.
+//! The consumer sees one continuous, gap-free feed with snapshot rows interleaved. No long-held
+//! transaction is opened and the stream never pauses.
 //!
 //! # Why the override window is required
 //!
-//! A chunk read is not atomic with respect to the stream. A row modified between the
-//! two watermarks appears both in the chunk (at its pre-modification value) and in
-//! the stream (at its post-modification value). Emitting both in chunk-then-stream
-//! order would be harmless; emitting them in the order they are *produced* would
-//! resurrect the stale value. Suppressing the chunk copy makes the outcome
-//! independent of interleaving.
+//! A row modified between the two watermarks can appear both in the chunk (at its old value) and in
+//! the stream (at its new one), and the chunk is emitted after those events. Suppressing the chunk
+//! copy keeps it from resurrecting the stale value.
 //!
 //! # Why the low watermark alone is not the bracket
 //!
-//! The obvious bracket — "log position in `(low, high]`" — is unsound on every database
-//! this crate supports, because reaching the log and becoming visible are two steps with
-//! a gap between them. PostgreSQL writes a transaction's commit record to WAL (advancing
-//! `pg_current_wal_lsn()`), flushes it, and only then clears the transaction from the proc
-//! array; a chunk `SELECT` starting inside that gap still reads the *old* row while the
-//! transaction's log position already sits below the low watermark. The position test
-//! misses it, the chunk row is not suppressed, and the pre-image overwrites the newer
-//! stream value — the very corruption the override window exists to prevent, reachable
-//! whenever a commit's fsync overlaps a chunk read.
+//! Reaching the log and becoming visible are two steps with a gap between them. PostgreSQL writes a
+//! transaction's commit record to WAL, flushes it, and only then clears the transaction from the
+//! proc array; a chunk `SELECT` starting inside that gap still reads the *old* row while the
+//! transaction's log position already sits below the low watermark.
 //!
-//! So membership in the window is a question about **visibility**, not about ordering, and only
-//! the backend can answer it — the evidence differs per engine and none of it is a log position.
-//! [`IncrementalSnapshotBackend::event_in_bracket`] is that question. Its default is the ordinal
-//! test, which is correct only where the watermark lags visibility rather than leading it
-//! (SQL Server, whose capture job harvests after commit); the backends that need more override it:
+//! So membership in the window is a question about **visibility**, not about ordering, and only the
+//! backend can answer it: [`IncrementalSnapshotBackend::event_in_bracket`]. Its default is the
+//! ordinal test, which is correct only where the watermark lags visibility rather than leading it
+//! (SQL Server, whose capture job harvests after commit). The others override it:
 //!
-//! * **PostgreSQL** captures `pg_current_snapshot()` alongside the LSN and asks whether the
-//!   event's `xid` was invisible to the low watermark's snapshot — `xid >= xmax || xip.contains`.
+//! * **PostgreSQL** captures `pg_current_snapshot()` alongside the LSN and asks whether the event's
+//!   `xid` was invisible to the low watermark's snapshot — `xid >= xmax || xip.contains`.
 //! * **MySQL** captures `Executed_Gtid_Set`, which the server updates *after* the engine commit,
 //!   and takes the set difference between the two bounds.
 //!
 //! # Why events past the high watermark are held back
 //!
-//! The override window closes at the high watermark, so an event *past* it is not
-//! suppressed — correctly, because such an event committed after the `SELECT`
-//! finished and therefore describes a row state the chunk cannot contain. What the
-//! algorithm additionally requires is that the chunk is emitted **at** the high
-//! watermark, before any later log event. DBLog gets this for free by emitting the
-//! buffered chunk the moment the high-watermark marker is read from the log.
-//!
-//! Here the log is read in batches, and one batch routinely straddles the high
-//! watermark: it can carry events at LSN 900 (inside the window) and 1200 (past it)
-//! together. Returning the whole batch and *then* the chunk hands the consumer the
-//! newer value first and the chunk's older value second — the exact stale-value
-//! resurrection the override window exists to prevent, just moved one step later.
-//!
-//! So a straddling batch is split at the first event past the high watermark: the
-//! head is delivered, the chunk follows, and the tail is delivered after it. Order
-//! within the log is preserved, and the chunk lands exactly where DBLog puts it.
+//! An event past the high watermark committed after the `SELECT` finished, so it is not suppressed
+//! and must come after the chunk. The log is read in batches, and one batch can straddle the
+//! watermark. It is split at the first event past it: the head is delivered, the chunk follows, and
+//! the tail after it.
 
 use std::collections::{HashSet, VecDeque};
 
@@ -94,7 +62,7 @@ use crate::{
     },
     source::{
         IncrementalSnapshotConfig, IncrementalSnapshotState, IncrementalSnapshotTableState,
-        SnapshotRequest, StreamHandle,
+        SnapshotOffsetKey, SnapshotRequest, StreamHandle,
     },
 };
 
@@ -137,11 +105,13 @@ pub struct SnapshotTable {
     /// Bare table name, as it appears in [`Event::table`].
     pub name: String,
     /// Quoted, fully qualified reference for interpolation into the backend's SQL.
+    ///
+    /// [`IncrementalSnapshotBackend::describe_table`] must resolve it back to the same table:
+    /// the checkpoint names the table by it.
     pub qualified: String,
     /// Primary-key column names, in key order.
     ///
-    /// A table with no primary key cannot be chunked deterministically, so
-    /// [`IncrementalSnapshotBackend::describe_table`] must reject it.
+    /// Empty for a table without one, which the driver refuses: it cannot be chunked.
     pub pk_columns: Vec<String>,
     /// Backend-defined type names for `pk_columns`, or empty if the backend does
     /// not need them. PostgreSQL uses these to cast text-bound cursor values back
@@ -197,12 +167,14 @@ pub trait IncrementalSnapshotBackend: Send + Sync {
     /// sequence number.
     type Position: Ord + Clone + Send + Sync + std::fmt::Debug;
 
-    /// Resolve a `"schema.table"` reference against the catalog.
+    /// Resolve a `"schema.table"` reference, or a [`SnapshotTable::qualified`], against the
+    /// catalog.
     ///
-    /// Must fail rather than return an empty `pk_columns`: chunking without a
-    /// primary key cannot resume, and a snapshot that cannot resume re-reads the
-    /// table from row zero on every restart.
-    async fn describe_table(&mut self, table_ref: &str) -> Result<SnapshotTable>;
+    /// `None` when the catalog has no such table, and empty `pk_columns` when the table has no
+    /// primary key. An error means the catalog could not be read, which says nothing about the
+    /// table: the driver drops an unfinished table from a resumed snapshot on the first two,
+    /// and never on an error.
+    async fn describe_table(&mut self, table_ref: &str) -> Result<Option<SnapshotTable>>;
 
     /// The table's shape as the catalogue declares it now, in one catalogue query.
     ///
@@ -323,28 +295,28 @@ fn lookup_condition(
         .map(|(_, condition)| condition.clone())
 }
 
-/// Resolve `table_ref` against the catalog **and** attach its row filter.
+/// Resolve a configured or requested table and attach its row filter.
 ///
-/// The two steps live together because separating them lets them diverge. There are three
-/// resolution sites — the startup tables, the tables adopted from a checkpoint, and
-/// [`IncrementalSnapshotDriver::enqueue_tables`], which services every on-demand request —
-/// and a site that resolves without attaching the condition snapshots the table **in full**,
-/// ignoring the operator's filter, with nothing to report it: the only symptom is volume,
-/// indistinguishable from a big table.
-///
-/// Divergence is worse still than ignoring the filter everywhere. A runtime-requested table
-/// running unfiltered, then adopted from the checkpoint *with* the filter applied, delivers
-/// rows corresponding to no single predicate, split according to when the process happened
-/// to restart.
-///
-/// So: one function, called from all three sites. `describe_table` deliberately leaves
-/// `condition` unset so a backend cannot get this wrong either.
+/// The two steps live together because a caller that forgot the filter would snapshot the
+/// table **in full**, with nothing to report it: the only symptom is volume. `describe_table`
+/// leaves `condition` unset, so a backend cannot get this wrong either.
 async fn describe_with_condition<B: IncrementalSnapshotBackend>(
     backend: &mut B,
     table_ref: &str,
     conditions: &ahash::AHashMap<String, String>,
 ) -> Result<SnapshotTable> {
-    let mut spec = backend.describe_table(table_ref).await?;
+    let mut spec = backend.describe_table(table_ref).await?.ok_or_else(|| {
+        Error::ConfigError(format!(
+            "incremental snapshot: the source has no table '{table_ref}', or it is not visible \
+             to this user"
+        ))
+    })?;
+    if spec.pk_columns.is_empty() {
+        return Err(Error::ConfigError(format!(
+            "incremental snapshot: table '{}.{}' must have a primary key",
+            spec.schema, spec.name
+        )));
+    }
     spec.condition = lookup_condition(conditions, table_ref, &spec);
     Ok(spec)
 }
@@ -394,11 +366,81 @@ struct TableProgress {
     is_complete: bool,
     chunks_emitted: u32,
     rows_emitted: u64,
+    offset_key: SnapshotOffsetKey,
 }
 
 impl TableProgress {
-    /// `"schema.table"` — the key used in the persisted state, and the form the
-    /// resume lookup matches on.
+    /// A snapshot of `spec` from its first row.
+    fn new(spec: SnapshotTable) -> Result<Self> {
+        Ok(Self {
+            spec,
+            pk_cursor: None,
+            is_complete: false,
+            chunks_emitted: 0,
+            rows_emitted: 0,
+            offset_key: SnapshotOffsetKey::generate()?,
+        })
+    }
+
+    /// Continue `spec` where the checkpoint left it, under the filter it started with.
+    fn resume(mut spec: SnapshotTable, persisted: &IncrementalSnapshotTableState) -> Result<Self> {
+        // A cursor whose arity no longer matches the primary key cannot be
+        // resumed from: continuing would skip every row between the truncated
+        // position and the real one, permanently and without an error. Checked
+        // here so every backend gets it, rather than in each backend's chunk read.
+        if let Some(cursor) = &persisted.pk_cursor
+            && cursor.len() != spec.pk_columns.len()
+        {
+            return Err(Error::CheckpointError(format!(
+                "incremental snapshot: persisted keyset cursor for '{}.{}' has {} \
+                 value(s) but the table's primary key has {} column(s). The primary key \
+                 changed since the checkpoint was written; restart the snapshot with a \
+                 fresh checkpoint directory rather than resuming from an incompatible \
+                 cursor",
+                spec.schema,
+                spec.name,
+                cursor.len(),
+                spec.pk_columns.len()
+            )));
+        }
+        if spec.condition != persisted.condition {
+            if !persisted.is_complete && spec.condition.is_some() {
+                tracing::warn!(
+                    target: "rustcdc::source::incremental_snapshot",
+                    table = %spec.qualified,
+                    "this table's snapshot is unfinished and started under another row filter \
+                     than the configured one; it finishes under the one it started with. Request \
+                     the table again to read it under the configured filter",
+                );
+            }
+            spec.condition.clone_from(&persisted.condition);
+        }
+        let offset_key = match &persisted.offset_key {
+            Some(key) => key.clone(),
+            None => {
+                if persisted.pk_cursor.is_some() && !persisted.is_complete {
+                    tracing::warn!(
+                        target: "rustcdc::source::incremental_snapshot",
+                        table = %spec.qualified,
+                        "the checkpoint records no offset key for this table. Its snapshot \
+                         continues from the cursor under a new key, so rows of the chunk that \
+                         was in flight may be delivered twice with different offsets",
+                    );
+                }
+                SnapshotOffsetKey::generate()?
+            }
+        };
+        Ok(Self {
+            pk_cursor: persisted.pk_cursor.clone(),
+            is_complete: persisted.is_complete,
+            chunks_emitted: persisted.chunks_emitted,
+            rows_emitted: persisted.rows_emitted,
+            offset_key,
+            spec,
+        })
+    }
+
+    /// `"schema.table"`, the name progress is reported under.
     fn key(&self) -> String {
         format!("{}.{}", self.spec.schema, self.spec.name)
     }
@@ -414,17 +456,18 @@ enum Phase<P> {
         table_idx: usize,
         low_watermark: P,
         high_watermark: P,
-        /// Buffered chunk rows as `(pk_fingerprint, event)`.
+        /// Buffered chunk rows.
         ///
         /// Doubles as the **shadow image** used to repair partial live payloads: each row
         /// starts as the complete image the chunk read returned, and is updated by every
         /// in-bracket event for that key. See
-        /// [`IncrementalSnapshotDriver::repair_partial_payload`].
-        chunk_rows: Vec<(String, Event)>,
-        /// `pk_fingerprint` → index into `chunk_rows`, so the repair is a lookup rather
-        /// than a scan of the whole chunk per event.
+        /// [`repair_partial_payload`].
+        chunk_rows: Vec<Event>,
+        /// `pk_fingerprint` → index into `chunk_rows`, so finding an event's row is a lookup
+        /// rather than a scan of the whole chunk per event.
         chunk_index_by_key: ahash::AHashMap<String, usize>,
-        override_pks: HashSet<String>,
+        /// Indices of the `chunk_rows` a stream event replaced, which are not emitted.
+        superseded: HashSet<usize>,
         /// Cursor this chunk ends at, held back until the chunk is delivered.
         next_cursor: Vec<serde_json::Value>,
     },
@@ -434,16 +477,11 @@ enum Phase<P> {
         events: VecDeque<Event>,
         /// Cursor to promote into [`TableProgress::pk_cursor`] once `events` is empty.
         ///
-        /// The whole reason this travels with the queue instead of being written at
-        /// chunk-read time: the durable checkpoint embeds
-        /// [`TableProgress::pk_cursor`] on **every** commit, including commits of the
-        /// live stream events that flow past during `ChunkCollect`. A cursor written
-        /// before its rows were handed to the consumer therefore became durable
-        /// before those rows existed anywhere, and a restart resumed *after* them —
-        /// silently dropping up to `chunk_size` rows from the snapshot, with no error
-        /// and no counter to notice it by. Promoting it only once the queue drains
-        /// costs at most one re-read of one chunk after a crash, which is the
-        /// at-least-once behaviour the rest of the pipeline already documents.
+        /// It travels with the queue because the durable checkpoint embeds
+        /// [`TableProgress::pk_cursor`] on **every** commit, including commits of the live stream
+        /// events that flow past during `ChunkCollect`. Written at chunk-read time, it would become
+        /// durable before its rows were handed out, and a restart would skip them. Promoting it
+        /// late costs at most one re-read of one chunk after a crash.
         next_cursor: Vec<serde_json::Value>,
         /// Rows in this chunk, added to [`TableProgress::rows_emitted`] on promotion
         /// so the persisted counters stay consistent with the persisted cursor.
@@ -492,14 +530,143 @@ fn fingerprint_from_payload(
     pk_fingerprint(table, &values)
 }
 
-/// Fingerprint a live stream event, or `None` if it carries no usable key.
-fn event_fingerprint(event: &Event) -> Option<String> {
-    let pk_columns = event.primary_key.as_ref()?;
-    if pk_columns.is_empty() {
-        return None;
+/// The buffered rows a stream event supersedes: its row as it was, then as it is now.
+///
+/// Both, because an `UPDATE` can change the key. The chunk's copy of the old key is then a row
+/// that no longer exists, and nothing later in the log would delete it.
+///
+/// The key is read from the event's images by the *chunk's* key columns. The event's own
+/// [`Event::primary_key`] is what the source identifies rows by, and may be another unique
+/// index altogether (`REPLICA IDENTITY USING INDEX`): an old image then names only that index's
+/// columns, and the row is found by them.
+fn superseded_rows(
+    rows: &[Event],
+    index_by_key: &ahash::AHashMap<String, usize>,
+    pk_columns: &[String],
+    event: &Event,
+) -> Vec<usize> {
+    let before = event.before.row();
+    let after = event.after.as_ref();
+    let by_key = |images: [Option<&serde_json::Value>; 2]| {
+        let values = pk_columns
+            .iter()
+            .map(|column| images.iter().find_map(|image| image.as_ref()?.get(column)))
+            .map(|value| value.cloned())
+            .collect::<Option<Vec<_>>>()?;
+        index_by_key
+            .get(&pk_fingerprint(&event.table, &values))
+            .copied()
+    };
+
+    let identity = event.primary_key.as_deref().unwrap_or_default();
+    let identified_by_key =
+        identity.is_empty() || identity.iter().all(|column| pk_columns.contains(column));
+    let mut found = Vec::new();
+    if identified_by_key {
+        found.extend(by_key([before, None]));
+    } else if let Some(old) = before.or(after) {
+        let wanted: Option<Vec<_>> = identity
+            .iter()
+            .map(|column| Some((column, old.get(column)?)))
+            .collect();
+        if let Some(wanted) = wanted {
+            found.extend(rows.iter().enumerate().filter_map(|(index, row)| {
+                let row = row.after.as_ref()?;
+                wanted
+                    .iter()
+                    .all(|(column, value)| row.get(column.as_str()) == Some(*value))
+                    .then_some(index)
+            }));
+        }
     }
-    let payload = event.after.as_ref().or(event.before.row())?;
-    Some(fingerprint_from_payload(&event.table, pk_columns, payload))
+    // A key column the after-image leaves out as unchanged is in the old image.
+    if after.is_some()
+        && let Some(index) = by_key([after, before])
+        && !found.contains(&index)
+    {
+        found.push(index);
+    }
+    found
+}
+
+/// Fill a live event's unavailable columns from the chunk's own image of that row, and fold the
+/// event's values back into that image.
+///
+/// Returns the columns that could **not** be filled, which should be empty in practice.
+///
+/// Suppressing a complete chunk row in favour of an event that omits an unchanged TOAST value would
+/// leave no delivery with that column: the event is a `RowWrite::Merge` into a row the consumer
+/// does not have yet. The repaired event is a complete `RowWrite::Replace`.
+///
+/// # Why this is sound, where reading the column back out of the table is not
+///
+/// - The value comes from **this chunk's** `SELECT`, at a snapshot the driver knows the position
+///   of.
+/// - `unavailable_columns` means the `UPDATE` **did not modify** those columns.
+/// - Any other transaction that changed the column since the chunk's snapshot is *also* inside the
+///   bracket, so its event has already passed through here and folded its value in.
+///
+/// Only columns the chunk actually read are filled, and only from the event's own row — under its
+/// old key when the event changed the key.
+fn repair_partial_payload(
+    chunk_rows: &mut [Event],
+    own_rows: &[usize],
+    event: &mut Event,
+) -> Vec<String> {
+    let shadow_value = |rows: &[Event], column: &str| {
+        own_rows
+            .iter()
+            .find_map(|index| rows[*index].after.as_ref()?.get(column).cloned())
+    };
+
+    // Read the shadow *before* folding this event in: the before-image's holes describe
+    // the state prior to the event, which is what the shadow currently holds.
+    let mut unfilled = Vec::new();
+    let mut fill = |columns: &mut Vec<String>, image: Option<&mut serde_json::Value>| {
+        if columns.is_empty() {
+            return;
+        }
+        let Some(object) = image.and_then(serde_json::Value::as_object_mut) else {
+            return;
+        };
+        columns.retain(|column| match shadow_value(chunk_rows, column) {
+            // Filling means inserting the value *and* dropping the column from the
+            // list. A column that is both listed and present fails envelope validation,
+            // and rightly so — a sink would write whatever placeholder it found.
+            Some(value) => {
+                object.insert(column.clone(), value);
+                false
+            }
+            None => {
+                unfilled.push(column.clone());
+                true
+            }
+        });
+    };
+    // One borrow for the pair: only a `Full` pre-image has holes to fill, and its row
+    // and hole list must be edited together or the event ends up self-contradictory.
+    if let Some((row, columns)) = event.before.full_parts_mut() {
+        fill(columns, Some(row));
+    }
+    fill(&mut event.unavailable_columns, event.after.as_mut());
+
+    // Fold this event's values into the shadow so a later in-bracket event that omits a
+    // column this one wrote is repaired to the new value rather than the chunk's.
+    if let Some(after) = event.after.as_ref().and_then(serde_json::Value::as_object) {
+        for index in own_rows {
+            if let Some(shadow) = chunk_rows[*index]
+                .after
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                for (column, value) in after {
+                    shadow.insert(column.clone(), value.clone());
+                }
+            }
+        }
+    }
+
+    unfilled
 }
 
 // ─── Driver ───────────────────────────────────────────────────────────────────
@@ -586,37 +753,18 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
         for table_ref in configured {
             let spec =
                 describe_with_condition(&mut backend, table_ref, &config.table_conditions).await?;
-            if spec.pk_columns.is_empty() {
-                return Err(Error::ConfigError(format!(
-                    "incremental snapshot: table '{}.{}' must have a primary key",
-                    spec.schema, spec.name
-                )));
-            }
-            let key = format!("{}.{}", spec.schema, spec.name);
-            let persisted = resume.as_ref().and_then(|state| state.table(&key));
-            // A cursor whose arity no longer matches the primary key cannot be
-            // resumed from: continuing would skip every row between the truncated
-            // position and the real one, permanently and without an error. Checked
-            // here so every backend gets it, rather than in each backend's chunk read.
-            if let Some(cursor) = persisted.and_then(|entry| entry.pk_cursor.as_ref())
-                && cursor.len() != spec.pk_columns.len()
-            {
-                return Err(Error::CheckpointError(format!(
-                    "incremental snapshot: persisted keyset cursor for '{key}' has {} \
-                         value(s) but the table's primary key has {} column(s). The primary key \
-                         changed since the checkpoint was written; restart the snapshot with a \
-                         fresh checkpoint directory rather than resuming from an incompatible \
-                         cursor",
-                    cursor.len(),
-                    spec.pk_columns.len()
-                )));
-            }
-            tables.push(TableProgress {
-                pk_cursor: persisted.and_then(|entry| entry.pk_cursor.clone()),
-                is_complete: persisted.is_some_and(|entry| entry.is_complete),
-                chunks_emitted: persisted.map_or(0, |entry| entry.chunks_emitted),
-                rows_emitted: persisted.map_or(0, |entry| entry.rows_emitted),
-                spec,
+            let persisted = resume.as_ref().and_then(|state| {
+                state.tables.iter().find(|entry| {
+                    if entry.reference.is_empty() {
+                        entry.table == format!("{}.{}", spec.schema, spec.name)
+                    } else {
+                        entry.reference == spec.qualified
+                    }
+                })
+            });
+            tables.push(match persisted {
+                Some(persisted) => TableProgress::resume(spec, persisted)?,
+                None => TableProgress::new(spec)?,
             });
         }
 
@@ -633,41 +781,39 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
                 if persisted.is_complete {
                     continue;
                 }
-                if tables.iter().any(|table| table.key() == persisted.table) {
+                let reference = if persisted.reference.is_empty() {
+                    &persisted.table
+                } else {
+                    &persisted.reference
+                };
+                if tables
+                    .iter()
+                    .any(|table| table.spec.qualified == *reference || table.key() == *reference)
+                {
                     continue;
                 }
-                // A table that has since been dropped must not wedge startup: the snapshot it
-                // was running is moot, and failing here would make the pipeline unstartable
-                // until someone hand-edited a checkpoint.
-                match describe_with_condition(
-                    &mut backend,
-                    &persisted.table,
-                    &config.table_conditions,
-                )
-                .await
-                {
-                    Ok(spec) if !spec.pk_columns.is_empty() => {
+                // Only the catalog's own answer drops a table. A failed query says nothing
+                // about it, and dropping it then would end the backfill for good: the next
+                // checkpoint records the tables this run carries.
+                match backend.describe_table(reference).await? {
+                    Some(spec) if !spec.pk_columns.is_empty() => {
                         tracing::info!(
                             target: "rustcdc::source::incremental_snapshot",
                             table = %persisted.table,
                             "adopting an in-flight incremental snapshot table from the \
                              checkpoint; it was requested at runtime rather than configured",
                         );
-                        tables.push(TableProgress {
-                            pk_cursor: persisted.pk_cursor.clone(),
-                            is_complete: false,
-                            chunks_emitted: persisted.chunks_emitted,
-                            rows_emitted: persisted.rows_emitted,
-                            spec,
-                        });
+                        tables.push(TableProgress::resume(spec, persisted)?);
                     }
-                    Ok(_) | Err(_) => {
+                    // The snapshot is moot, and failing here would make the pipeline
+                    // unstartable until someone hand-edited a checkpoint.
+                    _ => {
                         tracing::warn!(
                             target: "rustcdc::source::incremental_snapshot",
                             table = %persisted.table,
                             "checkpoint records an unfinished incremental snapshot for a table \
-                             that can no longer be described (dropped, renamed, or its primary \
-                             key removed); dropping it from this run",
+                             that is gone, no longer visible to this user, or without a primary \
+                             key; dropping it from this run",
                         );
                     }
                 }
@@ -736,49 +882,35 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
         let mut resolved = Vec::with_capacity(request.tables.len());
         for table_ref in &request.tables {
             let spec = describe_with_condition(&mut self.backend, table_ref, &conditions).await?;
-            if spec.pk_columns.is_empty() {
-                return Err(Error::ConfigError(format!(
-                    "incremental snapshot: table '{}.{}' must have a primary key",
-                    spec.schema, spec.name
-                )));
-            }
             resolved.push(spec);
         }
 
         let mut enqueued = 0usize;
         for spec in resolved {
-            let key = format!("{}.{}", spec.schema, spec.name);
-            match self.tables.iter_mut().find(|table| table.key() == key) {
+            match self
+                .tables
+                .iter_mut()
+                .find(|table| table.spec.qualified == spec.qualified)
+            {
                 // Already running: leave it alone. Resetting a table mid-flight would
                 // re-deliver every row already handed to the consumer.
                 Some(existing) if !existing.is_complete => {
                     tracing::debug!(
                         target: "rustcdc::source::incremental_snapshot",
-                        table = %key,
+                        table = %spec.qualified,
                         "incremental snapshot already in progress for this table; request \
                          ignored as a no-op",
                     );
                 }
-                // Finished: this is a deliberate re-snapshot, so rewind it — and adopt the
-                // freshly resolved spec. Keeping the old one would silently run the new
-                // request under the *previous* request's filter, which is the same class of
-                // defect as ignoring the filter outright.
+                // Finished: this is a deliberate re-snapshot, so rewind it — and adopt the freshly
+                // resolved spec, or the new request would run under the *previous* request's
+                // filter.
                 Some(existing) => {
-                    existing.spec = spec;
-                    existing.pk_cursor = None;
-                    existing.is_complete = false;
-                    existing.chunks_emitted = 0;
-                    existing.rows_emitted = 0;
+                    *existing = TableProgress::new(spec)?;
                     enqueued += 1;
                 }
                 None => {
-                    self.tables.push(TableProgress {
-                        spec,
-                        pk_cursor: None,
-                        is_complete: false,
-                        chunks_emitted: 0,
-                        rows_emitted: 0,
-                    });
+                    self.tables.push(TableProgress::new(spec)?);
                     enqueued += 1;
                 }
             }
@@ -791,9 +923,8 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
             // A new generation, so these rows cannot be mistaken for the previous
             // request's and dropped as duplicates.
             self.generation = self.generation.saturating_add(1);
-            // A new request is the operator un-stopping the snapshot; leaving the flag set
-            // would make this request vanish on the next restart for the same reason a stop
-            // used to.
+            // A new request un-stops the snapshot; with the flag left set, the request would vanish
+            // on the next restart.
             self.stopped = false;
             if let Some(table_idx) = self.next_incomplete_table()
                 && matches!(self.phase, Phase::Done)
@@ -805,12 +936,8 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
         Ok(enqueued)
     }
 
-    /// Index of the next table with snapshot work outstanding, scanning from the start.
-    ///
-    /// Scanning from the *current* index instead would strand a table that
-    /// [`Self::enqueue_tables`] rewound behind the cursor: a re-snapshot requested for
-    /// an already-finished table while a later table is mid-flight was silently never
-    /// read, and the driver parked in [`Phase::Done`] reporting the snapshot complete.
+    /// Index of the next table with snapshot work outstanding, scanning from the start:
+    /// [`Self::enqueue_tables`] can rewind a finished table behind the current index.
     fn next_incomplete_table(&self) -> Option<usize> {
         self.tables.iter().position(|table| !table.is_complete)
     }
@@ -893,6 +1020,8 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
                     chunks_emitted: table.chunks_emitted,
                     rows_emitted: table.rows_emitted,
                     condition: table.spec.condition.clone(),
+                    reference: table.spec.qualified.clone(),
+                    offset_key: Some(table.offset_key.clone()),
                 })
                 .collect(),
         }
@@ -906,7 +1035,11 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
         chunk_index: u32,
         shape: Option<std::sync::Arc<crate::RowShape>>,
     ) -> Event {
-        let table = &self.tables[table_idx].spec;
+        let TableProgress {
+            spec: table,
+            offset_key,
+            ..
+        } = &self.tables[table_idx];
         let now = crate::source::helpers::now_millis();
         Event {
             before: BeforeImage::Unavailable,
@@ -923,7 +1056,9 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
                 // [`IncrementalSnapshotState::generation`].
                 offset: format!(
                     "incremental:{}:{}:{}",
-                    self.generation, table.qualified, fingerprint
+                    self.generation,
+                    table.qualified,
+                    offset_key.row_id(&table.qualified, fingerprint)
                 ),
                 timestamp: now,
             },
@@ -1041,9 +1176,11 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
         let table_name = self.tables[table_idx].spec.name.clone();
         let pk_columns = self.tables[table_idx].spec.pk_columns.clone();
         let shape = chunk_shape(&self.tables[table_idx].spec, &rows);
-        let chunk_rows: Vec<(String, Event)> = rows
+        let mut chunk_index_by_key = ahash::AHashMap::with_capacity(rows.len());
+        let chunk_rows: Vec<Event> = rows
             .into_iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(index, row)| {
                 let fingerprint = fingerprint_from_payload(&table_name, &pk_columns, &row.row);
                 let event = self.build_snapshot_event(
                     table_idx,
@@ -1052,7 +1189,8 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
                     chunk_index,
                     shape.clone(),
                 );
-                (fingerprint, event)
+                chunk_index_by_key.insert(fingerprint, index);
+                event
             })
             .collect();
 
@@ -1066,129 +1204,57 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
             "incremental snapshot: chunk read, entering collect phase",
         );
 
-        let chunk_index_by_key = chunk_rows
-            .iter()
-            .enumerate()
-            .map(|(index, (fingerprint, _))| (fingerprint.clone(), index))
-            .collect();
-
         self.phase = Phase::ChunkCollect {
             table_idx,
             low_watermark,
             high_watermark,
             chunk_rows,
             chunk_index_by_key,
-            override_pks: HashSet::new(),
+            superseded: HashSet::new(),
             next_cursor,
         };
         Ok(())
     }
 
-    /// Fill a live event's unavailable columns from the chunk's own image of that row, and
-    /// fold the event's values back into that image.
+    /// Apply an event the chunk read could not have seen to the buffered chunk.
     ///
-    /// Returns the columns that could **not** be filled, which should be empty in practice.
-    ///
-    /// # Why this is sound, where reading the column back out of the table is not
-    ///
-    /// [`Event::unavailable_columns`](crate::core::Event::unavailable_columns) documents that
-    /// a missing unchanged-TOAST value is unrecoverable, because reading it back out of band
-    /// races concurrent writes and yields a value from an unknown point in time. That
-    /// objection does not apply here, and the difference is the whole reason this is safe:
-    ///
-    /// - The value does not come from an out-of-band read. It comes from **this chunk's**
-    ///   `SELECT`, at a snapshot the driver knows the position of.
-    /// - `unavailable_columns` means the `UPDATE` **did not modify** those columns. So their
-    ///   post-event value equals their value at the start of the event.
-    /// - The only thing that could have changed a column between the chunk snapshot and this
-    ///   event is another transaction — and any such transaction is *also* inside the bracket
-    ///   (it commits after the chunk snapshot), so its event has already passed through here
-    ///   and folded its values into the shadow image. If it modified the column, it carried
-    ///   it; if it did not, the chunk value still stands.
-    ///
-    /// The driver therefore knows every write between the read and the event, which is
-    /// exactly what an out-of-band read does not.
-    ///
-    /// # What this fixes
-    ///
-    /// Without it, suppressing a complete chunk row in favour of an incomplete event traded
-    /// one gap for another. A PostgreSQL unchanged-TOAST `UPDATE` omits the large column, so
-    /// its event is a `RowWrite::Merge` — and a merge into a row the consumer does not have
-    /// yet, the normal case during a first snapshot, applies nothing. The chunk row carrying
-    /// the column had just been dropped, so no delivery contained it. Repairing the event
-    /// makes it a complete `RowWrite::Replace`, so suppression costs nothing.
-    ///
-    /// Only columns the chunk actually read are filled, and only for the key's own row.
-    fn repair_partial_payload(&mut self, fingerprint: &str, event: &mut Event) -> Vec<String> {
+    /// Returns the columns the event leaves out and the chunk could not supply.
+    fn supersede(&mut self, event: &mut Event) -> Vec<String> {
         let Phase::ChunkCollect {
+            table_idx,
             ref mut chunk_rows,
-            ref chunk_index_by_key,
+            ref mut chunk_index_by_key,
+            ref mut superseded,
             ..
         } = self.phase
         else {
-            return event.unavailable_columns.clone();
-        };
-        let Some(&index) = chunk_index_by_key.get(fingerprint) else {
-            // Not a row this chunk read, so no chunk row is being suppressed for it and
-            // there is nothing to repair from — or to lose.
             return Vec::new();
         };
-        let Some(shadow) = chunk_rows
-            .get_mut(index)
-            .and_then(|(_, row)| row.after.as_mut())
-            .and_then(serde_json::Value::as_object_mut)
-        else {
-            return event.unavailable_columns.clone();
-        };
-
-        // Read the shadow *before* folding this event in: the before-image's holes describe
-        // the state prior to the event, which is what the shadow currently holds.
-        let mut unfilled = Vec::new();
-        let mut fill = |columns: &mut Vec<String>, image: Option<&mut serde_json::Value>| {
-            if columns.is_empty() {
-                return;
-            }
-            let Some(object) = image.and_then(serde_json::Value::as_object_mut) else {
-                return;
-            };
-            columns.retain(|column| match shadow.get(column) {
-                // Filling means inserting the value *and* dropping the column from the
-                // list. A column that is both listed and present fails envelope validation,
-                // and rightly so — a sink would write whatever placeholder it found.
-                Some(value) => {
-                    object.insert(column.clone(), value.clone());
-                    false
-                }
-                None => {
-                    unfilled.push(column.clone());
-                    true
-                }
-            });
-        };
-        // One borrow for the pair: only a `Full` pre-image has holes to fill, and its row
-        // and hole list must be edited together or the event ends up self-contradictory.
-        if let Some((row, columns)) = event.before.full_parts_mut() {
-            fill(columns, Some(row));
+        if event.op == Operation::Truncate {
+            // Every row the chunk read is gone. A row written after the truncate and visible to
+            // the chunk is inside the bracket too, so its own event delivers it.
+            chunk_rows.clear();
+            chunk_index_by_key.clear();
+            superseded.clear();
+            return Vec::new();
         }
-        fill(&mut event.unavailable_columns, event.after.as_mut());
-
-        // Fold this event's values into the shadow so a later in-bracket event that omits a
-        // column this one wrote is repaired to the new value rather than the chunk's.
-        if let Some(after) = event.after.as_ref().and_then(serde_json::Value::as_object) {
-            for (column, value) in after {
-                shadow.insert(column.clone(), value.clone());
-            }
+        let pk_columns = &self.tables[table_idx].spec.pk_columns;
+        let own_rows = superseded_rows(chunk_rows, chunk_index_by_key, pk_columns, event);
+        if own_rows.is_empty() {
+            // Not a row this chunk read, so no chunk row is suppressed for it and there is
+            // nothing to repair from — or to lose.
+            return Vec::new();
         }
-
-        unfilled
+        superseded.extend(&own_rows);
+        repair_partial_payload(chunk_rows, &own_rows, event)
     }
 
-    /// Merge the chunk against the override set and enter `ChunkEmit`.
+    /// Drop the superseded rows from the chunk and enter `ChunkEmit`.
     fn finalize_collect(&mut self) {
         let Phase::ChunkCollect {
             table_idx,
             ref chunk_rows,
-            ref override_pks,
+            ref superseded,
             ref next_cursor,
             ..
         } = self.phase
@@ -1198,10 +1264,11 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
 
         let merged: VecDeque<Event> = chunk_rows
             .iter()
-            .filter(|(fingerprint, _)| !override_pks.contains(fingerprint))
+            .enumerate()
+            .filter(|(index, _)| !superseded.contains(index))
             .map(|(_, event)| event.clone())
             .collect();
-        let suppressed = override_pks.len();
+        let suppressed = superseded.len();
         let next_cursor = next_cursor.clone();
 
         let emitted = merged.len() as u64;
@@ -1275,26 +1342,22 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
                     // its cursor may finally become durable.
                     let next_cursor = std::mem::take(next_cursor);
                     self.commit_chunk_progress(table_idx, next_cursor, row_count);
-                    // The chunk is out; anything held back behind it goes next, before
-                    // the driver reads another chunk.
-                    if !self.deferred.is_empty() {
-                        self.phase = Phase::ChunkPrepare { table_idx };
-                        return Ok(self.drain_deferred());
-                    }
                     // Try the next chunk of the same table. `drive_chunk_prepare`
                     // detects completion via an empty read.
                     self.phase = Phase::ChunkPrepare { table_idx };
                 }
 
                 Phase::ChunkPrepare { .. } => {
+                    // Held-back events are older than anything the next chunk will read from
+                    // the stream, so all of them go first, however many batches that takes.
+                    if !self.deferred.is_empty() {
+                        return Ok(self.drain_deferred());
+                    }
                     // Paused: hold the phase and behave as a pass-through, so the live
                     // stream keeps flowing and resuming picks up at exactly this chunk.
                     // Falling through to `drive_chunk_prepare` would spin, because it
                     // returns without changing phase.
                     if self.paused {
-                        if !self.deferred.is_empty() {
-                            return Ok(self.drain_deferred());
-                        }
                         return self.inner.next_events(timeout_ms).await;
                     }
                     self.drive_chunk_prepare().await?
@@ -1388,11 +1451,7 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
                     // `repair_partial_payload` — makes it a complete write, so the
                     // suppression costs nothing.
                     for index in in_bracket {
-                        let Some(fingerprint) = event_fingerprint(&stream_events[index]) else {
-                            continue;
-                        };
-                        let unfilled =
-                            self.repair_partial_payload(&fingerprint, &mut stream_events[index]);
+                        let unfilled = self.supersede(&mut stream_events[index]);
                         if !unfilled.is_empty() {
                             // The chunk read every column of the table, so this means the
                             // event named a column the table does not have — a schema change
@@ -1402,20 +1461,13 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
                                 target: "rustcdc::source::incremental_snapshot",
                                 snapshot_id = %self.snapshot_id,
                                 table = %target_table,
-                                key = %fingerprint,
+                                position = %stream_events[index].source.offset,
                                 unfilled_columns = ?unfilled,
                                 "a live event omitted columns that the chunk's own image of the \
                                  row could not supply, so they are in neither delivery. The usual \
                                  cause is a schema change inside the chunk window. Re-snapshot \
                                  this table with request_incremental_snapshot to recover them.",
                             );
-                        }
-                        if let Phase::ChunkCollect {
-                            ref mut override_pks,
-                            ..
-                        } = self.phase
-                        {
-                            override_pks.insert(fingerprint);
                         }
                     }
 
@@ -1503,11 +1555,11 @@ impl<B: IncrementalSnapshotBackend + 'static> StreamHandle for IncrementalSnapsh
     }
 
     fn incremental_snapshot_state(&self) -> Option<IncrementalSnapshotState> {
-        Some(self.snapshot_state())
-    }
-
-    async fn requeue_events(&mut self, events: Vec<Event>) -> Result<()> {
-        self.inner.requeue_events(events).await
+        let mut state = self.snapshot_state();
+        for table in &mut state.tables {
+            table.offset_key = None;
+        }
+        Some(state)
     }
 
     async fn request_snapshot_tables(&mut self, request: SnapshotRequest) -> Result<usize> {
@@ -1588,20 +1640,6 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_row_and_a_stream_event_for_the_same_key_fingerprint_identically() {
-        // This is the load-bearing invariant of the override window. If the two sides
-        // disagree the suppression silently never fires and stale chunk rows are
-        // emitted over newer stream values — with no error anywhere.
-        let chunk = fingerprint_from_payload(
-            "users",
-            &["id".to_string()],
-            &json!({ "id": 7, "name": "x" }),
-        );
-        let stream = event_fingerprint(&event_with_key("users", 7)).expect("event has a key");
-        assert_eq!(chunk, stream);
-    }
-
-    #[test]
     fn fingerprints_are_scoped_to_the_table() {
         let users = fingerprint_from_payload("users", &["id".to_string()], &json!({ "id": 1 }));
         let orders = fingerprint_from_payload("orders", &["id".to_string()], &json!({ "id": 1 }));
@@ -1632,30 +1670,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_event_without_a_primary_key_has_no_fingerprint() {
-        let mut event = event_with_key("users", 1);
-        event.primary_key = None;
-        assert!(event_fingerprint(&event).is_none());
-
-        let mut empty = event_with_key("users", 1);
-        empty.primary_key = Some(Vec::new());
-        assert!(event_fingerprint(&empty).is_none());
-    }
-
-    #[test]
-    fn a_delete_event_fingerprints_from_its_before_image() {
-        let mut event = event_with_key("users", 5);
-        event.before = event
-            .after
-            .take()
-            .map_or(BeforeImage::Unavailable, BeforeImage::full);
-        event.op = Operation::Delete;
-        assert_eq!(
-            event_fingerprint(&event).expect("delete carries a before image"),
-            fingerprint_from_payload("users", &["id".to_string()], &json!({ "id": 5 })),
-        );
-    }
     // ─── Driver state-machine tests ───────────────────────────────────────────
     //
     // These drive the real state machine through a fake backend and a fake inner
@@ -1734,30 +1748,74 @@ mod tests {
         /// This is what opens the watermark bracket: the low watermark is taken
         /// before the read and the high watermark after it, so a zero advance makes
         /// the window empty and nothing can ever be superseded.
-        advance_on_read: u64,
+        pub(super) advance_on_read: u64,
         /// Every chunk read, recorded so a test can assert on pagination.
         reads: Arc<Mutex<Vec<Option<Vec<serde_json::Value>>>>>,
         /// Transactions reported as still in flight when the chunk is read.
         in_flight: HashSet<u64>,
         /// What each `describe_shape` call answers, in order; `None` once exhausted.
         described: Arc<Mutex<VecDeque<Option<Arc<crate::RowShape>>>>>,
+        /// What `describe_table` resolves every reference to.
+        pub(super) spec: SnapshotTable,
+        /// Makes `describe_table` fail, as a dropped connection or a timeout does.
+        pub(super) describe_error: Option<String>,
+    }
+
+    pub(super) fn users_table(pk_columns: &[&str]) -> SnapshotTable {
+        SnapshotTable {
+            condition: None,
+            shape: None,
+            schema: "public".into(),
+            name: "users".into(),
+            qualified: "\"public\".\"users\"".into(),
+            pk_columns: pk_columns.iter().map(ToString::to_string).collect(),
+            pk_types: vec!["bigint".into(); pk_columns.len()],
+            columns: vec!["id".into()],
+        }
+    }
+
+    /// A backend over `rows` whose clock advances by 100 on every chunk read, so each chunk's
+    /// bracket is `(100 * n, 100 * (n + 1)]`.
+    pub(super) fn bracketing_backend(rows: Vec<serde_json::Value>) -> FakeBackend {
+        FakeBackend {
+            rows,
+            clock: Arc::new(Mutex::new(100)),
+            advance_on_read: 100,
+            reads: Arc::new(Mutex::new(Vec::new())),
+            in_flight: HashSet::new(),
+            described: Arc::default(),
+            spec: users_table(&["id"]),
+            describe_error: None,
+        }
+    }
+
+    pub(super) async fn driver_over(
+        backend: FakeBackend,
+        batches: Vec<Vec<Event>>,
+        config: IncrementalSnapshotConfig,
+        resume: Option<IncrementalSnapshotState>,
+    ) -> Result<IncrementalSnapshotDriver<FakeBackend>> {
+        IncrementalSnapshotDriver::new(
+            backend,
+            Box::new(FakeStream {
+                batches: batches.into(),
+            }),
+            config,
+            "test".to_string(),
+            resume,
+        )
+        .await
     }
 
     #[async_trait]
     impl IncrementalSnapshotBackend for FakeBackend {
         type Position = u64;
 
-        async fn describe_table(&mut self, _table_ref: &str) -> Result<SnapshotTable> {
-            Ok(SnapshotTable {
-                condition: None,
-                shape: None,
-                schema: "public".into(),
-                name: "users".into(),
-                qualified: "\"public\".\"users\"".into(),
-                pk_columns: vec!["id".into()],
-                pk_types: vec!["bigint".into()],
-                columns: vec!["id".into()],
-            })
+        async fn describe_table(&mut self, _table_ref: &str) -> Result<Option<SnapshotTable>> {
+            match &self.describe_error {
+                Some(message) => Err(Error::SourceError(message.clone())),
+                None => Ok(Some(self.spec.clone())),
+            }
         }
 
         async fn describe_shape(
@@ -1864,6 +1922,8 @@ mod tests {
                 reads: Arc::new(Mutex::new(Vec::new())),
                 in_flight: HashSet::new(),
                 described: Arc::default(),
+                spec: users_table(&["id"]),
+                describe_error: None,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -1897,6 +1957,8 @@ mod tests {
                 reads: Arc::new(Mutex::new(Vec::new())),
                 in_flight: HashSet::new(),
                 described: Arc::default(),
+                spec: users_table(&["id"]),
+                describe_error: None,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -1939,6 +2001,8 @@ mod tests {
             reads: Arc::clone(&reads),
             in_flight,
             described: Arc::default(),
+            spec: users_table(&["id"]),
+            describe_error: None,
         };
         let inner = Box::new(FakeStream {
             batches: batches.into_iter().collect(),
@@ -2265,6 +2329,8 @@ mod tests {
                 reads,
                 in_flight: HashSet::new(),
                 described: Arc::default(),
+                spec: users_table(&["id"]),
+                describe_error: None,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2456,6 +2522,8 @@ mod tests {
                 reads: Arc::clone(&reads),
                 in_flight: HashSet::new(),
                 described: Arc::default(),
+                spec: users_table(&["id"]),
+                describe_error: None,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2521,6 +2589,7 @@ mod tests {
             is_complete: true,
             chunks_emitted: 0,
             rows_emitted: 0,
+            offset_key: SnapshotOffsetKey::generate().expect("key"),
         };
         driver.tables.push(stranded);
         driver.phase = Phase::ChunkPrepare { table_idx: 1 };
@@ -2577,7 +2646,7 @@ mod tests {
         #[async_trait]
         impl IncrementalSnapshotBackend for RejectingBackend {
             type Position = u64;
-            async fn describe_table(&mut self, table_ref: &str) -> Result<SnapshotTable> {
+            async fn describe_table(&mut self, table_ref: &str) -> Result<Option<SnapshotTable>> {
                 Err(Error::ConfigError(format!("no such table '{table_ref}'")))
             }
             async fn current_position(&mut self) -> Result<u64> {
@@ -2644,6 +2713,7 @@ mod tests {
                 chunks_emitted: 1,
                 rows_emitted: 2,
                 condition: None,
+                ..Default::default()
             }],
         };
 
@@ -2655,6 +2725,8 @@ mod tests {
                 reads: Arc::new(Mutex::new(Vec::new())),
                 in_flight: HashSet::new(),
                 described: Arc::default(),
+                spec: users_table(&["id"]),
+                describe_error: None,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2694,6 +2766,7 @@ mod tests {
                 chunks_emitted: 2,
                 rows_emitted: 4,
                 condition: None,
+                ..Default::default()
             }],
         };
 
@@ -2705,6 +2778,8 @@ mod tests {
                 reads: Arc::new(Mutex::new(Vec::new())),
                 in_flight: HashSet::new(),
                 described: Arc::default(),
+                spec: users_table(&["id"]),
+                describe_error: None,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2734,6 +2809,8 @@ mod tests {
             reads: Arc::clone(&reads),
             in_flight: HashSet::new(),
             described: Arc::default(),
+            spec: users_table(&["id"]),
+            describe_error: None,
         };
         let resume = IncrementalSnapshotState {
             paused: false,
@@ -2747,6 +2824,7 @@ mod tests {
                 chunks_emitted: 2,
                 rows_emitted: 3,
                 condition: None,
+                ..Default::default()
             }],
         };
         let mut driver = IncrementalSnapshotDriver::new(
@@ -2791,6 +2869,8 @@ mod tests {
             reads: Arc::clone(&reads),
             in_flight: HashSet::new(),
             described: Arc::default(),
+            spec: users_table(&["id"]),
+            describe_error: None,
         };
         let resume = IncrementalSnapshotState {
             paused: false,
@@ -2804,6 +2884,7 @@ mod tests {
                 chunks_emitted: 1,
                 rows_emitted: 1,
                 condition: None,
+                ..Default::default()
             }],
         };
         let mut driver = IncrementalSnapshotDriver::new(
@@ -2832,8 +2913,8 @@ mod tests {
         #[async_trait]
         impl IncrementalSnapshotBackend for KeylessBackend {
             type Position = u64;
-            async fn describe_table(&mut self, _table_ref: &str) -> Result<SnapshotTable> {
-                Ok(SnapshotTable {
+            async fn describe_table(&mut self, _table_ref: &str) -> Result<Option<SnapshotTable>> {
+                Ok(Some(SnapshotTable {
                     condition: None,
                     shape: None,
                     schema: "public".into(),
@@ -2842,7 +2923,7 @@ mod tests {
                     pk_columns: Vec::new(),
                     pk_types: Vec::new(),
                     columns: Vec::new(),
-                })
+                }))
             }
             async fn current_position(&mut self) -> Result<u64> {
                 Ok(0)
@@ -2901,6 +2982,7 @@ mod tests {
                 chunks_emitted: 1,
                 rows_emitted: 1,
                 condition: None,
+                ..Default::default()
             }],
         };
         let Err(error) = IncrementalSnapshotDriver::new(
@@ -2911,6 +2993,8 @@ mod tests {
                 reads: Arc::new(Mutex::new(Vec::new())),
                 in_flight: HashSet::new(),
                 described: Arc::default(),
+                spec: users_table(&["id"]),
+                describe_error: None,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -3454,9 +3538,8 @@ mod row_filter_tests {
         assert_eq!(condition.as_deref(), Some("id > 100"));
     }
 
-    /// Re-requesting a finished table must adopt the new request's filter rather than keeping
-    /// the previous one — running a new request under an old filter is the same class of
-    /// defect as ignoring the filter outright.
+    /// Re-requesting a finished table must adopt the new request's filter rather than keep the
+    /// previous one.
     #[tokio::test]
     async fn re_requesting_a_finished_table_adopts_the_new_condition() {
         let mut driver = driver_with_config(
@@ -3686,6 +3769,290 @@ mod resnapshot_identity_tests {
             state.generation,
             "the offsets are documented as stable across a restart, so the generation they \
              embed has to be persisted"
+        );
+    }
+}
+
+/// Which chunk rows a stream event inside the bracket supersedes.
+#[cfg(test)]
+mod supersede_tests {
+    use super::tests::*;
+    use super::*;
+    use serde_json::json;
+
+    fn users_config(chunk_size: usize) -> IncrementalSnapshotConfig {
+        let mut config = IncrementalSnapshotConfig::new(vec!["public.users".to_string()]);
+        config.chunk_size = chunk_size;
+        config
+    }
+
+    fn snapshot_ids(events: &[Event]) -> Vec<i64> {
+        events
+            .iter()
+            .filter(|event| event.op == Operation::Read)
+            .filter_map(|event| event.after.as_ref()?.get("id")?.as_i64())
+            .collect()
+    }
+
+    async fn drain_over(backend: FakeBackend, batches: Vec<Vec<Event>>) -> Vec<Event> {
+        let mut driver = driver_over(backend, batches, users_config(10), None)
+            .await
+            .expect("driver builds");
+        drain(&mut driver).await
+    }
+
+    /// Progress is published, on the status endpoint and to embedders; the checkpoint is not.
+    #[tokio::test]
+    async fn a_progress_report_leaves_out_the_offset_key_the_checkpoint_keeps() {
+        let mut driver = driver_over(
+            bracketing_backend(vec![json!({"id": 1}), json!({"id": 2})]),
+            Vec::new(),
+            users_config(1),
+            None,
+        )
+        .await
+        .expect("driver builds");
+        driver.next_events(10).await.expect("a chunk");
+        assert!(driver.snapshot_state().tables[0].offset_key.is_some());
+        let report = StreamHandle::incremental_snapshot_state(&driver).expect("progress");
+        assert!(report.tables[0].offset_key.is_none());
+    }
+
+    /// More events than one emitted batch can sit past the high watermark. The next chunk must
+    /// wait for all of them: it polls the stream, and what it reads is newer.
+    #[tokio::test]
+    async fn held_back_events_go_out_before_the_next_chunk_polls_the_stream() {
+        let straddling: Vec<Event> = (0..2_500)
+            .map(|index| stream_event_at("users", 1, 2_751 + index))
+            .collect();
+        // Brackets of (100, 2750] and (2750, 5400]: the last event is past the first and
+        // inside the second, so the second chunk hands it over at once.
+        let mut backend = bracketing_backend(vec![json!({"id": 1}), json!({"id": 2})]);
+        backend.advance_on_read = 2_650;
+        let mut driver = driver_over(
+            backend,
+            vec![straddling, vec![stream_event_at("users", 1, 5_300)]],
+            users_config(1),
+            None,
+        )
+        .await
+        .expect("driver builds");
+
+        let positions: Vec<u64> = drain(&mut driver)
+            .await
+            .iter()
+            .filter(|event| event.op != Operation::Read)
+            .map(|event| event.source.offset.parse().expect("position"))
+            .collect();
+        assert_eq!(positions.len(), 2_501);
+        let first_inversion = positions.windows(2).position(|pair| pair[0] > pair[1]);
+        assert_eq!(first_inversion, None, "stream events left log order");
+    }
+
+    #[tokio::test]
+    async fn an_event_listing_the_key_columns_in_another_order_still_supersedes() {
+        let mut backend = bracketing_backend(vec![json!({"id": 1, "tenant": "a", "name": "old"})]);
+        backend.spec = users_table(&["tenant", "id"]);
+        let mut event = stream_event_at("users", 1, 150);
+        event.after = Some(json!({"id": 1, "tenant": "a", "name": "new"}));
+        event.primary_key = Some(vec!["id".into(), "tenant".into()]);
+        assert_eq!(
+            snapshot_ids(&drain_over(backend, vec![vec![event]]).await),
+            Vec::<i64>::new()
+        );
+    }
+
+    /// The chunk knows the table's key, so an event that declares none is still matched by it.
+    #[tokio::test]
+    async fn an_event_that_declares_no_key_still_supersedes() {
+        let mut event = stream_event_at("users", 1, 150);
+        event.primary_key = None;
+        let emitted = drain_over(
+            bracketing_backend(vec![json!({"id": 1}), json!({"id": 2})]),
+            vec![vec![event]],
+        )
+        .await;
+        assert_eq!(snapshot_ids(&emitted), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn a_delete_supersedes_the_row_its_old_image_names() {
+        let mut event = stream_event_at("users", 1, 150);
+        event.op = Operation::Delete;
+        event.before = BeforeImage::full(event.after.take().expect("row"));
+        let emitted = drain_over(
+            bracketing_backend(vec![json!({"id": 1}), json!({"id": 2})]),
+            vec![vec![event]],
+        )
+        .await;
+        assert_eq!(snapshot_ids(&emitted), vec![2]);
+    }
+
+    /// `REPLICA IDENTITY USING INDEX`: a delete names the index's columns and nothing else, so
+    /// the row has to be found by them.
+    #[tokio::test]
+    async fn a_delete_identified_by_another_unique_index_supersedes_its_row() {
+        let rows = vec![
+            json!({"id": 1, "email": "a@x"}),
+            json!({"id": 2, "email": "b@x"}),
+        ];
+        let mut event = stream_event_at("users", 1, 150);
+        event.op = Operation::Delete;
+        event.after = None;
+        event.before = BeforeImage::key_only(json!({"email": "a@x"}));
+        event.primary_key = Some(vec!["email".into()]);
+        let emitted = drain_over(bracketing_backend(rows), vec![vec![event]]).await;
+        assert_eq!(snapshot_ids(&emitted), vec![2]);
+    }
+
+    /// The row left its old key, so the chunk's copy of the old key is a row that no longer
+    /// exists; nothing later in the log would delete it.
+    #[tokio::test]
+    async fn a_key_change_supersedes_the_row_under_its_old_key() {
+        let rows = vec![
+            json!({"id": 1, "name": "x", "bio": "long"}),
+            json!({"id": 3, "name": "z", "bio": "other"}),
+        ];
+        let mut event = stream_event_at("users", 2, 150);
+        event.before = BeforeImage::key_only(json!({"id": 1}));
+        event.unavailable_columns = vec!["bio".into()];
+        let emitted = drain_over(bracketing_backend(rows), vec![vec![event]]).await;
+
+        assert_eq!(snapshot_ids(&emitted), vec![3]);
+        let update = emitted
+            .iter()
+            .find(|event| event.op == Operation::Update)
+            .expect("update delivered");
+        assert_eq!(update.after.as_ref().unwrap()["bio"], "long");
+        assert!(update.unavailable_columns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_truncate_inside_the_bracket_supersedes_the_whole_chunk() {
+        let rows = vec![json!({"id": 1}), json!({"id": 2})];
+        let mut truncate = stream_event_at("users", 1, 150);
+        truncate.op = Operation::Truncate;
+        truncate.after = None;
+        truncate.primary_key = None;
+        let mut driver = driver_over(
+            bracketing_backend(rows),
+            vec![vec![truncate]],
+            users_config(2),
+            None,
+        )
+        .await
+        .expect("driver builds");
+        assert_eq!(snapshot_ids(&drain(&mut driver).await), Vec::<i64>::new());
+        assert_eq!(
+            driver.tables[0].pk_cursor,
+            Some(vec![json!(2)]),
+            "the chunk is done, so its cursor still becomes durable"
+        );
+    }
+
+    /// Another table's truncate, including one listed by the same `TRUNCATE ... CASCADE`,
+    /// says nothing about this one.
+    #[tokio::test]
+    async fn a_truncate_of_another_table_supersedes_nothing() {
+        let mut truncate = stream_event_at("orders", 1, 150);
+        truncate.op = Operation::Truncate;
+        truncate.after = None;
+        truncate.primary_key = None;
+        let emitted = drain_over(
+            bracketing_backend(vec![json!({"id": 1})]),
+            vec![vec![truncate]],
+        )
+        .await;
+        assert_eq!(snapshot_ids(&emitted), vec![1]);
+    }
+
+    async fn state_of_a_request_with_condition(condition: &str) -> IncrementalSnapshotState {
+        let mut driver = driver_over(
+            bracketing_backend(vec![json!({"id": 1}), json!({"id": 2})]),
+            Vec::new(),
+            IncrementalSnapshotConfig::new(Vec::<String>::new()),
+            None,
+        )
+        .await
+        .expect("driver builds");
+        driver
+            .request_snapshot_tables(
+                SnapshotRequest::new(["public.users"]).with_condition("public.users", condition),
+            )
+            .await
+            .expect("request succeeds");
+        driver.snapshot_state()
+    }
+
+    /// The filter came with the request, not the configuration, so the checkpoint is its only
+    /// record. Losing it reads the rest of the table in full.
+    #[tokio::test]
+    async fn a_requested_filter_survives_a_restart() {
+        let state = state_of_a_request_with_condition("id > 1").await;
+        for tables in [Vec::new(), vec!["public.users".to_string()]] {
+            let resumed = driver_over(
+                bracketing_backend(Vec::new()),
+                Vec::new(),
+                IncrementalSnapshotConfig::new(tables),
+                Some(state.clone()),
+            )
+            .await
+            .expect("driver builds");
+            assert_eq!(resumed.tables[0].spec.condition.as_deref(), Some("id > 1"));
+        }
+    }
+
+    /// One run reads under one filter; an edited one applies to the next.
+    #[tokio::test]
+    async fn an_unfinished_table_keeps_the_filter_it_started_with() {
+        let state = state_of_a_request_with_condition("id > 1").await;
+        let mut config = users_config(10);
+        config
+            .table_conditions
+            .insert("public.users".into(), "id > 99".into());
+        let resumed = driver_over(
+            bracketing_backend(Vec::new()),
+            Vec::new(),
+            config,
+            Some(state),
+        )
+        .await
+        .expect("driver builds");
+        assert_eq!(resumed.tables[0].spec.condition.as_deref(), Some("id > 1"));
+    }
+
+    /// A catalog query that failed says nothing about the table. Dropping the table on it would
+    /// end the backfill, and the next checkpoint would record that.
+    #[tokio::test]
+    async fn a_failed_catalog_query_does_not_drop_an_unfinished_table() {
+        let state = state_of_a_request_with_condition("id > 1").await;
+        let mut backend = bracketing_backend(Vec::new());
+        backend.describe_error = Some("connection reset".into());
+        let resumed = driver_over(
+            backend,
+            Vec::new(),
+            IncrementalSnapshotConfig::new(Vec::<String>::new()),
+            Some(state),
+        )
+        .await;
+        let error = resumed
+            .err()
+            .expect("startup must fail, not drop the table");
+        assert!(error.to_string().contains("connection reset"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_row_offset_does_not_reveal_the_key() {
+        let emitted = drain_over(
+            bracketing_backend(vec![json!({"id": 987654321})]),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            !emitted[0].source.offset.contains("987654321"),
+            "{}",
+            emitted[0].source.offset
         );
     }
 }

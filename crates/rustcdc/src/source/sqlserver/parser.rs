@@ -1,9 +1,4 @@
-use std::{
-    collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
-};
-
-use crate::core::{Error, Event, Result};
+use crate::core::{Error, Result};
 
 pub(super) fn lsn_hex_to_bytes(lsn_hex: &str) -> Result<[u8; 10]> {
     let value = lsn_hex
@@ -29,20 +24,9 @@ pub(super) fn lsn_hex_to_bytes(lsn_hex: &str) -> Result<[u8; 10]> {
     Ok(bytes)
 }
 
-/// Returns `None` on parse failure; use in sort comparators where `Result`
-/// propagation is not possible.
-pub(super) fn lsn_hex_to_bytes_opt(lsn_hex: &str) -> Option<[u8; 10]> {
-    lsn_hex_to_bytes(lsn_hex).ok()
-}
-
 pub(super) fn lsn_bytes_to_hex(lsn: &[u8; 10]) -> String {
     use std::fmt::Write as _;
-    // Lowercase to match `sys.fn_varbintohexstr`, which is what every LSN read back
-    // from the server looks like. Mixing cases breaks two things: the server-side
-    // string comparison in the truncate query (meaningless under a case-sensitive or
-    // binary collation, where 'a' > 'F'), and the client-side sort of the window
-    // buffer by `source.offset` (where '0' < 'A' < 'a', so uppercase truncate offsets
-    // sort before every lowercase DML offset that differs at a letter position).
+    // Lowercase to match `sys.fn_varbintohexstr`: one LSN has one spelling.
     let mut out = String::with_capacity(2 + lsn.len() * 2);
     out.push_str("0x");
     for byte in lsn {
@@ -51,19 +35,31 @@ pub(super) fn lsn_bytes_to_hex(lsn: &[u8; 10]) -> String {
     out
 }
 
-pub(super) fn compare_lsn(left: &[u8; 10], right: &[u8; 10]) -> std::cmp::Ordering {
-    left.cmp(right)
+/// The next possible LSN: what `sys.fn_cdc_increment_lsn` returns.
+pub(super) fn increment_lsn(lsn: &[u8; 10]) -> [u8; 10] {
+    let mut next = *lsn;
+    for byte in next.iter_mut().rev() {
+        let (value, carried) = byte.overflowing_add(1);
+        *byte = value;
+        if !carried {
+            break;
+        }
+    }
+    next
 }
 
-pub(super) fn tx_id_from_seqval(seqval_hex: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    seqval_hex.hash(&mut hasher);
-    hasher.finish()
+/// The transaction id of a commit LSN, which SQL Server stamps on every change of one
+/// transaction: FNV-1a 64 over its bytes, so it is the same in every build.
+pub(super) fn tx_id_from_lsn(lsn: &[u8; 10]) -> u64 {
+    lsn.iter().fold(0xcbf2_9ce4_8422_2325, |hash: u64, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
+/// The commit LSN of an event offset: what precedes the cursor and any `#` suffix.
 pub(super) fn lsn_from_source_offset(offset: &str) -> Option<[u8; 10]> {
-    let candidate = offset.split(':').next().unwrap_or(offset);
-    lsn_hex_to_bytes(candidate).ok()
+    let lsn = offset.split([':', '#']).next().unwrap_or(offset);
+    lsn_hex_to_bytes(lsn).ok()
 }
 
 /// Recover the CDC cursor string from an encoded SQL Server checkpoint offset.
@@ -85,56 +81,6 @@ pub(super) fn sqlserver_cursor_from_offset_bytes(encoded: &[u8]) -> Result<Strin
          string: {}",
         String::from_utf8_lossy(encoded)
     )))
-}
-
-pub(super) fn sqlserver_resume_lsn_from_offset_bytes(encoded: &[u8]) -> Result<[u8; 10]> {
-    let cursor = sqlserver_cursor_from_offset_bytes(encoded)?;
-    lsn_from_source_offset(&cursor).ok_or_else(|| {
-        Error::CheckpointError(format!("invalid sqlserver checkpoint offset: {cursor}"))
-    })
-}
-
-pub(super) fn sqlserver_event_pk_fingerprint(event: &Event) -> Option<String> {
-    let pk_columns = event.primary_key.as_ref()?;
-    if pk_columns.is_empty() {
-        return None;
-    }
-
-    let row = event.after.as_ref().or(event.before.row())?.as_object()?;
-
-    let mut fingerprint = String::with_capacity(64);
-    fingerprint.push_str(&event.table);
-    for column in pk_columns {
-        let value = row.get(column)?;
-        fingerprint.push('|');
-        fingerprint.push_str(column);
-        fingerprint.push('=');
-        fingerprint.push_str(&value.to_string());
-    }
-    Some(fingerprint)
-}
-
-pub(super) fn dedup_overlap_events_by_pk(events: Vec<Event>) -> (Vec<Event>, u64) {
-    let mut deduped = Vec::with_capacity(events.len());
-    let mut last_index_by_pk: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut duplicates = 0_u64;
-
-    for event in events {
-        if let Some(pk) = sqlserver_event_pk_fingerprint(&event) {
-            if let Some(index) = last_index_by_pk.get(&pk).copied() {
-                deduped[index] = event;
-                duplicates = duplicates.saturating_add(1);
-            } else {
-                last_index_by_pk.insert(pk, deduped.len());
-                deduped.push(event);
-            }
-        } else {
-            deduped.push(event);
-        }
-    }
-
-    (deduped, duplicates)
 }
 
 pub(super) fn validate_capture_instance_name(name: &str) -> Result<()> {
@@ -294,67 +240,140 @@ pub(super) fn qualified_table_name(schema: &str, table: &str) -> String {
     format!("{}.{}", quoted_identifier(schema), quoted_identifier(table))
 }
 
-fn build_prefixed_column_projection(columns: &[String], alias: &str) -> String {
-    columns
-        .iter()
-        .map(|column| format!("{alias}.{}", quoted_identifier(column)))
-        .collect::<Vec<_>>()
-        .join(", ")
+/// `FOR JSON PATH` reads a dot in an alias as nesting, and a column name may hold one. So each
+/// column is keyed by its position, and [`decode_row_json`] puts the names back.
+fn json_projection<'a>(expressions: impl Iterator<Item = std::borrow::Cow<'a, str>>) -> String {
+    let columns: Vec<String> = expressions
+        .enumerate()
+        .map(|(index, expression)| format!("{expression} AS [{index}]"))
+        .collect();
+    format!(
+        "(SELECT {} FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES)",
+        columns.join(", ")
+    )
 }
 
-fn build_seek_where_clause(primary_key_columns: &[String]) -> String {
-    let mut predicates = Vec::with_capacity(primary_key_columns.len());
-    for (index, column) in primary_key_columns.iter().enumerate() {
-        let mut prefix = Vec::new();
-        for (prev, previous_column) in primary_key_columns.iter().enumerate().take(index) {
-            let left = quoted_identifier(previous_column);
-            prefix.push(format!("t.{left} = @P{}", prev + 1));
+fn row_projection(columns: &[String], alias: &str) -> String {
+    json_projection(
+        columns
+            .iter()
+            .map(|column| format!("{alias}.{}", quoted_identifier(column)).into()),
+    )
+}
+
+/// One key column of a keyset scan: how its value leaves the server as text, and how that text
+/// is compared with the column again.
+///
+/// The text is cast to the column's own type. Bound as it is, an `nvarchar` would turn the
+/// comparison with a `varchar` key into one that cannot seek, and a number would pass through a
+/// float.
+#[derive(Debug, Clone)]
+pub(super) struct KeyColumn {
+    name: String,
+    declared: String,
+    collation: Option<String>,
+}
+
+impl KeyColumn {
+    /// `spec` is the declared base type, then ` COLLATE <name>` for a text column.
+    pub(super) fn new(name: &str, spec: &str) -> Result<Self> {
+        let (declared, collation) = match spec.split_once(" COLLATE ") {
+            Some((declared, collation)) => (declared, Some(collation)),
+            None => (spec, None),
+        };
+        if let Some(collation) = collation {
+            validate_sql_identifier(collation)?;
         }
-        let current = format!("t.{} > @P{}", quoted_identifier(column), index + 1);
-        if prefix.is_empty() {
-            predicates.push(format!("({current})"));
-        } else {
-            predicates.push(format!("({} AND {current})", prefix.join(" AND ")));
+        Ok(Self {
+            name: name.to_string(),
+            declared: declared.to_string(),
+            collation: collation.map(ToString::to_string),
+        })
+    }
+
+    fn base(&self) -> &str {
+        self.declared.split('(').next().unwrap_or_default()
+    }
+
+    /// The column as `FOR JSON` text that loses nothing.
+    fn projection(&self) -> String {
+        let column = format!("t.{}", quoted_identifier(&self.name));
+        match self.base() {
+            "binary" | "varbinary" | "timestamp" | "rowversion" => {
+                format!("CONVERT(varchar(max), {column}, 1)")
+            }
+            // `FOR JSON` writes 16 digits, one too few for every float to survive.
+            "float" | "real" => format!("CONVERT(varchar(64), {column}, 3)"),
+            _ => column,
         }
     }
-    format!("WHERE {}", predicates.join(" OR "))
+
+    /// Parameter `index` as a value of the column's type.
+    fn parameter(&self, index: usize) -> String {
+        match (self.base(), &self.collation) {
+            ("binary" | "varbinary", _) => format!("CONVERT({}, @P{index}, 1)", self.declared),
+            ("timestamp" | "rowversion", _) => format!("CONVERT(binary(8), @P{index}, 1)"),
+            // Decides the code page of the cast, which is the database's otherwise.
+            ("char" | "varchar", Some(collation)) => {
+                format!("CAST(@P{index} COLLATE {collation} AS {})", self.declared)
+            }
+            _ => format!("CAST(@P{index} AS {})", self.declared),
+        }
+    }
 }
 
+fn build_seek_where_clause(keys: &[KeyColumn]) -> String {
+    let compare = |index: usize, operator: &str| {
+        let key = &keys[index];
+        format!(
+            "t.{} {operator} {}",
+            quoted_identifier(&key.name),
+            key.parameter(index + 1)
+        )
+    };
+    let predicates: Vec<String> = (0..keys.len())
+        .map(|last| {
+            let mut terms: Vec<String> = (0..last).map(|index| compare(index, "=")).collect();
+            terms.push(compare(last, ">"));
+            format!("({})", terms.join(" AND "))
+        })
+        .collect();
+    // Parenthesised as a whole: a row filter is ANDed onto it.
+    format!("({})", predicates.join(" OR "))
+}
+
+/// One page of a keyset scan. With `seek`, parameters 1.. are the cursor; the page size is the
+/// parameter after them.
 pub(super) fn build_snapshot_fetch_sql(
     table_ref: &str,
-    primary_key_columns: &[String],
+    keys: &[KeyColumn],
     column_names: &[String],
-    limit_param_index: usize,
-    include_seek_where_clause: bool,
+    seek: bool,
     condition: Option<&str>,
 ) -> String {
-    let order_by = primary_key_columns
+    let order_by = keys
         .iter()
-        .map(|column| quoted_identifier(column))
+        .map(|key| format!("t.{}", quoted_identifier(&key.name)))
         .collect::<Vec<_>>()
         .join(", ");
-    let cursor_projection = build_prefixed_column_projection(primary_key_columns, "t");
-    let row_projection = build_prefixed_column_projection(column_names, "t");
+    let limit_index = if seek { keys.len() + 1 } else { 1 };
     // The operator's filter is parenthesised so an `OR` inside it cannot escape and widen
-    // the keyset seek — `a > b AND x = 1 OR y = 2` would otherwise return rows before the
-    // cursor and re-read them on every chunk.
-    let where_clause = match (include_seek_where_clause, condition) {
-        (true, Some(condition)) => format!(
-            "{} AND ({condition})",
-            build_seek_where_clause(primary_key_columns)
-        ),
-        (true, None) => build_seek_where_clause(primary_key_columns),
-        (false, Some(condition)) => format!("WHERE ({condition})"),
-        (false, None) => String::new(),
+    // the keyset seek.
+    let terms: Vec<String> = seek
+        .then(|| build_seek_where_clause(keys))
+        .into_iter()
+        .chain(condition.map(|condition| format!("({condition})")))
+        .collect();
+    let where_clause = if terms.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {} ", terms.join(" AND "))
     };
-
     format!(
-        "SELECT TOP (@P{limit_param_index}) \
-         (SELECT {cursor_projection} FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) AS cursor_json, \
-         (SELECT {row_projection} FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES) AS row_json \
-         FROM {table_ref} AS t \
-         {where_clause} \
-         ORDER BY {order_by}"
+        "SELECT TOP (@P{limit_index}) {} AS cursor_json, {} AS row_json \
+         FROM {table_ref} AS t {where_clause}ORDER BY {order_by}",
+        json_projection(keys.iter().map(|key| key.projection().into())),
+        row_projection(column_names, "t"),
     )
 }
 
@@ -368,73 +387,77 @@ pub(super) fn build_snapshot_fetch_sql(
 /// one `(start_lsn, seqval)`** — op=3 (before-image) and op=4 (after-image). A cursor
 /// keyed only on `(lsn, seqval)` would skip the op=4 partner when a batch boundary
 /// falls between them, silently turning an UPDATE into a lost after-image.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SqlServerCdcCursor {
-    pub(crate) lsn_hex: String,
-    pub(crate) seqval_hex: String,
+    pub(crate) lsn: [u8; 10],
+    pub(crate) seqval: [u8; 10],
     pub(crate) operation: i32,
 }
 
-impl SqlServerCdcCursor {
-    /// Encode as `"{lsn}:{seqval}:{op}"` for the checkpoint offset.
-    pub(crate) fn encode(&self) -> String {
-        format!("{}:{}:{}", self.lsn_hex, self.seqval_hex, self.operation)
+impl std::fmt::Display for SqlServerCdcCursor {
+    /// `"{lsn}:{seqval}:{op}"`, the form an event offset and a checkpoint carry.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}:{}",
+            lsn_bytes_to_hex(&self.lsn),
+            lsn_bytes_to_hex(&self.seqval),
+            self.operation
+        )
     }
+}
 
+impl SqlServerCdcCursor {
     /// Parse `"{lsn}:{seqval}:{op}"`. Returns `None` for a bare `"{lsn}"` offset,
-    /// which means "start of window" and is the pre-cursor checkpoint format.
+    /// which means "start of window".
     pub(crate) fn decode(offset: &str) -> Option<Self> {
         let mut parts = offset.split(':');
-        let lsn_hex = parts.next()?.to_string();
-        let seqval_hex = parts.next()?.to_string();
+        let lsn = lsn_hex_to_bytes(parts.next()?).ok()?;
+        let seqval = lsn_hex_to_bytes(parts.next()?).ok()?;
         let operation = parts.next()?.parse::<i32>().ok()?;
-        lsn_hex_to_bytes(&lsn_hex).ok()?;
-        lsn_hex_to_bytes(&seqval_hex).ok()?;
         Some(Self {
-            lsn_hex,
-            seqval_hex,
+            lsn,
+            seqval,
             operation,
         })
     }
 }
 
-fn build_cdc_select_columns(columns: &[String]) -> String {
-    // Project the captured columns through `FOR JSON PATH`, exactly as the snapshot
-    // path does, and let SQL Server serialize every type.
-    //
-    // The previous approach decoded each cell client-side through a `try_get` ladder
-    // over five Rust types (`&str`, `i64`, `i32`, `f64`, `bool`), discarding every
-    // type mismatch. Because `tiberius` is pinned with `default-features = false` and
-    // no `chrono`/`rust_decimal` features, that silently produced `null` for decimal,
-    // numeric, money, datetime2, datetime, date, time, datetimeoffset, uniqueidentifier,
-    // varbinary, rowversion, xml, smallint, tinyint and real — indistinguishable from a
-    // genuine SQL NULL. It also meant the *same physical row* decoded correctly during
-    // snapshot (which already used FOR JSON PATH) and as `null` during streaming.
-    let mut projection = String::new();
-    for (index, column) in columns.iter().enumerate() {
-        if index > 0 {
-            projection.push_str(", ");
-        }
-        // Alias back to the original name so the JSON keys are the column names.
-        projection.push_str(&format!(
-            "c.{} AS {}",
-            quoted_identifier(column),
-            quoted_identifier(column)
-        ));
-    }
-    projection
+/// A captured column that a change row may report as NULL without knowing its value.
+///
+/// SQL Server documents both kinds. `text`, `ntext` and `image` are NULL in every row of a
+/// delete and in every before-image; the `(max)` types are NULL in a before-image unless the
+/// update changed them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LargeColumn {
+    pub(super) name: String,
+    /// Its position in `__$update_mask`.
+    pub(super) ordinal: i32,
+    /// `text`, `ntext` or `image`.
+    pub(super) legacy: bool,
 }
 
 pub(super) fn build_cdc_poll_sql(
     capture_instance: &str,
     columns: &[String],
-    max_events_per_poll: usize,
-    start_lsn_hex: &str,
-    end_lsn_hex: &str,
+    large_columns: &[LargeColumn],
+    limit: usize,
+    (start_lsn_hex, end_lsn_hex): (&str, &str),
     cursor: Option<&SqlServerCdcCursor>,
     before_lsn_hex: Option<&str>,
 ) -> String {
-    let row_projection = build_cdc_select_columns(columns);
+    // SQL Server renders every type, as on the snapshot path: one row reads the same on both.
+    let row_projection = row_projection(columns, "c");
+    // One digit per large column: whether the update changed it.
+    let changed: String = large_columns
+        .iter()
+        .map(|column| {
+            format!(
+                ", sys.fn_cdc_is_bit_set({}, c.__$update_mask)",
+                column.ordinal
+            )
+        })
+        .collect();
 
     // Lexicographic strict-greater-than on the same triple as the ORDER BY, so a
     // resumed poll starts immediately after the last delivered row.
@@ -446,8 +469,8 @@ pub(super) fn build_cdc_poll_sql(
               OR (c.__$start_lsn = CONVERT(binary(10), '{lsn}', 1) \
                   AND c.__$seqval = CONVERT(binary(10), '{seq}', 1) \
                   AND c.__$operation > {op}))",
-            lsn = c.lsn_hex,
-            seq = c.seqval_hex,
+            lsn = lsn_bytes_to_hex(&c.lsn),
+            seq = lsn_bytes_to_hex(&c.seqval),
             op = c.operation
         ),
         None => String::new(),
@@ -467,14 +490,18 @@ pub(super) fn build_cdc_poll_sql(
         format!(" WHERE {}", conditions.join(" AND "))
     };
 
+    // `fn_cdc_map_lsn_to_time` answers in the server's local time. The offset is today's, so an
+    // event from the other side of a daylight-saving change is an hour off.
     format!(
-        "SELECT TOP ({max_events_per_poll}) \
+        "SELECT TOP ({limit}) \
          sys.fn_varbintohexstr(c.__$start_lsn) AS start_lsn_hex, \
          sys.fn_varbintohexstr(c.__$seqval) AS seqval_hex, \
          c.__$operation AS operation, \
-         DATEDIFF_BIG(MILLISECOND, '1970-01-01T00:00:00', \
-             COALESCE(sys.fn_cdc_map_lsn_to_time(c.__$start_lsn), SYSUTCDATETIME())) AS ts_ms, \
-         (SELECT {row_projection} FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES) AS row_json \
+         DATEDIFF_BIG(MILLISECOND, '1970-01-01T00:00:00+00:00', \
+             COALESCE(TODATETIMEOFFSET(sys.fn_cdc_map_lsn_to_time(c.__$start_lsn), \
+                 DATEPART(TZOFFSET, SYSDATETIMEOFFSET())), SYSDATETIMEOFFSET())) AS ts_ms, \
+         {row_projection} AS row_json, \
+         CONCAT('', ''{changed}) AS changed_large \
          FROM cdc.fn_cdc_get_all_changes_{capture_instance}(\
              CONVERT(binary(10), '{start_lsn_hex}', 1), \
              CONVERT(binary(10), '{end_lsn_hex}', 1), 'all update old') AS c\
@@ -500,24 +527,16 @@ pub(super) fn is_sqlserver_cdc_window_error(message: &str) -> bool {
 
 /// Decode a `FOR JSON PATH` row payload with every scalar rendered as its source text.
 ///
-/// # Why not just `serde_json::from_str::<Value>`
+/// Parsed straight into `Value`, a `DECIMAL(38,4)` or `FLOAT` would pass through `f64` and
+/// **silently lose its low digits**, and a `bigint` would arrive as `42` where PostgreSQL's arrives
+/// as `"42"`.
 ///
-/// Two reasons, and the first is a live precision bug rather than a style preference.
-///
-/// `serde_json` parses a JSON number into `i64`/`u64`/`f64`. SQL Server serializes
-/// `DECIMAL(38,4)` and `FLOAT` into JSON as numbers, so parsing straight to `Value` routes
-/// them through `f64` and **silently rounds off the low digits** — which is why this
-/// connector's type-fidelity assertions had to be written as `starts_with` prefixes rather
-/// than equalities.
-///
-/// Second, it made the JSON type of a column depend on the connector it came from: a
-/// PostgreSQL `bigint` arrives as `"42"` and a SQL Server one as `42`, so a sink reading a
-/// heterogeneous pipeline had to branch per source.
-///
-/// `RawValue` hands back each value's **original token text**, untouched by any numeric
-/// type, so re-emitting it as a JSON string is exact. Objects and arrays (a `json`-typed
-/// column, say) keep their structure; `null` stays `null`; strings keep their decoded value.
-pub(super) fn decode_row_json_as_text(row_json: &str) -> Result<serde_json::Value> {
+/// `RawValue` hands back each value's **original token text**, so re-emitting it as a JSON string
+/// is exact. Objects and arrays (a `json`-typed column, say) keep their structure; `null` stays
+/// `null`; strings keep their decoded value.
+pub(super) fn decode_row_json_as_text(
+    row_json: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
     use serde_json::value::RawValue;
 
     let raw: ahash::AHashMap<String, &RawValue> =
@@ -549,19 +568,148 @@ pub(super) fn decode_row_json_as_text(row_json: &str) -> Result<serde_json::Valu
         };
         object.insert(name, converted);
     }
-    Ok(serde_json::Value::Object(object))
+    Ok(object)
+}
+
+/// A projected row under its column names; see [`json_projection`].
+pub(super) fn decode_row_json(row_json: &str, columns: &[String]) -> Result<serde_json::Value> {
+    let mut row = decode_row_json_as_text(row_json)?;
+    columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| match row.remove(&index.to_string()) {
+            Some(value) => Ok((column.clone(), value)),
+            None => Err(Error::SerializationError(format!(
+                "sqlserver row JSON has no value for column '{column}'"
+            ))),
+        })
+        .collect::<Result<serde_json::Map<_, _>>>()
+        .map(serde_json::Value::Object)
+}
+
+/// The key a row was projected with, as the text [`KeyColumn`] casts back.
+pub(super) fn decode_cursor(cursor_json: &str, keys: usize) -> Result<Vec<String>> {
+    let mut cursor = decode_row_json_as_text(cursor_json)?;
+    (0..keys)
+        .map(|index| match cursor.remove(&index.to_string()) {
+            Some(serde_json::Value::String(text)) => Ok(text),
+            other => Err(Error::CheckpointError(format!(
+                "sqlserver snapshot cursor has {other:?} for key column {index}, not a value"
+            ))),
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn key(name: &str, spec: &str) -> KeyColumn {
+        KeyColumn::new(name, spec).unwrap()
+    }
+
+    /// A cursor crosses JSON as text and must come back as the very value it was.
+    #[test]
+    fn a_key_is_compared_as_a_value_of_its_own_type() {
+        for (spec, projection, parameter) in [
+            ("bigint", "t.[k]", "CAST(@P1 AS bigint)"),
+            ("decimal(38,4)", "t.[k]", "CAST(@P1 AS decimal(38,4))"),
+            (
+                "varchar(20) COLLATE Latin1_General_CI_AS",
+                "t.[k]",
+                "CAST(@P1 COLLATE Latin1_General_CI_AS AS varchar(20))",
+            ),
+            (
+                "nvarchar(20) COLLATE Latin1_General_CI_AS",
+                "t.[k]",
+                "CAST(@P1 AS nvarchar(20))",
+            ),
+            (
+                "varbinary(16)",
+                "CONVERT(varchar(max), t.[k], 1)",
+                "CONVERT(varbinary(16), @P1, 1)",
+            ),
+            (
+                "timestamp",
+                "CONVERT(varchar(max), t.[k], 1)",
+                "CONVERT(binary(8), @P1, 1)",
+            ),
+            (
+                "float",
+                "CONVERT(varchar(64), t.[k], 3)",
+                "CAST(@P1 AS float)",
+            ),
+        ] {
+            let key = key("k", spec);
+            assert_eq!(key.projection(), projection, "{spec}");
+            assert_eq!(key.parameter(1), parameter, "{spec}");
+        }
+        assert!(KeyColumn::new("k", "varchar(5) COLLATE x; DROP TABLE t").is_err());
+        assert_eq!(
+            decode_cursor(r#"{"0":12345678901234567890.0001,"1":"a"}"#, 2).unwrap(),
+            ["12345678901234567890.0001", "a"]
+        );
+        assert!(
+            decode_cursor(r#"{"0":null}"#, 1).is_err(),
+            "`> NULL` matches nothing"
+        );
+    }
+
+    #[test]
+    fn a_composite_key_seeks_past_its_cursor() {
+        let sql = build_snapshot_fetch_sql(
+            "[dbo].[t]",
+            &[key("a", "int"), key("b", "int")],
+            &["a".to_string(), "b".to_string()],
+            true,
+            None,
+        );
+        assert!(sql.contains("SELECT TOP (@P3)"), "{sql}");
+        assert!(
+            sql.contains(
+                "WHERE ((t.[a] > CAST(@P1 AS int)) OR \
+                 (t.[a] = CAST(@P1 AS int) AND t.[b] > CAST(@P2 AS int))) \
+                 ORDER BY t.[a], t.[b]"
+            ),
+            "{sql}"
+        );
+    }
+
+    /// `FOR JSON PATH` would nest `a.b` under `a`, and the value would read as missing.
+    #[test]
+    fn a_column_name_with_a_dot_keeps_its_value() {
+        let columns = ["id".to_string(), "a.b".to_string()];
+        assert!(row_projection(&columns, "t").contains("t.[a.b] AS [1]"));
+        assert_eq!(
+            decode_row_json(r#"{"0":1,"1":"x"}"#, &columns).unwrap(),
+            serde_json::json!({"id": "1", "a.b": "x"})
+        );
+        assert!(decode_row_json(r#"{"0":1}"#, &columns).is_err());
+    }
+
+    #[test]
+    fn an_lsn_increments_with_its_carry() {
+        let mut lsn = [0u8; 10];
+        lsn[9] = 0xff;
+        lsn[8] = 0xff;
+        let mut next = [0u8; 10];
+        next[7] = 1;
+        assert_eq!(increment_lsn(&lsn), next);
+    }
+
+    /// Stored and compared across builds, so the value itself is pinned.
+    #[test]
+    fn a_transaction_id_is_stable() {
+        let lsn = lsn_hex_to_bytes("0x0000002a0000015a0002").unwrap();
+        assert_eq!(tx_id_from_lsn(&lsn), tx_id_from_lsn(&lsn));
+        assert_ne!(tx_id_from_lsn(&lsn), tx_id_from_lsn(&increment_lsn(&lsn)));
+        assert_eq!(tx_id_from_lsn(&[0; 10]), 0x69d307cc20f6ef8d);
+    }
+
     #[test]
     fn a_high_precision_decimal_survives_the_row_decode_exactly() {
-        // The bug this replaced: parsing straight into `Value` routes a JSON number through
-        // `f64`, so `DECIMAL(38,4)` lost its low digits. That is why this connector's
-        // type-fidelity assertions were written as `starts_with` prefixes — they could not
-        // assert equality against a value the decoder was quietly rounding.
+        // Parsing straight into `Value` would route a JSON number through `f64`, and
+        // `DECIMAL(38,4)` would lose its low digits.
         let decoded = decode_row_json_as_text(
             r#"{"exact":12345678901234.5678,"big":9223372036854775807,"dbl":0.30000000000000004}"#,
         )
@@ -606,9 +754,8 @@ mod tests {
         // advances. Parentheses are what stop an operator's filter doing that.
         let sql = build_snapshot_fetch_sql(
             "[dbo].[orders]",
+            &[key("id", "bigint")],
             &["id".to_string()],
-            &["id".to_string()],
-            2,
             true,
             Some("tenant = 1 OR legacy = 1"),
         );
@@ -625,9 +772,8 @@ mod tests {
     fn a_snapshot_row_keeps_its_null_columns() {
         let sql = build_snapshot_fetch_sql(
             "[dbo].[orders]",
-            &["id".to_string()],
+            &[key("id", "bigint")],
             &["id".to_string(), "note".to_string()],
-            1,
             false,
             None,
         );
@@ -641,9 +787,8 @@ mod tests {
     fn a_row_filter_becomes_the_where_clause_on_the_first_chunk() {
         let sql = build_snapshot_fetch_sql(
             "[dbo].[orders]",
+            &[key("id", "bigint")],
             &["id".to_string()],
-            &["id".to_string()],
-            1,
             false,
             Some("tenant = 1"),
         );
@@ -654,9 +799,8 @@ mod tests {
     fn no_filter_leaves_the_chunk_sql_unfiltered() {
         let sql = build_snapshot_fetch_sql(
             "[dbo].[orders]",
+            &[key("id", "bigint")],
             &["id".to_string()],
-            &["id".to_string()],
-            1,
             false,
             None,
         );

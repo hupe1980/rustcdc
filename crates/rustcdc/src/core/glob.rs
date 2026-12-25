@@ -62,16 +62,10 @@ fn glob_match(pattern: &[u8], subject: &[u8]) -> bool {
                     s += 1;
                     continue;
                 }
-                // ASCII case-insensitive, and compared in place rather than by lowering
-                // both sides into fresh `String`s first.
-                //
-                // Case-insensitivity is not a nicety here: every supported server folds
-                // identifiers, and they do not agree on which way. PostgreSQL folds
-                // unquoted names to lower, Snowflake to upper, MySQL's case-sensitivity
-                // depends on the host filesystem. A pattern that matched the connector's
-                // include list and not the sink router's — which is exactly what happened
-                // while only the former lowered its inputs — routes an event nowhere, and
-                // `drop_unrouted` is on by default.
+                // ASCII case-insensitive, and compared in place rather than by lowering both sides
+                // into fresh `String`s. Every supported server folds identifiers, and not the same
+                // way: PostgreSQL folds unquoted names to lower, Snowflake to upper, and MySQL
+                // depends on the host filesystem.
                 byte if s < subject.len() && byte.eq_ignore_ascii_case(&subject[s]) => {
                     p += 1;
                     s += 1;
@@ -95,14 +89,10 @@ fn glob_match(pattern: &[u8], subject: &[u8]) -> bool {
     }
 }
 
-/// Match `pattern` against `table_key`, where `table_key` is `"schema.table"` or a bare
-/// `"table"`.
+/// Match `pattern` against `table_key`, where `table_key` is `"schema.table"` or a bare `"table"`.
 ///
-/// Matching is **ASCII case-insensitive**, which is the rule every supported server's
-/// identifier folding is defined in terms of. It lives here rather than at the call sites
-/// deliberately: while only `table_is_allowed` lowered its inputs, the sink router called
-/// this same function on unlowered ones, and the two disagreed about a pattern the
-/// documentation promised was equivalent — routing a folded identifier nowhere.
+/// Matching is **ASCII case-insensitive**, here rather than at the call sites, so that the
+/// connector filters and the sink router agree about a pattern.
 ///
 /// | Pattern          | Matches                                                        |
 /// |------------------|----------------------------------------------------------------|
@@ -116,14 +106,12 @@ fn glob_match(pattern: &[u8], subject: &[u8]) -> bool {
 ///
 /// # An unqualified pattern is schema-agnostic
 ///
-/// `"orders"` matches `public.orders` *and* `staging.orders`. That is deliberate — MySQL
-/// callers name tables bare, and requiring a schema there would make every pattern
-/// database-specific — but it is a widening, and worth stating rather than discovering.
-/// In an allowlist it admits tables the author may not have meant to include; write
+/// `"orders"` matches `public.orders` *and* `staging.orders`, because MySQL callers name tables
+/// bare. In an allowlist it admits tables the author may not have meant to include; write
 /// `"public.orders"` when the schema matters.
 ///
-/// The first `.` splits the pattern, so a schema name containing a dot cannot be
-/// expressed. No supported database permits one unquoted.
+/// The first `.` splits the pattern, so a schema name containing a dot cannot be expressed. No
+/// supported database permits one unquoted.
 pub(crate) fn table_matches(pattern: &str, table_key: &str) -> bool {
     if pattern == "*" {
         return true;

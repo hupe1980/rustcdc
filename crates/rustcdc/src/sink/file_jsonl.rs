@@ -220,28 +220,29 @@ impl FileJsonlSink {
                 ));
             }
         };
-        if create
-            && let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                Error::StateError(format!(
-                    "FileJsonlSink: could not create parent directory '{}': {e}",
-                    parent.display()
-                ))
-            })?;
-        }
-
-        let std_file = std::fs::OpenOptions::new()
-            .create_new(create)
-            .append(true)
-            .open(&path)
-            .map_err(|e| {
-                Error::StateError(format!(
-                    "FileJsonlSink: could not open '{}': {e}",
-                    path.display()
-                ))
-            })?;
+        let std_file = crate::core::durability::create_durably(&path, || {
+            if create
+                && let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    Error::StateError(format!(
+                        "FileJsonlSink: could not create parent directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            std::fs::OpenOptions::new()
+                .create_new(create)
+                .append(true)
+                .open(&path)
+                .map_err(|e| {
+                    Error::StateError(format!(
+                        "FileJsonlSink: could not open '{}': {e}",
+                        path.display()
+                    ))
+                })
+        })?;
 
         // Seed bytes_written from the existing file size so rotation accounts
         // for content written in a previous process lifetime.
@@ -395,6 +396,14 @@ impl FileJsonlSink {
             .open(&self.path)
             .await
             .map_err(Error::IoError)?;
+
+        // The rename and the new file are both entries of this one directory.
+        let active = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::core::durability::fsync_parent_directory(&active)
+        })
+        .await
+        .map_err(|e| Error::StateError(format!("JSONL directory sync task failed: {e}")))??;
 
         self.writer = BufWriter::with_capacity(WRITE_BUF_CAPACITY, new_file);
         self.bytes_written = 0;

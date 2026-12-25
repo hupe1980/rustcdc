@@ -158,20 +158,18 @@ impl CdcRuntime {
         Ok(enqueued)
     }
 
-    /// Suspend chunk reading on the in-flight incremental snapshot.
+    /// Suspend chunk reading on the in-flight incremental snapshot, for example while a large
+    /// backfill loads a production primary.
     ///
-    /// The live change stream keeps running: only the next chunk read is withheld. This is
-    /// the answer to "a large backfill is loading the production primary during business
-    /// hours" — before it existed, the only option was stopping the pipeline and clearing
-    /// the checkpoint, which also stops capture.
+    /// The live change stream keeps running: only the next chunk read is withheld.
     ///
     /// Idempotent: returns `true` if the snapshot was **already** paused.
     ///
-    /// Takes effect at a chunk boundary. A chunk already read is merged and delivered
-    /// first, so no read is wasted and no cursor is stranded.
+    /// Takes effect at a chunk boundary. A chunk already read is merged and delivered first, so no
+    /// read is wasted and no cursor is stranded.
     ///
-    /// The paused flag is written into the checkpoint with the chunk cursors, so it
-    /// survives a restart rather than silently lifting on the next deploy.
+    /// The paused flag is written into the checkpoint with the chunk cursors, so it survives a
+    /// restart.
     ///
     /// # Errors
     ///
@@ -207,35 +205,23 @@ impl CdcRuntime {
 
     /// Abandon the in-flight incremental snapshot, discarding its chunk cursors.
     ///
-    /// Returns how many tables still had work outstanding. Capture is unaffected — the
-    /// live stream keeps running and the checkpoint keeps advancing.
+    /// Returns how many tables still had work outstanding. Capture is unaffected — the live stream
+    /// keeps running and the checkpoint keeps advancing.
     ///
-    /// Undelivered rows of the in-flight chunk are dropped with it. Held-back **log**
-    /// events are not: they belong to the live stream, and discarding them would lose
-    /// change data.
+    /// Undelivered rows of the in-flight chunk are dropped with it. Held-back **log** events are
+    /// not: they belong to the live stream, and discarding them would lose change data.
     ///
     /// # Durability
     ///
-    /// The stop is recorded as an explicit flag in the snapshot state
+    /// The stop is recorded in the snapshot state
     /// ([`IncrementalSnapshotState::stopped`](crate::source::IncrementalSnapshotState::stopped)),
-    /// which becomes durable with the next checkpoint write. A crash before that write
-    /// resumes the snapshot; it can simply be stopped again.
-    ///
-    /// The flag has to be explicit, and inferring it from an empty table list is what made
-    /// this method **silently ineffective across a restart**. A stop clears the per-table
-    /// entries, and the driver seeds one entry per *configured* table on startup — so a
-    /// configured table with no entry looked exactly like a table that had not started, and
-    /// the next deploy re-ran the whole backfill. For a snapshot stopped to take load off a
-    /// production primary that is the opposite of what was asked for, and nothing surfaced
-    /// it.
+    /// which becomes durable with the next checkpoint write. A crash before that write resumes the
+    /// snapshot; it can be stopped again. No checkpoint is forced here, because an operator action
+    /// must not rewrite the stream position.
     ///
     /// A stopped snapshot stays stopped until
     /// [`request_incremental_snapshot`](Self::request_incremental_snapshot) asks for tables
     /// again, which clears the flag.
-    ///
-    /// Forcing a synchronous checkpoint here is still deliberately avoided: it would let an
-    /// operator action rewrite the stream position, which is a worse trade than a rare
-    /// resume of a snapshot that can be stopped again.
     ///
     /// # Errors
     ///
@@ -274,9 +260,13 @@ impl CdcRuntime {
         self.state
     }
 
-    /// Report capabilities for the configured source.
+    /// Report capabilities for the source in use: the registered one, or the configured
+    /// connector.
     pub fn source_capabilities(&self) -> ConnectorCapabilities {
-        self.config.source.capabilities()
+        match &self.source {
+            RuntimeSource::Custom(source) => source.capabilities(),
+            _ => self.config.source.capabilities(),
+        }
     }
 
     /// Report that delivering the batch from the last poll failed and will be retried.
@@ -401,20 +391,12 @@ impl CdcRuntime {
         // 3. The poll loop itself is not turning. Compared against the configured wait
         //    plus a generous multiple, so a slow-but-working poll is not flagged.
         //
-        //    `last_poll_at_ms` is stamped by `poll_event_batch` on **every** return, so
-        //    an empty batch from a quiet source keeps it fresh and this check stays
-        //    silent. What makes it go stale is a poll that never returns (blocked inside
-        //    the source) or an embedder that stopped calling — and the reason names both,
-        //    because from here they are genuinely indistinguishable.
+        // `last_poll_at_ms` is stamped on every return, empty batches included, so it goes stale
+        // only when a poll never returns or the embedder stopped calling. The reason names both:
+        // they cannot be told apart from here. `started_at_ms` covers a runtime never polled.
         //
-        //    Falling back to `started_at_ms` closes the case where `poll_event_batch` was
-        //    never called at all: with `None` this check simply did not run, and a runtime
-        //    that had been `Running` for an hour without a single poll reported `Idle`.
-        // An explicit threshold wins; otherwise derive it from the poll budget. The
-        // derived value scales *up* with the budget and has a floor but no ceiling, so a
-        // deployment with a long poll wait could not shorten its own detection window —
-        // at `max_poll_wait_ms = 60_000` it is six minutes. `CdcRuntime::new` has already
-        // rejected an explicit value that is too small to be meaningful.
+        // An explicit threshold wins: the derived one grows with the poll budget and has no
+        // ceiling. `CdcRuntime::new` rejects an explicit value that is too small.
         let stall_threshold_ms = self
             .config
             .options
@@ -476,21 +458,18 @@ impl CdcRuntime {
             .total_events_polled
             .saturating_sub(self.total_events_committed);
         if uncommitted > 0 {
-            let since_commit = self
+            // From the later of the two: a batch just handed over has not been waiting since
+            // the last commit, which on a quiet source can be hours ago.
+            let waiting = self
                 .last_commit_at_ms
-                .map(|at| now_ms.saturating_sub(at))
-                .unwrap_or(u64::MAX);
-            if since_commit > stall_threshold_ms {
+                .max(self.last_delivery_at_ms)
+                .map_or(0, |at| now_ms.saturating_sub(at));
+            if waiting > stall_threshold_ms {
                 return HealthVerdict::Stalled {
                     cause: StallCause::ConsumerNotAcknowledging,
                     reason: format!(
-                        "{uncommitted} event(s) delivered but not committed, and no commit \
-                         in {}ms; the consumer has stopped acknowledging (call commit_ack)",
-                        if since_commit == u64::MAX {
-                            "any".to_string()
-                        } else {
-                            since_commit.to_string()
-                        }
+                        "{uncommitted} event(s) delivered and none acknowledged for {waiting}ms; \
+                         the consumer has stopped acknowledging (call commit_ack)"
                     ),
                 };
             }
@@ -763,7 +742,7 @@ pub fn write_runtime_metrics_prometheus<W: std::io::Write>(
         if let Some(lag_ms) = admin.replication_lag_ms {
             writeln!(
                 w,
-                "# HELP rustcdc_runtime_replication_lag_ms Estimated replication lag in milliseconds (source event timestamp preferred; poll recency fallback).\n\
+                "# HELP rustcdc_runtime_replication_lag_ms Estimated replication lag in milliseconds (now minus the source timestamp of the last event).\n\
                  # TYPE rustcdc_runtime_replication_lag_ms gauge\n\
                  rustcdc_runtime_replication_lag_ms{{source_type=\"{source_type}\"}} {}",
                 lag_ms

@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+
+{% block head %}
+  {% set title = "Page not found" %}
+  {% set description = "This page does not exist. Start from the rustcdc documentation overview." %}
+  {% set robots = "noindex" %}
+  {% include "partials/head.html" %}
+{% endblock head %}
+
+{% block content %}
+<section class="hero">
+  <div class="wrap">
+    <h1>Page not found</h1>
+    <p class="lede">Start from the <a href="{{ get_url(path='/docs/', trailing_slash=true) }}">documentation overview</a>.</p>
+  </div>
+</section>
+{% endblock content %}

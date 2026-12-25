@@ -106,7 +106,7 @@ async fn a_window_reads_from_the_committed_end_to_the_servers_current_instant() 
     let events = stream.next_events(0).await.expect("poll");
 
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].source.offset, "2000");
+    assert_eq!(events[0].source.offset, "1000-2000:0/1");
     let statements = executor.statements();
     assert!(
         statements[1].contains("AT(TIMESTAMP => TO_TIMESTAMP_LTZ(1000, 9))")
@@ -128,9 +128,10 @@ async fn consecutive_windows_join_without_a_gap_or_an_overlap() {
         ],
     );
 
-    let mut stream = SnowflakeStreamHandle::new(config(), executor.clone(), 1_000).expect("stream");
+    let config = config().with_poll_interval_ms(1);
+    let mut stream = SnowflakeStreamHandle::new(config, executor.clone(), 1_000).expect("stream");
     stream.next_events(0).await.expect("first poll");
-    stream.next_events(0).await.expect("second poll");
+    stream.next_events(100).await.expect("second poll");
 
     let statements = executor.statements();
     let windows: Vec<&String> = statements
@@ -668,4 +669,149 @@ async fn an_excluded_table_cannot_be_snapshotted_by_naming_it_explicitly() {
         Ok(_) => panic!("an excluded table must not be snapshottable on request"),
     };
     assert!(error.to_string().contains("SECRETS"), "got: {error}");
+}
+
+fn inserts(ids: &[&str]) -> Result<SnowflakeResultSet> {
+    Ok(SnowflakeResultSet::new(
+        changes_columns(),
+        ids.iter()
+            .map(|id| vec![cell(id), cell("x"), cell("INSERT"), cell("false"), cell(id)])
+            .collect(),
+    ))
+}
+
+fn runtime(directory: &std::path::Path, executor: Arc<ScriptedExecutor>) -> crate::CdcRuntime {
+    let mut runtime = crate::CdcRuntime::new(crate::RuntimeConfig::new(
+        crate::RuntimeSourceConfig::Disabled,
+        crate::checkpoint::FileCheckpoint::new(directory),
+        crate::schema_history::InMemorySchemaHistory::default(),
+    ))
+    .expect("runtime");
+    let config = config().with_poll_interval_ms(1);
+    runtime.register_source(Box::new(
+        SnowflakeSource::new(config, executor).expect("source"),
+    ));
+    runtime
+}
+
+/// `CHANGES` nets a window as a whole, so a stream resumes at its end only when all of it was
+/// delivered, and at its start otherwise. Both restarts here are crashes: `stop` never runs.
+#[tokio::test]
+async fn a_restarted_runtime_resumes_at_a_window_bound() {
+    let [open, close] = [1_700_000_000_000_000_000, 1_700_000_030_000_000_000];
+    for (committed, resumed_at) in [(3, close), (2, open)] {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let executor =
+            ScriptedExecutor::new(vec![open, open, close], vec![inserts(&["1", "2", "3"])]);
+        let mut first = runtime(directory.path(), executor);
+        first.start().await.expect("start");
+        let batch = first.poll_event_batch().await.expect("poll");
+        assert_eq!(batch.len(), 3);
+        let token = batch.ack_mode().token().expect("token");
+        first
+            .commit_ack(token.accept_prefix(committed).expect("prefix"))
+            .await
+            .expect("commit");
+        drop(first);
+
+        let executor = ScriptedExecutor::new(vec![close + 1], vec![inserts(&[])]);
+        let mut second = runtime(directory.path(), executor.clone());
+        second
+            .start()
+            .await
+            .expect("the stored position is readable");
+        let rest = second.poll_event_batch().await.expect("poll");
+        assert!(rest.is_empty());
+        let statements = executor.statements();
+        let window = statements
+            .iter()
+            .find(|statement| statement.contains("CHANGES"))
+            .expect("a window was read");
+        assert!(
+            window.contains(&format!(
+                "AT(TIMESTAMP => TO_TIMESTAMP_LTZ({resumed_at}, 9))"
+            )),
+            "{committed} of 3 committed: {window}"
+        );
+    }
+}
+
+/// Every event has an offset of its own: consumers deduplicate on it.
+#[tokio::test]
+async fn every_event_of_a_window_has_its_own_offset() {
+    let executor = ScriptedExecutor::new(vec![2_000], vec![inserts(&["1", "2"])]);
+    let mut stream = SnowflakeStreamHandle::new(config(), executor, 1_000).expect("stream");
+    let events = stream.next_events(0).await.expect("poll");
+    let offsets: Vec<&str> = events.iter().map(|e| e.source.offset.as_str()).collect();
+    assert_eq!(offsets, ["1000-2000:0/2", "1000-2000:1/2"]);
+}
+
+/// Each poll is a billed query per table, so the interval binds however often the caller asks.
+#[tokio::test]
+async fn windows_open_no_more_often_than_the_poll_interval() {
+    let executor = ScriptedExecutor::new(vec![2_000, 3_000], vec![inserts(&[]), inserts(&[])]);
+    let config = config().with_poll_interval_ms(300);
+    let mut stream = SnowflakeStreamHandle::new(config, executor.clone(), 1_000).expect("stream");
+    stream.next_events(10).await.expect("the first at once");
+    let first = executor.statements().len();
+    for _ in 0..5 {
+        stream.next_events(10).await.expect("not due");
+    }
+    assert_eq!(executor.statements().len(), first);
+    stream.next_events(5_000).await.expect("due");
+    assert_eq!(executor.statements().len(), first * 2);
+}
+
+/// A snapshot that stopped half way goes on from its cursor, at the instant it began, and the
+/// stream starts there too.
+#[tokio::test]
+async fn an_interrupted_snapshot_resumes_from_its_checkpoint() {
+    use crate::checkpoint::{Checkpoint, InMemoryCheckpoint};
+
+    let ids = |ids: &[&str]| {
+        Ok(SnowflakeResultSet::new(
+            vec!["ID".into()],
+            ids.iter().map(|id| vec![cell(id)]).collect(),
+        ))
+    };
+    let executor = ScriptedExecutor::new(vec![5_000], vec![ids(&["1", "2"])]);
+    let mut source = SnowflakeSource::new(config(), executor).expect("source");
+    assert!(source.capabilities().snapshot_checkpoint_resume);
+    let mut snapshot = source.start_snapshot(&["ORDERS"]).await.expect("snapshot");
+    snapshot.next_chunk(2).await.expect("chunk");
+    let mut checkpoint = InMemoryCheckpoint::default();
+    snapshot.checkpoint(&mut checkpoint, 2).await.expect("save");
+    let saved = checkpoint.load().await.expect("load").expect("saved");
+    assert_eq!(saved.source_type(), "snowflake_snapshot");
+
+    let executor = ScriptedExecutor::new(vec![9_000], vec![ids(&["3"])]);
+    let mut source = SnowflakeSource::new(config(), executor.clone()).expect("source");
+    let mut resumed = source
+        .start_snapshot_from_checkpoint(&["ORDERS"], Some(saved.as_ref()))
+        .await
+        .expect("resume");
+    let rest = resumed.next_chunk(2).await.expect("chunk");
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].source.offset, "5000:2");
+    let statement = &executor.statements()[0];
+    assert!(
+        statement.contains("TO_TIMESTAMP_LTZ(5000, 9)") && statement.contains("> ('2')"),
+        "{statement}"
+    );
+    let start = resumed.stream_start().expect("a stream start");
+    assert_eq!(start.source_type(), "snowflake");
+    let start = SnowflakeOffset::from_bytes(&start.encode().expect("encode")).expect("offset");
+    assert_eq!(start.window_end_nanos, 5_000);
+
+    let mut elsewhere = SnowflakeSource::new(
+        SnowflakeSourceConfig::new("OTHER", "PUBLIC")
+            .with_tables(["ORDERS"])
+            .with_primary_key("ORDERS", ["ID"]),
+        executor,
+    )
+    .expect("source");
+    let refused = elsewhere
+        .start_snapshot_from_checkpoint(&["ORDERS"], Some(saved.as_ref()))
+        .await;
+    assert!(matches!(refused, Err(Error::CheckpointError(_))));
 }

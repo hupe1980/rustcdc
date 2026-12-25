@@ -85,9 +85,8 @@ pub(crate) async fn execute_event_loop(
         // rustcdc itself at the top of `poll_event_batch`, so there is nothing to drain
         // here.
         //
-        // `poll_event_batch` is not cancel-safe — racing it drops events that have left
-        // the source's buffer — so commands are serviced between polls, upstream, under
-        // the guarantee its `# Cancel safety` section documents.
+        // A cancelled poll loses nothing but reopens the source, so only arms that end the
+        // loop may win against it.
 
         tracing::trace!(loop_iteration, "event loop: entering select");
         tokio::select! {

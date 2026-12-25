@@ -1,6 +1,6 @@
 //! Internal parsing helpers for DDL statement analysis.
 
-use super::SchemaDiffOperation;
+use super::{DdlDialect, SchemaDiffOperation};
 use crate::schema_history::ColumnDef;
 
 /// Case-insensitive ASCII search returning an offset into `haystack` **itself**.
@@ -119,6 +119,8 @@ pub(crate) fn is_column_clause_candidate(raw: &str) -> bool {
             | "SPATIAL"
             | "PARTITION"
             | "DEFAULT"
+            | "LIKE"
+            | "SELECT"
     )
 }
 
@@ -270,41 +272,6 @@ pub(crate) fn split_sql_clauses(input: &str) -> Vec<String> {
     out
 }
 
-pub(crate) fn split_alter_table_clauses(input: &str) -> Option<&str> {
-    let mut in_quote: Option<char> = None;
-
-    for (idx, ch) in input.char_indices() {
-        match in_quote {
-            Some('"') => {
-                if ch == '"' {
-                    in_quote = None;
-                }
-            }
-            Some('`') => {
-                if ch == '`' {
-                    in_quote = None;
-                }
-            }
-            Some(']') => {
-                if ch == ']' {
-                    in_quote = None;
-                }
-            }
-            _ => match ch {
-                '"' => in_quote = Some('"'),
-                '`' => in_quote = Some('`'),
-                '[' => in_quote = Some(']'),
-                c if c.is_whitespace() => {
-                    return Some(input[idx..].trim_start());
-                }
-                _ => {}
-            },
-        }
-    }
-
-    None
-}
-
 pub(crate) fn strip_optional_keyword<'a>(input: &'a str, keyword: &str) -> &'a str {
     let trimmed = input.trim_start();
     // `split_at_checked` rather than a length test plus `split_at`: the length test admits an
@@ -328,17 +295,6 @@ pub(crate) fn strip_optional_keyword<'a>(input: &'a str, keyword: &str) -> &'a s
     }
 }
 
-pub(crate) fn strip_alter_target_modifiers(mut input: &str) -> &str {
-    loop {
-        let stripped_only = strip_optional_keyword(input, "ONLY");
-        let stripped_if_exists = strip_optional_keyword(stripped_only, "IF EXISTS");
-        if stripped_if_exists == input {
-            break input;
-        }
-        input = stripped_if_exists;
-    }
-}
-
 /// Helper function to extract schema-qualified table name from a DDL statement.
 ///
 /// Handles both quoted and unquoted identifiers across different databases.
@@ -353,7 +309,7 @@ pub fn extract_qualified_name_with_default(
 ) -> Option<(String, String)> {
     let sql = sql.trim();
 
-    let parts = split_qualified_identifier_parts(sql);
+    let (parts, _) = split_qualified_name(sql);
     match parts.as_slice() {
         [] => None,
         [table] => Some((default_schema.to_string(), normalize_identifier(table))),
@@ -369,143 +325,298 @@ pub fn extract_qualified_name_with_default(
     }
 }
 
-pub(crate) fn split_qualified_identifier_parts(sql: &str) -> Vec<String> {
+/// The dotted name at the start of `sql`, quoting kept, and what follows it. No parts when
+/// there is no name or one part of it is empty.
+pub(crate) fn split_qualified_name(sql: &str) -> (Vec<String>, &str) {
     let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut quote_state: Option<char> = None;
-    let mut chars = sql.trim().chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match quote_state {
-            Some('"') => {
-                current.push(ch);
-                if ch == '"' {
-                    if chars.peek() == Some(&'"') {
-                        current.push(chars.next().unwrap());
-                    } else {
-                        quote_state = None;
-                    }
-                }
+    let mut rest = sql.trim_start();
+    loop {
+        let (part, after) = match rest.chars().next() {
+            Some(open @ ('"' | '`' | '[')) => {
+                let close = if open == '[' { ']' } else { open };
+                let Some((part, after)) = extract_quoted_identifier(rest, close) else {
+                    return (Vec::new(), rest);
+                };
+                let after = &rest[rest.len() - after.len()..];
+                (part, after)
             }
-            Some('`') => {
-                current.push(ch);
-                if ch == '`' {
-                    if chars.peek() == Some(&'`') {
-                        current.push(chars.next().unwrap());
-                    } else {
-                        quote_state = None;
-                    }
-                }
+            _ => {
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || matches!(c, '.' | '(' | ')' | ',' | ';'))
+                    .unwrap_or(rest.len());
+                (rest[..end].to_string(), &rest[end..])
             }
-            Some('[') => {
-                current.push(ch);
-                if ch == ']' {
-                    if chars.peek() == Some(&']') {
-                        current.push(chars.next().unwrap());
-                    } else {
-                        quote_state = None;
-                    }
-                }
-            }
-            _ => match ch {
-                '"' | '`' => {
-                    quote_state = Some(ch);
-                    current.push(ch);
-                }
-                '[' => {
-                    quote_state = Some('[');
-                    current.push(ch);
-                }
-                '.' => {
-                    let part = current.trim();
-                    if part.is_empty() {
-                        return Vec::new();
-                    }
-                    parts.push(part.to_string());
-                    current.clear();
-                }
-                '(' | ',' | ';' if current.trim().is_empty() => break,
-                ch if ch.is_whitespace() => {
-                    if quote_state.is_none() {
-                        break;
-                    }
-                    current.push(ch);
-                }
-                _ => current.push(ch),
-            },
+        };
+        if part.is_empty() {
+            return (Vec::new(), rest);
+        }
+        parts.push(part);
+        rest = after.trim_start();
+        match rest.strip_prefix('.') {
+            Some(after_dot) => rest = after_dot.trim_start(),
+            None => return (parts, rest),
         }
     }
+}
 
-    let part = current.trim();
-    if !part.is_empty() {
-        parts.push(part.to_string());
+/// `sql` with the content of every quoted region replaced by `x`, byte for byte, so that
+/// structure can be searched for without matching inside a name, a default or a comment text.
+fn mask_quoted(sql: &str) -> String {
+    let mut masked = String::with_capacity(sql.len());
+    let mut close: Option<char> = None;
+    let mut chars = sql.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match close {
+            None => {
+                close = match ch {
+                    '"' | '\'' | '`' => Some(ch),
+                    '[' => Some(']'),
+                    _ => None,
+                };
+                masked.push(ch);
+            }
+            Some(end) if ch == end => {
+                if chars.peek() == Some(&end) {
+                    chars.next();
+                    masked.push_str("xx");
+                } else {
+                    close = None;
+                    masked.push(ch);
+                }
+            }
+            Some(_) => {
+                masked.extend(std::iter::repeat_n('x', ch.len_utf8()));
+                if ch == '\\'
+                    && matches!(close, Some('"' | '\''))
+                    && let Some(escaped) = chars.next()
+                {
+                    masked.extend(std::iter::repeat_n('x', escaped.len_utf8()));
+                }
+            }
+        }
     }
+    masked
+}
 
-    parts
+/// The content of the first top-level parenthesised list in `sql`.
+fn first_parenthesised(sql: &str) -> Option<&str> {
+    let masked = mask_quoted(sql);
+    let start = masked.find('(')?;
+    let mut depth = 0usize;
+    for (offset, byte) in masked[start..].bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&sql[start + 1..start + offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Remove comments outside quotes, and unwrap MySQL's versioned comments (`/*!40005 x */`,
+/// `/*M!100401 x */`), whose content the server executes.
+pub(crate) fn strip_comments(dialect: DdlDialect, sql: &str) -> String {
+    let mysql = dialect == DdlDialect::Mysql;
+    let mut out = String::with_capacity(sql.len());
+    let mut quote: Option<char> = None;
+    let mut versioned = false;
+    let mut rest = sql;
+    while let Some(ch) = rest.chars().next() {
+        let mut keep = ch.len_utf8();
+        if let Some(close) = quote {
+            if ch == '\\' && matches!(close, '"' | '\'') {
+                keep += rest[1..].chars().next().map_or(0, char::len_utf8);
+            } else if ch == close {
+                // A doubled quote closes and reopens, which keeps the same text.
+                quote = None;
+            }
+        } else if versioned && rest.starts_with("*/") {
+            versioned = false;
+            out.push(' ');
+            rest = &rest[2..];
+            continue;
+        } else if let Some(body) = rest
+            .strip_prefix("/*!")
+            .or_else(|| rest.strip_prefix("/*M!"))
+            .filter(|_| mysql)
+        {
+            versioned = true;
+            rest = body.trim_start_matches(|c: char| c.is_ascii_digit());
+            continue;
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            out.push(' ');
+            rest = body.split_once("*/").map_or("", |(_, after)| after);
+            continue;
+        } else if (mysql && ch == '#')
+            || rest
+                .strip_prefix("--")
+                .is_some_and(|after| !mysql || after.chars().next().is_none_or(char::is_whitespace))
+        {
+            out.push(' ');
+            rest = rest.find('\n').map_or("", |end| &rest[end..]);
+            continue;
+        } else {
+            quote = match ch {
+                '"' | '\'' | '`' => Some(ch),
+                '[' if dialect == DdlDialect::SqlServer => Some(']'),
+                _ => None,
+            };
+        }
+        out.push_str(&rest[..keep]);
+        rest = &rest[keep..];
+    }
+    out
+}
+
+/// What a table statement does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableVerb {
+    Create,
+    Alter,
+    Drop,
+    Truncate,
+    Rename,
+}
+
+/// The head of a statement about tables: what it does, which tables it names, and the text
+/// after the names.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TableStatement<'a> {
+    pub(crate) verb: TableVerb,
+    /// `(schema, table)`, in statement order without repeats. A rename names both sides.
+    pub(crate) tables: Vec<(Option<String>, String)>,
+    pub(crate) body: &'a str,
+}
+
+/// Consume `keyword` at the start of `input` if it stands there as a whole word.
+fn eat(input: &mut &str, keyword: &str) -> bool {
+    let Some(rest) = strip_prefix_ascii_ci(input.trim_start(), keyword) else {
+        return false;
+    };
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+    {
+        return false;
+    }
+    *input = rest;
+    true
+}
+
+/// Read the head of a `CREATE`/`ALTER`/`DROP`/`TRUNCATE`/`RENAME TABLE` statement.
+///
+/// `sql` has no comments ([`strip_comments`]). `None` for every other statement, temporary
+/// tables included: those are never captured.
+pub(crate) fn parse_table_statement(sql: &str) -> Option<TableStatement<'_>> {
+    let mut input = sql;
+    let verb = if eat(&mut input, "CREATE") {
+        if eat(&mut input, "OR") {
+            eat(&mut input, "REPLACE");
+        }
+        eat(&mut input, "UNLOGGED");
+        TableVerb::Create
+    } else if eat(&mut input, "ALTER") {
+        eat(&mut input, "ONLINE");
+        eat(&mut input, "IGNORE");
+        TableVerb::Alter
+    } else if eat(&mut input, "DROP") {
+        TableVerb::Drop
+    } else if eat(&mut input, "TRUNCATE") {
+        TableVerb::Truncate
+    } else if eat(&mut input, "RENAME") {
+        TableVerb::Rename
+    } else {
+        return None;
+    };
+    let named =
+        eat(&mut input, "TABLE") || (verb != TableVerb::Create && eat(&mut input, "TABLES"));
+    if !named && verb != TableVerb::Truncate {
+        return None;
+    }
+    if eat(&mut input, "IF") {
+        eat(&mut input, "NOT");
+        eat(&mut input, "EXISTS");
+    }
+    eat(&mut input, "ONLY");
+
+    let mut tables = Vec::new();
+    loop {
+        let (parts, rest) = split_qualified_name(input);
+        let table = normalize_identifier(parts.last()?);
+        let schema = parts
+            .len()
+            .checked_sub(2)
+            .map(|index| normalize_identifier(&parts[index]));
+        if table.is_empty() || schema.as_deref() == Some("") {
+            return None;
+        }
+        if !tables.contains(&(schema.clone(), table.clone())) {
+            tables.push((schema, table));
+        }
+        input = rest;
+        // MariaDB allows `WAIT n`/`NOWAIT` between the old name and `TO`.
+        if verb == TableVerb::Rename {
+            if eat(&mut input, "WAIT") {
+                input = input
+                    .trim_start()
+                    .trim_start_matches(|c: char| c.is_ascii_digit());
+            }
+            eat(&mut input, "NOWAIT");
+            if eat(&mut input, "TO") {
+                continue;
+            }
+        }
+        match input.trim_start().strip_prefix(',') {
+            Some(next)
+                if matches!(
+                    verb,
+                    TableVerb::Drop | TableVerb::Rename | TableVerb::Truncate
+                ) =>
+            {
+                input = next;
+            }
+            _ => break,
+        }
+    }
+    Some(TableStatement {
+        verb,
+        tables,
+        body: input.trim_start(),
+    })
 }
 
 /// Extract primary keys from a CREATE TABLE statement.
 pub fn extract_primary_keys(sql: &str) -> Vec<String> {
-    let mut pks = Vec::new();
-
-    if let Some(pk_start) = find_ascii_ci(sql, "PRIMARY KEY") {
-        let after_pk = &sql[pk_start + "PRIMARY KEY".len()..];
-        let after_pk_trimmed = after_pk.trim_start();
-        if after_pk_trimmed.starts_with('(')
-            && let Some(paren_end) = after_pk_trimmed.find(')')
-        {
-            let pk_cols = &after_pk_trimmed[1..paren_end];
-            for col in pk_cols.split(',') {
-                let col_name = normalize_identifier(col.trim());
-                if !col_name.is_empty() {
-                    pks.push(col_name);
-                }
-            }
-            return pks;
+    let Some(definitions) = first_parenthesised(sql) else {
+        return Vec::new();
+    };
+    let mut inline = Vec::new();
+    for clause in split_sql_clauses(definitions) {
+        let masked = mask_quoted(&clause);
+        let Some(at) = find_ascii_ci(&masked, "PRIMARY KEY") else {
+            continue;
+        };
+        if !is_column_clause_candidate(&clause) {
+            // `[CONSTRAINT name] PRIMARY KEY [...] (a, b(10), c DESC)`: a table constraint.
+            return first_parenthesised(&clause[at..])
+                .map(split_sql_clauses)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|column| extract_first_identifier(column))
+                .map(|(name, _)| normalize_identifier(&name))
+                .collect();
+        }
+        if let Some((name, _)) = extract_first_identifier(&clause) {
+            inline.push(normalize_identifier(&name));
         }
     }
-
-    if let Some(start) = sql.find('(')
-        && let Some(end) = sql.rfind(')')
-    {
-        let col_defs = &sql[start + 1..end];
-        let mut depth = 0;
-        let mut current = String::new();
-
-        for ch in col_defs.chars() {
-            match ch {
-                '(' => {
-                    depth += 1;
-                    current.push(ch);
-                }
-                ')' => {
-                    depth -= 1;
-                    current.push(ch);
-                }
-                ',' if depth == 0 => {
-                    maybe_push_inline_primary_key(&current, &mut pks);
-                    current.clear();
-                }
-                _ => current.push(ch),
-            }
-        }
-
-        maybe_push_inline_primary_key(&current, &mut pks);
-    }
-
-    pks
-}
-
-pub(crate) fn maybe_push_inline_primary_key(column_def: &str, pks: &mut Vec<String>) {
-    if !column_def.to_uppercase().contains("PRIMARY KEY") {
-        return;
-    }
-    if let Some(col_name_raw) = column_def.split_whitespace().next() {
-        let col_name = normalize_identifier(col_name_raw);
-        if !col_name.is_empty() {
-            pks.push(col_name);
-        }
-    }
+    inline
 }
 
 /// Helper to normalize SQL identifiers (remove quotes, lowercase if unquoted).
@@ -537,12 +648,7 @@ pub fn normalize_identifier(ident: &str) -> String {
 pub fn extract_columns_from_create(sql: &str) -> Vec<ColumnDef> {
     let mut columns = Vec::new();
 
-    // Find content between first ( and last )
-    if let Some(start) = sql.find('(')
-        && let Some(end) = sql.rfind(')')
-    {
-        let content = &sql[start + 1..end];
-
+    if let Some(content) = first_parenthesised(sql) {
         for clause in split_sql_clauses(content) {
             let trimmed = clause.trim();
             if is_column_clause_candidate(trimmed)
@@ -568,7 +674,7 @@ pub(crate) fn parse_simple_column(def: &str) -> Option<ColumnDef> {
     let data_type = tokens[1]
         .trim_matches(|c: char| c == ';' || c == ',')
         .to_uppercase();
-    let nullable = !def.to_uppercase().contains("NOT NULL");
+    let nullable = find_ascii_ci(&mask_quoted(def), "NOT NULL").is_none();
 
     Some(ColumnDef {
         name,
@@ -585,7 +691,7 @@ pub(crate) fn parse_enhanced_column(def: &str) -> Option<ColumnDef> {
     let (name, rest) = extract_first_identifier(def)?;
     let name = normalize_identifier(&name);
 
-    let upper_def = def.to_uppercase();
+    let upper_def = mask_quoted(def).to_ascii_uppercase();
 
     // Check for generated/computed column indicators (stop parsing type for these)
     if upper_def.contains(" GENERATED ALWAYS AS ")
@@ -605,7 +711,7 @@ pub(crate) fn parse_enhanced_column(def: &str) -> Option<ColumnDef> {
     let (data_type, rest) = extract_column_type(rest)?;
 
     // Check for NOT NULL / UNIQUE / PRIMARY KEY
-    let nullable = !rest.to_uppercase().contains("NOT NULL");
+    let nullable = find_ascii_ci(&mask_quoted(&rest), "NOT NULL").is_none();
 
     Some(ColumnDef {
         name,
@@ -669,41 +775,17 @@ pub(crate) fn extract_quoted_identifier(input: &str, closing: char) -> Option<(S
 
 pub(crate) fn extract_column_type(input: &str) -> Option<(String, String)> {
     let input = input.trim_start();
-    if input.is_empty() {
-        return None;
-    }
-
-    let mut type_str = String::new();
-    let mut paren_depth = 0;
-    let mut end_idx = 0;
-
-    for (i, ch) in input.chars().enumerate() {
-        match ch {
-            '(' => {
-                paren_depth += 1;
-                type_str.push(ch);
+    let mut depth = 0usize;
+    let end = mask_quoted(input)
+        .char_indices()
+        .find(|(_, ch)| {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
             }
-            ')' => {
-                paren_depth -= 1;
-                type_str.push(ch);
-            }
-            ' ' if paren_depth == 0 => {
-                end_idx = i;
-                break;
-            }
-            ',' | ';' if paren_depth == 0 => {
-                end_idx = i;
-                break;
-            }
-            _ => type_str.push(ch),
-        }
-        end_idx = i + 1;
-    }
-
-    if type_str.is_empty() {
-        return None;
-    }
-
-    let remaining = input[end_idx..].to_string();
-    Some((type_str, remaining))
+            depth == 0 && (ch.is_whitespace() || matches!(ch, ',' | ';'))
+        })
+        .map_or(input.len(), |(index, _)| index);
+    (end > 0).then(|| (input[..end].to_string(), input[end..].to_string()))
 }

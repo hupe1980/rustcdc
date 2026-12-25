@@ -59,6 +59,9 @@ pub enum DdlOperation {
     AlterTable,
     /// `DROP TABLE`.
     DropTable,
+    /// `RENAME TABLE`. One statement is reported once per name, old and new; it carries no
+    /// resulting schema and does not change the schema history.
+    RenameTable,
 }
 
 /// Normalized ALTER TABLE schema-diff operations for replay-grade metadata.
@@ -108,6 +111,7 @@ impl DdlOperation {
             Self::CreateTable => "CREATE_TABLE",
             Self::AlterTable => "ALTER_TABLE",
             Self::DropTable => "DROP_TABLE",
+            Self::RenameTable => "RENAME_TABLE",
         }
     }
 }
@@ -149,7 +153,7 @@ impl ParsedDdlStatement {
 /// Metadata about a DDL statement captured from the source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedDdl {
-    /// The type of DDL: CREATE_TABLE, ALTER_TABLE, DROP_TABLE, etc.
+    /// The type of DDL: `CREATE_TABLE`, `ALTER_TABLE`, `DROP_TABLE` or `RENAME_TABLE`.
     pub ddl_type: String,
     /// Schema name (namespace) affected by the DDL.
     pub schema: String,
@@ -198,7 +202,7 @@ impl CapturedDdl {
     }
 
     /// The identity the schema history records this statement under: the source `offset` it
-    /// was read at.
+    /// was read at, and its table, because one statement can name several.
     ///
     /// `record_ddl` is idempotent on it, and the offset is stable under at-least-once replay —
     /// a crash between recording the DDL and committing the checkpoint replays the event, and
@@ -208,7 +212,7 @@ impl CapturedDdl {
     /// `shape:<schema>.<table>:<offset>` for the same reason.
     #[must_use]
     pub fn history_identity(&self, offset: &str) -> String {
-        offset.to_string()
+        format!("{offset}#ddl={}.{}", self.schema, self.table)
     }
 
     /// The table shape this statement leaves, as rows carry it ([`Event::shape`]).
@@ -317,40 +321,71 @@ pub trait DdlExtractor: Send + Sync {
 }
 
 /// Parse a source statement into a normalized DDL shape for a specific dialect.
+///
+/// The first table only; [`parse_ddl_statements`] returns one entry per table named.
 pub fn parse_ddl_statement(dialect: DdlDialect, statement: &str) -> Option<ParsedDdlStatement> {
-    let statement = statement.trim().to_string();
-    let upper = statement.to_uppercase();
+    parse_ddl_statements(dialect, None, statement)
+        .into_iter()
+        .next()
+}
 
-    let operation = if upper.starts_with("CREATE TABLE") {
-        DdlOperation::CreateTable
-    } else if upper.starts_with("ALTER TABLE") {
-        DdlOperation::AlterTable
-    } else if upper.starts_with("DROP TABLE") {
-        DdlOperation::DropTable
-    } else {
-        return None;
+/// Parse a source statement into one normalized DDL shape per table it names.
+///
+/// `DROP TABLE a, b` names two tables; `RENAME TABLE a TO b` names both sides. `default_schema`
+/// qualifies a bare name: the session's database, where the source reports it. Empty for a
+/// statement that is not table DDL, and for one on a temporary table.
+pub fn parse_ddl_statements(
+    dialect: DdlDialect,
+    default_schema: Option<&str>,
+    statement: &str,
+) -> Vec<ParsedDdlStatement> {
+    let text = strip_comments(dialect, statement);
+    let Some(head) = parse_table_statement(&text) else {
+        return Vec::new();
     };
+    let operation = match head.verb {
+        TableVerb::Create => DdlOperation::CreateTable,
+        TableVerb::Alter => DdlOperation::AlterTable,
+        TableVerb::Drop => DdlOperation::DropTable,
+        TableVerb::Rename => DdlOperation::RenameTable,
+        TableVerb::Truncate => return Vec::new(),
+    };
+    let schema_diff = (operation == DdlOperation::AlterTable)
+        .then(|| alter_table_diff(head.body))
+        .flatten();
+    head.tables
+        .iter()
+        .map(|(schema, table)| {
+            let schema = schema
+                .as_deref()
+                .or(default_schema)
+                .unwrap_or(dialect.default_schema())
+                .to_string();
+            ParsedDdlStatement {
+                dialect,
+                operation,
+                result_schema: (operation == DdlOperation::CreateTable)
+                    .then(|| created_table_schema(&schema, table, head.body))
+                    .flatten(),
+                schema,
+                table: table.clone(),
+                statement: statement.trim().to_string(),
+                schema_diff: schema_diff.clone(),
+            }
+        })
+        .collect()
+}
 
-    let (schema, table) = parse_schema_table_for_dialect(dialect, &statement)?;
-    let result_schema = match operation {
-        DdlOperation::CreateTable => parse_create_table_schema_for_dialect(dialect, &statement),
-        DdlOperation::AlterTable => None,
-        DdlOperation::DropTable => None,
-    };
-    let schema_diff = match operation {
-        DdlOperation::AlterTable => parse_alter_table_diff_for_dialect(dialect, &statement),
-        _ => None,
-    };
-
-    Some(ParsedDdlStatement {
-        dialect,
-        operation,
-        schema,
-        table,
-        statement,
-        result_schema,
-        schema_diff,
-    })
+/// The tables a `TRUNCATE [TABLE]` statement names, `None` for any other statement.
+#[cfg(feature = "mysql")]
+pub(crate) fn parse_truncate_targets(
+    dialect: DdlDialect,
+    statement: &str,
+) -> Option<Vec<(Option<String>, String)>> {
+    let text = strip_comments(dialect, statement);
+    parse_table_statement(&text)
+        .filter(|head| head.verb == TableVerb::Truncate)
+        .map(|head| head.tables)
 }
 
 /// Extract a captured DDL object from a source statement using a dialect parser.
@@ -358,76 +393,48 @@ pub fn extract_captured_ddl(dialect: DdlDialect, message: &str) -> Option<Captur
     parse_ddl_statement(dialect, message).map(ParsedDdlStatement::into_captured)
 }
 
-/// Parse schema/table names from CREATE/ALTER/DROP TABLE statements for a dialect.
+/// Parse schema/table names from CREATE/ALTER/DROP/RENAME TABLE statements for a dialect.
 pub fn parse_schema_table_for_dialect(
     dialect: DdlDialect,
     statement: &str,
 ) -> Option<(String, String)> {
-    let upper = statement.to_uppercase();
-
-    let target = if upper.starts_with("CREATE TABLE") {
-        statement[12..].trim_start()
-    } else if upper.starts_with("ALTER TABLE") {
-        let mut target = statement[11..].trim_start();
-        target = strip_alter_target_modifiers(target);
-        target
-    } else if upper.starts_with("DROP TABLE") {
-        let after_drop = statement[10..].trim_start();
-        if after_drop.to_uppercase().starts_with("IF EXISTS") {
-            after_drop[9..].trim_start()
-        } else {
-            after_drop
-        }
-    } else {
-        return None;
-    };
-
-    extract_qualified_name_with_default(target, dialect.default_schema())
+    parse_ddl_statement(dialect, statement).map(|parsed| (parsed.schema, parsed.table))
 }
 
-/// Parse a CREATE/ALTER statement into a normalized schema model for a dialect.
+/// Parse a CREATE statement into a normalized schema model for a dialect.
+///
+/// `None` for every other statement, and for a `CREATE TABLE` that lists no columns
+/// (`LIKE other`, `AS SELECT ...`).
 pub fn parse_create_table_schema_for_dialect(
     dialect: DdlDialect,
     statement: &str,
 ) -> Option<TableSchema> {
-    let (schema, table) = parse_schema_table_for_dialect(dialect, statement)?;
-    let upper = statement.trim_start().to_uppercase();
+    parse_ddl_statement(dialect, statement)?.result_schema
+}
 
-    // ALTER statements do not provide a full table snapshot in this parser path.
-    // Callers must rely on schema_diff metadata or an external introspection step.
-    if upper.starts_with("ALTER TABLE") {
-        return None;
-    }
-
-    let columns = extract_columns_from_create(statement);
-    let primary_keys = extract_primary_keys(statement);
-
+fn created_table_schema(schema: &str, table: &str, body: &str) -> Option<TableSchema> {
+    let columns = body
+        .starts_with('(')
+        .then(|| extract_columns_from_create(body))
+        .filter(|columns| !columns.is_empty())?;
     Some(TableSchema {
-        schema,
-        table,
+        schema: schema.to_string(),
+        table: table.to_string(),
         columns,
-        primary_keys,
+        primary_keys: extract_primary_keys(body),
         version: 0,
     })
 }
 
 /// Parse ALTER TABLE clauses into normalized schema-diff operations.
 pub fn parse_alter_table_diff_for_dialect(
-    _dialect: DdlDialect,
+    dialect: DdlDialect,
     statement: &str,
 ) -> Option<SchemaDiff> {
-    let upper = statement.to_uppercase();
-    if !upper.starts_with("ALTER TABLE") {
-        return None;
-    }
+    parse_ddl_statement(dialect, statement)?.schema_diff
+}
 
-    let after_alter = strip_alter_target_modifiers(statement[11..].trim_start());
-
-    let clauses = split_alter_table_clauses(after_alter)?;
-    if clauses.is_empty() {
-        return None;
-    }
-
+fn alter_table_diff(clauses: &str) -> Option<SchemaDiff> {
     let mut operations = Vec::new();
     for clause in split_sql_clauses(clauses) {
         if let Some(op) = parse_alter_clause(&clause) {

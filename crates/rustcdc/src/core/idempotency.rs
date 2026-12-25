@@ -11,52 +11,29 @@ use crate::core::{Error, Event, FingerprintError, Result};
 
 /// Sliding-window guard that suppresses duplicate event deliveries.
 ///
-/// This helper is intended for sink-side consumers that need to absorb replay
-/// without requiring exactly-once source semantics.
+/// This helper is intended for sink-side consumers that need to absorb replay without requiring
+/// exactly-once source semantics.
 ///
-/// # Safety property: it never suppresses what it cannot prove is a duplicate
+/// # It never suppresses what it cannot prove is a duplicate
 ///
-/// The fingerprint is content-derived, so two genuinely distinct rows that happen
-/// to be byte-identical also hash identically. That is not hypothetical: an audit
-/// or event-log table with no primary key can legitimately contain
-/// `INSERT INTO pings VALUES ('ok'), ('ok')`, and on a connector that does not
-/// supply intra-transaction sequencing both rows share one source offset. A naive
-/// guard drops the second row and the checkpoint advances past it — permanent,
-/// silent, unlogged data loss, in the component whose job is to *protect* delivery.
+/// The fingerprint is content-derived, so two distinct rows that happen to be byte-identical hash
+/// identically: `INSERT INTO pings VALUES ('ok'), ('ok')` on a table without a primary key, from a
+/// connector without intra-transaction sequencing. Dropping the second would lose it silently.
 ///
-/// The guard therefore suppresses only events it can identify: those carrying
-/// transaction metadata (`tx_id` + `event_index`) or a resolvable primary-key
-/// value. Everything else passes through and is counted in
-/// [`EventIdempotencyGuard::unidentifiable_passthrough_count`]. Passing a duplicate
-/// through is at-least-once — the guarantee the pipeline already documents — while
-/// dropping a distinct row is not recoverable by any downstream consumer.
+/// The guard therefore suppresses only events it can identify: those carrying transaction metadata
+/// (`tx_id` + `event_index`) or a resolvable primary-key value. Everything else passes through and
+/// is counted in
+/// [`EventIdempotencyGuard::unidentifiable_passthrough_count`].
 ///
-/// # The fingerprint is 128 bits, because a match is acted on irreversibly
+/// The fingerprint has 128 bits, because a collision would be the same silent loss.
 ///
-/// A match makes the guard drop the event and let the checkpoint advance past it, so a hash
-/// collision is the same silent loss this type exists to prevent. 64 bits left that reachable
-/// as the window grew — and the window is the knob operators are told to raise when
-/// [`eviction_count`](EventIdempotencyGuard::eviction_count) climbs. At 128 it is not.
+/// # A deliberate re-read is not a duplicate
 ///
-/// # A deliberate re-read is not a duplicate, and the fingerprint has to say so
-///
-/// The same reasoning has a second edge, and it is subtler because the event really is
-/// byte-identical. A snapshot `Read` event's offset identifies the **row**, not a log
-/// position, so re-reading an unchanged row produces the same fingerprint — and an
-/// operator who re-requests a snapshot then gets `enqueued: 1` and no rows, because this
-/// guard drops every one of them as a replay. The guard whose job is to protect delivery
-/// discards the delivery that was asked for, silently.
-///
-/// What distinguishes the two cases is *which snapshot attempt* produced the row, so
+/// A snapshot `Read` event's offset identifies the **row**, not a log position, so an unchanged row
+/// read again on request would look like a replay.
 /// [`IncrementalSnapshotState::generation`](crate::source::IncrementalSnapshotState::generation)
-/// is part of the synthetic offset. A chunk re-read after a mid-snapshot reconnect keeps its
-/// generation and is still deduplicated; a new request starts a generation whose rows cannot
-/// collide with the previous one's.
-///
-/// The dependency runs the other way from how it looks: this guard does not know about
-/// snapshots, and the driver is responsible for making distinct reads distinguishable. Anything
-/// that changes the snapshot offset format has to preserve that, which is what
-/// `a_re_snapshotted_row_survives_the_idempotency_guard` pins.
+/// is therefore part of that offset: a chunk re-read after a reconnect keeps its generation and is
+/// deduplicated, and a new request starts one whose rows cannot collide with the previous one's.
 #[derive(Debug, Clone)]
 pub struct EventIdempotencyGuard {
     capacity: usize,
@@ -139,6 +116,36 @@ impl EventIdempotencyGuard {
         Ok(true)
     }
 
+    /// Whether `event` is in neither the window, `queued`, nor `batch`; adds it to `batch`.
+    ///
+    /// Unlike [`should_process`](Self::should_process) this does not enter it into the window:
+    /// the runtime does that with [`record`](Self::record), once the event cannot be lost.
+    pub(crate) fn is_new(
+        &mut self,
+        event: &Event,
+        queued: &Fingerprints,
+        batch: &mut Fingerprints,
+    ) -> Result<bool> {
+        if self.ttl_ms.is_some() {
+            self.prune_expired(now_millis());
+        }
+        if !event_is_identifiable(event) {
+            self.unidentifiable_passthrough = self.unidentifiable_passthrough.saturating_add(1);
+            return Ok(true);
+        }
+        let fingerprint = fingerprint_event_transient(event)?;
+        Ok(!self.seen.contains_key(&fingerprint)
+            && !queued.0.contains(&fingerprint)
+            && batch.0.insert(fingerprint))
+    }
+
+    pub(crate) fn record(&mut self, fingerprints: Fingerprints) {
+        let now = now_millis();
+        for fingerprint in fingerprints.0 {
+            self.insert(fingerprint, now);
+        }
+    }
+
     fn insert(&mut self, fingerprint: u128, seen_at_ms: u64) {
         self.seen.insert(fingerprint, seen_at_ms);
         self.order.push_back((fingerprint, seen_at_ms));
@@ -163,6 +170,28 @@ impl EventIdempotencyGuard {
             self.order.pop_front();
             self.seen.remove(&fingerprint);
         }
+    }
+}
+
+/// Fingerprints of events that are read but not delivered, so not in the window yet.
+#[derive(Debug, Default)]
+pub(crate) struct Fingerprints(ahash::AHashSet<u128>);
+
+impl Fingerprints {
+    pub(crate) fn with_capacity(events: usize) -> Self {
+        Self(ahash::AHashSet::with_capacity(events))
+    }
+
+    pub(crate) fn extend(&mut self, other: Self) {
+        if self.0.is_empty() {
+            *self = other;
+        } else {
+            self.0.extend(other.0);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -214,6 +243,7 @@ pub fn fingerprint_event_transient(event: &Event) -> std::result::Result<u128, F
     let mut hasher = DualHasher::new();
     event.source.source_name.hash(&mut hasher);
     event.source.offset.hash(&mut hasher);
+    event.schema.hash(&mut hasher);
     event.table.hash(&mut hasher);
     event.op.hash(&mut hasher);
     event.primary_key.hash(&mut hasher);
@@ -297,7 +327,7 @@ fn dual_hash_states() -> &'static (ahash::RandomState, ahash::RandomState) {
 /// for the same event regardless of which process or restart generated it.  Safe
 /// to persist in Redis, a database, or a dedup log across restarts.
 ///
-/// The digest covers: `source_name`, `offset`, `table`, `op`, `primary_key`, the
+/// The digest covers: `source_name`, `offset`, `schema`, `table`, `op`, `primary_key`, the
 /// transaction id and the event's index in it, and the full `before`/`after` JSON payloads.
 /// Not `total_events`: a transaction released before its commit gives it only to the events
 /// held until then, so the same event replayed under another buffer limit would differ.
@@ -317,7 +347,7 @@ pub fn fingerprint_event_stable(event: &Event) -> std::result::Result<String, Fi
     let mut digest = Sha256::new();
 
     // Domain separator so different logical fields cannot collide.
-    digest.update(b"rustcdc/v1/fingerprint\x00");
+    digest.update(b"rustcdc/v2/fingerprint\x00");
 
     // Each field is length-prefixed to prevent boundary collisions.
     let update_str = |d: &mut Sha256, s: &str| {
@@ -327,6 +357,15 @@ pub fn fingerprint_event_stable(event: &Event) -> std::result::Result<String, Fi
 
     update_str(&mut digest, &event.source.source_name);
     update_str(&mut digest, &event.source.offset);
+    // Two tables of one name in two schemas can share an offset: a snapshot reads every
+    // table at one log position.
+    match &event.schema {
+        Some(schema) => {
+            digest.update(1u8.to_le_bytes());
+            update_str(&mut digest, schema);
+        }
+        None => digest.update(0u8.to_le_bytes()),
+    }
     update_str(&mut digest, &event.table);
     update_str(&mut digest, event.op.to_str());
 
@@ -373,10 +412,8 @@ pub fn fingerprint_event_stable(event: &Event) -> std::result::Result<String, Fi
         digest.update(0u8.to_le_bytes());
     }
 
-    // RustCrypto 0.11 returns a `hybrid-array::Array`, which no longer implements
-    // `LowerHex`. Format the bytes explicitly so the digest encoding stays exactly what it
-    // was — a stable fingerprint that changed shape would silently invalidate every
-    // persisted dedup record on the consumer side.
+    // Formatted byte by byte, because the digest type has no `LowerHex`. The spelling is part of
+    // the contract: another one would invalidate every persisted dedup record.
     Ok(digest
         .finalize()
         .iter()
@@ -486,6 +523,23 @@ mod tests {
 
         assert!(guard.should_process(&event).unwrap());
         assert!(!guard.should_process(&event).unwrap());
+    }
+
+    /// A MySQL or SQL Server snapshot reads every table at one log position, so one row in
+    /// two schemas' tables of the same name differs in nothing but the schema.
+    #[test]
+    fn one_row_in_two_schemas_is_two_events() {
+        let first = make_event("mysql-bin.000001:157:[\"1\"]", None);
+        let mut second = first.clone();
+        second.schema = Some("tenant_2".into());
+
+        let mut guard = EventIdempotencyGuard::new(8).unwrap();
+        assert!(guard.should_process(&first).unwrap());
+        assert!(guard.should_process(&second).unwrap());
+        assert_ne!(
+            fingerprint_event_stable(&first).unwrap(),
+            fingerprint_event_stable(&second).unwrap()
+        );
     }
 
     #[test]
@@ -717,7 +771,7 @@ mod canonical_ordering_tests {
         let digest = fingerprint_event_stable(&event_with(serde_json::json!({ "id": "1" })))
             .expect("digest");
         assert_eq!(
-            digest, "f76b872c487aa0b8f7cad0bcc6ccb0e3b337f02f24043c82eb8c1e35fcf43cd7",
+            digest, "57e3ca46276b71a5cbbd697d7a3d92d8bccb1d9996b0bde4e4ef5e99c9b00fb4",
             "the stable fingerprint is persisted in consumers' dedup stores; changing it \
              invalidates theirs, so it may only move as a documented breaking change"
         );

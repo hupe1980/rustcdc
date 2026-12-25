@@ -252,6 +252,7 @@ async fn run_with_runtime_state(
     if let Some(recovery) = recovered_marker.as_ref() {
         record_post_recovery_checkpoint_proof(&admin_state, &checkpoint_age_source, recovery).await;
     }
+    admin_state.attach_checkpoint_age_source(checkpoint_age_source.clone());
 
     let source_config = config::resolve_runtime_source_config(&app_config)?;
 
@@ -365,13 +366,8 @@ async fn run_with_runtime_state(
         None => {
             // The replication-slot lag metric comes from the runtime's own
             // `RuntimeAdminSnapshot::replication_slot_lag_bytes` (exported as
-            // `rustcdc_replication_slot_lag_bytes`).
-            //
-            // rustcdc samples this on a timer regardless of the caught-up state, so no
-            // side-channel connection is needed. That saves a second connection, a second
-            // credential on the wire every 15 seconds, and the TLS-connector construction — code
-            // that
-            // shipped with a real defect (it connected `NoTls` under `mode = "tls"`).
+            // `rustcdc_replication_slot_lag_bytes`), sampled on a timer. No second connection to
+            // the source is needed.
 
             // ── Main event loop ───────────────────────────────────────────────────
             // We use poll_event_batch() instead of event_batches() so we can call

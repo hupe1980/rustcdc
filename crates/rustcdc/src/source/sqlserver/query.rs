@@ -28,6 +28,96 @@ pub(super) async fn connect_client(config: &SqlServerSourceConfig) -> Result<Sql
         .map_err(|error| Error::SourceError(format!("sqlserver authentication failed: {error}")))
 }
 
+/// Run a statement outside `sp_executesql`, which `Client::execute` always goes through: what
+/// a `SET` or `BEGIN TRANSACTION` does there is undone when it returns.
+pub(super) async fn run_batch(client: &mut SqlClient, batch: &str) -> Result<()> {
+    client
+        .simple_query(batch)
+        .await
+        .map_err(|error| Error::SourceError(format!("sqlserver batch '{batch}' failed: {error}")))?
+        .into_results()
+        .await
+        .map_err(|error| {
+            Error::SourceError(format!("sqlserver batch '{batch}' failed: {error}"))
+        })?;
+    Ok(())
+}
+
+/// The highest LSN the capture job has harvested, or zero before its first harvest.
+pub(super) async fn max_lsn(client: &mut SqlClient) -> Result<[u8; 10]> {
+    let row = client
+        .query(
+            "SELECT sys.fn_varbintohexstr(sys.fn_cdc_get_max_lsn())",
+            &[],
+        )
+        .await
+        .map_err(|error| Error::SourceError(format!("sqlserver max LSN query failed: {error}")))?
+        .into_row()
+        .await
+        .map_err(|error| Error::SourceError(format!("sqlserver max LSN decode failed: {error}")))?;
+    row.as_ref()
+        .and_then(|row| row.get::<&str, _>(0))
+        .filter(|hex| !hex.is_empty())
+        .map_or(Ok([0; 10]), super::parser::lsn_hex_to_bytes)
+}
+
+/// The primary key of a table, in key order, as [`KeyColumn`](super::parser::KeyColumn) wants
+/// it: names, and types with their collation.
+pub(super) async fn load_key_columns(
+    client: &mut SqlClient,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<(String, String)>> {
+    let fail = |error: String| {
+        Error::SourceError(format!(
+            "sqlserver primary key query failed for '{schema}.{table}': {error}"
+        ))
+    };
+    // The base type, not the alias a column may be declared with.
+    let rows = client
+        .query(
+            "SELECT c.name, t.name, c.max_length, c.precision, c.scale, c.is_computed, \
+                    c.collation_name \
+             FROM sys.indexes i \
+             JOIN sys.index_columns ic \
+               ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+             JOIN sys.columns c \
+               ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+             LEFT JOIN sys.types t ON t.user_type_id = c.system_type_id \
+             WHERE i.is_primary_key = 1 AND i.object_id = OBJECT_ID(@P1) \
+             ORDER BY ic.key_ordinal",
+            &[&super::parser::qualified_table_name(schema, table)],
+        )
+        .await
+        .map_err(|error| fail(error.to_string()))?
+        .into_first_result()
+        .await
+        .map_err(|error| fail(error.to_string()))?;
+    rows.iter()
+        .map(|row| {
+            let name = row.get::<&str, _>(0).unwrap_or_default().to_string();
+            if row.get::<bool, _>(5) == Some(true) {
+                return Err(fail(format!(
+                    "key column '{name}' is computed, and change tables hold NULL for it"
+                )));
+            }
+            let base = row
+                .get::<&str, _>(1)
+                .ok_or_else(|| fail(format!("key column '{name}' has a CLR type")))?;
+            let mut spec = super::format_sqlserver_type(
+                base,
+                row.get::<i16, _>(2).unwrap_or(0),
+                row.get::<u8, _>(3).unwrap_or(0),
+                row.get::<u8, _>(4).unwrap_or(0),
+            );
+            if let Some(collation) = row.get::<&str, _>(6) {
+                spec = format!("{spec} COLLATE {collation}");
+            }
+            Ok((name, spec))
+        })
+        .collect()
+}
+
 pub(super) async fn query_u32(client: &mut SqlClient, operation: &str, query: &str) -> Result<u32> {
     let value = query_i32(client, operation, query).await?;
     u32::try_from(value).map_err(|_| {

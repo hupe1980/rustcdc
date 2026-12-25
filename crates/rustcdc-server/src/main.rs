@@ -36,16 +36,18 @@ async fn main() {
         return;
     }
 
-    // Doctor and schema export own both output streams. Loading config here would leak parser
-    // diagnostics and could start an exporter before the read-only probe.
+    // Doctor, schema export and offline tests own both output streams. Loading config here would
+    // leak parser diagnostics, resolve secrets and could start an exporter before a read-only
+    // command.
     if matches!(
         cli.command,
         Some(
             rustcdc_server::cli::Command::Doctor { .. }
                 | rustcdc_server::cli::Command::ConfigSchema
+                | rustcdc_server::cli::Command::Test(_)
         )
     ) {
-        std::process::exit(i32::from(run(cli).await.is_err()));
+        std::process::exit(run(cli).await.unwrap_or(1));
     }
 
     // Pre-read the observability section so we can include the OTel exporter
@@ -89,7 +91,7 @@ async fn main() {
     };
 
     let exit_code = match run(cli).await {
-        Ok(()) => 0,
+        Ok(code) => code,
         Err(e) => {
             tracing::error!(error = %e, "rustcdc exited with error");
             eprintln!("error: {e}");
@@ -101,12 +103,12 @@ async fn main() {
     std::process::exit(exit_code);
 }
 
-async fn run(cli: Cli) -> Result<(), AppError> {
+async fn run(cli: Cli) -> Result<i32, AppError> {
     let Some(command) = cli.command else {
         // Print help when invoked with no subcommand.
         <Cli as clap::CommandFactory>::command().print_help()?;
         println!();
-        return Ok(());
+        return Ok(0);
     };
 
     rustcdc_server::commands::dispatch(command, cli.config_file.as_deref()).await

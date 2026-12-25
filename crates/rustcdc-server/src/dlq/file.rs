@@ -23,14 +23,15 @@ impl FileDlq {
         let max_bytes = self.max_bytes;
 
         tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)?;
+            let mut file = rustcdc::core::durability::create_durably(&path, || {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                Ok(std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)?)
+            })?;
 
             // Refuse rather than grow without bound. A DLQ that fills the volume takes
             // the pipeline down with it *and* takes the state directory with it if they

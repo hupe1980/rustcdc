@@ -67,7 +67,13 @@ pub async fn execute(args: ReplayArgs, config_path: Option<&Path>) -> Result<(),
             None
         }
     };
-    let effective_sink_config = override_sink.unwrap_or(sink_config);
+    let mut effective_sink_config = override_sink.unwrap_or(sink_config);
+    // Every run numbers its events from the first line of its file. Under one shared name, or
+    // the pipeline's own, those numbers collide: the sink would skip this run's rows as
+    // already committed, and the pipeline would refuse a table another writer moved.
+    if let crate::config::schema::SinkConfig::Iceberg(iceberg) = &mut effective_sink_config {
+        iceberg.writer_id = Some(replay_writer_id(iceberg.writer_id.as_deref()));
+    }
     let mut sink = crate::pipeline::router::single(
         sink::build_binding(
             &effective_sink_config,
@@ -219,6 +225,11 @@ pub async fn execute(args: ReplayArgs, config_path: Option<&Path>) -> Result<(),
     Ok(())
 }
 
+fn replay_writer_id(configured: Option<&str>) -> String {
+    let base = configured.unwrap_or("rustcdc");
+    format!("{base}#replay-{}", uuid::Uuid::new_v4())
+}
+
 /// Parse a source offset string into a comparable u64.
 ///
 /// Accepts:
@@ -355,6 +366,19 @@ mod tests {
     use std::path::{Path, PathBuf};
     use tempfile::tempdir;
     use tokio::time::{Duration, sleep};
+
+    /// No two runs, and no run and its pipeline, share a writer id.
+    #[test]
+    fn every_replay_writes_under_its_own_id() {
+        for configured in [None, Some("live")] {
+            let (first, second) = (
+                super::replay_writer_id(configured),
+                super::replay_writer_id(configured),
+            );
+            assert_ne!(first, second);
+            assert_ne!(Some(first.as_str()), configured);
+        }
+    }
 
     fn test_suffix() -> String {
         format!(

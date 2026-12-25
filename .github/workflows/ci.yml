@@ -5,10 +5,8 @@ on:
   push:
     branches:
       - main
-  # Deliberately not tags. A tag is a label on a commit main has already tested, so a
-  # tag run would repeat the entire matrix — an hour of containers — to re-prove what the
-  # run on main proved. `release.yml` does not even look at tag runs: it goes back to the
-  # run on main for this commit, because that is the one that carries the evidence.
+  # Not tags: `release.yml` goes back to the run on main for the tagged commit, which carries
+  # the evidence.
   pull_request:
 
 permissions:
@@ -54,9 +52,7 @@ jobs:
         run: cargo check -p rustcdc --features default
       - name: cargo test -p rustcdc --lib --features default (msrv)
         run: cargo test -p rustcdc --lib --features default
-      # The server is the other half of the MSRV promise, and it has the higher floor
-      # (the AWS SDK). Checking only the library would let the shipped binary need a
-      # newer toolchain than the manifest declares.
+      # The server has the higher floor (wasmtime), so the library alone would not hold the MSRV.
       - name: cargo check -p rustcdc-server --all-targets --all-features (msrv)
         run: cargo check -p rustcdc-server --all-targets --all-features --locked
 
@@ -116,38 +112,26 @@ jobs:
       # graph (aws-lc-rs, parquet, wasmtime) needs a C toolchain.
       - uses: ./.github/actions/build-deps
         if: runner.os == 'Linux'
-      # `--all`, not the default: without it `cargo fmt` formats only the package in the
-      # current directory, so every file under `crates/rustcdc-server/` and `crates/crash-workers/` went unchecked.
+      # `--all`: the default formats only the package in the current directory.
       - name: cargo fmt --all --check
         run: cargo fmt --all --check
-      # Workspace-wide on purpose. Both members are the product; linting only the library
-      # would leave the shipped binary's code unchecked, which is what two repositories
-      # with two CI configurations had already achieved by accident.
+      # Workspace-wide: both members are the product.
       - name: cargo clippy --workspace --all-targets --all-features -- -D warnings
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      # `missing_docs` is `deny` at the crate root, so this also fails on any
-      # undocumented public item. The backfill that made it pass covered 416 items;
-      # leaving the lint off would let that decay immediately.
+      # `missing_docs` is denied at the crate root, so this also fails on an undocumented item.
       - name: cargo doc -p rustcdc --all-features --no-deps
         run: cargo doc -p rustcdc --all-features --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"
-      # The all-features build cannot see a broken link *into* a feature-gated item,
-      # because every gate is on. Twelve such links existed and were invisible for exactly
-      # that reason: an intra-doc link from an ungated doc comment to a `schemreg`, `tls`,
-      # `sqlserver` or `encryption` item resolves only when that feature happens to be
-      # enabled, and is a broken link in every other build — including the one a downstream
-      # crate gets when it runs `cargo doc` on its own dependency set.
-      #
-      # `--no-default-features` is the complementary extreme; between the two, an ungated
+      # A link from an ungated item to a feature-gated one resolves in the all-features build
+      # and is broken in every other. This lane, with every gate off, finds it.
       # item cannot link to a gated one without one of the lanes failing.
       - name: cargo doc -p rustcdc --no-default-features --no-deps
         run: cargo doc -p rustcdc --no-default-features --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"
-      # Compiles every Rust block in README.md and docs/*.md as well as the rustdoc
-      # examples, so a published sample that no longer compiles fails CI.
-      # See `markdown_doctests` in src/lib.rs.
+      # Also compiles every Rust block in README.md and the site's docs. See
+      # `markdown_doctests` in src/lib.rs.
       - name: cargo test -p rustcdc --doc --all-features (rustdoc + Markdown samples)
         run: cargo test -p rustcdc --doc --all-features
 
@@ -168,20 +152,12 @@ jobs:
         run: cargo test -p rustcdc --lib --features mysql,tls
       - name: cargo test -p rustcdc --lib --features sqlserver,tls
         run: cargo test -p rustcdc --lib --features sqlserver,tls
-      # `snowflake` alone, with no `tls` and no other connector: the feature adds no
-      # dependencies and must therefore build against the bare foundation. Testing it only
-      # under `--all-features` would hide a dependency it accidentally picked up from a
-      # sibling feature.
+      # `snowflake` alone: the feature adds no dependencies and must build without a sibling's.
       - name: cargo test -p rustcdc --lib --features snowflake
         run: cargo test -p rustcdc --lib --features snowflake
 
-  # Benchmarks are a release-profile build, and nothing else in CI compiles them in that
-  # profile: `clippy --all-targets` builds them with `debug_assertions` on, which is the
-  # one setting that decides whether the `test-harnesses` release guard fires. Without
-  # this job the only lane that would notice a bench that no longer compiles is
-  # `release-evidence`, twelve minutes in, behind an apt install and a cargo-deny build.
-  # The operator console: the only job that installs Node. Every other job builds the server
-  # without the bundle and serves the page saying how to build it.
+  # The only job that installs Node. Every other job builds the server without the bundle and
+  # serves the page saying how to build it.
   console:
     name: "server: console"
     runs-on: ubuntu-latest
@@ -284,6 +260,8 @@ jobs:
           ZOLA_VERSION: 0.23.4
       - name: Check sustained load verdicts against planted faults
         run: python3 -B -m unittest discover -s scripts/load
+      - name: alert rules fire and clear (promtool)
+        run: bash scripts/check-alert-rules.sh
       - name: policy gates (schema + deprecated + workflow drift)
         run: bash scripts/ci-policy-gate.sh
       - uses: dtolnay/rust-toolchain@master
@@ -367,8 +345,6 @@ jobs:
       fail-fast: false
       matrix:
         suite:
-          - deterministic_replay_failure_fixtures
-          - deterministic_replay_golden_fixtures
           - runtime_health_states
           - wasm_conformance_contract
     steps:
@@ -416,49 +392,33 @@ jobs:
           - postgres_snapshot_integration
           - postgres_stream_integration
           - postgres_streaming_integration
-          # Reselecting unchanged TOASTed values. Both halves of the claim run against one
-          # live server: the default must report the hole, and only then does filling it
-          # prove anything — a suite asserting only the filled half would pass just as well
-          # if PostgreSQL had sent the value all along.
+          # Reselecting unchanged TOASTed values: the default reports the hole, the option fills it.
           - postgres_reselect_integration
           - postgres_wal_transport_parity_integration
           # A slot PostgreSQL invalidates mid-run (max_slot_wal_keep_size) on 16 and 18, both
           # transports, and one refused at startup (18's idle_replication_slot_timeout).
           - postgres_slot_invalidation_integration
           - postgres_incremental_snapshot_reconnect_integration
-          # The two transaction-id scales in the snapshot watermark bracket must agree.
-          # pg_snapshot_xip yields epoch-extended xid8; pgoutput's BEGIN carries a bare
-          # 32-bit xid. If the reduction between them is wrong the in-flight set silently
-          # never matches, the bracket degrades to the position-only test it replaced, and
-          # the commit-visibility race is back with every driver-level test still green —
-          # those use a fake backend that defines both scales itself.
+          # The two transaction-id scales in the snapshot watermark bracket must agree:
+          # pg_snapshot_xip yields epoch-extended xid8, pgoutput's BEGIN a bare 32-bit xid. The
+          # driver-level tests use a fake backend that defines both itself.
           - postgres_snapshot_visibility_integration
           # Per-table snapshot row filter: bounds the chunk reads, must not bound the stream.
           - postgres_snapshot_filter_integration
           # The same column must have the same JSON type whichever path it arrived by.
-          # Nothing asserted this before, so snapshot and stream disagreed silently.
           - postgres_value_representation_integration
-          # A clean restart with no new writes must deliver nothing. Guards the resume
-          # coordinate: PostgreSQL logical decoding filters at transaction granularity, so
-          # checkpointing a change's own LSN replays its whole transaction on every restart.
+          # A clean restart with no new writes must deliver nothing.
           - postgres_restart_resume_integration
           - postgres_query_integration
           # PostgreSQL 19 captures under the default wal_level, with no restart: the test
           # asserts the server really runs `replica`, so it cannot pass on a tuned image.
           - postgres_default_wal_level_integration
-          # Smoke-tests the shipped example end to end. An example that no longer runs is a
-          # broken first impression, and nothing else compiles-and-runs it.
+          # The shipped example, end to end.
           - example_pg_to_stdout
-          # Type fidelity + REPLICA IDENTITY DEFAULT. Every other integration schema is
-          # BIGINT + TEXT, and that gap is what let a silent null-decoding defect survive
-          # in the SQL Server connector.
+          # Type fidelity and REPLICA IDENTITY DEFAULT.
           - postgres_type_fidelity_integration
-          # A Runtime driven against REPLICA IDENTITY DEFAULT, updating a non-key column.
-          # Every other Runtime-level suite forces REPLICA IDENTITY FULL in its fixture, so
-          # the pre-image was always present and the envelope contract for its absence went
-          # unexercised — an UPDATE on a stock table halted the pipeline unrecoverably and
-          # the suite stayed green. Source-level tests cannot cover it: validation runs at
-          # runtime ingress, not in the source.
+          # A Runtime against REPLICA IDENTITY DEFAULT, updating a non-key column. Validation runs
+          # at runtime ingress, so source-level tests cannot cover it.
           - postgres_replica_identity_default_runtime_integration
           # A batch held past wal_sender_timeout must not cost the replication connection:
           # the heartbeat keeps feedback flowing while the sink works.
@@ -490,9 +450,7 @@ jobs:
       - name: cargo test -p rustcdc --test ${{ matrix.suite }}
         if: matrix.suite != 'runtime_postgres_process_crash_integration' && matrix.suite != 'otel_metrics_integration' && matrix.suite != 'otel_tracing_integration' && matrix.suite != 'example_pg_to_stdout'
         run: cargo test -p rustcdc --test ${{ matrix.suite }} --features postgres
-      # The test builds the example itself (`cargo build --example pg_to_stdout`) before spawning
-      # it, so no extra target selection is needed. Do not add `--tests`: it selects *every*
-      # test target, and this entry would run the whole integration suite under its name.
+      # The test builds the example itself. Do not add `--tests`: it selects every test target.
       - name: cargo test -p rustcdc --test example_pg_to_stdout
         if: matrix.suite == 'example_pg_to_stdout'
         run: cargo test -p rustcdc --test example_pg_to_stdout --features postgres
@@ -529,16 +487,14 @@ jobs:
       matrix:
         suite:
           - data_loss_detection
-          - deterministic_replay_failure_fixtures
-          - deterministic_replay_golden_fixtures
+          # Every way a pipeline is interrupted, against a source that never repeats a row.
+          - runtime_recovery
           - runtime_health_states
           - fault_injection_soak_matrix
-          # Model-level checks of the crash-recovery *validator*. The real process-kill
-          # tests live in the per-connector integration jobs; this is what makes the
-          # validator itself trustworthy when pointed at one.
+          # Checks the crash-recovery *validator*. The process-kill tests are in the per-connector
+          # integration jobs.
           - crash_recovery_model
-          # `register_source` is the crate's headline claim for third-party connectors.
-          # Driving it end to end is what stops that claim rotting.
+          # A third-party connector through `register_source`, end to end.
           - custom_source_end_to_end
           - snapshot_validator_integration
           - logging_structured
@@ -568,10 +524,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Apicurio Registry 3 serves both its native v3 API and a Confluent-compatible one,
-      # so a single container exercises both client paths. "Compiles" is not evidence for
-      # a network-facing client: this suite found an Avro decoder that had never decoded
-      # an event and a JSON Schema that rejected every INSERT.
+      # Apicurio Registry 3 serves its native v3 API and a Confluent-compatible one, so a single
+      # container exercises both client paths.
       - name: cargo test -p rustcdc --test schema_registry_live_integration
         run: cargo test -p rustcdc --test schema_registry_live_integration --features schemreg,apicurio,avro -- --test-threads=1
 
@@ -588,22 +542,19 @@ jobs:
           - mysql_connection_integration
           - mysql_snapshot_integration
           - mysql_type_fidelity_integration
-          # The MySQL GTID watermark: the event's GTID and Executed_Gtid_Set must be
-          # the same identifiers, or set membership silently never matches and the
-          # bracket degrades to the ordinal test with every unit test still green.
+          # The event's GTID and Executed_Gtid_Set must name the same identifiers, or the watermark
+          # bracket silently degrades to the ordinal test.
           - mysql_gtid_watermark_integration
           - mysql_stream_integration
           - mysql_binlog_compression_integration
           - mysql_handoff_integration
-          # A clean restart with no new writes must deliver nothing. Also asserts the
-          # resume coordinate carries no raw checksum bytes — MariaDB appends a CRC32 to
-          # the ROTATE event's file name, which corrupted the checkpoint and both broke
-          # file+position resume and silently disabled the rewind guard.
+          # A clean restart with no new writes must deliver nothing, and the resume coordinate
+          # carries no checksum bytes (MariaDB appends a CRC32 to the ROTATE event's file name).
           - mysql_restart_resume_integration
-          # A transaction split across batches, stopped after the first: no row lost, none
-          # repeated. Every event of a binlog transaction carries its commit coordinate, and
-          # checkpointing that after the first batch lost the rest of the transaction.
+          # A transaction split across batches, stopped after the first: no row lost, none repeated.
           - mysql_split_transaction_integration
+          # How transactions end in the binlog, and where a snapshot meets it.
+          - mysql_binlog_semantics_integration
           - runtime_mysql_process_crash_integration
     steps:
       - uses: actions/checkout@v4
@@ -616,11 +567,11 @@ jobs:
       - name: pre-pull mysql/mariadb images
         run: bash scripts/ci-pull-relational-images.sh --relational-smoke
       - name: cargo test -p rustcdc --test ${{ matrix.suite }}
-        if: matrix.suite != 'runtime_mysql_process_crash_integration' && matrix.suite != 'mysql_restart_resume_integration' && matrix.suite != 'mysql_split_transaction_integration'
+        if: matrix.suite != 'runtime_mysql_process_crash_integration' && matrix.suite != 'mysql_restart_resume_integration' && matrix.suite != 'mysql_split_transaction_integration' && matrix.suite != 'mysql_binlog_semantics_integration'
         run: cargo test -p rustcdc --test ${{ matrix.suite }} --features mysql
       # These cover MySQL and MariaDB in one suite, so they need both features.
       - name: cargo test -p rustcdc --test ${{ matrix.suite }} (mysql + mariadb)
-        if: matrix.suite == 'mysql_restart_resume_integration' || matrix.suite == 'mysql_split_transaction_integration'
+        if: matrix.suite == 'mysql_restart_resume_integration' || matrix.suite == 'mysql_split_transaction_integration' || matrix.suite == 'mysql_binlog_semantics_integration'
         run: cargo test -p rustcdc --test ${{ matrix.suite }} --features mysql,mariadb -- --test-threads=1
       - name: cargo test -p rustcdc --test runtime_mysql_process_crash_integration (with bins)
         if: matrix.suite == 'runtime_mysql_process_crash_integration'
@@ -705,11 +656,12 @@ jobs:
           - sqlserver_type_fidelity_integration
           - sqlserver_stream_integration
           - sqlserver_window_truncation_integration
-          # A change committed after a long idle period must still be captured. The idle
-          # phase deliberately withholds sp_cdc_scan so the harvested maximum stands
-          # still — forcing a scan would keep it advancing and mask the creep entirely.
+          # A change committed after a long idle period is captured. The idle phase withholds
+          # sp_cdc_scan, because forcing a scan would mask the creep.
           - sqlserver_idle_window_integration
           - sqlserver_handoff_integration
+          # Transaction metadata, large values, key types and the snapshot's view.
+          - sqlserver_change_semantics_integration
           - runtime_sqlserver_process_crash_integration
           - sqlserver_to_otel_example_integration
     steps:
@@ -725,9 +677,7 @@ jobs:
       - name: cargo test -p rustcdc --test ${{ matrix.suite }}
         if: matrix.suite != 'runtime_sqlserver_process_crash_integration' && matrix.suite != 'sqlserver_to_otel_example_integration'
         run: cargo test -p rustcdc --test ${{ matrix.suite }} --features sqlserver
-      # The test builds the example itself (`cargo build --example sqlserver_to_otel`) before
-      # spawning it, so no extra target selection is needed here. Do not add `--tests`: it
-      # selects *every* test target, and a PostgreSQL failure would be reported as a SQL Server one.
+      # The test builds the example itself. Do not add `--tests`: it selects every test target.
       - name: cargo test -p rustcdc --test sqlserver_to_otel_example_integration
         if: matrix.suite == 'sqlserver_to_otel_example_integration'
         run: cargo test -p rustcdc --test sqlserver_to_otel_example_integration --features sqlserver,metrics
@@ -755,9 +705,8 @@ jobs:
 
   release-evidence:
     name: "workspace: release evidence"
-    # The release reads evidence only from a push run on main, so a pull request's copy was
-    # never used. No `needs:`: it reads no output of the other jobs, and the run cannot
-    # succeed unless they do.
+    # The release reads evidence only from a push run on main. No `needs:`: it reads no output of
+    # the other jobs, and the run cannot succeed unless they do.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     env:
@@ -827,27 +776,17 @@ jobs:
       - name: cargo deny check (advisories + licenses + bans + sources)
         run: cargo deny check
 
-      # `Swatinem/rust-cache` restores all of `target/`, including a stale
-      # `target/criterion`. Drop it so each run measures from a clean slate.
+      # `rust-cache` restores a stale `target/criterion`; drop it so each run measures from
+      # a clean slate.
       - name: drop stale criterion data
         run: rm -rf target/criterion
 
-      # Benchmarks are checked against fixed ceilings, not against a previous run.
-      #
-      # Comparing percentages across runs needs a machine that measures the same way
-      # twice. A GitHub hosted runner is not that: successive runs land on different
-      # hardware with different neighbours, and the same benchmark on a developer laptop
-      # swings 16-70% between passes. A gate built on that does not detect regressions,
-      # it fails releases at random — which is what it did, for as long as it existed.
-      #
-      # So the numbers go into the release evidence, where a human can read them, and
-      # nothing blocks on a delta this job cannot measure honestly. Catching a real
-      # regression needs dedicated hardware; until there is some, saying so is better
-      # than pretending.
+      # Benchmarks are checked against fixed ceilings, not a previous run: hosted runners differ
+      # too much between runs for a percentage to mean anything. The numbers go into the release
+      # evidence for a human to read.
       - name: benchmark budgets
         env:
-          # One pass. Confirmation runs exist to tell a real regression from noise, and
-          # nothing here acts on the answer.
+          # One pass: nothing here acts on a confirmation run.
           BENCHMARK_CONFIRM_RUNS: "0"
           BENCHMARK_PREHEAT_RUNS: "0"
         run: bash scripts/ci-benchmark-gate.sh
@@ -880,15 +819,8 @@ jobs:
             BENCHMARK_REPORT.md
   # ── The published artefact, built on every pull request ──────────────────────
   #
-  # `cargo package` is not `cargo build`. It collects the files the `.crate` will
-  # actually contain and then builds *from that copy*, so it is the only thing that
-  # catches a crate which compiles in the repository and not from the registry: a file
-  # outside the package root, an `include_str!` reaching for something `exclude` removed,
-  # a `build.rs` input nobody packaged.
-  #
-  # Running it only at release time means discovering that on the tag, with the version
-  # already burned. Running it here means a broken package fails the pull request that
-  # broke it.
+  # Builds from the files the `.crate` will contain, so it catches a crate that compiles in the
+  # repository and not from the registry, before a version is spent on it.
   package:
     name: "lib: cargo package"
     runs-on: ubuntu-latest
@@ -899,11 +831,11 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/build-deps
-      # Verification build included — that is the whole point of the job.
+      # With the verification build, which is the point of the job.
       - name: cargo package -p rustcdc
         run: cargo package -p rustcdc --locked
-      # A `.crate` that quietly grew by an order of magnitude is a packaging mistake
-      # (a fixture tree, a corpus, a `target/` escape), and crates.io rejects above 10 MiB.
+      # A `.crate` that grows by an order of magnitude is a packaging mistake, and crates.io
+      # rejects above 10 MiB.
       - name: report the packaged size
         run: |
           set -euo pipefail
@@ -917,13 +849,8 @@ jobs:
 
   # ── The image builds, checked on every pull request ─────────────────────────
   #
-  # Nothing built the container outside a release, so a Dockerfile that stopped working —
-  # a renamed directory, a `.dockerignore` entry that removed a file the build needs, a
-  # base image that moved — was discovered on the tag, after the crate had published.
-  #
-  # `push: false`: this proves the image *builds*. Publishing it is `release.yml`, which
-  # runs only on a tag. One platform is enough for a smoke test; the release matrix
-  # covers both natively.
+  # Proves that the image builds; `release.yml` publishes it. One platform is enough here, the
+  # release covers both.
   container-smoke:
     name: "server: container image builds"
     runs-on: ubuntu-24.04
@@ -941,16 +868,11 @@ jobs:
           cache-from: type=gha,scope=container-smoke
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,scope=container-smoke,mode=max' || '' }}
 
-  # ───────────────────────────────────────────────────────────────────────────
-  # rustcdc-server
-  # ───────────────────────────────────────────────────────────────────────────
+  # ── rustcdc-server ──────────────────────────────────────────────────────────
   #
-  # Merged in from a separate `server-ci.yml`. Two workflows could not express the thing
-  # that matters most: **a job cannot `needs:` a job in another workflow**, so the
-  # release gate could never wait for the server's tests — and a branch-protection rule
-  # naming a path-filtered workflow blocks forever on pull requests that skip it.
+  # In this workflow because a job cannot `needs:` a job in another one. The `server-` prefix
+  # names which half of the workspace broke.
   #
-  # Prefixed `server-` so a red check names which half of the workspace broke.
   # ── Check (all targets, all features) ───────────────────────────────────────
   server-check:
     name: "server: check"
@@ -966,17 +888,12 @@ jobs:
 
   # ── Connector feature matrix ────────────────────────────────────────────────
   #
-  # Connectors are opt-in cargo features so a PostgreSQL-only deployment does not link
-  # tiberius and its rustls 0.21 stack. That only holds if every combination keeps
-  # compiling, and nothing else in CI would notice a `#[cfg]` arm that stopped matching:
-  # the other jobs all build `--all-features`, where every variant exists.
+  # Connectors are opt-in so a PostgreSQL-only build links no other driver; every other job
+  # builds `--all-features`. `cargo check` without `--all-targets`: the property is that a narrow
+  # binary builds, and the test fixtures are PostgreSQL-shaped.
   #
-  # `cargo check` rather than `--all-targets` on purpose. The property is that a narrow
-  # *binary* builds; the test fixtures are PostgreSQL-shaped throughout, and gating each
-  # one to compile under a MySQL-only build would be churn that asserts nothing.
-  #
-  # `--no-default-features` alone is deliberately absent: it is a `compile_error!` (see
-  # `crates/rustcdc-server/src/lib.rs`), because a binary with no connector rejects every configuration.
+  # `--no-default-features` alone is absent because it is a `compile_error!` (see
+  # `crates/rustcdc-server/src/lib.rs`).
   server-connector-matrix:
     name: "server: check (${{ matrix.features }})"
     runs-on: ubuntu-24.04
@@ -1009,27 +926,20 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/build-deps
       - run: cargo test -p rustcdc-server --all-features --locked
-      # State compatibility runs on its own line so a failure is unmistakable in the log:
-      # it means this build cannot read state a previous one wrote, which is an upgrade
-      # that breaks every existing pipeline rather than an ordinary test failure.
+      # State compatibility on its own line: a failure means this build cannot read state a
+      # previous one wrote.
       - run: cargo test -p rustcdc-server --all-features --locked --test state_compatibility
-      # The default feature set is PostgreSQL-only, which is what most deployments build
-      # and what every test fixture here is shaped for. `--no-default-features` is not run:
-      # it has no connector and is a `compile_error!` by design; `connector-matrix` covers
-      # the narrow combinations.
+      # The default features, which is what every test fixture here is shaped for;
+      # `connector-matrix` covers the narrow combinations.
       - run: cargo test -p rustcdc-server --locked
 
   # ── Integration (real databases and brokers) ────────────────────────────────
   #
-  # The test manages its own container, so this job and a developer's local run are the
-  # same command against the same fixture. `--test-threads=1` because the tests share one
-  # container name and one host port on purpose: a killed run leaves exactly one thing to
-  # clean up.
+  # The tests manage their own containers. `--test-threads=1` because they share one container
+  # name and one host port, so a killed run leaves exactly one thing to clean up.
   #
-  # `crates/rustcdc-server/tests/architecture.rs::every_integration_suite_is_run_by_ci` enumerates
-  # `crates/rustcdc-server/tests/integration_*.rs` from disk and asserts each one is named here. Adding a
-  # suite and forgetting to wire it up fails the unit suite rather than silently reporting
-  # success — which is what an env-gated test that nobody runs does.
+  # `every_integration_suite_is_run_by_ci` in `crates/rustcdc-server/tests/architecture.rs` fails
+  # when a `tests/integration_*.rs` suite is not named here.
   server-integration:
     name: "server: integration (${{ matrix.suite }}${{ matrix.broker && format(' · {0}', matrix.broker) || '' }})"
     runs-on: ubuntu-24.04
@@ -1041,12 +951,8 @@ jobs:
             container: rustcdc-integration-postgres
           - suite: integration_mysql
             container: rustcdc-integration-mysql
-          # Two brokers, one suite. Redpanda is an independent reimplementation of the
-          # Kafka wire protocol, so a green run against one says nothing about the other —
-          # and this matrix proved it on its first run: Apache Kafka propagates new-topic
-          # metadata asynchronously and elects a group coordinator lazily, neither of which
-          # Redpanda does. A Redpanda-only suite would have shipped a harness incapable of
-          # testing Kafka.
+          # Two brokers, one suite: Redpanda reimplements the Kafka protocol, and only Apache Kafka
+          # propagates new-topic metadata asynchronously and elects a group coordinator lazily.
           - suite: integration_kafka
             broker: redpanda
             container: rustcdc-integration-kafka-19092
@@ -1081,8 +987,7 @@ jobs:
       - name: Verify SQL Server CDC diagnostics
         if: matrix.suite == 'integration_mysql'
         run: scripts/test-sqlserver-preflight.sh
-      # Removes the containers **this** job started, not fixed names: otherwise one broker's
-      # job removes a container it never started and leaves its own running.
+      # Removes the containers this job started, not fixed names another job may use.
       - name: Clean up the containers
         if: always()
         run: |
@@ -1114,17 +1019,9 @@ jobs:
 
   # ── Fuzz targets (build + short smoke run) ──────────────────────────────────
   #
-  # The invariants these targets check also run on stable, every build, in
-  # `crates/rustcdc-server/tests/fuzz_properties.rs` — that suite is the continuous guarantee. This job
-  # exists so the libFuzzer targets cannot silently stop compiling: an uncompilable fuzz
-  # target is indistinguishable from a fuzz target nobody ever ran.
-  #
-  # 60 seconds each is a smoke test, not a campaign. Deep fuzzing is an on-demand
-  # `cargo +nightly fuzz run <target>` with a corpus, not something on the pull-request
-  # path.
-  #
-  # `crates/rustcdc-server/fuzz` is excluded from the workspace (it needs nightly and `cargo fuzz`), so
-  # this runs from that directory rather than the repository root.
+  # Keeps the libFuzzer targets compiling; `crates/rustcdc-server/tests/fuzz_properties.rs` checks
+  # the same invariants on stable in every build. `crates/rustcdc-server/fuzz` is excluded from
+  # the workspace, so this runs from that directory.
   server-fuzz:
     name: "server: fuzz (smoke)"
     runs-on: ubuntu-24.04
@@ -1154,19 +1051,12 @@ jobs:
 
   # ── The one required status check ───────────────────────────────────────────
   #
-  # Branch protection should require **this job and nothing else**.
+  # Branch protection should require this job and nothing else: GitHub leaves a required check
+  # `Pending` forever when its job never runs, and some jobs here legitimately do not.
   #
-  # Requiring the individual jobs does not work. GitHub leaves a required check
-  # `Pending` forever when its job never runs — and jobs here legitimately do not run (an
-  # `if:` on the ref, a skipped matrix leg) — so a pull request would block on a check
-  # that is never coming. Requiring one aggregator also means the protection rule does
-  # not have to be edited every time a job is added or renamed.
-  #
-  # `if: always()` is essential: without it this job is skipped the moment any dependency
-  # fails, and GitHub reads a *skipped* required check as success — the exact inversion
-  # the rule exists to prevent.
-  #
-  # A skipped dependency is accepted; a failed or cancelled one is not.
+  # `if: always()` is essential: without it this job is skipped when a dependency fails, and
+  # GitHub reads a skipped required check as success. A skipped dependency is accepted; a failed
+  # or cancelled one is not.
   required-checks-passed:
     name: "CI"
     if: always()

@@ -1,44 +1,28 @@
 //! Durable record of signal-ingress records whose action has already been decided.
 //!
-//! # Why a command channel needs one
+//! A signal is a command, and `execute_snapshot` is **not** idempotent: executing it twice reads
+//! the table twice and delivers its rows again. The in-memory dedupe of the audit log starts empty
+//! on every boot, so without a durable key the consumer would have to choose between committing
+//! before the action (a crash loses the command) and after it (a crash repeats it).
 //!
-//! A signal is a command. `execute_snapshot` is **not** idempotent: rustcdc rewinds an
-//! already-complete table and reads it again, so executing one twice is a full re-scan of
-//! that table plus the duplicate `read` events downstream. That is why the Kafka ingress
-//! consumer uses `AutoOffsetReset::Latest` and why the file channel starts at EOF.
+//! With the ledger, the consumer commits *after* the action reaches a terminal state:
 //!
-//! Those defences only cover the *absence* of a committed offset. Nothing there survives
-//! ordinary at-least-once redelivery: the in-memory `audit_recent_entries` dedupe holds
-//! 512 entries and starts empty on every boot. Without a durable key the consumer has to
-//! choose between committing before the action (a crash loses the command silently) and
-//! after it (a crash re-runs a full table scan).
-//!
-//! This ledger removes the choice — redelivery becomes safe, so the consumer commits
-//! *after* the action reaches a terminal state:
-//!
-//! * crash before the terminal state → not ledgered, not committed → redelivered → runs;
-//! * crash after the terminal state, before the commit → ledgered → redelivered → skipped.
-//!
-//! At-least-once delivery plus a durable idempotency key is effectively-once execution.
+//! * crash before the terminal state: not ledgered, not committed, redelivered, runs;
+//! * crash after it, before the commit: ledgered, redelivered, skipped.
 //!
 //! # Why the key is the Kafka coordinate, not the signal id
 //!
-//! `signal_id` is optional in the wire format, and when it is absent
-//! `process_signal_ingress_record` generates one — a *fresh* one per delivery. Keying on
-//! it would therefore fail to dedupe exactly the payloads that carry no idempotency key of
-//! their own, which is the common case for a hand-written record. `topic:partition:offset`
-//! is stable across redelivery by construction and unique per record, and it needs nothing
-//! from the payload.
+//! `signal_id` is optional, and a record without one gets a fresh id per delivery.
+//! `topic:partition:offset` is stable across redelivery and unique per record.
 //!
 //! # Durability
 //!
-//! Append-and-fsync per entry, in the state directory alongside the checkpoint. An entry
-//! is one line, so a torn tail is a partial line that `load` drops — the worst case is
-//! re-executing the command that was being recorded when the power went out, which is the
-//! same outcome as crashing a moment earlier.
+//! Append and fsync per entry, in the state directory. An entry is one line, so `load` drops a torn
+//! tail: the worst case is executing the command that was being recorded when the power went out
+//! once more.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -127,41 +111,28 @@ impl ProcessedSignalLedger {
         std::fs::create_dir_all(&dir).map_err(AppError::from)?;
         let path = dir.join("processed.log");
 
-        let mut order: Vec<String> = Vec::new();
-        match std::fs::File::open(&path) {
-            Ok(file) => {
-                for line in BufReader::new(file).lines() {
-                    match line {
-                        Ok(line) => {
-                            let line = line.trim();
-                            if !line.is_empty() {
-                                order.push(line.to_string());
-                            }
-                        }
-                        // A torn final line from an interrupted append. Everything before
-                        // it is intact, so keep it and drop the remainder.
-                        Err(error) => {
-                            tracing::warn!(
-                                error = %error,
-                                path = %path.display(),
-                                "signal ledger has an unreadable tail; keeping the entries \
-                                 before it"
-                            );
-                            break;
-                        }
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        let content = match std::fs::read(&path) {
+            Ok(content) => String::from_utf8_lossy(&content).into_owned(),
             Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    path = %path.display(),
-                    "signal ledger could not be read; starting empty. A redelivered signal \
-                     that had already completed may run a second time."
-                );
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        error = %error,
+                        path = %path.display(),
+                        "signal ledger could not be read; starting empty. A redelivered signal \
+                         that had already completed may run a second time."
+                    );
+                }
+                String::new()
             }
-        }
+        };
+        // What follows the last line break is an append that a crash cut short.
+        let (entries, torn_tail) = content.split_at(content.rfind('\n').map_or(0, |at| at + 1));
+        let order: Vec<String> = entries
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect();
 
         let lines_on_disk = order.len();
         let ledger = Self {
@@ -182,7 +153,8 @@ impl ProcessedSignalLedger {
                     state.order.push(key);
                 }
             }
-            if state.lines_on_disk > ledger.compact_at_lines {
+            // A torn tail left in place would be glued to the next entry.
+            if !torn_tail.is_empty() || state.lines_on_disk > ledger.compact_at_lines {
                 ledger.compact_locked(&mut state)?;
             }
         }
@@ -281,6 +253,26 @@ mod tests {
             "a completed signal must stay deduped across a restart"
         );
         assert!(!reopened.contains(&kafka_ingress_key("cdc.signals", 0, 43)));
+    }
+
+    /// A torn tail is not an entry, and the next one must not be glued onto it.
+    #[test]
+    fn a_torn_tail_is_dropped_and_does_not_corrupt_the_next_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let whole = kafka_ingress_key("cdc.signals", 0, 41);
+        let torn = kafka_ingress_key("cdc.signals", 0, 4);
+        let next = kafka_ingress_key("cdc.signals", 0, 42);
+        std::fs::create_dir_all(dir.path().join("signals")).expect("dir");
+        let file = dir.path().join("signals/processed.log");
+        std::fs::write(&file, format!("{whole}\n{torn}")).expect("torn ledger");
+
+        let ledger = ProcessedSignalLedger::open(dir.path()).expect("open");
+        assert!(ledger.contains(&whole));
+        assert!(!ledger.contains(&torn), "a partial line names no record");
+        ledger.record(&next).expect("record");
+
+        let reopened = ProcessedSignalLedger::open(dir.path()).expect("reopen");
+        assert!(reopened.contains(&whole) && reopened.contains(&next));
     }
 
     #[test]

@@ -12,6 +12,7 @@ use crate::core::{Error, Result};
 use crate::source::schema_catalog::{CatalogColumn, CatalogSchemas};
 
 use super::parser::quote_pg_identifier;
+use super::relation_catalog::{CoveredTable, PublicationCoverage};
 
 use super::parser::{format_pg_lsn, parse_pg_lsn};
 
@@ -37,33 +38,24 @@ impl ReconcileOps for Client {
 ///
 /// # Why `format_type` and not the pgoutput type OID
 ///
-/// pgoutput's RELATION message carries a type OID and a type modifier per column. Mapping
-/// the OID through a built-in table loses two things and misreports a third:
+/// pgoutput's RELATION message carries a type OID and a type modifier per column. Mapping the OID
+/// through a built-in table loses:
 ///
-/// * **The modifier.** `numeric(12,4)`, `character varying(64)` and `timestamp(3)` all
-///   arrive as `numeric`, `varchar` and `timestamp`, so an `ALTER COLUMN amount TYPE
-///   numeric(14,4)` would produce a schema-change event byte-identical to the previous
-///   one — an event announcing a change it cannot describe.
-/// * **Every type that is not built in.** Enums, domains, ranges, `hstore` and PostGIS
-///   types have installation-specific OIDs, so they degrade to `pg_type_oid:<N>`.
-/// * **Nullability**, which pgoutput does not carry at all. Inferring it from the primary
-///   key marks every `NOT NULL` non-key column nullable.
+/// * **The modifier**: `numeric(12,4)` arrives as `numeric`.
+/// * **Every type that is not built in.** Enums, domains, ranges, `hstore` and PostGIS types have
+///   installation-specific OIDs.
+/// * **Nullability**, which pgoutput does not carry at all.
 ///
-/// `pg_catalog.format_type(atttypid, atttypmod)` is the function PostgreSQL's own
-/// `\d` uses. It answers all three, in the server's own syntax, for every type the server
-/// knows — including ones this crate has never heard of.
+/// `pg_catalog.format_type(atttypid, atttypmod)`, which PostgreSQL's own `\d` uses, answers in the
+/// server's own syntax for every type the server knows.
 ///
 /// # Why once, over the publication, rather than per relation
 ///
-/// This is a catalog round trip. Doing it when a RELATION message arrives would put a
-/// query in the middle of decoding a WAL stream, on a connection the streaming transport
-/// does not have. One query at stream start, keyed the same way as
-/// [`query_publication_primary_keys`], costs one round trip per pipeline and is the same
-/// shape that function already established.
+/// A query when a RELATION message arrives would sit in the middle of decoding a WAL stream, on a
+/// connection the streaming transport does not have.
 ///
-/// A table added to the publication *after* this runs is absent from the map. That is the
-/// documented fallback in `relation_to_table_schema`, not a hole: the table's first DDL
-/// arrives as its own schema-change event.
+/// A table added to the publication *after* this runs is absent from the map, the documented
+/// fallback in `relation_to_table_schema`.
 pub(super) async fn query_publication_column_types(
     client: &Client,
     publication: &str,
@@ -117,6 +109,102 @@ pub(super) async fn query_publication_column_types(
             });
     }
     Ok(schemas)
+}
+
+/// What the publication sends, and the state of each `known` table that still exists.
+pub(super) async fn query_publication_coverage(
+    client: &Client,
+    publication: &str,
+    known: &[CoveredTable],
+) -> Result<PublicationCoverage> {
+    let failed = |error: tokio_postgres::Error| {
+        Error::SourceError(format!(
+            "failed reading the coverage of publication '{publication}': {}",
+            PgError::from(error)
+        ))
+    };
+    let operations = client
+        .query_opt(
+            "SELECT pubinsert, pubupdate, pubdelete, pubtruncate
+             FROM pg_catalog.pg_publication WHERE pubname = $1",
+            &[&publication],
+        )
+        .await
+        .map_err(failed)?
+        .map(|row| {
+            ["insert", "update", "delete", "truncate"]
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| row.get::<_, bool>(*index))
+                .map(|(_, operation)| operation)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let oids: Vec<u32> = known.iter().map(|table| table.oid).collect();
+    let schemas: Vec<&str> = known.iter().map(|table| table.schema.as_str()).collect();
+    let names: Vec<&str> = known.iter().map(|table| table.name.as_str()).collect();
+    // Through `to_jsonb`, because `rowfilter` exists only from PostgreSQL 15 on.
+    let rows = client
+        .query(
+            "
+            SELECT
+              class_def.oid,
+              namespace_def.nspname::text,
+              class_def.relname::text,
+              published.tablename IS NOT NULL,
+              class_def.relispartition,
+              pg_catalog.to_jsonb(published) ->> 'rowfilter'
+            FROM pg_catalog.pg_class class_def
+            JOIN pg_catalog.pg_namespace namespace_def
+              ON namespace_def.oid = class_def.relnamespace
+            LEFT JOIN pg_catalog.pg_publication_tables published
+              ON published.pubname = $1
+             AND published.schemaname = namespace_def.nspname
+             AND published.tablename = class_def.relname
+            WHERE class_def.relkind IN ('r', 'p')
+              AND (published.tablename IS NOT NULL
+                   OR class_def.oid = ANY($2::oid[])
+                   OR (namespace_def.nspname::text, class_def.relname::text) IN
+                      (SELECT * FROM unnest($3::text[], $4::text[])))
+            ",
+            &[&publication, &oids, &schemas, &names],
+        )
+        .await
+        .map_err(failed)?;
+    Ok(PublicationCoverage {
+        operations,
+        tables: rows
+            .iter()
+            .map(|row| CoveredTable {
+                oid: row.get(0),
+                schema: row.get(1),
+                name: row.get(2),
+                published: row.get(3),
+                is_partition: row.get(4),
+                row_filter: row.get(5),
+            })
+            .collect(),
+    })
+}
+
+/// The slot's confirmed position and the end of the WAL this server can decode.
+pub(super) async fn query_slot_and_wal_end(client: &Client, slot_name: &str) -> Result<(u64, u64)> {
+    let confirmed = query_slot_confirmed_lsn(client, slot_name).await?;
+    let end: String = client
+        .query_one(
+            "SELECT (CASE WHEN pg_catalog.pg_is_in_recovery()
+                          THEN pg_catalog.pg_last_wal_replay_lsn()
+                          ELSE pg_catalog.pg_current_wal_flush_lsn() END)::text",
+            &[],
+        )
+        .await
+        .map_err(PgError::from)
+        .map_err(|error| {
+            Error::SourceError(format!("failed reading the server's WAL position: {error}"))
+        })?
+        .get(0);
+    Ok((confirmed, parse_pg_lsn(&end)?))
 }
 
 /// Read one table's declared column types, for a path that knows its table but has no
@@ -175,24 +263,19 @@ pub(super) async fn query_table_column_types(
 /// # Why the stream needs this at all
 ///
 /// pgoutput's RELATION message flags each column with `LOGICALREP_IS_REPLICA_IDENTITY`, and that
-/// flag is **not** "part of the primary key". PostgreSQL sets it on *every* column of a table with
-/// `REPLICA IDENTITY FULL` — its own source says so: "REPLICA IDENTITY FULL means all columns are
-/// sent as part of key." Reading the flag as a primary key therefore reports the whole row as the
-/// key for such a table, which:
+/// flag is **not** "part of the primary key": PostgreSQL sets it on *every* column of a table with
+/// `REPLICA IDENTITY FULL`. Read as a primary key, it would make the whole row the key, which:
 ///
-/// * makes the key change whenever **any** column changes, so a log-compacted topic can never
-///   collapse a row's history and per-key routing sends one row's versions to several partitions;
-/// * disagrees with the snapshot path, which reads the real key from this catalog — so the same
-///   row is keyed one way while being snapshotted and another way while being streamed, defeating
-///   the handoff's deduplication and the idempotency digest;
-/// * turns an unchanged-TOAST update into no write at all, because one of the "key" columns is
-///   unavailable and a partial key must be refused rather than widened.
+/// * changes whenever **any** column changes, so a log-compacted topic can never collapse a row's
+///   history and per-key routing spreads one row's versions over several partitions;
+/// * disagrees with the snapshot path, which reads the real key from this catalog;
+/// * turns an unchanged-TOAST update into no write at all, because a partial key is refused.
 ///
 /// The flag is right for `DEFAULT` and `INDEX` identities, where it names the primary key or the
-/// nominated index. Only `FULL` needs this lookup, and only the catalog can answer it.
+/// nominated index.
 ///
-/// Ordering matters: a composite key is returned in index order, matching
-/// [`query_primary_key_columns_and_types`] so the two paths produce identical keys.
+/// A composite key is returned in index order, matching [`query_primary_key_columns_and_types`] so
+/// the two paths produce identical keys.
 pub(super) async fn query_publication_primary_keys(
     client: &Client,
     publication: &str,
@@ -320,14 +403,9 @@ async fn reconcile_with_ops(
         }
     }
 
-    // The checkpoint is ahead of the slot's confirmed_flush_lsn.  This happens
-    // when a previous `confirm_lsn` call succeeded at the checkpoint layer but
-    // failed to advance the replication slot (e.g. transient network error,
-    // Postgres restart, or the type-casting bug fixed in 0.6.4).  Rather than
-    // returning a fatal "operator intervention required" error that causes an
-    // infinite restart loop, self-heal by advancing the slot to the checkpoint
-    // position.  The checkpoint guarantees those events were durably processed,
-    // so advancing the slot is safe and correct.
+    // The checkpoint was saved and confirming it to the slot failed. What precedes the
+    // checkpoint is delivered, so the slot can move there; failing instead would repeat on
+    // every restart.
     tracing::warn!(
         target: "rustcdc::source::postgres",
         slot_name,
@@ -436,16 +514,6 @@ pub(super) fn slot_state_from_row(row: &serde_json::Value) -> super::parser::Slo
     }
 }
 
-pub(super) async fn query_current_wal_lsn(client: &Client) -> Result<u64> {
-    let lsn: String = client
-        .query_one("SELECT pg_current_wal_lsn()::text", &[])
-        .await
-        .map_err(PgError::from)
-        .map_err(|error| Error::SourceError(format!("failed querying WAL LSN: {error}")))?
-        .get(0);
-    parse_pg_lsn(&lsn)
-}
-
 pub(super) async fn query_slot_confirmed_lsn(client: &Client, slot_name: &str) -> Result<u64> {
     let row = client
         .query_opt(
@@ -504,34 +572,19 @@ pub(super) async fn query_all_columns(
 ///
 /// # Why not `row_to_json(t)`
 ///
-/// Two reasons, and the second is the subtle one.
+/// 1. **It disagrees with the live stream on type.** pgoutput delivers values as text, so one row
+///    would arrive as `{"id": 1}` from a snapshot and `{"id": "1"}` from the stream.
+///    `numeric(38,4)` and `int8` above 2^53 would not survive a JSON number either.
+/// 2. **It disagrees on the text.** `json_each_text(row_to_json(t))` and `::text` both render a
+///    `boolean` as `true`. pgoutput emits `t`, because it calls the type's **output function**,
+///    which is what `format('%s', …)` invokes.
 ///
-/// 1. **It disagrees with the live stream on type.** `row_to_json` preserves SQL types, so a
-///    row backfilled by a snapshot gave `{"id": 1}` while the same row updated a moment later
-///    gave `{"id": "1"}` — pgoutput delivers values in text format. A sink reaching for
-///    `as_i64()` read one and silently saw `None` for the other. It is also lossy:
-///    `numeric(38,4)` and `int8` above 2^53 do not survive a JSON number, which is an
-///    IEEE-754 double by the time most consumers see it.
-/// 2. **Getting to text is not one conversion but two, and only one of them matches.**
-///    Routing through `json_each_text(row_to_json(t))` fixes the type and not the value:
-///    `row_to_json` turns a `boolean` into JSON `true`, whose text is `"true"`. Nor does
-///    `::text` — that is a *cast*, and PostgreSQL's `bool`→`text` cast also yields `true`.
-///    pgoutput emits `t`, because it calls the type's **output function**. `format('%s', …)`
-///    is what invokes that same function, so the two paths agree character for character.
+/// `format` renders SQL NULL as the empty string, so each column is guarded by a `CASE`, leaving
+/// NULL as SQL NULL for `json_object` to render as JSON `null`.
 ///
-/// `format` renders SQL NULL as the empty string, which would erase the distinction between
-/// a NULL column and an empty one — so each column is guarded by a `CASE`, leaving NULL as
-/// SQL NULL for `json_object` to render as JSON `null`.
-///
-/// The object is `json_object(keys text[], values text[])`, not `json_build_object(k, v, …)`.
-/// The latter takes two arguments per column and PostgreSQL caps a call at `FUNC_MAX_ARGS`
-/// (100), so a table of 51 columns could not be read at all. `ARRAY[…]` is a constructor, not a
-/// call, so the two-array form has no column limit. The values array is cast to `text[]`
-/// because an all-NULL row otherwise has no resolvable element type. It yields the same JSON
-/// object as `json_build_object`.
-///
-/// Verified against PostgreSQL 18:
-/// `{"b" : "t", "n" : null, "e" : "", "x" : "9223372036854775807"}`.
+/// The object is `json_object(keys text[], values text[])`, not `json_build_object(k, v, …)`, which
+/// PostgreSQL caps at 100 arguments, or 50 columns. The values array is cast to `text[]` because an
+/// all-NULL row otherwise has no resolvable element type.
 pub(super) fn row_as_text_json(columns: &[String]) -> String {
     if columns.is_empty() {
         return "'{}'::json::text".to_string();

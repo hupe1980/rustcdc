@@ -1,6 +1,6 @@
-//! Durability primitives shared by the file-backed state stores.
+//! Durability primitives shared by everything that commits by creating or renaming a file.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::core::Result;
 
@@ -14,11 +14,14 @@ use crate::core::Result;
 /// file API: `File::open` on one fails with `ERROR_ACCESS_DENIED` unless the handle is
 /// created with `FILE_FLAG_BACKUP_SEMANTICS`, which `std` does not expose. Windows also
 /// does not need it — `MoveFileEx` commits the directory entry itself.
-pub(crate) fn fsync_parent_directory(file_path: &Path) -> Result<()> {
+pub fn fsync_parent_directory(file_path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let Some(parent) = file_path.parent() else {
-            return Ok(());
+        let parent = match file_path.parent() {
+            None => return Ok(()),
+            // A bare file name lives in the working directory.
+            Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+            Some(parent) => parent,
         };
 
         let directory = std::fs::File::open(parent).map_err(crate::core::Error::from)?;
@@ -28,4 +31,46 @@ pub(crate) fn fsync_parent_directory(file_path: &Path) -> Result<()> {
     let _ = file_path;
 
     Ok(())
+}
+
+/// Run `create`, then fsync the directory entry of `file_path` and of every parent directory
+/// that did not exist before it. An existing file costs nothing.
+///
+/// Syncing the file alone keeps its bytes, not its name: after a power loss a new file can be
+/// gone while the checkpoint that relies on it is there.
+pub fn create_durably<T>(file_path: &Path, create: impl FnOnce() -> Result<T>) -> Result<T> {
+    let missing: Vec<PathBuf> = file_path
+        .ancestors()
+        .take_while(|path| !path.as_os_str().is_empty() && !path.exists())
+        .map(Path::to_path_buf)
+        .collect();
+    let created = create()?;
+    for path in &missing {
+        fsync_parent_directory(path)?;
+    }
+    Ok(created)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{create_durably, fsync_parent_directory};
+
+    #[test]
+    fn a_bare_file_name_syncs_the_working_directory() {
+        fsync_parent_directory(std::path::Path::new("events.jsonl")).expect("the directory syncs");
+    }
+
+    #[test]
+    fn missing_parents_are_created_and_synced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a/b/events.jsonl");
+        for _ in 0..2 {
+            create_durably(&path, || {
+                std::fs::create_dir_all(path.parent().expect("parent"))?;
+                Ok(std::fs::File::create(&path)?)
+            })
+            .expect("created");
+        }
+        assert!(path.is_file());
+    }
 }

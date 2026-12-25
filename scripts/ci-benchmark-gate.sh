@@ -595,19 +595,10 @@ worst_repeated_critical_group_regression() {
 # A ceiling per benchmark, in nanoseconds. No baseline, no cache, no comparison against
 # another run — just "this must still finish in roughly the time it always has".
 #
-# Percentages against a previous run needed a machine that measures the same way twice,
-# and a shared CI runner is not one: consecutive runs land on different hardware, and the
-# same benchmark swings tens of percent between passes on one laptop. That gate failed
-# releases at random and never caught anything.
-#
-# Roughly 20x the median measured on a developer laptop. That sounds absurdly loose until
-# you watch one: `snapshot_10k_rows` measured 229 µs and 636 µs on the same machine, same
-# commit, minutes apart — a 2.8x swing before a slower, busier CI runner is involved.
-#
-# So these catch a benchmark that broke by an order of magnitude — an accidental O(n^2), a
-# lock held across an await, a rebuild per row — and nothing subtler. That is the whole
-# intent. Tightening them to catch smaller changes turns this straight back into a gate
-# that fails releases at random, which is what it replaced.
+# Not a percentage against an earlier run: shared CI runners differ, and `snapshot_10k_rows`
+# measured 229 µs and 636 µs on one laptop at the same commit. The ceilings are roughly 20x the
+# median on a developer laptop, so they catch an order of magnitude (an accidental O(n^2), a
+# lock held across an await, a rebuild per row) and nothing subtler.
 bench_budget_ns() {
   case "$1" in
     quality_perf/quality_gates/snapshot_10k_rows)        echo 5000000 ;;   # 229-636 µs measured
@@ -638,7 +629,9 @@ check_bench_budgets() {
 
 # "<bench>|<median in whole ns>" for every benchmark in a Criterion output.
 bench_medians_ns() {
-  awk '
+  # The C locale, because macOS awk compares strings by collation order, and in a UTF-8
+  # locale that finds "µs" equal to "s": every ceiling was then exceeded a millionfold.
+  LC_ALL=C awk '
     /^[^[:space:]]/ { bench = $1 }
     /time:[[:space:]]+\[/ {
       line = $0
@@ -654,6 +647,17 @@ bench_medians_ns() {
     }
   ' "$1"
 }
+
+check_unit_parsing() {
+  local got want="ns|2 us|2000 ms|2000000 s|2000000000 "
+  got="$(printf '%s\n        time:   [1.0 %s 2.0 %s 3.0 %s]\n' \
+    ns ns ns ns us µs µs µs ms ms ms ms s s s s | bench_medians_ns /dev/stdin | tr '\n' ' ')"
+  if [[ "$got" != "$want" ]]; then
+    echo "Benchmark gate cannot read Criterion's units: expected '$want', got '$got'." >&2
+    exit 1
+  fi
+}
+check_unit_parsing
 
 budget_failures=0
 echo "Running benchmark regression gate..."

@@ -1,63 +1,70 @@
 # rustcdc
 
-> Change data capture in Rust: stream row-level changes from PostgreSQL, MySQL, MariaDB and SQL Server to Kafka, Apache Iceberg, Snowflake, Databricks, HTTP or files, as the rustcdc-server binary and container image or as the embeddable rustcdc crate. Dual-licensed MIT OR Apache-2.0.
+> rustcdc is change data capture (CDC) in Rust. It reads row changes from PostgreSQL, MySQL, MariaDB and SQL Server and delivers them to Kafka, Apache Iceberg, Snowflake, Databricks, HTTP or files. Run it as a server (binary or container, one TOML file) or embed the `rustcdc` crate. License: MIT OR Apache-2.0.
 
-The default at_least_once contract can replay all events since the durable checkpoint. Transactional Kafka with same-cluster checkpoint storage, Snowflake and Iceberg support effectively_once. SQL Server can replay a split transaction from its start. MariaDB resumes by binlog file and position. Only the library reads from Snowflake.
+- The default contract, `at_least_once`, can deliver every event since the last saved position again after a crash.
+- `effectively_once` commits a batch and its position together. It needs transactional Kafka with the position stored on the same cluster, Snowflake or Iceberg.
+- No JVM, Kafka or Kafka Connect is required.
+- Only the library reads from Snowflake, with a query client the application supplies.
+- `rustcdc test` checks transforms and routes against example events without a secret or a connection.
+- The project is pre-1.0: a minor version may contain breaking changes, listed in CHANGELOG.md.
 
 ## Start
 
-- [Getting started](https://hupe1980.github.io/rustcdc/docs/getting-started/): Install the rustcdc server with Homebrew, Cargo or Docker, configure PostgreSQL logical replication, and stream your first row change in about ten minutes.
-- [Embedding the library](https://hupe1980.github.io/rustcdc/docs/embedding/): Stream PostgreSQL changes inside your own Rust binary with the rustcdc crate: slot and publication, RuntimeConfig, the poll-apply-ack loop, backfill.
-- [Core concepts](https://hupe1980.github.io/rustcdc/docs/concepts/): rustcdc core concepts: the change event envelope, pipeline lifecycle, at-least-once and effectively-once delivery, checkpoints, state backends, circuit breaker.
-- [Architecture](https://hupe1980.github.io/rustcdc/docs/architecture/): rustcdc architecture: the commit barrier, checkpoint invariants, DBLog incremental snapshots with watermarks, PostgreSQL WAL transports and extension points.
+- [Getting started](https://hupe1980.github.io/rustcdc/docs/getting-started/): Install the rustcdc server with Homebrew, Docker or Cargo, prepare PostgreSQL logical replication, write cdc.toml and stream your first row change.
+- [Embedding the library](https://hupe1980.github.io/rustcdc/docs/embedding/): Stream PostgreSQL changes inside your own Rust application with rustcdc: prepare the database, configure the runtime, apply batches and load existing rows.
+- [Core concepts](https://hupe1980.github.io/rustcdc/docs/concepts/): The ideas behind rustcdc: the change event, at-least-once and effectively-once delivery, transforms, checkpoints, state backends and retry behaviour.
+- [Architecture](https://hupe1980.github.io/rustcdc/docs/architecture/): How rustcdc orders delivery and checkpoints, how snapshots join the live stream without losing or reverting a row, and how it reads each database's log.
 
-## Sources
+## Connect a source
 
-- [PostgreSQL connector](https://hupe1980.github.io/rustcdc/docs/connectors/postgres/): Capture PostgreSQL changes with rustcdc over logical replication: slot, publication, REPLICA IDENTITY, TOAST, origin filtering, cloud setup and errors.
-- [MySQL / MariaDB connector](https://hupe1980.github.io/rustcdc/docs/connectors/mysql/): Configure binlog capture, grants and recovery for MySQL and MariaDB. Use MySQL GTID sets or resume by binlog file and position.
-- [SQL Server connector](https://hupe1980.github.io/rustcdc/docs/connectors/sqlserver/): Capture SQL Server changes with rustcdc from CDC change tables: setup, capture instances, retention cleanup, Azure SQL, RDS and Always On.
-- [Snowflake source](https://hupe1980.github.io/rustcdc/docs/snowflake/): Capture Snowflake table changes with rustcdc through the CHANGES clause: setup, the query executor you supply, snapshot handoff, limits, and why not Streams.
+- [Connectors overview](https://hupe1980.github.io/rustcdc/docs/connectors/): Which databases rustcdc captures and how: PostgreSQL logical replication, MySQL and MariaDB binlog, SQL Server CDC tables, and the Snowflake CHANGES clause.
+- [PostgreSQL](https://hupe1980.github.io/rustcdc/docs/connectors/postgres/): Capture PostgreSQL changes with rustcdc over logical replication: slot, publication, REPLICA IDENTITY, TOAST, failover, cloud setup, WAL and errors.
+- [MySQL / MariaDB](https://hupe1980.github.io/rustcdc/docs/connectors/mysql/): Capture MySQL and MariaDB changes with rustcdc from the binary log: server settings, grants, GTID or file position, snapshots, cloud setup and errors.
+- [SQL Server](https://hupe1980.github.io/rustcdc/docs/connectors/sqlserver/): Capture SQL Server changes with rustcdc from CDC change tables: setup, grants, capture instances, retention cleanup, RDS, Always On and common errors.
+- [Snowflake](https://hupe1980.github.io/rustcdc/docs/snowflake/): Capture Snowflake table changes in Rust with rustcdc: enable change tracking, supply a query executor, take an initial load, and know what is not reported.
 - [Supported versions](https://hupe1980.github.io/rustcdc/docs/supported-versions/): Database and broker versions rustcdc is tested on: PostgreSQL 15–19, MySQL 8.4/9.7, MariaDB 10.11–12.3, SQL Server 2017–2025, Kafka and Redpanda.
 
-## Configure and sinks
+## Configure
 
-- [Server configuration](https://hupe1980.github.io/rustcdc/docs/configuration/): Every rustcdc server cdc.toml key with its default: sources, Kafka, Iceberg, Snowflake and HTTP sinks, state backends, dead-letter queue, runtime and admin API.
-- [Library options](https://hupe1980.github.io/rustcdc/docs/config-reference/): Every option for embedding rustcdc in Rust: RuntimeOptions, PostgreSQL, MySQL, MariaDB, SQL Server and Snowflake source configs, checkpoints and observability.
-- [Iceberg sink](https://hupe1980.github.io/rustcdc/docs/iceberg/): Write CDC changes to typed Apache Iceberg tables with rustcdc: table layouts, column type mapping, outbox JSON Schema, dead-letter table, exactly once.
-- [Schema evolution](https://hupe1980.github.io/rustcdc/docs/schema-evolution/): How rustcdc handles a table change: DDL capture, schema-change events, the schema history store, and the column shape every row event carries.
-- [Debezium-compatible JSON](https://hupe1980.github.io/rustcdc/docs/debezium-json/): Emit Debezium-compatible PostgreSQL change events from rustcdc with the experimental debezium_json codec: config, value types, keys, differences, refusals.
-- [Feature policy](https://hupe1980.github.io/rustcdc/docs/feature-policy/): What rustcdc supports, what it deliberately leaves out, and the criteria a new connector family must meet, including the Snowflake exception.
+- [Server configuration](https://hupe1980.github.io/rustcdc/docs/configuration/): Look up every cdc.toml key of the rustcdc server: sources, sinks, codecs, state backends, dead-letter queue, runtime and admin API, with defaults.
+- [Iceberg sink](https://hupe1980.github.io/rustcdc/docs/iceberg/): Write CDC changes to typed Apache Iceberg tables with rustcdc: table layouts, type mapping, outbox JSON Schema, dead letters and delivery guarantees.
+- [Library options](https://hupe1980.github.io/rustcdc/docs/config-reference/): Every option for embedding rustcdc in Rust: runtime options, PostgreSQL, MySQL, MariaDB, SQL Server and Snowflake sources, checkpoints and metrics.
+- [Schema evolution](https://hupe1980.github.io/rustcdc/docs/schema-evolution/): Follow table changes with rustcdc: read the column names and types each row carries, react to schema-change events, and keep a versioned schema history.
+- [Debezium-compatible JSON](https://hupe1980.github.io/rustcdc/docs/debezium-json/): Feed existing Debezium consumers from rustcdc: configure the debezium_json codec, see how PostgreSQL values and keys are written, and what differs.
+- [Feature flags](https://hupe1980.github.io/rustcdc/docs/feature-policy/): What rustcdc supports and what it leaves out, how a proposed change is judged, and the bar a new connector must clear, with the exception for Snowflake.
 
 ## Build on it
 
-- [API guide](https://hupe1980.github.io/rustcdc/docs/api/): The rustcdc Rust API: CdcRuntime lifecycle, Event and partial payloads, ack and checkpoint semantics, custom sources, transforms and schema registries.
-- [WASM transforms](https://hupe1980.github.io/rustcdc/docs/transforms/): Write, test and deploy a sandboxed WebAssembly transform for the rustcdc server in Rust or AssemblyScript: the ABI, examples, pool sizing and errors.
-- [WASM transform SDK](https://hupe1980.github.io/rustcdc/docs/wasm-transform-sdk/): The rustcdc WASM transform ABI: host imports, required guest exports, the packed return value, memory ownership, time and memory limits, and ABI versioning.
-- [WASM conformance contract](https://hupe1980.github.io/rustcdc/docs/wasm-conformance-contract/): The checklist a third-party rustcdc WASM transform must pass: exports, allowed imports, return codes, memory ownership, limits and the conformance tests.
-- [Sink adapter SDK](https://hupe1980.github.io/rustcdc/docs/adapter-sdk/): Write a custom rustcdc sink: the SinkAdapter trait's required and optional methods, the conformance suite, fan-out, routing and the barrier hooks.
+- [API guide](https://hupe1980.github.io/rustcdc/docs/api/): The rustcdc Rust API by task: run CdcRuntime, read events and partial rows, acknowledge batches, snapshot tables, transform events and use schema registries.
+- [WASM transforms](https://hupe1980.github.io/rustcdc/docs/transforms/): Write, test and deploy a WebAssembly transform for the rustcdc server in Rust or AssemblyScript, and test your rules and routes with rustcdc test.
+- [WASM transform SDK](https://hupe1980.github.io/rustcdc/docs/wasm-transform-sdk/): The contract between rustcdc and a WebAssembly transform: imports, exports, the packed return value, memory ownership, limits, errors and ABI versions.
+- [WASM conformance](https://hupe1980.github.io/rustcdc/docs/wasm-conformance-contract/): Check a WebAssembly transform before you ship it: the exports, imports, return codes, memory rules and limits a module must meet to run in rustcdc.
+- [Writing a sink](https://hupe1980.github.io/rustcdc/docs/adapter-sdk/): Write a custom rustcdc sink in Rust: the four SinkAdapter methods, retries, the conformance suite, fan-out, table routing and effectively-once delivery.
+- [Writing a source](https://hupe1980.github.io/rustcdc/docs/source-sdk/): Write a custom change data capture source in Rust: the methods rustcdc needs, a complete file source to copy, and the check that proves it resumes safely.
 
 ## Run it
 
-- [Deployment](https://hupe1980.github.io/rustcdc/docs/deployment/): Deploy a pipeline that embeds the rustcdc library: the example container stack, durable checkpoints, backpressure handling, buffer sizing and health probes.
-- [Operations](https://hupe1980.github.io/rustcdc/docs/operations/): Run the rustcdc server in production: CLI commands, liveness and readiness probes, key metrics, replay, state migration, tuning and Kubernetes manifests.
+- [Embedded deployment](https://hupe1980.github.io/rustcdc/docs/deployment/): Deploy an application that embeds the rustcdc library: durable checkpoints, bounded memory, health probes and a container example to start from.
+- [Operations](https://hupe1980.github.io/rustcdc/docs/operations/): Run the rustcdc server in production: CLI commands, health probes, metrics to alert on, doctor checks, replay, state migration and Kubernetes manifests.
 - [Console](https://hupe1980.github.io/rustcdc/docs/console/): The rustcdc operator console at /ui: pipeline health and who owns a stall, replication slot headroom, incremental snapshots, activity, shapes and lineage.
-- [Lineage](https://hupe1980.github.io/rustcdc/docs/lineage/): Send OpenLineage events from rustcdc to Marquez, DataHub or OpenMetadata: source tables, destinations, column lineage, dataset naming and configuration.
-- [Runbook](https://hupe1980.github.io/rustcdc/docs/runbook/): Incident procedures for a rustcdc pipeline: stalls, slot growth, quarantined events, lease conflicts, failing sinks, disaster recovery and rollback.
-- [Embedded pipelines](https://hupe1980.github.io/rustcdc/docs/embedded-operations/): Operate an application that embeds rustcdc: slot, binlog and CDC maintenance, health verdicts, alert thresholds, credential rotation and disaster recovery.
-- [Troubleshooting](https://hupe1980.github.io/rustcdc/docs/troubleshooting/): Fix rustcdc errors by symptom: refused connections, TLS failures, slot and checkpoint errors, rewinds, retention loss, lag, missing events and Kafka topics.
-- [Security](https://hupe1980.github.io/rustcdc/docs/security/): rustcdc security: TLS by default on every connection, SCRAM authentication, secrets from env or files, the WASM sandbox, and suppressed advisories.
+- [Lineage](https://hupe1980.github.io/rustcdc/docs/lineage/): Show rustcdc pipelines in Marquez, DataHub or OpenMetadata: send OpenLineage events with source tables, destinations and, where provable, columns.
+- [Incident runbook](https://hupe1980.github.io/rustcdc/docs/runbook/): Incident procedures for a rustcdc pipeline: stalls, slot growth, quarantined events, lease conflicts, failing sinks, disaster recovery and rollback.
+- [Embedded pipelines](https://hupe1980.github.io/rustcdc/docs/embedded-operations/): Run an application that embeds rustcdc: keep source logs long enough, alert on health verdicts, rotate credentials and recover when changes are lost.
+- [Troubleshooting](https://hupe1980.github.io/rustcdc/docs/troubleshooting/): Fix rustcdc errors by symptom: refused connections, TLS failures, slot and checkpoint errors, retention loss, lag, missing events and Kafka topics.
+- [Security](https://hupe1980.github.io/rustcdc/docs/security/): How rustcdc protects credentials and data: TLS by default, SCRAM, signed webhooks, secret references, the WASM sandbox and dependency policy.
 
 ## Evidence
 
-- [How defects are prevented](https://hupe1980.github.io/rustcdc/docs/engineering/): The architecture tests that stop whole defect classes in rustcdc: inert settings, panics, unsafe, plaintext secrets, TLS drift, dead alerts — and blind spots.
-- [Reliability testing](https://hupe1980.github.io/rustcdc/docs/reliability-testing/): How rustcdc is tested for data loss and duplication: deterministic replay goldens, fault injection, process-kill crash suites and adapter conformance.
+- [How defects are prevented](https://hupe1980.github.io/rustcdc/docs/engineering/): The structural tests that keep whole classes of defects out of rustcdc: unused settings, panics, unsafe code, plaintext secrets, dead alerts, blind spots.
+- [Reliability testing](https://hupe1980.github.io/rustcdc/docs/reliability-testing/): How rustcdc is tested for data loss and duplicates: recovery tests, fault injection, process-kill crash suites, sink conformance and measured latency.
 - [Performance](https://hupe1980.github.io/rustcdc/docs/performance/): rustcdc throughput and latency from PostgreSQL to Kafka: measured rows per second under both delivery contracts, and the one command that reproduces it.
-- [Comparison & scope](https://hupe1980.github.io/rustcdc/docs/library-parity-matrix/): How rustcdc compares to Debezium Engine, Supabase etl, go-mysql and pglogrepl: capabilities it implements, its known limits, and its non-goals.
+- [Comparison](https://hupe1980.github.io/rustcdc/docs/library-parity-matrix/): How rustcdc compares with Debezium, Supabase etl, go-mysql and pglogrepl: databases, destinations, delivery, snapshots, and where another tool fits better.
 
 ## Optional
 
-- [Documentation overview](https://hupe1980.github.io/rustcdc/docs/): rustcdc documentation: capture row-level changes from PostgreSQL, MySQL, MariaDB, SQL Server or Snowflake, as a server you run or a Rust crate you embed.
-- [Source code](https://github.com/hupe1980/rustcdc): the repository, CHANGELOG.md and SECURITY.md
-- [Crate on crates.io](https://crates.io/crates/rustcdc)
-- [API reference on docs.rs](https://docs.rs/rustcdc)
-- [Container image](https://github.com/hupe1980/rustcdc/pkgs/container/rustcdc)
+- [Documentation overview](https://hupe1980.github.io/rustcdc/docs/): rustcdc documentation: run the CDC server or embed the Rust library, connect PostgreSQL, MySQL, MariaDB or SQL Server, choose a sink and operate it.
+- [Source code](https://github.com/hupe1980/rustcdc): The repository, with CHANGELOG.md, SECURITY.md and a Docker Compose demo.
+- [Crate](https://crates.io/crates/rustcdc): The library on crates.io.
+- [API reference](https://docs.rs/rustcdc): The library's rustdoc.
+- [Container image](https://github.com/hupe1980/rustcdc/pkgs/container/rustcdc-server): The server for linux/amd64 and linux/arm64.

@@ -7,8 +7,7 @@ use std::time::Instant;
 
 use rustcdc::{
     CdcRuntime, PostgresSourceConfig, RuntimeConfig, RuntimeSourceConfig,
-    checkpoint::{Checkpoint, FileCheckpoint, PostgresOffset},
-    schema_history::InMemorySchemaHistory,
+    checkpoint::FileCheckpoint, schema_history::InMemorySchemaHistory,
 };
 use testcontainers::{
     GenericImage, ImageExt,
@@ -89,24 +88,7 @@ async fn postgres_connector_latency_evidence_stream_commit_percentiles() -> rust
         .await
         .map_err(|error| rustcdc::Error::SourceError(error.to_string()))?;
 
-    let lsn_text: String = admin_client
-        .query_one("SELECT pg_current_wal_lsn()::text", &[])
-        .await
-        .map_err(|error| rustcdc::Error::SourceError(error.to_string()))?
-        .get(0);
-    let baseline_lsn = parse_pg_lsn(&lsn_text)?;
-
     let checkpoint_dir = tempfile::tempdir().map_err(rustcdc::Error::IoError)?;
-    let mut seed_checkpoint = FileCheckpoint::new(checkpoint_dir.path());
-    let seed_offset = PostgresOffset {
-        lsn: baseline_lsn,
-        slot_name: "cdc_latency_evidence_slot".to_string(),
-        incremental_snapshot: None,
-        transaction: None,
-    };
-    seed_checkpoint.save(&seed_offset, 0).await?;
-    // Release the seeding handle before the runtime takes ownership of the directory.
-    drop(seed_checkpoint);
 
     let source_cfg = PostgresSourceConfig {
         host: host.to_string(),
@@ -142,10 +124,9 @@ async fn postgres_connector_latency_evidence_stream_commit_percentiles() -> rust
 
     let rows_inserted = 2_000_u64;
 
-    // Write concurrently with polling. The previous version inserted every row *before*
-    // the measurement loop started, so it timed draining an already-full in-process
-    // buffer — a microbenchmark of the runtime's own bookkeeping against a pipeline that
-    // was never under load. Capture latency only means something under live writes.
+    // Write concurrently with polling: draining rows inserted beforehand would time an
+    // in-process buffer.
+    //
     // Published so the collection loop can tell "the pipeline stopped delivering" from
     // "the writer never wrote the rows". The writer's own `Result` is not observable until
     // after the loop, and a stalled loop never gets there.
@@ -265,17 +246,6 @@ async fn postgres_connector_latency_evidence_stream_commit_percentiles() -> rust
     );
 
     Ok(())
-}
-
-fn parse_pg_lsn(value: &str) -> rustcdc::Result<u64> {
-    let (high, low) = value.split_once('/').ok_or_else(|| {
-        rustcdc::Error::SourceError(format!("invalid postgres lsn format: {value}"))
-    })?;
-    let high = u64::from_str_radix(high, 16)
-        .map_err(|error| rustcdc::Error::SourceError(format!("invalid lsn high bits: {error}")))?;
-    let low = u64::from_str_radix(low, 16)
-        .map_err(|error| rustcdc::Error::SourceError(format!("invalid lsn low bits: {error}")))?;
-    Ok((high << 32) | low)
 }
 
 /// Slot name used by the latency suite, shared with the stall diagnostic.

@@ -39,26 +39,14 @@ pub enum DlqTarget {
     Kafka(Box<KafkaDlqConfig>),
     /// Amazon SQS.
     ///
-    /// # Why SQS is offered here and *not* as a sink
+    /// A dead-letter queue is a terminal work queue, which is what SQS is. It brings
+    /// redrive-to-source, which replays a queue to its origin with one API call, and age alarms
+    /// (`ApproximateAgeOfOldestMessage`). It is also the durable target for a deployment without
+    /// Kafka, where a file would live on a pod's filesystem.
     ///
-    /// A dead-letter queue is a terminal work queue: a human or a repair job reads a
-    /// record, acts on it, and deletes it. That is exactly what SQS is, and it brings two
-    /// things the file and Kafka targets cannot — **redrive-to-source**, which replays a
-    /// DLQ back to its origin with one API call, and broker-level age alarms
-    /// (`ApproximateAgeOfOldestMessage`) that page someone when a quarantined record is
-    /// going stale.
-    ///
-    /// It is also the durable target for an AWS deployment writing to Snowflake or Iceberg
-    /// with no Kafka anywhere, which would otherwise have nothing but a file on a pod
-    /// filesystem — gone at exactly the moment the operator reaches for it.
-    ///
-    /// A **sink** is the opposite shape and SQS is deliberately not offered as one. A CDC
-    /// consumer re-reads history: it joins late, replays from a position, runs a second
-    /// consumer group for a backfill. SQS consumers *delete* what they read, retention caps
-    /// at 14 days, there are no consumer groups and no compaction, and FIFO deduplication
-    /// covers a 5-minute window — which cannot underpin any delivery contract this server
-    /// advertises. Shipping it as a sink would mean a destination that looks like the
-    /// others and silently supports neither replay nor `effectively_once`.
+    /// SQS is not offered as a **sink**: consumers delete what they read, so nothing can replay
+    /// history or join late, and FIFO deduplication covers five minutes, which cannot support a
+    /// delivery contract.
     Sqs(Box<SqsDlqConfig>),
 }
 
@@ -182,6 +170,10 @@ impl DlqConfig {
                     return Err("dlq.brokers must not be empty for the kafka target".to_string());
                 }
                 crate::topic::validate_literal_topic("dlq.topic", &kafka.topic)?;
+                kafka
+                    .security
+                    .validate()
+                    .map_err(|e| e.replace("sink.kafka.security", "dlq.security"))?;
             }
             DlqTarget::Sqs(sqs) => {
                 let url = sqs.queue_url.trim();

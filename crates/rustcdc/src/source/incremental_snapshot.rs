@@ -1,28 +1,20 @@
 //! Durable, connector-agnostic progress state for DBLog incremental snapshots.
 //!
-//! # Why this exists
+//! The incremental (non-blocking) snapshot reads a table in keyset-paginated chunks while the
+//! replication stream keeps running. This state records how far each table was read, so a restart
+//! continues there instead of at row zero.
 //!
-//! The incremental (non-blocking) snapshot reads a table in keyset-paginated chunks
-//! while the replication stream keeps running. Each connector tracks a per-table
-//! keyset cursor in memory. Without persisting that cursor, a restart re-reads every
-//! configured table **from row zero** — an uncontrolled duplicate flood proportional
-//! to the whole dataset, not to the crash window, and one that repeats on every
-//! restart until the snapshot happens to finish inside a single process lifetime.
-//!
-//! The state travels inside the connector's checkpoint offset (see
+//! It travels inside the connector's checkpoint offset (see
 //! [`crate::checkpoint::PostgresOffset::incremental_snapshot`] and its MySQL and
-//! SQL Server counterparts) so it is written by the same atomic, fsynced,
-//! checksummed record as the stream position. That coupling is deliberate: a chunk
-//! cursor is only meaningful relative to the stream position it was captured
-//! against, and two separately-written files could disagree after a crash between
-//! them.
+//! SQL Server counterparts), in the same atomic record as the stream position. A chunk cursor is
+//! only meaningful relative to the stream position it was captured against, and two files could
+//! disagree after a crash between them.
 //!
 //! # Resume semantics
 //!
-//! Resuming re-reads the chunk that was in flight when the process stopped, because
-//! the cursor advances only once a chunk has been fully emitted. That is
-//! at-least-once — the same guarantee the rest of the pipeline provides — and is
-//! bounded by `chunk_size` rather than by table size.
+//! Resuming re-reads the chunk that was in flight when the process stopped, because the cursor
+//! advances only once a chunk has been fully emitted. That is at-least-once — the same guarantee
+//! the rest of the pipeline provides — and is bounded by `chunk_size` rather than by table size.
 
 mod driver;
 
@@ -48,57 +40,39 @@ pub struct IncrementalSnapshotState {
     pub tables: Vec<IncrementalSnapshotTableState>,
     /// Whether chunk reading is suspended.
     ///
-    /// Set by [`CdcRuntime::pause_incremental_snapshot`](crate::CdcRuntime::pause_incremental_snapshot).
-    /// The live stream is unaffected — only the next chunk read is withheld — and the flag
-    /// travels in the checkpoint alongside the cursors, so a pause survives a restart.
-    /// Without that it would silently un-pause on the next deploy, which for a backfill
-    /// paused to protect a production primary is the opposite of what was asked for.
+    /// Set by
+    /// [`CdcRuntime::pause_incremental_snapshot`](crate::CdcRuntime::pause_incremental_snapshot).
+    /// The live stream is unaffected — only the next chunk read is withheld — and the flag travels
+    /// in the checkpoint alongside the cursors, so a pause survives a restart.
     ///
-    /// `#[serde(default)]`, so a checkpoint written before this field existed loads as
-    /// "not paused".
+    /// Absent in a checkpoint, it reads as "not paused".
     #[serde(default)]
     pub paused: bool,
     /// Whether the snapshot was **abandoned** by
     /// [`CdcRuntime::stop_incremental_snapshot`](crate::CdcRuntime::stop_incremental_snapshot).
     ///
-    /// This has to be recorded explicitly rather than inferred from an empty `tables`,
-    /// and getting that wrong made `stop` silently ineffective across a restart. A stop
-    /// clears the per-table entries, and the driver seeds one entry per **configured**
-    /// table on startup: a table absent from the persisted state looks like a table that
-    /// has not started, so every statically configured table restarted from row zero on
-    /// the next deploy — re-running the whole backfill an operator had just stopped,
-    /// typically to take load off a production primary.
+    /// Recorded explicitly, because a stop clears the per-table entries, and a **configured** table
+    /// without one is a table that has not started: the next start would read it from row zero.
     ///
-    /// With the flag, absence and abandonment are distinguishable. A stopped snapshot
-    /// stays stopped until tables are re-requested through
+    /// A stopped snapshot stays stopped until tables are re-requested through
     /// [`CdcRuntime::request_incremental_snapshot`](crate::CdcRuntime::request_incremental_snapshot),
     /// which clears it.
     ///
-    /// `#[serde(default)]`, so a checkpoint written before this field existed loads as
-    /// "not stopped" — the previous behaviour, which is the right default for a state
-    /// written by a build that had no way to express a stop.
+    /// Absent in a checkpoint, it reads as "not stopped".
     #[serde(default)]
     pub stopped: bool,
     /// How many times snapshot work has been (re)requested on this driver.
     ///
     /// Included in every snapshot `Read` event's synthetic
     /// [`SourceMetadata::offset`](crate::core::SourceMetadata::offset), which is what makes a
-    /// **deliberate re-snapshot distinguishable from a replay**.
+    /// **deliberate re-snapshot distinguishable from a replay**. That offset identifies the row
+    /// rather than a log position, so the idempotency guard would otherwise drop an unchanged row
+    /// read again on request.
     ///
-    /// Without it the two are identical. A snapshot read's offset identifies the row rather
-    /// than a log position, so re-reading an unchanged row produces a byte-identical event —
-    /// and the runtime's idempotency guard, which is on by default, correctly classified it as
-    /// a duplicate and dropped it. An operator who re-requested a table got `enqueued: 1` and
-    /// no rows: the guard whose job is to protect delivery silently discarded the delivery
-    /// that was asked for.
+    /// A chunk re-read after a mid-snapshot reconnect stays in the same generation and is still
+    /// deduplicated; a new request starts one whose rows cannot collide with the previous one's.
     ///
-    /// Bumping it per request keeps both behaviours: a chunk re-read after a mid-snapshot
-    /// reconnect stays in the same generation and is still deduplicated, while a new request
-    /// starts a generation whose rows cannot collide with the previous one's.
-    ///
-    /// Persisted, so the offsets stay stable across a restart as their documentation promises.
-    ///
-    /// `#[serde(default)]`, so a checkpoint written before this field existed loads as
+    /// Persisted, so the offsets stay stable across a restart. Absent in a checkpoint, it reads as
     /// generation 0.
     #[serde(default)]
     pub generation: u32,
@@ -122,25 +96,31 @@ pub struct IncrementalSnapshotTableState {
     pub chunks_emitted: u32,
     /// Number of rows emitted so far, for progress reporting.
     pub rows_emitted: u64,
-    /// The row filter actually in effect for this table, if any.
+    /// The row filter in effect for this table, if any, so that an operator can see whether a
+    /// filter applied.
     ///
-    /// Reported so the answer to "did my filter take effect?" is **observable rather than
-    /// inferable**. Without it, an operator looking at `orders: 3,000,000 rows emitted` has
-    /// no way to tell a filter that applied from one that was silently ignored — and one that
-    /// was silently ignored is exactly the defect this crate shipped for on-demand snapshots
-    /// before 0.12.0. A gauge or a status field built on this makes the same class of defect
-    /// visible the next time rather than discoverable only by volume.
+    /// It is also the filter a restart continues an unfinished table under. A filter edited in the
+    /// configuration meanwhile applies to the table's next snapshot, so one snapshot's rows all
+    /// satisfy one predicate.
     ///
     /// Reflects the merged result: a per-request condition from
     /// [`SnapshotRequest`](crate::source::SnapshotRequest) where one was given, otherwise the
     /// configured
     /// [`IncrementalSnapshotConfig::table_conditions`](crate::source::IncrementalSnapshotConfig::table_conditions)
     /// entry, otherwise `None`.
-    ///
-    /// `#[serde(default)]`, so a checkpoint written before this field existed loads as "no
-    /// filter" — which is what it means for a state that could not record one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<String>,
+    /// The table as the connector writes it in SQL, every identifier quoted.
+    ///
+    /// What a restart resolves the table by. [`table`](Self::table) does not parse back for a
+    /// name with a dash, a dot or a non-ASCII letter in it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reference: String,
+    /// The secret behind this table's row offsets, new for every requested snapshot of it.
+    ///
+    /// Present in a checkpoint only: a progress report leaves it `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_key: Option<crate::source::SnapshotOffsetKey>,
 }
 
 impl IncrementalSnapshotState {
@@ -214,6 +194,7 @@ mod tests {
                     chunks_emitted: 3,
                     rows_emitted: 1500,
                     condition: None,
+                    ..Default::default()
                 },
                 IncrementalSnapshotTableState {
                     table: "public.orders".into(),
@@ -222,6 +203,7 @@ mod tests {
                     chunks_emitted: 9,
                     rows_emitted: 40_000,
                     condition: None,
+                    ..Default::default()
                 },
             ],
         }

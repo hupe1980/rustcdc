@@ -18,39 +18,31 @@ impl TransactionTracker {
         self.gtid = Some(gtid);
     }
 
-    /// The open transaction's id, opening one at the event ending at `file:pos` when none is
-    /// open. The flag says whether this call opened it.
-    pub(super) fn open(&mut self, binlog_file: &str, pos: u32) -> (u64, bool) {
-        if let Some(id) = self.open {
-            return (id, false);
-        }
+    /// The open transaction's id.
+    pub(super) fn current(&self) -> Option<u64> {
+        self.open
+    }
+
+    /// Open a transaction at the event ending at `file:pos`.
+    pub(super) fn begin(&mut self, binlog_file: &str, pos: u64) -> u64 {
         let id = transaction_id(self.gtid.as_deref(), binlog_file, pos);
         self.open = Some(id);
-        (id, true)
+        id
     }
 
-    /// Close the open transaction at its commit, returning its id and GTID. An XID with no
-    /// transaction open (the stream started inside one) is identified where it stands.
-    pub(super) fn commit(&mut self, binlog_file: &str, pos: u32) -> (u64, Option<String>) {
-        let id = self
-            .open
-            .take()
-            .unwrap_or_else(|| transaction_id(self.gtid.as_deref(), binlog_file, pos));
-        (id, self.gtid.take())
-    }
-
-    /// A statement that commits implicitly (DDL, TRUNCATE): the open transaction, if any, ends
-    /// here, and the announced GTID was the statement's.
-    pub(super) fn implicit_commit(&mut self) -> Option<(u64, Option<String>)> {
-        let open = self.open.take();
+    /// Close the open transaction, returning its id. An end with no transaction open (the
+    /// stream started inside one) is identified where it stands.
+    pub(super) fn end(&mut self, binlog_file: &str, pos: u64) -> u64 {
         let gtid = self.gtid.take();
-        open.map(|id| (id, gtid))
+        self.open
+            .take()
+            .unwrap_or_else(|| transaction_id(gtid.as_deref(), binlog_file, pos))
     }
 }
 
 /// A transaction's id: from its GTID when it has one, which is the same on every server of a
 /// replication topology, else from the binlog coordinate of its first event.
-fn transaction_id(gtid: Option<&str>, binlog_file: &str, pos: u32) -> u64 {
+fn transaction_id(gtid: Option<&str>, binlog_file: &str, pos: u64) -> u64 {
     let mut digest = Sha256::new();
     digest.update(b"rustcdc/mysql/transaction\x00");
     match gtid {
@@ -77,14 +69,15 @@ mod tests {
 
     /// One transaction as the binlog presents it, decoded by a tracker: its GTID, if any, then
     /// BEGIN ending at `begin_end`, then the XID at `commit_end`.
-    fn decode(tracker: &mut TransactionTracker, gtid: Option<&str>, begin_end: u32) -> u64 {
+    fn decode(tracker: &mut TransactionTracker, gtid: Option<&str>, begin_end: u64) -> u64 {
         if let Some(gtid) = gtid {
             tracker.announce(gtid.to_string());
         }
-        let (id, opened) = tracker.open("mysql-bin.000003", begin_end);
-        assert!(opened);
-        let (committed, _) = tracker.commit("mysql-bin.000003", begin_end + 500);
-        assert_eq!(committed, id, "the XID closes the transaction BEGIN opened");
+        let id = tracker.begin("mysql-bin.000003", begin_end);
+        assert_eq!(tracker.current(), Some(id));
+        let ended = tracker.end("mysql-bin.000003", begin_end + 500);
+        assert_eq!(ended, id, "the XID closes the transaction BEGIN opened");
+        assert_eq!(tracker.current(), None);
         id
     }
 
@@ -127,13 +120,8 @@ mod tests {
     #[test]
     fn a_gtid_names_only_the_transaction_after_it() {
         let mut tracker = TransactionTracker::default();
-        tracker.announce("0-1-7".into());
-        assert_eq!(
-            tracker.implicit_commit(),
-            None,
-            "a DDL with no transaction open"
-        );
-        // The DDL consumed its GTID; the next transaction has none and is named by position.
+        decode(&mut tracker, Some("0-1-7"), 200);
+        // That transaction consumed its GTID; the next has none and is named by position.
         let id = decode(&mut tracker, None, 900);
         assert_eq!(id, transaction_id(None, "mysql-bin.000003", 900));
     }

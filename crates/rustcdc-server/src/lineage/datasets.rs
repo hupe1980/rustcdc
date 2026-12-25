@@ -603,8 +603,8 @@ database = "CDC"
 schema = "PUBLIC"
 pipe = "EVENTS_PIPE"
 [sink.auth]
-type = "key_pair"
-private_key = { env = "CDC_TEST_SOURCE_PASSWORD" }
+type = "programmatic_access_token"
+token = { env = "CDC_TEST_SOURCE_PASSWORD" }
 "#,
             "",
         );

@@ -172,7 +172,6 @@ pub(super) fn events_from_changes(
     }
     order.sort_unstable();
 
-    let offset = window_end_nanos.to_string();
     // The window's upper bound, not the moment we decoded it.
     //
     // `Event::source.timestamp` is what the runtime's replication-lag metric measures
@@ -181,7 +180,7 @@ pub(super) fn events_from_changes(
     // pipeline a full poll interval behind, or stalled entirely, would report itself
     // perfectly current. `CHANGES` gives no per-row commit time, but a change reported in
     // `(from, to]` provably happened at or before `to`, so `to` is the tightest honest
-    // bound available and it is exactly the offset being committed.
+    // bound available.
     let ts = epoch_millis_from_nanos(window_end_nanos);
     let mut events = Vec::with_capacity(order.len());
 
@@ -239,7 +238,8 @@ pub(super) fn events_from_changes(
             op,
             source: SourceMetadata {
                 source_name: source_name.to_string(),
-                offset: offset.clone(),
+                // Set by the stream once it knows how many events the window holds.
+                offset: String::new(),
                 timestamp: ts,
             },
             ts,
@@ -276,6 +276,8 @@ pub(super) struct SnapshotRowContext<'a> {
     pub(super) at_nanos: u64,
     pub(super) snapshot_id: &'a str,
     pub(super) chunk_index: u32,
+    /// Rows of this table read by earlier chunks.
+    pub(super) rows_before: u64,
     /// Whether this is the final chunk of the whole snapshot.
     ///
     /// A consumer that materialises a snapshot into a staging table watches this to know
@@ -297,15 +299,15 @@ pub(super) fn events_from_snapshot_rows(
         at_nanos,
         snapshot_id,
         chunk_index,
+        rows_before,
         is_last_chunk,
     } = context;
-    let offset = at_nanos.to_string();
     // The instant the snapshot is pinned to — see `events_from_changes` for why this is not
     // the decode time. A snapshot's rows are, by construction, the table as of `at_nanos`.
     let ts = epoch_millis_from_nanos(at_nanos);
     let mut events = Vec::with_capacity(result.rows.len());
 
-    for row in &result.rows {
+    for (row, position) in result.rows.iter().zip(rows_before..) {
         if row.len() != result.columns.len() {
             return Err(Error::SourceError(format!(
                 "snowflake snapshot result for '{table}' has a row of {} values against {} \
@@ -330,7 +332,8 @@ pub(super) fn events_from_snapshot_rows(
             op: Operation::Read,
             source: SourceMetadata {
                 source_name: source_name.to_string(),
-                offset: offset.clone(),
+                // The table version is fixed, so a row keeps its ordinal across a resume.
+                offset: format!("{at_nanos}:{position}"),
                 timestamp: ts,
             },
             ts,
@@ -402,7 +405,6 @@ mod tests {
         assert_eq!(events[0].op, Operation::Update);
         assert_eq!(events[0].before.row().unwrap()["NAME"], "old");
         assert_eq!(events[0].after.as_ref().unwrap()["NAME"], "new");
-        assert_eq!(events[0].source.offset, "42");
     }
 
     #[test]

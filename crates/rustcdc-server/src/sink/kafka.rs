@@ -6,7 +6,7 @@ use bytes::Bytes;
 use krafka::admin::{AclOperation, AclOperations, DescribeTopicsOptions};
 use krafka::auth::AuthConfig;
 use krafka::error::ErrorCode;
-use krafka::producer::{Acks, DeliveryHandle, Producer, TransactionalProducer};
+use krafka::producer::{Acks, DeliveryHandle, Producer, ProducerBuilder, TransactionalProducer};
 use krafka::{CloseOptions, Kafka, KafkaBuilder, KrafkaError, Record};
 use rustcdc::core::Error as RtError;
 use tokio::sync::Mutex;
@@ -519,28 +519,12 @@ impl KafkaSink {
             ));
         }
 
-        config.validate_batch_size().map_err(RtError::ConfigError)?;
         let kafka = Self::connect_broker(config, &brokers).await?;
-
-        let builder = kafka
-            .producer()
-            .acks(Acks::All)
-            .compression(
-                config
-                    .compression
-                    .to_krafka()
-                    .map_err(RtError::ConfigError)?,
-            )
-            .compression_level(config.compression_level)
-            .buffer_memory(crate::config::sink::KAFKA_PRODUCER_BUFFER_BYTES)
-            .batch_size(config.batch_size)
-            .linger(Duration::from_millis(config.linger_ms))
-            .retry_backoff(Duration::from_millis(config.retry_backoff_ms))
-            .delivery_timeout(Self::delivery_timeout(config));
+        let builder = producer_settings(config, kafka.producer()).map_err(RtError::ConfigError)?;
 
         let (producer, delivery_guarantee) = match config.delivery_mode {
             KafkaDeliveryMode::AtLeastOnceIdempotent => {
-                let producer = builder.idempotent(true).build().await.map_err(|e| {
+                let producer = builder.build().await.map_err(|e| {
                     RtError::ConfigError(format!("failed to build idempotent krafka producer: {e}"))
                 })?;
                 (
@@ -572,7 +556,6 @@ impl KafkaSink {
                 // behind it. `build_transactional` registers the id with the coordinator,
                 // fencing any earlier instance and aborting what it left open.
                 let producer = builder
-                    .transaction_timeout(Duration::from_millis(config.transaction_timeout_ms))
                     .build_transactional(transactional_id)
                     .await
                     .map_err(|e| {
@@ -732,22 +715,6 @@ impl KafkaSink {
             KafkaProducerClient::Idempotent(producer) => producer.metrics().connections,
             KafkaProducerClient::Transactional(producer) => producer.metrics().connections,
         }
-    }
-
-    /// krafka retries until this budget is spent — it has no retry count — so this is
-    /// where `retry_max_attempts` takes effect. `linger_ms` is in it because krafka
-    /// rejects a `delivery_timeout` below `linger + request_timeout`.
-    fn delivery_timeout(config: &KafkaSinkConfig) -> Duration {
-        let retry_budget = config
-            .retry_backoff_ms
-            .saturating_mul(config.retry_max_attempts as u64);
-        Duration::from_millis(
-            config
-                .ack_timeout_ms
-                .saturating_add(config.linger_ms)
-                .saturating_add(retry_budget)
-                .saturating_add(5_000),
-        )
     }
 
     /// Verify that the Kafka topics this sink will write to exist and are reachable, using
@@ -1221,6 +1188,64 @@ impl KafkaSink {
 /// so the connect timeout follows the request timeout downward.
 pub(crate) fn kafka_connect_timeout(request_timeout: Duration) -> Duration {
     request_timeout.min(Duration::from_secs(10))
+}
+
+/// Every producer setting, for the running sink and for validation alike.
+fn producer_settings(
+    config: &KafkaSinkConfig,
+    builder: ProducerBuilder,
+) -> Result<ProducerBuilder, String> {
+    let builder = builder
+        .acks(Acks::All)
+        .compression(config.compression.to_krafka()?)
+        .compression_level(config.compression_level)
+        .buffer_memory(crate::config::sink::KAFKA_PRODUCER_BUFFER_BYTES)
+        .batch_size(config.batch_size)
+        .linger(Duration::from_millis(config.linger_ms))
+        .retry_backoff(Duration::from_millis(config.retry_backoff_ms))
+        .delivery_timeout(delivery_timeout(config))
+        .idempotent(true);
+    Ok(match config.delivery_mode {
+        KafkaDeliveryMode::AtLeastOnceIdempotent => builder,
+        KafkaDeliveryMode::Transactional => {
+            builder.transaction_timeout(Duration::from_millis(config.transaction_timeout_ms))
+        }
+    })
+}
+
+/// Ask the client whether it would accept this configuration, without a broker or a secret.
+///
+/// Credentials are left out: they may be `{ env = … }` references that are not set where a
+/// configuration is only checked.
+pub(crate) fn validate_kafka_producer(config: &KafkaSinkConfig) -> Result<(), String> {
+    let connection = config.transport.apply(kafka_builder(
+        config.normalized_brokers().join(","),
+        config.client_id.clone(),
+        Duration::from_millis(config.ack_timeout_ms),
+        AuthConfig::plaintext(),
+    ));
+    let builder = producer_settings(config, connection.producer())?;
+    match (config.delivery_mode, &config.transactional_id) {
+        (KafkaDeliveryMode::Transactional, Some(id)) => builder.validate_transactional(id.trim()),
+        _ => builder.validate(),
+    }
+    .map_err(|error| format!("sink.kafka: {error}"))
+}
+
+/// krafka retries until this budget is spent — it has no retry count — so this is
+/// where `retry_max_attempts` takes effect. `linger_ms` is in it because krafka
+/// rejects a `delivery_timeout` below `linger + request_timeout`.
+fn delivery_timeout(config: &KafkaSinkConfig) -> Duration {
+    let retry_budget = config
+        .retry_backoff_ms
+        .saturating_mul(config.retry_max_attempts as u64);
+    Duration::from_millis(
+        config
+            .ack_timeout_ms
+            .saturating_add(config.linger_ms)
+            .saturating_add(retry_budget)
+            .saturating_add(5_000),
+    )
 }
 
 /// The connection settings every Kafka client in this server shares.

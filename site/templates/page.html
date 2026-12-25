@@ -5,6 +5,8 @@
   {% set description = page.description %}
   {% set current_url = page.permalink %}
   {% set og_type = "article" %}
+  {% set ancestors = page.ancestors %}
+  {% set current_title = page.title %}
   {% include "partials/head.html" %}
   <script type="application/ld+json">
   {
@@ -26,21 +28,11 @@
         "isPartOf": {
           "@type": "WebSite",
           "name": {{ config.title | json_encode | safe }},
-          "url": {{ config.base_url | json_encode | safe }}
+          "url": {{ (config.base_url ~ "/") | json_encode | safe }}
         },
         "author": { "@type": "Person", "name": {{ config.extra.author | json_encode | safe }} }
       },
-      {
-        "@type": "BreadcrumbList",
-        "itemListElement": [
-          { "@type": "ListItem", "position": 1, "name": "Home",
-            "item": {{ config.base_url | json_encode | safe }} },
-          { "@type": "ListItem", "position": 2, "name": "Documentation",
-            "item": {{ get_url(path="/docs/") | json_encode | safe }} },
-          { "@type": "ListItem", "position": 3, "name": {{ page.title | json_encode | safe }},
-            "item": {{ page.permalink | json_encode | safe }} }
-        ]
-      }
+      {% include "partials/breadcrumb_ld.html" %}
     ]
   }
   </script>
@@ -54,13 +46,9 @@
   {% include "partials/sidebar.html" %}
 
   <article class="docs-body">
-    <nav class="breadcrumb" aria-label="Breadcrumb">
-      <ol>
-        <li><a href="{{ get_url(path='/') }}">Home</a></li>
-        <li><a href="{{ get_url(path='/docs/') }}">Docs</a></li>
-        <li aria-current="page">{{ page.title }}</li>
-      </ol>
-    </nav>
+    {% set ancestors = page.ancestors %}
+    {% set current_title = page.title %}
+    {% include "partials/breadcrumb.html" %}
 
     <header class="docs-head">
       <h1>{{ page.title }}</h1>

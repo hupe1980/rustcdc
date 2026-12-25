@@ -159,6 +159,10 @@ pub async fn process_batch_events(
     );
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Delivery>(sink_delivery_queue_capacity.max(1));
 
+    // Before the first send: after an attempt that did not reach `end_batch` below, this is
+    // what tells the sinks that the same events come again.
+    within_flush_timeout(sink.begin_batch(), "begin", sink_flush_timeout_ms).await?;
+
     let sink_name = sink.name().to_string();
     let dead_letter_transform_failures = transform_pipeline.dead_letters_failures();
     let producer = async move {
@@ -176,8 +180,14 @@ pub async fn process_batch_events(
             let (transformed, transform_failure) = match transform_pipeline.apply(event).await {
                 Ok(transformed) => (transformed, None),
                 Err(error) => match arrived {
-                    Some(arrived) => (None, Some((arrived, error))),
-                    None => return Err(error.into()),
+                    // A rule that is wrong fails on every event of the table: recording them
+                    // one by one would empty the table into the dead-letter file.
+                    Some(arrived)
+                        if !matches!(error.root_cause(), rustcdc::core::Error::ConfigError(_)) =>
+                    {
+                        (None, Some((arrived, error)))
+                    }
+                    _ => return Err(error.into()),
                 },
             };
             let transform_latency = transform_started.elapsed();
@@ -354,6 +364,7 @@ pub async fn process_batch_events(
 
     let (prepare_stats, (delivery_stats, committed_correctness_samples, lineage_flows)) =
         tokio::try_join!(producer, consumer)?;
+    sink.end_batch();
 
     Ok(BatchProcessingStats {
         prepare: prepare_stats,
@@ -528,18 +539,22 @@ pub(crate) async fn flush_sink_with_timeout(
     sink: &mut crate::pipeline::router::TableRouter,
     sink_flush_timeout_ms: u64,
 ) -> Result<(), AppError> {
-    match tokio::time::timeout(
-        std::time::Duration::from_millis(sink_flush_timeout_ms),
-        sink.flush(),
-    )
-    .await
-    {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(AppError::from(err)),
-        Err(_) => Err(AppError::SinkTimeout(format!(
-            "sink flush operation timed out after {sink_flush_timeout_ms} ms"
-        ))),
-    }
+    within_flush_timeout(sink.flush(), "flush", sink_flush_timeout_ms).await
+}
+
+async fn within_flush_timeout(
+    call: impl Future<Output = rustcdc::core::Result<()>>,
+    operation: &str,
+    timeout_ms: u64,
+) -> Result<(), AppError> {
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), call)
+        .await
+        .map_err(|_| {
+            AppError::SinkTimeout(format!(
+                "sink {operation} operation timed out after {timeout_ms} ms"
+            ))
+        })?
+        .map_err(AppError::from)
 }
 
 #[cfg(test)]

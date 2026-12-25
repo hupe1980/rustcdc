@@ -107,3 +107,65 @@ async fn lineage_families_render_only_when_configured() {
     }
     assert!(exposition.contains("rustcdc_lineage_events_total{outcome=\"dropped\"} 0"));
 }
+
+/// A stalled pipeline commits nothing, so the age has to grow between batches.
+#[tokio::test]
+async fn the_checkpoint_age_is_read_at_scrape_time() {
+    let admin = AdminState::new(&sample_config())
+        .await
+        .expect("admin state");
+    assert!(
+        !admin
+            .metrics_exposition()
+            .await
+            .contains("rustcdc_slo_checkpoint_age_seconds"),
+        "no checkpoint yet: an age of 0 would read as just checkpointed"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let checkpoint = dir.path().join("checkpoint_postgres.json");
+    let written = |seconds_ago: u64| {
+        let file = std::fs::File::create(&checkpoint).expect("checkpoint");
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(seconds_ago))
+            .expect("mtime");
+    };
+    admin.attach_checkpoint_age_source(crate::state::CheckpointAgeSource::LocalFs {
+        checkpoint_dir: dir.path().to_path_buf(),
+        schema_history_path: dir.path().join("schema_history"),
+    });
+    for seconds_ago in [10_u64, 1_000] {
+        written(seconds_ago);
+        let exposition = admin.metrics_exposition().await;
+        let age: f64 = exposition
+            .lines()
+            .find_map(|line| line.strip_prefix("rustcdc_slo_checkpoint_age_seconds "))
+            .expect("the age is exposed")
+            .parse()
+            .expect("a number");
+        assert!(
+            (age - seconds_ago as f64).abs() < 5.0,
+            "{age} for a checkpoint written {seconds_ago} s ago"
+        );
+    }
+}
+
+/// An idle source has nothing to checkpoint; its age is not a reason to call the SLO missed.
+#[tokio::test]
+async fn an_idle_pipeline_is_not_reported_for_its_checkpoint_age() {
+    let admin = AdminState::new(&sample_config())
+        .await
+        .expect("admin state");
+    let mut data = admin.data.write().await;
+    data.state = InstanceState::Running;
+    data.checkpoint_age_seconds = Some(1_000.0);
+    for (verdict, reported) in [("idle", false), ("stalled", true)] {
+        data.health_verdict = Some(verdict.to_string());
+        assert_eq!(
+            super::slo_reasons(&data)
+                .iter()
+                .any(|reason| reason.contains("checkpoint age")),
+            reported,
+            "{verdict}"
+        );
+    }
+}
