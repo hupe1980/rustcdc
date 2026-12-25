@@ -136,13 +136,8 @@ run_schema_contract_check() {
   # The Rust side of this comparison is `EventWire`, not `Event`.
   #
   # `Event` is the in-memory shape and `EventWire` is the canonical statement of the
-  # envelope *on the wire* — they stopped being field-for-field identical when the
-  # pre-image became one `BeforeImage` field spanning the three wire fields `before`,
-  # `before_is_key_only` and `before_unavailable_columns`. Comparing `Event` to Protobuf
-  # after that compares an in-memory shape against a wire shape and reports a difference
-  # that is by design, which would leave only two ways out: nest the row under a variant
-  # tag in every codec (breaking every JSON path over the stream), or exempt the two
-  # highest-risk fields in the envelope from the gate entirely.
+  # envelope on the wire. They differ by design: one `BeforeImage` field spans the wire fields
+  # `before`, `before_is_key_only` and `before_unavailable_columns`.
   #
   # So the comparison is wire to wire, four ways: `EventWire` (what the JSON decoder
   # reads) is also checked against the hand-written `Serialize` (what the JSON encoder
@@ -355,30 +350,6 @@ require_file_present() {
   fi
 }
 
-# Every published crate must carry the licence texts, and they must be the repository's.
-#
-# `license = "MIT OR Apache-2.0"` is an SPDX expression, not a grant. `cargo package`
-# collects only files beneath the crate directory, so the crate needs its own copies of the
-# texts; this is what stops the copies drifting from the originals.
-# Every path a workflow names must exist.
-#
-# A `working-directory:`, a local `uses: ./…` or a script path that points at a directory
-# the repository does not have fails **only when that job runs** — on a pull request, in a
-# lane that may be slow or rarely reached, with an error from bash rather than from
-# anything that reads like a path problem:
-#
-#   An error occurred trying to start process '/usr/bin/bash' with working directory
-#   '/home/runner/work/rustcdc/rustcdc/server'. No such file or directory
-#
-# A rename leaves this behind when the search-and-replace misses one spelling of a path.
-# Every job must say which half of the workspace it covers.
-#
-# GitHub shows a job's `name:` in the checks list, falling back to the job id. Without a
-# scope prefix a reader sees `Check`, `Test` and `Fuzz (smoke)` and cannot tell the library
-# from the server — which is exactly how a red check gets attributed to the wrong half.
-#
-# `lib:` the library · `server:` the binary · `workspace:` both · `release:` the tag
-# pipeline. `CI` is the aggregator branch protection requires and is deliberately bare.
 run_release_evidence_contract_check() {
   # The release gates on an artifact that `ci.yml` uploads; `release.yml` and
   # `cargo xtask release-ready` read its name from `scripts/release-ready.sh`. That name is
@@ -469,6 +440,8 @@ run_bench_invocation_check() {
   echo "Bench invocation check passed (no bare \`cargo bench\` outside its wrapper)."
 }
 
+# The checks list shows a job's `name:`, so each says which half it covers: `lib:`, `server:`,
+# `workspace:` or `release:`. `CI` is the aggregator branch protection requires.
 run_job_naming_check() {
   local failed=0
 
@@ -492,6 +465,7 @@ run_job_naming_check() {
   echo "Job naming check passed (every job names the half it covers)."
 }
 
+# A path a workflow names wrongly fails only when that job runs, with an error from bash.
 run_workflow_path_check() {
   local failed=0
 
@@ -523,6 +497,8 @@ run_workflow_path_check() {
   echo "Workflow path check passed (every referenced path exists)."
 }
 
+# `cargo package` collects only files beneath the crate directory, so each published crate
+# carries its own licence texts. This keeps them equal to the repository's.
 run_licence_presence_check() {
   local failed=0
 

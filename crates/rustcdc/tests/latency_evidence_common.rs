@@ -1,18 +1,10 @@
 //! Shared harness for connector-backed latency evidence.
 //!
-//! # What this measures, and why the previous version did not
+//! # What this measures
 //!
 //! The number an operator needs from a CDC pipeline is **capture latency**: the wall-clock
 //! time from a row being committed in the source database to the corresponding event
 //! reaching the consumer. Nothing else predicts whether a downstream view is stale.
-//!
-//! The earlier harness measured neither of the two things it named. It inserted every row
-//! *before* the measurement loop started, so `poll_latency` timed draining an
-//! already-populated in-process `VecDeque` and `commit_latency` timed one fsync. Both are
-//! microbenchmarks of the runtime's own bookkeeping, executed against a pipeline that was
-//! never under load, and neither could vary with anything a connector change would affect.
-//! The gate thresholds (p95 ≤ 500 ms) sat two to four orders of magnitude above a
-//! `VecDeque` drain, so **the gate could not fail for performance reasons.**
 //!
 //! # How capture latency is measured here
 //!

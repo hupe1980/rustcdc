@@ -1,27 +1,7 @@
 # syntax=docker/dockerfile:1.10
 # ─────────────────────────────────────────────────────────────────────────────
-# rustcdc-server — multi-stage, multi-arch container image
-#
-# Built from the workspace root: the binary lives in `crates/rustcdc-server/` and depends on the
-# library at `.`, so the build context has to span both.
-#
-# Stages
-#   chef      – Rust toolchain + cargo-chef (shared base)
-#   planner   – generate dependency recipe (cache key)
-#   builder   – cook deps, compile release binary
-#   runtime   – distroless/cc nonroot (glibc only, no shell, no package mgr)
-#
-# Targets
-#   linux/amd64   (x86_64-unknown-linux-gnu)
-#   linux/arm64   (aarch64-unknown-linux-gnu)
-#
-# Build-time requirements compiled inside the builder stage:
-#   cmake, clang, perl   — needed by aws-lc-sys (C crypto library)
-#   ca-certificates      — fetched via cargo during build if any deps do so
-#
-# Runtime requirements (satisfied by distroless/cc-debian12):
-#   glibc, libgcc        — dynamic runtime for the binary
-#   /etc/ssl/certs       — CA bundle (included in the distroless image)
+# rustcdc-server container image for linux/amd64 and linux/arm64.
+# Build it from the workspace root: the server depends on the library beside it.
 # ─────────────────────────────────────────────────────────────────────────────
 
 ARG RUST_VERSION=1.97.0
@@ -36,18 +16,6 @@ RUN cargo install cargo-chef --locked
 
 WORKDIR /build
 
-# ── Stage 2: generate the dependency recipe ──────────────────────────────────
-# Produces recipe.json — the dependency graph with none of this repository's own
-# source in it. The expensive "cook" layer below is keyed on that file's *content*,
-# so it stays cached across every source change that does not touch a dependency.
-#
-# `COPY . .` rather than an enumerated list. This is a workspace now, and
-# `cargo chef prepare` has to resolve every member under `crates/` plus
-# every target each manifest declares: `cargo metadata` silently drops a target whose
-# source file is absent, so a missed directory produces a recipe that omits a
-# `[[bench]]` the cook stage then cannot reconstruct ("can't find `pipeline` bench").
-# Enumerating the tree was already fragile with one member; with three it is a
-# standing trap, and `.dockerignore` keeps the context small.
 # ── The operator console ──────────────────────────────────────────────────────
 # Built once on the build machine's own platform: it is static files, the same for every
 # target, and the only stage that needs Node.
@@ -58,6 +26,10 @@ RUN npm ci --no-audit --no-fund
 COPY crates/rustcdc-server/ui/ ./
 RUN npm run build
 
+# ── Stage 2: generate the dependency recipe ──────────────────────────────────
+# The dependency layer below is keyed on recipe.json, so it stays cached until a dependency
+# changes. `COPY . .` and not a list of paths: `cargo metadata` silently drops a target whose
+# source file is absent, and the cook stage then cannot find it.
 FROM chef AS planner
 
 COPY . .

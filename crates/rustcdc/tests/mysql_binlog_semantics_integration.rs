@@ -738,6 +738,9 @@ async fn a_snapshot_without_lock_tables_says_what_is_missing() -> rustcdc::Resul
     server
         .run(&["GRANT LOCK TABLES ON cdc.* TO capture"])
         .await?;
+    // An open session keeps its database privileges until its next `USE`.
+    connection.close().await;
+    connection.connect().await?;
     connection.start_snapshot(&["cdc.t"]).await?;
     Ok(())
 }

@@ -3294,11 +3294,8 @@ mod tests {
 
     #[test]
     fn a_transaction_whose_rest_has_not_arrived_yet_is_held_back() {
-        // The load-bearing case, and the one the previous implementation got wrong: the
-        // queue behind the cut is *empty*, which means "I have not seen the rest yet" —
-        // not "there is no rest". Treating the two as the same delivered a partial
-        // transaction whenever one spanned two polls, which for a streaming source is
-        // the common case rather than the exception.
+        // The queue behind the cut is empty, which means "the rest has not arrived", not "there is
+        // no rest". A streaming source meets this whenever a transaction spans two polls.
         let mut runtime =
             transaction_boundary_runtime(TransactionBoundaryPolicy::PreserveTransactions, 16);
         let queued = vec![tx_event(11, 0, "o0"), tx_event(11, 1, "o1")];

@@ -94,11 +94,7 @@ impl CdcRuntime {
 
     /// Zero the per-run counters and timestamps `start()` reports against.
     ///
-    /// One function rather than three copies: the copies had drifted, and the drift was
-    /// silent. `total_events_skipped` was reset by none of them, so a restarted runtime
-    /// reported skips from a previous run, and the `Disabled` source path set no
-    /// `started_at_ms` at all — leaving `uptime_ms` at zero forever on the one
-    /// configuration used by every embedder testing against a custom source.
+    /// Every start path calls it, so no counter survives from an earlier run.
     fn reset_run_counters(&mut self) {
         self.started_at_ms = Some(now_millis());
         self.last_poll_at_ms = None;

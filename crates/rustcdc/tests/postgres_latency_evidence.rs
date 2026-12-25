@@ -124,10 +124,9 @@ async fn postgres_connector_latency_evidence_stream_commit_percentiles() -> rust
 
     let rows_inserted = 2_000_u64;
 
-    // Write concurrently with polling. The previous version inserted every row *before*
-    // the measurement loop started, so it timed draining an already-full in-process
-    // buffer — a microbenchmark of the runtime's own bookkeeping against a pipeline that
-    // was never under load. Capture latency only means something under live writes.
+    // Write concurrently with polling: draining rows inserted beforehand would time an
+    // in-process buffer.
+    //
     // Published so the collection loop can tell "the pipeline stopped delivering" from
     // "the writer never wrote the rows". The writer's own `Result` is not observable until
     // after the loop, and a stalled loop never gets there.

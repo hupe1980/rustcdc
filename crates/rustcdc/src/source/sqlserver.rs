@@ -593,14 +593,9 @@ fn format_sqlserver_type(base: &str, max_length: i16, precision: u8, scale: u8) 
 ///
 /// # Why this joins past `cdc.captured_columns`
 ///
-/// The previous query selected `cc.column_name` alone and every column was published with
-/// the literal type `"sqlserver_captured"` — a placeholder, not a type, and the only thing
-/// a consumer decoding text values actually needs. Adding `cc.column_type` would have
-/// fixed half of it: that column is the base type name and the table carries no length,
-/// precision or scale, so `decimal(12,4)` would still arrive as `decimal`.
-///
-/// `sys.columns` has the parts. Reaching it needs the *source* table, not the change
-/// table, which is why the join goes through `cdc.change_tables.source_object_id` —
+/// `cc.column_type` is the base type name without length, precision or scale, so
+/// `decimal(12,4)` would arrive as `decimal`. `sys.columns` has the parts, and reaching it
+/// needs the source table, hence the join through `cdc.change_tables.source_object_id`:
 /// `cdc.captured_columns.object_id` identifies the change table and `cc.column_id`
 /// identifies the column in the source.
 ///

@@ -9,21 +9,9 @@
 
 // Reject accidental release-profile use of test-harnesses.
 //
-// `debug_assertions` is a proxy for "optimised build", and it is the only signal
-// available — but it cannot tell a shipped binary from a benchmark, and benchmarks are a
-// legitimate optimised consumer. `rustcdc-server`'s benches reach this through their
-// dev-dependency on `rustcdc/test-harnesses`, so without an escape hatch the only way to
-// build them was `[profile.bench] debug-assertions = true` at the workspace root — which
-// applies to *every* member, and quietly turns assertions on inside the library's own
-// throughput benchmark, the one number an operator quotes.
-//
-// The hatch is deliberately awkward and deliberately explicit — a `--cfg` in RUSTFLAGS,
-// which cannot be reached by adding a feature to a dependency list, the accident this
-// guard exists to catch.
-//
-// Do not retype it: `cargo xtask bench` sets it, and also scopes the build to one package,
-// which cargo needs because two bench targets share the name `throughput`. When the
-// spelling lived only in comments, the CI job that builds benchmarks did not have it.
+// `debug_assertions` is the only signal for "optimised build", and it cannot tell a shipped
+// binary from a benchmark. Benchmarks therefore pass a `--cfg` in RUSTFLAGS, which adding a
+// feature to a dependency list cannot do by accident. `cargo xtask bench` sets it.
 #[cfg(all(
     feature = "test-harnesses",
     not(debug_assertions),

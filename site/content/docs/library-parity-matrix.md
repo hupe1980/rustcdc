@@ -1,5 +1,5 @@
 +++
-title = "rustcdc compared with Debezium, Supabase etl and go-mysql"
+title = "rustcdc vs Debezium, Supabase etl and go-mysql"
 description = "How rustcdc compares with Debezium, Supabase etl, go-mysql and pglogrepl: databases, destinations, delivery, snapshots, and where another tool fits better."
 weight = 150
 +++

@@ -110,11 +110,8 @@ fn parse_pg_lsn(s: &str) -> u64 {
 /// `confirmed_flush_lsn`, `start_stream` self-heals by advancing the slot to
 /// the checkpoint position and continues streaming new events normally.
 ///
-/// This is the BUG-5 scenario: a previous process confirmed a checkpoint LSN
-/// but the corresponding `pg_replication_slot_advance` call failed (network
-/// error, Postgres restart, or the type-casting bug fixed in 0.6.4).  On the
-/// next restart the slot was behind the checkpoint.  Without the self-heal the
-/// runtime returned a fatal error and looped forever.
+/// A process can save its checkpoint and then fail to advance the slot, for example on a
+/// network error, so the next start finds the slot behind the checkpoint.
 #[tokio::test]
 async fn startup_self_heals_when_checkpoint_lsn_ahead_of_slot() {
     if std::env::var("CDC_RS_RUN_DOCKER_TESTS").as_deref() != Ok("1") {

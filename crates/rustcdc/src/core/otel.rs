@@ -175,20 +175,10 @@ impl OTelMetricsCollector {
 
         // ── Instrument naming ────────────────────────────────────────────────────
         //
-        // Every name is chosen so that the standard OpenTelemetry → Prometheus translation
-        // (dots to underscores, `_total` appended to monotonic counters) produces **the same
-        // series name** as this crate's own `/metrics` text exposition. That is not cosmetic.
-        //
-        // The runbook documents the text-exposition names. If the OTel names differed, every
-        // alert threshold in the runbook, applied by an operator on the OTel path, would match
-        // **nothing and never fire** — and an alert that silently does not fire looks like
-        // coverage.
-        //
-        // Units are deliberately in the name rather than declared via `with_unit`. A declared
-        // unit makes the Prometheus exporter append a unit suffix, which would break the
-        // correspondence this comment exists to preserve — and the unit-in-name form is the
-        // Prometheus convention anyway. `metric_names_match_the_prometheus_exposition` pins
-        // the mapping so it cannot drift.
+        // The OpenTelemetry → Prometheus translation must yield the series names of this crate's
+        // own `/metrics`, or the documented alerts would match nothing and never fire. Units are
+        // in the name because `with_unit` makes the exporter append a second suffix.
+        // `metric_names_match_the_prometheus_exposition` pins the mapping.
         let meter = meter_provider.meter("rustcdc");
         let instruments = MetricsInstruments {
             events_processed: meter

@@ -130,16 +130,10 @@ fn bench_transform_pipeline(c: &mut Criterion) {
     });
 
     // The shape the runtime actually drives. `apply_transforms` runs a whole delivery
-    // through each stage in turn rather than each event through the whole pipeline, so
-    // this is the number that moves when the transform path changes.
-    // The shape the runtime actually drives. `apply_transforms` runs a whole delivery
     // through each stage in turn rather than each event through the whole pipeline.
     //
-    // Both variants below construct their events *outside* the timed region and process
-    // the same count, so the difference between them is the transform path itself and not
-    // event construction. That symmetry is the point: the previous benchmark built its
-    // event inside the timed loop, which is exactly the kind of confound that makes a
-    // performance number unciteable.
+    // Both variants construct their events outside the timed region and process the same count,
+    // so the difference between them is the transform path.
     let batch_size = 1_000_u64;
     let mut group = c.benchmark_group("cdc_perf/transform_pipeline_batch");
     group.throughput(Throughput::Elements(batch_size));

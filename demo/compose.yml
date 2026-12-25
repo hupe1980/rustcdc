@@ -1,34 +1,8 @@
-# =============================================================================
-# rustcdc-server demo
+# The rustcdc-server demo: PostgreSQL, the pipeline, and a seeder that keeps changing rows.
+# README.md in this folder describes it.
 #
-# What this demo shows
-# ─────────────────────
-#   1. Initial snapshot  — rustcdc emits a "read" event for every existing row
-#                          (customers, products, orders) before streaming begins.
-#   2. Streaming CDC     — a seeder service continuously INSERTs new customers
-#                          and orders, UPDATEs statuses (pending → shipped →
-#                          delivered), and DELETEs old rows. Each change arrives
-#                          as a JSON event in real time.
-#   3. Admin API         — /status, /livez, /readyz, and /metrics on port 8080.
-#
-# Services
-# ─────────
-#   postgres  — PostgreSQL 19 with wal_level=logical
-#   rustcdc   — the CDC pipeline; creates its own state dirs on first start
-#   seeder    — generates ongoing changes every 2 s
-#
-# Requirements
-# ─────────────
-#   Docker Engine ≥ 23 with Compose v2 (docker compose version)
-#   amd64 or arm64 host
-#
-# Usage
-# ─────
-#   docker compose up              # start everything; events scroll in the logs
-#   docker compose up --no-log-prefix  # cleaner output (Compose ≥ 2.20)
-#   docker compose stop            # pause (state is preserved on the volume)
-#   docker compose down -v         # full reset, removes all volumes
-# =============================================================================
+#   docker compose up --build   # events scroll in the logs; admin API on port 8080
+#   docker compose down -v      # reset, removes the volumes
 
 services:
 

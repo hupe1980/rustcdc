@@ -391,20 +391,12 @@ impl CdcRuntime {
         // 3. The poll loop itself is not turning. Compared against the configured wait
         //    plus a generous multiple, so a slow-but-working poll is not flagged.
         //
-        //    `last_poll_at_ms` is stamped by `poll_event_batch` on **every** return, so
-        //    an empty batch from a quiet source keeps it fresh and this check stays
-        //    silent. What makes it go stale is a poll that never returns (blocked inside
-        //    the source) or an embedder that stopped calling — and the reason names both,
-        //    because from here they are genuinely indistinguishable.
+        // `last_poll_at_ms` is stamped on every return, empty batches included, so it goes stale
+        // only when a poll never returns or the embedder stopped calling. The reason names both:
+        // they cannot be told apart from here. `started_at_ms` covers a runtime never polled.
         //
-        //    Falling back to `started_at_ms` closes the case where `poll_event_batch` was
-        //    never called at all: with `None` this check simply did not run, and a runtime
-        //    that had been `Running` for an hour without a single poll reported `Idle`.
-        // An explicit threshold wins; otherwise derive it from the poll budget. The
-        // derived value scales *up* with the budget and has a floor but no ceiling, so a
-        // deployment with a long poll wait could not shorten its own detection window —
-        // at `max_poll_wait_ms = 60_000` it is six minutes. `CdcRuntime::new` has already
-        // rejected an explicit value that is too small to be meaningful.
+        // An explicit threshold wins: the derived one grows with the poll budget and has no
+        // ceiling. `CdcRuntime::new` rejects an explicit value that is too small.
         let stall_threshold_ms = self
             .config
             .options

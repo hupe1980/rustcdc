@@ -889,21 +889,9 @@ impl AdminState {
                     data.signal_action_queue_depth =
                         data.signal_action_queue_depth.saturating_sub(1);
                 }
-                // **A panic here must not take the control plane with it.**
-                //
-                // Without this the task dies and never returns. The pipeline keeps
-                // capturing, `/status` keeps reporting `snapshot_requests_available:
-                // true`, and `POST /signals` keeps answering `STARTED` — while every
-                // queued action is silently never executed. The SLO does catch it 30 s
-                // later, but it names the symptom ("actions are not reaching a terminal
-                // state") rather than the cause, and nothing recovers short of a process
-                // restart. A live-looking process with a dead subsystem is the worst
-                // shape an on-call can be handed.
-                //
-                // Note the asymmetry this removes: `panic_guard()` already wraps the HTTP
-                // layer in a `CatchPanicLayer`, so a panicking *handler* returns 500 and
-                // the server survives. The workers behind those handlers had no
-                // equivalent.
+                // Without this a panic ends the task while the pipeline keeps capturing and
+                // `POST /signals` keeps answering `STARTED`, and no queued action runs until a restart.
+                // `panic_guard()` covers only the HTTP handlers.
                 let signal_id = action.signal_id.clone();
                 let inflight_key = (
                     action.signal_id.clone(),
@@ -950,22 +938,13 @@ impl AdminState {
         let worker_state = self.clone();
         let mut shutdown = self.workers.subscribe();
 
-        // **Start at the end of the file, not the beginning.**
+        // Start at the end of the file. Nothing persists this offset, so starting at 0 would run
+        // every signal again on each restart, and a repeated `execute_snapshot` reads a finished
+        // table once more. A signal appended while the server is down is not run; the Kafka
+        // ingress channel is the durable one.
         //
-        // This offset is process-local — nothing persists it — so starting at 0 would
-        // re-execute every signal in the file on each restart, and an `execute_snapshot`
-        // re-run rewinds an already-complete table and reads it again.
-        //
-        // The file is a live channel, not a durable queue: a signal appended while the
-        // server is down is not processed. That is the safe direction — the operator gets
-        // no `STARTED` notification and can see it did not run, whereas a replay is
-        // indistinguishable from normal operation. Use the Kafka ingress channel when
-        // signals must survive a restart; it has real committed offsets.
-        //
-        // Read **here**, not inside the task: the spawn only queues the future, so taking
-        // the length on first poll would race anything appended between `AdminState::new`
-        // returning and the scheduler getting to it — and lose exactly the signals sent
-        // immediately after startup, non-deterministically.
+        // Read here and not inside the task, or a signal appended before the task's first poll
+        // would be lost.
         let mut offset: u64 = std::fs::metadata(&path).map_or(0, |m| m.len());
 
         self.workers.track(tokio::spawn(async move {
