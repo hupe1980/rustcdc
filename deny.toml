@@ -90,12 +90,6 @@ skip = [
     { name = "strum" },
     { name = "strum_macros" },
     { name = "miniz_oxide" },
-    # rustlineage 0.2 requires jsonschema 0.64; schemreg 0.12 is on 0.66.
-    { name = "jsonschema" },
-    { name = "jsonschema-regex" },
-    { name = "jsonschema-value" },
-    { name = "fancy-regex" },
-    { name = "referencing" },
     # opendal 0.58 (held by iceberg-storage-opendal 0.11) against its own reqsign crates.
     { name = "asyncband" },
     { name = "jiff" },

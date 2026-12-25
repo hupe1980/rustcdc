@@ -213,7 +213,8 @@ or a connection.
 
 ### Dependencies and performance
 
-- `wasmtime` 51.0.2 fixes three published advisories. `krafka` is 0.41 and `tokio-postgres` 0.7.19.
+- `wasmtime` 51.0.2 fixes three published advisories. `krafka` is 0.41,
+  `rustlineage` 0.3 and `tokio-postgres` 0.7.19.
 - A WebAssembly transform call takes 7 to 17 % less time than in 0.28.0 (`cdc_perf`, best of four
   alternating runs on one machine).
 

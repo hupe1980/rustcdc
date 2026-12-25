@@ -129,7 +129,7 @@ redis = { version = "1", default-features = false, features = ["tokio-rustls-com
 krafka = { version = "0.41.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "aws-msk"] }
 # OpenLineage events for `[lineage]`: the typed model and the client's bounded, drop-not-block
 # delivery queue. Only the client; no server, console or CLI.
-rustlineage = { version = "0.2.0", default-features = false, features = ["client"] }
+rustlineage = { version = "0.3.0", default-features = false, features = ["client"] }
 
 # AWS credential chain, for the SQS dead-letter target; `iceberg-catalog-s3tables` pulls it
 # in any case.
@@ -204,4 +204,4 @@ tokio-stream = { version = "0.1", features = ["net"] }
 # in unit tests without Docker.
 krafka = { version = "0.41.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "aws-msk", "test-broker"] }
 # `testing`: a recording client that checks each event against the official OpenLineage schemas.
-rustlineage = { version = "0.2.0", default-features = false, features = ["client", "testing"] }
+rustlineage = { version = "0.3.0", default-features = false, features = ["client", "testing"] }
