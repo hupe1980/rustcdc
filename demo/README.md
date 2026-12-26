@@ -20,8 +20,8 @@ cd demo
 docker compose up --build
 ```
 
-The first run compiles the server with every connector inside Docker. That takes several minutes and a few
-gigabytes of disk; later runs reuse the image.
+The first run compiles the server with every connector inside Docker. That takes several minutes and several
+gigabytes of disk while it runs. About 1 GB stays in use, and later runs reuse the image.
 
 rustcdc performs an **initial snapshot** first — one `"read"` event per existing
 row — then switches to **streaming**. The seeder service generates new events every
