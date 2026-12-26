@@ -588,7 +588,7 @@ rate(rustcdc_runtime_events_committed_total[1m])
 
 | Sink | Settings to try first |
 |---|---|
-| Kafka | [`sink.batch_size`](@/docs/performance.md#trying-a-setting), `sink.compression` |
+| Kafka | [`sink.compression`](@/docs/performance.md#trying-a-setting), `sink.batch_size` |
 | HTTP | `sink.batch_max_events`, `sink.pool_max_idle_per_host` |
 | Iceberg | `sink.max_pending_events`, `sink.max_pending_bytes`: larger values give fewer, larger Parquet files |
 | All | `runtime.max_buffer_size`: a batch is one flush, so larger batches need fewer round trips. `instance_pool_size` for WebAssembly transforms |

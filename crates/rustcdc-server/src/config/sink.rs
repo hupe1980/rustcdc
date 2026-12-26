@@ -1490,10 +1490,12 @@ pub enum KafkaSaslMechanism {
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KafkaCompression {
-    #[default]
     None,
     Gzip,
     Snappy,
+    /// The default: change events repeat their field names, so the bytes to send and store
+    /// shrink several times over for little CPU, and every Kafka client since 0.10 reads it.
+    #[default]
     Lz4,
     Zstd,
 }
@@ -1787,7 +1789,7 @@ pub struct KafkaSinkConfig {
     #[serde(default = "default_kafka_max_retries")]
     pub retry_max_attempts: u32,
 
-    /// Message compression applied by the producer.
+    /// Message compression applied by the producer (default `lz4`).
     #[serde(default)]
     pub compression: KafkaCompression,
 
@@ -2397,7 +2399,7 @@ pub struct AdminNotificationKafkaConfig {
     #[serde(default = "default_kafka_max_retries")]
     pub retry_max_attempts: u32,
 
-    /// Message compression applied by the producer.
+    /// Message compression applied by the producer (default `lz4`).
     #[serde(default)]
     pub compression: KafkaCompression,
 

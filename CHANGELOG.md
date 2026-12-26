@@ -39,7 +39,8 @@ snapshot or a changed key. Delivery to Kafka now costs one round trip per batch,
   `sink.batch_max_delay_ms` for HTTP and Snowflake, and `sink.flush_interval_ms` for Zerobus.
   `runtime.max_buffer_size` is the size of a batch. WebAssembly transforms run `instance_pool_size`
   events at once.
-- **Kafka** `batch_size` is 1,000,000 bytes by default, below the broker's default limit of 1,048,588.
+- **Kafka** `batch_size` is 1,000,000 bytes by default, below the broker's default limit of 1,048,588,
+  and `compression` is `lz4`. Set `compression = "none"` for a consumer that cannot read LZ4.
 - **Admin API**: one rate limit, `admin.rate_limit_rps` and `admin.rate_limit_burst`, replaces one per
   endpoint. `client_ca_file` alone turns on mutual TLS. The signal file is gone; use `POST /signals`,
   the Kafka signal topic or the signal table.
@@ -126,6 +127,7 @@ snapshot or a changed key. Delivery to Kafka now costs one round trip per batch,
   `SourceConfig.mssql.prereq_pool_size`, `SourceConfig.mysql.server_flavor`,
   `SourceConfig.sqlserver.prereq_pool_size`, `SourceConfig[type=mariadb].server_flavor`,
   `SourceConfig[type=mysql].server_flavor` and `SourceConfig[type=sqlserver].prereq_pool_size`.
+- Another type for the same valid files: `KafkaCompression`.
 
 ### Performance
 

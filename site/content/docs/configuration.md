@@ -344,10 +344,9 @@ move it to `key`.
 
 ```toml
 [sink]
-type        = "kafka"
-brokers     = "broker1:9092,broker2:9092"
-topic       = "cdc.${schema}.${table}"
-compression = "zstd"
+type    = "kafka"
+brokers = "broker1:9092,broker2:9092"
+topic   = "cdc.${schema}.${table}"
 
 [sink.security]
 protocol = "sasl_ssl"
@@ -367,7 +366,7 @@ password  = { env = "CONFLUENT_API_SECRET" }
 | `delivery_mode` | `"at_least_once_idempotent"` | `at_least_once_idempotent` \| `transactional`. `transactional` requires `delivery_contract = "effectively_once"` |
 | `transactional_id` | none | Required for, and only valid with, `transactional`. Unique per pipeline |
 | `transaction_timeout_ms` | `60000` | Transaction timeout in `transactional` mode |
-| `compression` | `"none"` | `none` \| `gzip` \| `snappy` \| `lz4` \| `zstd` |
+| `compression` | `"lz4"` | `none` \| `gzip` \| `snappy` \| `lz4` \| `zstd` |
 | `compression_level` | codec default | Gzip `0`-`9`, Zstd `1`-`22`. Rejected for a codec without levels |
 | `batch_size` | `1000000` | The most a produce batch holds per partition, 1-33,554,432 bytes. Every pipeline batch ends with a flush, so nothing waits for a batch to fill. Keep it below the topic's `max.message.bytes`: a larger batch is split and sent again |
 | `tombstones_on_delete` | `true` | See [Delete tombstones](#delete-tombstones) |
@@ -1743,7 +1742,7 @@ topic   = "cdc.notifications"
 ```
 
 Its other keys are `client_id` (`"rustcdc-server-admin-notifications"`), `ack_timeout_ms` (`1000`),
-`retry_backoff_ms` (`100`), `retry_max_attempts` (`5`), `compression` and `security`.
+`retry_backoff_ms` (`100`), `retry_max_attempts` (`5`), `compression` (`"lz4"`) and `security`.
 
 > **A non-loopback `bind` requires** both tokens, `[admin.tls]` and
 > `probe_auth_mode = "require_read_token"`. Anything less fails the load.

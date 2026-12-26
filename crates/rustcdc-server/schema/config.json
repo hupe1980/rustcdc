@@ -175,7 +175,7 @@
               "$ref": "#/definitions/KafkaCompression"
             }
           ],
-          "description": "Message compression applied by the producer."
+          "description": "Message compression applied by the producer (default `lz4`)."
         },
         "retry_backoff_ms": {
           "description": "Retry backoff used when Kafka rejects a send because the queue is full.",
@@ -1103,7 +1103,7 @@
                   "$ref": "#/definitions/KafkaCompression"
                 }
               ],
-              "description": "Message compression applied by the producer."
+              "description": "Message compression applied by the producer (default `lz4`)."
             },
             "compression_level": {
               "description": "Codec-specific compression level.\n\nGzip accepts 0–9, Zstd 1–22. Snappy and LZ4 have no level, and setting one on\nthem is rejected at startup rather than silently ignored. Omitted, each codec's\nown default is used.",
@@ -2093,14 +2093,22 @@
       "type": "object"
     },
     "KafkaCompression": {
-      "enum": [
-        "none",
-        "gzip",
-        "snappy",
-        "lz4",
-        "zstd"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "none",
+            "gzip",
+            "snappy",
+            "zstd"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "lz4",
+          "description": "The default: change events repeat their field names, so the bytes to send and store\nshrink several times over for little CPU, and every Kafka client since 0.10 reads it.",
+          "type": "string"
+        }
+      ]
     },
     "KafkaDeliveryMode": {
       "enum": [
@@ -2376,7 +2384,7 @@
               "$ref": "#/definitions/KafkaCompression"
             }
           ],
-          "description": "Message compression applied by the producer."
+          "description": "Message compression applied by the producer (default `lz4`)."
         },
         "compression_level": {
           "description": "Codec-specific compression level.\n\nGzip accepts 0–9, Zstd 1–22. Snappy and LZ4 have no level, and setting one on\nthem is rejected at startup rather than silently ignored. Omitted, each codec's\nown default is used.",
@@ -3249,7 +3257,7 @@
                   "$ref": "#/definitions/KafkaCompression"
                 }
               ],
-              "description": "Message compression applied by the producer."
+              "description": "Message compression applied by the producer (default `lz4`)."
             },
             "compression_level": {
               "description": "Codec-specific compression level.\n\nGzip accepts 0–9, Zstd 1–22. Snappy and LZ4 have no level, and setting one on\nthem is rejected at startup rather than silently ignored. Omitted, each codec's\nown default is used.",
@@ -4679,7 +4687,7 @@
                   "$ref": "#/definitions/KafkaCompression"
                 }
               ],
-              "description": "Message compression applied by the producer."
+              "description": "Message compression applied by the producer (default `lz4`)."
             },
             "compression_level": {
               "description": "Codec-specific compression level.\n\nGzip accepts 0–9, Zstd 1–22. Snappy and LZ4 have no level, and setting one on\nthem is rejected at startup rather than silently ignored. Omitted, each codec's\nown default is used.",

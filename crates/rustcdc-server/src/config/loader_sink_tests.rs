@@ -88,6 +88,10 @@ topic = "cdc.events"
             panic!("expected Kafka");
         };
         assert_eq!(kafka.batch_size, expected);
+        assert_eq!(
+            kafka.compression,
+            crate::config::sink::KafkaCompression::Lz4
+        );
     }
 }
 
