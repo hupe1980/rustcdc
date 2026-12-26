@@ -2,6 +2,9 @@
 title = "SQL Server connector"
 description = "Capture SQL Server changes with rustcdc from CDC change tables: setup, grants, capture instances, retention cleanup, RDS, Always On and common errors."
 weight = 53
+
+[extra]
+seo_title = "SQL Server CDC in Rust"
 +++
 
 rustcdc captures SQL Server changes by polling the change tables of the built-in CDC feature. It needs CDC
@@ -28,7 +31,7 @@ metadata. No plugin is needed.
 | Version | 2017, 2019, 2022 and 2025 are tested. 2016 is accepted but not tested; earlier versions are refused at startup |
 | Edition | One with CDC: Enterprise, Standard or Developer |
 | SQL Server Agent | Running; it executes the capture and cleanup jobs |
-| Privileges | `SELECT` on the CDC metadata, the source tables and the change functions |
+| Privileges | `SELECT` on the CDC metadata, the source tables and the change tables |
 | Capture instance names | ASCII letters, digits and underscores |
 | Primary key | On every table you snapshot |
 
@@ -59,11 +62,11 @@ checkpoint moves only after the sink has acknowledged the changes.
 ### Transactions
 
 Changes with the same commit LSN are one transaction across all captured tables. `source.offset` is
-`{commit LSN}:{sequence}:{operation}`. A restart in the middle of a transaction continues after the last
+`{commit LSN}:{command}:{sequence}:{operation}`. A restart in the middle of a transaction continues after the last
 checkpointed change.
 
-**Limit:** changes to one row within a transaction arrive in the order of `__$seqval`, which may differ from the
-order of the statements.
+Within a transaction, changes arrive in the order SQL Server made them, over all captured tables
+(`__$command_id`). An `UPDATE` that changes key values is recorded as a `DELETE` and an `INSERT` per row.
 
 ### Declared column types
 
@@ -73,7 +76,8 @@ kept, as in `decimal(12,4)`. Alias types and UDTs report their own name.
 
 ### How values are written
 
-A `NULL` is written as `null`, in snapshot and stream. `source.timestamp` is the commit time in UTC.
+A `NULL` is written as `null`, in snapshot and stream. `FLOAT` and `REAL` are written as the shortest number that
+reads back as the same value. `source.timestamp` is the commit time in UTC.
 
 **Limit:** SQL Server stores the commit time in local time without a zone. In a zone with daylight saving time,
 a change committed before the clocks moved and read afterwards is off by the difference.
@@ -92,7 +96,7 @@ without a gap like this:
 
 1. `ALTER TABLE` the source table.
 2. Run `sp_cdc_enable_table` with a new `@capture_instance` name, and grant the reader `SELECT` on its change
-   function.
+   table.
 3. When events carry the new column, disable the old instance with `sp_cdc_disable_table`.
 
 While both exist, the connector switches from the old to the new one without duplicates. The change arrives as
@@ -152,11 +156,11 @@ GRANT SELECT ON cdc.change_tables    TO cdc_user;
 GRANT SELECT ON cdc.captured_columns TO cdc_user;
 GRANT SELECT ON cdc.index_columns    TO cdc_user;
 
--- for every captured table and every capture instance
+-- for every captured table, and the change table of every capture instance
 GRANT SELECT ON dbo.orders TO cdc_user;
-GRANT SELECT ON cdc.fn_cdc_get_all_changes_dbo_orders TO cdc_user;
+GRANT SELECT ON cdc.dbo_orders_CT TO cdc_user;
 GRANT SELECT ON dbo.customers TO cdc_user;
-GRANT SELECT ON cdc.fn_cdc_get_all_changes_dbo_customers TO cdc_user;
+GRANT SELECT ON cdc.dbo_customers_CT TO cdc_user;
 
 -- only if the capture instance has a gating role
 -- ALTER ROLE cdc_role ADD MEMBER cdc_user;
@@ -249,7 +253,6 @@ cdc_enabled = true                 # verify CDC is enabled on the database at co
 # Polling
 stream_poll_interval_ms = 500
 max_events_per_poll     = 1000
-prereq_pool_size        = 4        # metadata connection pool size
 
 # Table filtering ("schema.table" names or globs; include takes precedence)
 table_include_list = ["dbo.orders", "dbo.customers"]
@@ -273,7 +276,6 @@ mode = "tls"
 | `cdc_enabled` | `true` | Check when connecting that CDC is enabled on the database |
 | `stream_poll_interval_ms` | `5000` | Time between polls |
 | `max_events_per_poll` | `10000` | Rows per poll and capture instance |
-| `prereq_pool_size` | `4` | Concurrent metadata connections |
 | `table_include_list` | empty (all CDC-enabled) | `schema.table` names or [patterns](@/docs/config-reference.md#table-filter-patterns); takes precedence over the exclude list |
 | `table_exclude_list` | empty | Ignored when the include list is set |
 

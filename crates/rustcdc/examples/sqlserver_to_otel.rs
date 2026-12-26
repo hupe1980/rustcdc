@@ -63,7 +63,6 @@ async fn main() -> rustcdc::Result<()> {
         },
         conn_timeout_secs: args.conn_timeout_secs,
         cdc_enabled: true,
-        prereq_pool_size: 8,
         stream_poll_interval_ms: 1_000,
         max_events_per_poll: 20_000,
         ..Default::default()

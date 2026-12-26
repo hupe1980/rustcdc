@@ -2,6 +2,9 @@
 title = "Server configuration reference"
 description = "Look up every cdc.toml key of the rustcdc server: sources, sinks, codecs, state backends, dead-letter queue, runtime and admin API, with defaults."
 weight = 30
+
+[extra]
+seo_title = "CDC server configuration: every cdc.toml key"
 +++
 
 The rustcdc server reads one TOML file, `cdc.toml` by default. It needs `api_version = "v1"`
@@ -138,8 +141,8 @@ mode = "tls"                         # tls | plaintext
 # ca_cert_path = "/etc/ssl/ca.pem"   # default: the system trust store
 ```
 
-`wal_transport = "sql_peek"` is the fallback for a role without `REPLICATION` or a connection
-that must pass a transaction-pooling proxy. It is slower and logs a warning; see
+`wal_transport = "sql_peek"` is the fallback for a connection that must pass a transaction-pooling
+proxy. It needs `REPLICATION` too, is slower and logs a warning; see
 [WAL transport](@/docs/connectors/postgres.md#wal-transport-how-the-stream-is-read). Every field
 is described in the [PostgreSQL connector guide](@/docs/connectors/postgres.md#7-configuration-reference).
 
@@ -216,7 +219,6 @@ database = "mydb"
 
 cdc_enabled             = true     # verify database-level CDC at connect time
 conn_timeout_secs       = 30       # 1-300
-prereq_pool_size        = 4        # 1-64; connections for prerequisite checks
 stream_poll_interval_ms = 5000     # 1-60000; bounds latency, lower it for fresher data
 max_events_per_poll     = 10000    # 1-100000, per capture instance
 
@@ -284,8 +286,7 @@ X-Tenant-Id = "acme"
 | `codec` | `json` | See [Codecs](#codecs-sink-codec) |
 | `ca_cert_file` | none | PEM file with a private CA, trusted beside the public ones. Read at startup |
 | `timeout_ms` | `5000` | Timeout of one request |
-| `batch_max_events` | `256` | Maximum events per request |
-| `batch_max_delay_ms` | `250` | Maximum wait before a partial batch is sent |
+| `batch_max_events` | `256` | Maximum events per request. The rest of a pipeline batch is sent when it ends |
 | `max_pending_bytes` | `67108864` (64 MiB) | Buffered bytes that force a flush. A single larger event is [quarantined](#what-gets-quarantined) |
 | `max_retries` | `5` | Retries after `429`, `5xx`, a timeout or a connection error |
 | `backoff_initial_ms` / `backoff_max_ms` / `backoff_multiplier` | `200` / `5000` / `2.0` | Exponential backoff, spread by ±20 %. A longer `Retry-After` is honoured |
@@ -346,10 +347,9 @@ move it to `key`.
 
 ```toml
 [sink]
-type        = "kafka"
-brokers     = "broker1:9092,broker2:9092"
-topic       = "cdc.${schema}.${table}"
-compression = "zstd"
+type    = "kafka"
+brokers = "broker1:9092,broker2:9092"
+topic   = "cdc.${schema}.${table}"
 
 [sink.security]
 protocol = "sasl_ssl"
@@ -369,11 +369,9 @@ password  = { env = "CONFLUENT_API_SECRET" }
 | `delivery_mode` | `"at_least_once_idempotent"` | `at_least_once_idempotent` \| `transactional`. `transactional` requires `delivery_contract = "effectively_once"` |
 | `transactional_id` | none | Required for, and only valid with, `transactional`. Unique per pipeline |
 | `transaction_timeout_ms` | `60000` | Transaction timeout in `transactional` mode |
-| `compression` | `"none"` | `none` \| `gzip` \| `snappy` \| `lz4` \| `zstd` |
+| `compression` | `"lz4"` | `none` \| `gzip` \| `snappy` \| `lz4` \| `zstd` |
 | `compression_level` | codec default | Gzip `0`-`9`, Zstd `1`-`22`. Rejected for a codec without levels |
-| `batch_size` | `262144` | Batch target per partition, 1-33,554,432 bytes. Larger batches save requests in bursts and use more memory; broker and topic limits still apply. [Compare sizes](@/docs/performance.md#trying-a-setting) |
-| `linger_ms` | `0` | How long a partial batch waits for more records |
-| `max_pipelined_sends` | `128` | Records awaiting confirmation, 1-100,000. A delete and its tombstone use one slot each. It bounds records, not bytes |
+| `batch_size` | `1000000` | The most a produce batch holds per partition, 1-33,554,432 bytes. Every pipeline batch ends with a flush, so nothing waits for a batch to fill. Keep it below the topic's `max.message.bytes`: the broker refuses a larger batch, which is then sent in smaller requests |
 | `tombstones_on_delete` | `true` | See [Delete tombstones](#delete-tombstones) |
 | `record_headers` | `"cdc"` | `cdc` \| `none`. See [Record headers](#record-headers) |
 | `ack_timeout_ms` | `1000` | Producer request timeout. The connect timeout follows it, capped at 10 s |
@@ -832,9 +830,10 @@ flush wrote. On start the sink reads its newest snapshot in each table and compa
 | The table's position is from | Result |
 |---|---|
 | an older checkpoint | Ordinary restart; nothing is skipped |
-| the same checkpoint | The events whose checkpoint write did not land are skipped, so each row is in the table once |
+| the same checkpoint | The replayed changes up to the marker are skipped, so each is in the table once |
 | a newer checkpoint | The checkpoint store was reset or restored: delivery stops, naming both. Restore the checkpoint, or set a new `writer_id` to deliver again |
 | a marker this sink did not write | Refused at start |
+| before a rollback of the table | Refused when a snapshot from before the checkpoint is gone from the table's history, naming both. No replay would bring its rows. Make that snapshot current again, or set a new `writer_id` and snapshot the source tables again |
 
 `writer_id` defaults to what only this pipeline reads, such as
 `postgres://db:5432/app/cdc_slot#sink`. Snapshots of other writers are passed over. Two pipelines
@@ -843,12 +842,15 @@ sink committing under the same id is refused at its commit.
 
 *Limits:*
 
-- The replay must reproduce the same events. A transform that drops events non-deterministically
-  can repeat or skip rows.
+- Snapshot rows, schema changes and dead-letter rows of the last unsaved batches can repeat after a
+  crash, and so can all of them if the pipeline changed in between; see
+  [the limits](@/docs/concepts.md#what-you-still-need-to-know).
+- A rollback is seen at start for the event log, and for a typed table when it is next written to.
+  It is not seen once the lost snapshot has expired, nor when the table was dropped and created
+  again or the catalog itself was restored from a backup.
 - If other writers' commits expire this writer's newest snapshot before a restart, that resume is
   at least once.
-- `rustcdc_sink_rows_skipped_on_resume_total` and
-  `rustcdc_sink_resume_boundary_mismatches_total` count skips and mismatches.
+- `rustcdc_sink_rows_skipped_on_resume_total` counts the skipped events.
 
 **Uncertain commits.** When a catalog answers 500, 502 or 504, or the wait is cut off, the commit
 may have been applied. The sink keeps the data files and checks the table when the batch is sent
@@ -857,7 +859,7 @@ again. If the commit is absent, its files are logged and counted in
 references a logged file before deleting it. An unreachable catalog or object store is retried
 under the `[runtime]` recovery policy.
 
-**Replay.** `rustcdc replay` writes under `<writer_id>#replay-<uuid>`, so it never skips rows, and
+**Replay.** `rustcdc replay` writes under `<writer_id>-replay-<uuid>`, so it never skips rows, and
 replaying one file twice delivers it twice.
 
 ### Routing tables to named sinks
@@ -1001,7 +1003,7 @@ passphrase  = { env = "SNOWFLAKE_KEY_PASSPHRASE" }   # only for an encrypted key
 | `database` / `schema` / `pipe` | required | The pipe the channel is opened on |
 | `auth` | required | See [Authentication](#authentication) |
 | `channel` | `"rustcdc"` | One ordered stream. Give each pipeline its own: two writers on one channel fence each other in a loop |
-| `batch_max_rows` / `batch_max_bytes` / `batch_max_delay_ms` | `10000` / `3145728` / `1000` | Flush when any is reached. The API's request limit is 4 MiB |
+| `batch_max_rows` / `batch_max_bytes` | `10000` / `3145728` | Most rows and bytes in one append. The API's request limit is 4 MiB |
 | `commit_timeout_ms` | `45000` | How long a flush waits for the commit. At least 5 s below `runtime.sink_flush_timeout_ms` |
 | `commit_poll_ms` | `250` | Interval between commit checks |
 | `request_timeout_ms` / `max_retries` | `30000` / `5` | HTTP timeout, and retries of a retryable append failure |
@@ -1064,12 +1066,15 @@ restart the sink compares the two:
 | The token is from | Result |
 |---|---|
 | an older checkpoint | Ordinary restart; nothing is skipped |
-| the same checkpoint | The events whose checkpoint write did not land are skipped |
+| the same checkpoint | The replayed changes up to the token are skipped |
 | a newer checkpoint | The checkpoint store was reset, or another pipeline writes the channel: delivery stops. Restore the checkpoint or use a new `channel` |
 | another writer (unknown format) | Preflight fails. Use a new `channel`, or drop this one to deliver its rows again |
 
-*Limits:* as for [Iceberg](#iceberg-effectively-once), the replay must reproduce the same events. A
-transform that drops events non-deterministically can repeat or lose rows.
+*Limits:* snapshot rows and schema changes of the last unsaved batches can repeat after a crash, and
+so can all of them if the pipeline changed in between; see
+[the limits](@/docs/concepts.md#what-you-still-need-to-know). A table that was rolled back with Time
+Travel is not detected, because the channel keeps its token: after a rollback, use a new `channel`
+and snapshot the source tables again.
 
 **A row Snowflake rejects stops the pipeline**, and the sink refuses to resume from a checkpoint
 before it. Correct the table or the pipe, then set a new `channel`: the rows after the checkpoint
@@ -1081,7 +1086,6 @@ are delivered again, including those that did land.
 | `rustcdc_sink_snowflake_channel_reopens_total` | Climbing means a second writer uses the channel |
 | `rustcdc_sink_snowflake_commit_wait_ms_total` | Time spent waiting for commits |
 | `rustcdc_sink_rows_skipped_on_resume_total` | Rows skipped after a crash between commit and checkpoint |
-| `rustcdc_sink_resume_boundary_mismatches_total` | Alert on any increase |
 
 *Limit:* the sink is tested against a local fake of the API, not a live Snowflake account.
 
@@ -1110,11 +1114,11 @@ client_secret = { env = "DATABRICKS_CLIENT_SECRET" }
 | `auth` | required | `oauth` (service principal). `no_auth` is accepted only for a loopback endpoint |
 | `ack_timeout_ms` | `45000` | How long a flush waits for durability. At least 5 s below `runtime.sink_flush_timeout_ms` |
 | `max_inflight_records` | `10000` | Records in flight before back-pressure |
-| `flush_interval_ms` | `1000` | Flush after this long |
 | `recovery_enabled` | `true` | Re-establish a dropped stream and re-send unacknowledged records |
 
 **At least once.** After a crash the sink cannot ask what was committed, so a replayed batch is
-ingested again. Nothing is lost: `flush` returns only when the batch is durable. Deduplicate on
+ingested again. Nothing is lost: `flush` returns only when the batch is durable, and a
+retried batch is sent on a new stream. Deduplicate on
 the primary key plus `source.offset`, or use `MERGE INTO`. To write several tables, use one sink
 per table with `[[pipeline.routes]]`.
 
@@ -1150,7 +1154,7 @@ dir = "/var/lib/rustcdc/state"
 
 ```toml
 [state]
-dir = "/var/lib/rustcdc/state"        # local mirror for crash recovery
+dir = "/var/lib/rustcdc/state"        # local copy of the schema history, rewritten at each start
 
 [state.backend.kafka_topic]
 brokers = "broker1:9092,broker2:9092"
@@ -1241,7 +1245,9 @@ Exactly one process may own a pipeline's state. A second one refuses to start.
 | `kafka_topic` | Kafka transactional id; the broker fences the previous producer | Replaced at once |
 | `redis`, `postgresql` | A token per acquisition, checked on every write | When the lease expires |
 
-Leases last 60 seconds and are renewed every 10, also when idle. See
+Leases last 60 seconds and are renewed every 10, also when idle. A store that does not answer is
+asked again until 50 seconds have passed since the last renewal; only then does the pipeline stop.
+A start that fails gives the lease back. See
 [recovery](@/docs/operations.md#remote-checkpoint-recovery).
 
 *Limits:*
@@ -1316,7 +1322,7 @@ name = "redact_pii"
     [pipeline.transforms.actions.rules]
     email       = { type = "redact", placeholder = "***" }
     card_number = { type = "truncate", keep = 4 }
-    "emails.*"  = { type = "redact" }
+    "profile.emails.*" = { type = "redact" }   # every entry of a list in a json column
     ssn         = { type = "hmac_sha256", key = { env = "PII_HMAC_KEY" } }
     iban        = { type = "encrypt",     key = { env = "PII_AES_KEY" } }
 ```
@@ -1327,12 +1333,16 @@ name = "redact_pii"
 | `redact` | Replace with `placeholder` (default `"***"`) |
 | `null` | Replace with JSON `null`, which consumers cannot tell from a real `NULL` |
 | `truncate` | Keep the first `keep` characters. A number, object or array is shortened as its JSON text and becomes a string |
-| `hmac_sha256` | Keyed, deterministic pseudonym. Joins and deduplication on the field still work |
+| `hmac_sha256` | Keyed, deterministic pseudonym. Joins and deduplication on the field still work. `NULL` stays `NULL` |
 | `encrypt` / `decrypt` | AES-256-GCM as `enc:v1:<nonce>:<ciphertext>`, bound to its table and path. Swapping two rows' ciphertexts in one column is not detected. **Non-deterministic**: do not use it on a field consumers deduplicate on |
-| `unsalted_sha256` | Deterministic hash. Obfuscation only: values from a small set are easily guessed |
+| `unsalted_sha256` | Deterministic hash. Obfuscation only: values from a small set are easily guessed. `NULL` stays `NULL` |
 
 Paths are exact and dotted. A trailing `.*` matches every child one level down; use it for arrays.
 A rule on an object or array masks the whole subtree.
+
+A path below a `json` or `jsonb` column reaches into the document, and the column stays text. If the
+column holds text that is not a JSON document, the rule fails instead of letting the value through.
+This includes a PostgreSQL array column (`{a,b}`): name the column itself to mask all of it.
 
 `redact`, `null`, `truncate` and `encrypt` on a primary-key column are a transform error, because
 rows would share a key or change it on replay. Use `hmac_sha256` there.
@@ -1481,13 +1491,19 @@ queue_url        = "https://sqs.eu-central-1.amazonaws.com/123456789012/cdc-dlq"
 | `sqs` | `region` | inferred from the URL |
 | `sqs` | `message_group_id` | `"rustcdc-dlq"`. FIFO queues only |
 
-SQS uses the standard AWS credential chain. A record over its 256 KiB limit is kept without the
-payload and marked `payload_truncated: true`; use `file` or `kafka` when the payload matters. A
-failed dead-letter write stops the pipeline.
+SQS uses the standard AWS credential chain. It needs `sqs:SendMessage`,
+and `sqs:GetQueueAttributes` to read the queue's `MaximumMessageSize` (at most 1 MiB); without the
+second permission the limit is 256 KiB.
+
+A record above the limit of the queue, or of the topic's `max.message.bytes`, is written without its
+row and marked `payload_truncated: true`. Read the row again from `source_offset`, or use `file`, which
+keeps it. A failed dead-letter write stops the pipeline.
 
 > **Quarantined records contain row data.** A `"stage": "sink"` record is a copy of the event after
 > the transforms, so masking applies, but the target needs the same access control and retention as
-> the sink. A `"stage": "transform"` record holds no row.
+> the sink. A record holds no row (`"event": null`) when its `stage` is `"transform"`, or when the
+> event was sent to a fan-out whose children have transforms: the row at hand may contain a value
+> that a child masks. Read it again from `source_offset`.
 
 ### What gets quarantined
 
@@ -1525,7 +1541,7 @@ transforms again:
 
 ```bash
 jq -c 'select(.stage == "sink") | .event' /var/lib/rustcdc/dlq.jsonl > replay.jsonl
-rustcdc replay replay.jsonl --config-file cdc.toml --sink kafka
+rustcdc replay replay.jsonl --config-file cdc.toml
 ```
 
 For a transform failure, fix the rule and re-read the table with an
@@ -1547,13 +1563,12 @@ Every field is optional. This block shows the defaults most deployments touch:
 
 ```toml
 [runtime]
-max_buffer_size            = 1000
-sink_flush_interval_events = 100
-max_poll_wait_ms           = 100
-checkpoint_interval_ms     = 1000
-sink_flush_timeout_ms      = 60000
-max_event_bytes            = 1048576
-transform_error_policy     = "halt"
+max_buffer_size        = 1000
+max_poll_wait_ms       = 100
+checkpoint_interval_ms = 1000
+sink_flush_timeout_ms  = 60000
+max_event_bytes        = 1048576
+transform_error_policy = "halt"
 
 [runtime.source_connection_retry]
 enabled          = true
@@ -1569,14 +1584,11 @@ ttl_ms   = 0
 
 | Field | Default | Description |
 |---|---|---|
-| `max_buffer_size` | `1000` | Events held in memory. Back-pressure starts here. `sink_flush_interval_events`, `sink_delivery_queue_capacity` and `prepare_parallelism` must be between 1 and this value |
-| `sink_flush_interval_events` | `100` | Flush after this many events |
+| `max_buffer_size` | `1000` | Events held in memory, and the most one batch holds. Back-pressure starts here. Each batch is one flush to the sink |
 | `max_poll_wait_ms` | `100` | Longest source poll before a partial batch is flushed |
 | `health_stall_threshold_ms` | 6 × `max_poll_wait_ms`, at least 30 s | How long the poll loop may be silent before the pipeline reports `stalled`. See [below](#when-to-set-health-stall-threshold-ms) |
 | `checkpoint_interval_ms` | `1000` | How long a delivered position may wait before it is written. A crash replays at most this much and loses nothing. `0` writes per batch, the only value `effectively_once` accepts |
 | `checkpoint_max_events` | `100000` | Write the position after this many events, whatever the interval |
-| `prepare_parallelism` | `8` | Concurrent event preparations per batch. See [below](#when-prepare-parallelism-actually-helps) |
-| `sink_delivery_queue_capacity` | `128` | Prepared events waiting for the sink |
 | `sink_send_timeout_ms` | `15000` | Timeout per sink request; at most `sink_flush_timeout_ms` |
 | `sink_flush_timeout_ms` | `60000` | Timeout per batch flush. Give Kubernetes `terminationGracePeriodSeconds` more |
 | `sink_close_timeout_ms` | `30000` | Timeout for closing the sink at shutdown. `0` waits indefinitely |
@@ -1587,7 +1599,6 @@ ttl_ms   = 0
 | `validate_events` | `true` | Check every event envelope for contradictions before a sink acts on it |
 | `row_shape` | `"inline"` | `inline` puts the [row's shape](@/docs/schema-evolution.md#every-row-carries-its-shape) in every event. `id` sends only its `id`, `schema` and `table`; resolve it with `GET /schemas/{id}`, which knows only shapes delivered since this process started. Refused with an Iceberg `table_per_source` sink |
 | `schema_history_max_versions_per_table` | `0` | Schema versions kept per table. `0` keeps all |
-| `correctness_dedup_window_size` | `50000` | Fingerprints used for the duplicate and reorder metrics |
 
 | `[runtime.idempotency]` | Default | Description |
 |---|---|---|
@@ -1623,13 +1634,6 @@ gives a six-minute threshold. Raise it when a slow source makes a working pipeli
 max_poll_wait_ms          = 60000
 health_stall_threshold_ms = 90000
 ```
-
-### When `prepare_parallelism` actually helps
-
-It helps only when preparation waits on asynchronous work, such as a pooled WASM instance; then
-raise `instance_pool_size` with it. It adds no CPU workers, and Kafka encoding and sending run in
-the ordered delivery loop. Compare prepare, send and flush timings first. If Kafka dominates,
-[compare producer settings](@/docs/performance.md#trying-a-setting).
 
 ## 6b. Snapshots
 
@@ -1710,10 +1714,9 @@ audit_log_file        = "/var/log/rustcdc/audit.jsonl"
 audit_signing_key     = { file = "/run/secrets/rustcdc-audit-signing-key" }
 
 [admin.tls]
-cert_file           = "/etc/rustcdc/tls/server.pem"
-key_file            = "/etc/rustcdc/tls/server-key.pem"
-require_client_cert = true                       # mTLS
-client_ca_file      = "/etc/rustcdc/tls/ca.pem"
+cert_file      = "/etc/rustcdc/tls/server.pem"
+key_file       = "/etc/rustcdc/tls/server-key.pem"
+client_ca_file = "/etc/rustcdc/tls/ca.pem"   # only for mTLS: every client needs a certificate
 ```
 
 | Field | Default | Description |
@@ -1721,33 +1724,19 @@ client_ca_file      = "/etc/rustcdc/tls/ca.pem"
 | `enabled` | `true` | Serve the admin API |
 | `bind` | `"127.0.0.1:8080"` | Listen address |
 | `timeout_ms` | `5000` | Admin request timeout |
-| `read_token` / `write_token` | none | Bearer tokens, secret references |
+| `read_token` / `write_token` | none | Bearer tokens, secret references. Each opens its own scope only, and a scope without a token is closed. Read once at startup: [change one with a restart](@/docs/operations.md#token-rotation) |
 | `probe_auth_mode` | `"require_read_token"` | `allow_unauthenticated_loopback` opens `/readyz` on a loopback bind |
-| `token_manifest_file` | none | Signed token manifest that replaces both tokens, for rotation and expiry per token. It needs at least one write-scope token |
-| `token_manifest_trusted_public_keys_hex` | `[]` | Ed25519 keys that may sign the manifest |
-| `token_manifest_refresh_ms` | `5000` | Interval between manifest reloads |
-| `token_manifest_max_staleness_ms` | required with a manifest | Oldest accepted manifest |
-| `notification_log_file` | none | Durable notification log. Signalling with a write token needs this or `[admin.notification_kafka]` |
+| `tls.client_ca_file` | none | Turns on mTLS: a client without a certificate from this CA is refused, on every endpoint including the probes |
+| `notification_log_file` | none | Signal notifications as JSONL |
 | `audit_log_file` | none | Audit trail as JSONL |
 | `audit_signing_key` | none | 64 hex characters. Without it, audit exports are unsigned |
 | `audit_ip_pseudonymise` | `true` | Pseudonymise client addresses in the audit trail |
 | `audit_ip_salt` | random per start | 32 hex characters. Set it to correlate addresses across restarts |
-| `metrics_rate_limit_rps` / `metrics_rate_limit_burst` | `20` / `40` | Limit for `/metrics` |
-| `readyz_rate_limit_rps` / `readyz_rate_limit_burst` | `20` / `40` | Limit for `/readyz` |
-| `status_rate_limit_rps` / `status_rate_limit_burst` | `20` / `40` | Shared limit for the other read endpoints |
+| `rate_limit_rps` / `rate_limit_burst` | `20` / `40` | Requests per second and burst. Counted separately for `/metrics`, for `/readyz` and for the other read endpoints together |
 | `trusted_proxy_ips` | `[]` | Proxies whose `X-Forwarded-For` is believed |
 | `ui.enabled` | `true` | Serve the [operator console](@/docs/console.md) at `/ui`. Its requests need the tokens |
 
-The parent directories of the log and signal files must exist.
-
-A token manifest replaces the two tokens:
-
-```toml
-[admin]
-token_manifest_file                    = "/etc/rustcdc/tokens.json"
-token_manifest_trusted_public_keys_hex = ["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"]
-token_manifest_max_staleness_ms        = 120000
-```
+The parent directories of the log files must exist.
 
 Notifications can go to a Kafka topic:
 
@@ -1758,10 +1747,10 @@ topic   = "cdc.notifications"
 ```
 
 Its other keys are `client_id` (`"rustcdc-server-admin-notifications"`), `ack_timeout_ms` (`1000`),
-`retry_backoff_ms` (`100`), `retry_max_attempts` (`5`), `compression` and `security`.
+`retry_backoff_ms` (`100`), `retry_max_attempts` (`5`), `compression` (`"lz4"`) and `security`.
 
-> **A non-loopback `bind` requires** both tokens or a token manifest, `[admin.tls]`, a notification
-> channel, and `probe_auth_mode = "require_read_token"`. Anything less fails the load.
+> **A non-loopback `bind` requires** both tokens, `[admin.tls]` and
+> `probe_auth_mode = "require_read_token"`. Anything less fails the load.
 
 **Rate limits** are per client address and checked before authentication, so a `429` says nothing
 about the credentials. `burst` must be at least `rps`. `/healthz`, `/livez` and `/signals` are not
@@ -1785,8 +1774,7 @@ ignored.
 | `GET` | `/config` | read | The effective configuration, credentials redacted |
 | `POST` | `/signals` | write | Send a [control-plane signal](#control-plane-signals) |
 | `GET` | `/notifications` | read | Recent signal notifications |
-| `GET` | `/notifications/cloudevents` | read | The same as CloudEvents 1.0 |
-| `GET` | `/notifications/stream` | read | The same as a server-sent event stream |
+| `GET` | `/notifications/stream` | read | The same as CloudEvents 1.0, on a server-sent event stream |
 | `GET` | `/schemas/{id}` | read | A row shape delivered since this process started; 404 when unknown |
 | `GET` | `/lineage` | read | The last OpenLineage event and every flow; `{"enabled": false}` without [`[lineage]`](#8b-lineage-lineage) |
 | `GET` | `/openapi.json` | none | OpenAPI 3.1 description |
@@ -1845,7 +1833,23 @@ Unknown fields are rejected. A payload is limited to 1 MiB, and `signal_id` and 
 256 bytes. Notifications shorten detail beyond 4 KiB and mark it `truncated`.
 
 The `POST` answers `STARTED`; the outcome arrives on the audit trail and the notification stream,
-after up to `runtime.max_poll_wait_ms`.
+after up to `runtime.max_poll_wait_ms`. The states are:
+
+| State | Meaning |
+|---|---|
+| `STARTED`, `IN_PROGRESS` | Accepted, not finished |
+| `COMPLETED`, `PAUSED`, `RESUMED`, `STOPPED` | Done. Sending the same `signal_id` again does nothing |
+| `ABORTED` | Not done; the detail says why. The same `signal_id` can try again |
+
+`COMPLETED`, `PAUSED`, `RESUMED` and `STOPPED` are written to the checkpoint before they are
+reported, so they hold after a crash. A signal without a final state after a crash was not finished:
+send it again. One from Kafka is read again by itself.
+
+A pipeline that does not store the signal within 25 seconds, because the source, the sink or the state
+backend blocks it, ends it as `ABORTED`. It is not started later, but one already started may still
+take effect: check `/status`.
+
+With 128 signals waiting, the `POST` answers `503` with `Retry-After` and records nothing.
 
 #### On-demand snapshots (`execute_snapshot`)
 
@@ -1859,13 +1863,17 @@ and on a replica.
 | Table in progress | Nothing changes, so a retry is safe |
 | Table complete | Read again from the start |
 
-One unknown table fails the whole request before anything changes. An accepted request is durable
-from the next checkpoint. To check beforehand whether requests are possible:
+One unknown table fails the whole request before anything changes.
+
+`COMPLETED` means that the tables are queued and that a restart continues with them. It does not
+mean that they have been read; `/status` shows the progress.
+
+To check beforehand whether requests are possible:
 
 ```bash
 curl -s -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" \
   http://localhost:8080/status | jq .slo.snapshot_requests
-# { "available": true, "accepted_total": 3, "refused_total": 0, "tables_enqueued_total": 7 }
+# { "available": true, "refused_total": 0, "tables_enqueued_total": 7 }
 ```
 
 `rustcdc_snapshot_requests_available` is the same as a gauge. `RUSTCDCSnapshotRequestsRefused`
@@ -1895,15 +1903,11 @@ no snapshot is in flight:
 | `rustcdc_incremental_snapshot_tables_remaining` / `…_rows_emitted` | Progress |
 | `rustcdc_incremental_snapshot_table_rows_emitted{table}` / `…_table_complete{table}` / `…_table_filtered{table}` | Per table |
 
-### Signal ingress channels
+### Signals from a Kafka topic
 
-Signals can also come from a file or a Kafka topic, with the same payload and validation as
-`POST /signals`:
+One signal per record, with the same payload and validation as `POST /signals`:
 
 ```toml
-[admin]
-signal_ingress_file = "/var/lib/rustcdc/signals.jsonl"   # one signal per line
-
 [admin.signal_ingress_kafka]
 brokers  = "kafka:9092"
 topic    = "cdc.signals"
@@ -1918,17 +1922,23 @@ username  = "rustcdc-signals"
 password  = { env = "SIGNALS_KAFKA_PASSWORD" }
 ```
 
-| Channel | On startup | A signal sent while the server is down |
-|---|---|---|
-| `signal_ingress_file` | Starts at the **end of the file** | Not processed |
-| `signal_ingress_kafka` | Continues at the committed group offset; a new group starts at the end | Processed, unless the group's offsets have expired |
+Anyone who can write to the topic can control the pipeline, so restrict it with an ACL.
 
-The Kafka channel commits an offset after its action ends and records the last 10,000 processed
-records in the state directory, so a redelivered record does not run twice. Its `client_id`
-defaults to `"rustcdc-server-admin-signal-ingress"` and `poll_timeout_ms` to `500`.
+- A new consumer group starts at the end of the topic. From then on, signals sent while the server
+  is down run after the restart, unless the group's offsets have expired.
+- An offset is committed after its signal has an outcome. A shutdown that interrupts a signal leaves
+  it on the topic for the next start. The outcome can be `ABORTED`, and such a record is not
+  retried: send it again.
+- When the signal queue is full, reading pauses until there is room.
+- A record that is not a usable signal is skipped, logged and counted under
+  `.slo.signal_ingress.rejections_total` in `/status`.
+- The last 10,000 settled records are listed in the state directory, so a redelivered record does
+  not run twice.
 
-*Limit:* a repeated `signal_id` is recognised only among the last 512 signals of the running
-process.
+`client_id` defaults to `"rustcdc-server-admin-signal-ingress"` and `poll_timeout_ms` to `500`.
+
+*Limit:* a repeated `signal_id` is recognised only while its outcome is among the last 512 audit
+entries of the running process.
 
 ## 8. Observability (`[observability]`)
 
@@ -1988,10 +1998,12 @@ api_key = { env = "OPENLINEAGE_API_KEY" }
 
 | Variable | Flag | Description |
 |---|---|---|
-| `RUSTCDC_LOG_LEVEL` | `--log-level` | `trace` \| `debug` \| `info` \| `warn` \| `error` |
+| `RUSTCDC_LOG_LEVEL` | `--log-level` | `trace` \| `debug` \| `info` \| `warn` \| `error` \| `off`, or per module: `info,rustcdc::source=debug` |
 | `RUSTCDC_LOG_FORMAT` | `--log-format` | `text` \| `json` |
 | `RUSTCDC_STATE_DIR` | `--state-dir` | State directory override (`run`, `inspect-checkpoint`) |
 | `RUSTCDC_ADMIN_URL` | `--admin-url` | Admin API URL for `rustcdc status` and `rustcdc snapshot` |
+| `RUSTCDC_ADMIN_READ_TOKEN` | `--admin-read-token-file` | The token `rustcdc status` sends |
+| `RUSTCDC_ADMIN_WRITE_TOKEN` | `--admin-write-token-file` | The token `rustcdc snapshot` sends |
 
 ### Secrets are references
 
@@ -2018,5 +2030,7 @@ Text settings take the variable's text exactly, so `RUSTCDC_SOURCE__PASSWORD=012
 Other settings are parsed: `6543`, `true`, `[public.orders, public.items]`. An array of tables such
 as `[[sinks]]` has no overlay form.
 
-*Limit:* a misspelled overlay variable is ignored without an error. Prefer the config file for
-anything you want validated.
+A `RUSTCDC_` variable that names no setting is an error, because `RUSTCDC_SINK_TYPE`, with one
+underscore too few, would otherwise change nothing. Three kinds are exempt: the variables in the table
+above and the two admin tokens, any variable the file itself reads with `{ env = "…" }`, and those
+Kubernetes adds for a Service named `rustcdc`, such as `RUSTCDC_SERVICE_HOST`.

@@ -56,7 +56,7 @@ Debezium's defaults (`time.precision.mode = adaptive`, `interval.handling.mode =
 
 | PostgreSQL | JSON |
 |---|---|
-| `smallint`, `integer`, `bigint` | number, exact |
+| `smallint`, `integer`, `bigint`, `oid` | number, exact |
 | `real`, `double precision` | number; `NaN`, `Infinity`, `-Infinity` as those strings |
 | `numeric`, `money` | `string`: the exact decimal (`numeric` `NaN` is `"NAN"`); `double`: a number (`NaN` is `"NaN"`) |
 | `boolean` | `true` / `false` |
@@ -84,7 +84,9 @@ integers for an integer array, and base64 for `bytea`.
   truncate, have a **null** key. Every other codec keys those by table name.
 - A logical decoding message has op `m`, the key `{"prefix": …}`, and base64 content.
 - An update that changes the primary key is a delete under the old key, its tombstone, and a
-  create under the new one.
+  create under the new one. If the source did not send a column's value, the event is
+  [refused](@/docs/concepts.md#updates-that-change-the-primary-key) instead of carrying the
+  placeholder, because the delete removes the row that has the value.
 - A delete under `DEFAULT` identity carries the key and every other column `null`; an update
   there has `before: null`.
 - A schema-change event has no Debezium record, and is not sent.
@@ -114,7 +116,8 @@ At encode, failing the event (to the dead-letter queue when one is configured):
 
 - a value whose text does not parse as its declared type;
 - `money` outside the C locale's `$1,234.56` form, and `bytea` outside the `hex` output format;
-- geometric types other than `point`, `hstore`, bit strings, text search types, and arrays of other
-  element types.
+- geometric types other than `point`, `hstore`, bit strings, text search types, `vector`,
+  `halfvec`, `sparsevec`, and arrays of other element types.
 
-*Limit:* a domain is written in its text form; Debezium types it as its base type.
+*Limit:* a type this codec does not know is written in its text form. That is right for an enum. A
+domain, which Debezium types as its base type, and a composite type look the same to the codec.

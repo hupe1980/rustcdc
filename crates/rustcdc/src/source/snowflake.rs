@@ -28,9 +28,9 @@
 //! * A row inserted and then deleted inside one window does not appear at all, and a row updated
 //!   three times yields one event. Intermediate versions are unrecoverable.
 //! * There is no transaction id and no commit grouping, so `Event::transaction` is always `None`.
-//! * Rows within a window have no source order. Events are emitted sorted by `METADATA$ROW_ID` so
-//!   two reads of one window are byte-identical, but that order is this connector's, not
-//!   Snowflake's.
+//! * Rows within a window have no source order. Each table's deletes come first, then its inserts
+//!   and updates, each sorted by `METADATA$ROW_ID`, so two reads of one window are byte-identical.
+//!   An update that changes the declared key is a delete and an insert.
 //!
 //! A shorter poll interval collapses less, at the cost of warehouse credits.
 //!
@@ -135,7 +135,12 @@ pub struct SnowflakeSourceConfig {
     /// deletes and updates are silently absent.
     #[serde(default)]
     pub append_only: bool,
-    /// Milliseconds between windows.
+    /// Width of a window in milliseconds: how often changes are read.
+    ///
+    /// A window is read once it is over, so this is also the longest a change waits. After an
+    /// outage the missed windows are read one after the other without a pause.
+    ///
+    /// A new value takes effect after the first window that has events.
     ///
     /// This is a **cost** dial as much as a latency one: each poll runs queries on a
     /// warehouse that bills by the second it is awake. It also sets how much collapsing
@@ -222,7 +227,7 @@ impl SnowflakeSourceConfig {
         self
     }
 
-    /// Set the window interval in milliseconds.
+    /// Set the window width in milliseconds.
     #[must_use]
     pub fn with_poll_interval_ms(mut self, poll_interval_ms: u64) -> Self {
         self.poll_interval_ms = poll_interval_ms;
@@ -384,6 +389,47 @@ impl SnowflakeSource {
         )
     }
 
+    /// Refuse a declared key that cannot be a cursor.
+    ///
+    /// The cursor is the text of the last row's key, compared as a string literal. A number and
+    /// a string survive that. A date does not: the REST API renders it as a day count, which
+    /// Snowflake reads back as seconds, and the next chunk skips rows or starts over.
+    async fn ensure_key_types(&self, tables: &[String]) -> Result<()> {
+        let statement =
+            sql::column_types_statement(&self.config.database, &self.config.schema, tables);
+        let columns = self.executor.query(&statement).await?;
+        for table in tables {
+            for key in self.config.primary_keys.get(table).into_iter().flatten() {
+                let declared = columns.rows.iter().find_map(|row| match row.as_slice() {
+                    [Some(of), Some(column), Some(data_type)] if of == table && column == key => {
+                        Some(data_type.as_str())
+                    }
+                    _ => None,
+                });
+                match declared {
+                    Some("NUMBER" | "TEXT") => {}
+                    Some(other) => {
+                        return Err(Error::ConfigError(format!(
+                            "snowflake snapshot of '{table}' cannot page by key column '{key}' of \
+                             type {other}: its text does not compare as the value it stands for. \
+                             Declare a NUMBER or text key in primary_keys, or stream the table \
+                             without a snapshot."
+                        )));
+                    }
+                    None => {
+                        return Err(Error::ConfigError(format!(
+                            "snowflake snapshot of '{table}': the catalog lists no column \
+                             '{key}' the role can see. Check the declared key and the SELECT \
+                             grant. Snowflake folds an unquoted identifier to upper case, so \
+                             `id` in a CREATE TABLE is `ID` here."
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Remember the instant, so a stream started without a position opens exactly there.
     fn pinned(&mut self, handle: SnowflakeSnapshotHandle) -> Box<dyn SnapshotHandle> {
         self.snapshot_pin_nanos = Some(handle.at_nanos());
@@ -396,7 +442,8 @@ impl Source for SnowflakeSource {
     async fn start_snapshot(&mut self, tables: &[&str]) -> Result<Box<dyn SnapshotHandle>> {
         let tables = self.snapshot_tables(tables)?;
         let at_nanos = SnowflakeStreamHandle::server_now_nanos(self.executor.as_ref()).await?;
-        let handle = self.snapshot_handle(at_nanos, tables)?;
+        let handle = self.snapshot_handle(at_nanos, tables.clone())?;
+        self.ensure_key_types(&tables).await?;
         Ok(self.pinned(handle))
     }
 
@@ -410,7 +457,10 @@ impl Source for SnowflakeSource {
         };
         let tables = self.snapshot_tables(tables)?;
         // The checkpoint brings the instant with it.
-        let handle = self.snapshot_handle(0, tables)?.resume(checkpoint)?;
+        let handle = self
+            .snapshot_handle(0, tables.clone())?
+            .resume(checkpoint)?;
+        self.ensure_key_types(&tables).await?;
         Ok(self.pinned(handle))
     }
 
@@ -418,7 +468,7 @@ impl Source for SnowflakeSource {
         &mut self,
         resume_from: Option<&dyn Offset>,
     ) -> Result<Box<dyn StreamHandle>> {
-        let start_nanos = match resume_from {
+        let (start_nanos, window_nanos) = match resume_from {
             Some(offset) => {
                 if offset.source_type() != "snowflake" {
                     return Err(Error::CheckpointError(format!(
@@ -435,21 +485,33 @@ impl Source for SnowflakeSource {
                         saved.database, saved.schema, self.config.database, self.config.schema
                     )));
                 }
-                saved.window_end_nanos
+                if saved.window_nanos == 0 {
+                    return Err(Error::CheckpointError(
+                        "the snowflake checkpoint has window_nanos 0, so its next window would \
+                         never end. Restore the checkpoint from a backup, or remove it and take a \
+                         new snapshot."
+                            .into(),
+                    ));
+                }
+                (saved.window_end_nanos, saved.window_nanos)
             }
             // No checkpoint: start where the snapshot's consistent view ended if there was
             // one, otherwise from now. Starting from now with no snapshot is a deliberate
             // "tail from here", and it is the only case where history is skipped.
-            None => match self.snapshot_pin_nanos {
-                Some(pinned) => pinned,
-                None => SnowflakeStreamHandle::server_now_nanos(self.executor.as_ref()).await?,
-            },
+            None => {
+                let start = match self.snapshot_pin_nanos {
+                    Some(pinned) => pinned,
+                    None => SnowflakeStreamHandle::server_now_nanos(self.executor.as_ref()).await?,
+                };
+                (start, self.config.window_nanos())
+            }
         };
 
         Ok(Box::new(SnowflakeStreamHandle::new(
             self.config.clone(),
             Arc::clone(&self.executor),
             start_nanos,
+            window_nanos,
         )?))
     }
 

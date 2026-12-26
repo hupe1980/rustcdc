@@ -85,7 +85,7 @@ export type Status = {
   last_batch_at: string | null;
   events_processed: number;
   batches_processed: number;
-  slo: { checkpoint_age_seconds?: number | null; source_lag_seconds?: number | null; readiness_rate?: number | null };
+  slo: { checkpoint_age_seconds?: number | null; readiness_rate?: number | null };
   incremental_snapshot?: SnapshotProgress | null;
   /** A transaction the source is receiving before its commit. */
   source?: { open_transaction?: OpenTransaction | null; slot?: ReplicationSlot | null };

@@ -347,6 +347,7 @@ mod tests {
                 tx_id: 4242,
                 total_events: Some(500),
                 event_index: index,
+                log_order: None,
             });
 
             let encoded = encoder.encode(&event).unwrap();
@@ -372,8 +373,11 @@ mod tests {
             tx_id: 7,
             total_events: Some(1),
             event_index: 0,
+            log_order: None,
         });
-        let (delete, insert) = crate::codec::split_key_change(&event).expect("the key changed");
+        let (delete, insert) = crate::codec::split_key_change(&event)
+            .unwrap()
+            .expect("the key changed");
         let id = |event: &Event| {
             let bytes = CloudEventsEncoder::default().encode(event).unwrap().bytes;
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"].clone()
@@ -459,6 +463,7 @@ mod tests {
                 tx_id: 42,
                 total_events: Some(1),
                 event_index: 0,
+                log_order: None,
             }),
             envelope_version: EVENT_ENVELOPE_VERSION,
             shape: None,

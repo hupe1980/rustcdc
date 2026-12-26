@@ -19,8 +19,36 @@ mod webhook_keygen;
 
 use std::path::Path;
 
-use crate::config::CONFIG_SCHEMA;
+use crate::config::{CONFIG_SCHEMA, schema::SinkConfig};
 use crate::{cli::Command, error::AppError};
+
+/// Make `sink` write as `command` and not as the pipeline.
+///
+/// A sink that keeps a writer's position in the destination knows the writer by a name. Under the
+/// pipeline's name this command would stop a running one (Kafka and Snowflake fence the older
+/// writer) or have its rows taken for the pipeline's (Iceberg). The name is new for every run, so
+/// no run is taken for an earlier one either.
+fn use_own_writer(sink: &mut SinkConfig, command: &str) {
+    let own = |name: &str| format!("{name}-{command}-{}", uuid::Uuid::new_v4().simple());
+    match sink {
+        SinkConfig::Kafka(kafka) => {
+            kafka.transactional_id = kafka.transactional_id.as_deref().map(own)
+        }
+        SinkConfig::Iceberg(iceberg) => {
+            iceberg.writer_id = Some(own(iceberg.writer_id.as_deref().unwrap_or("rustcdc")));
+        }
+        SinkConfig::Snowflake(snowflake) => snowflake.channel = own(&snowflake.channel),
+        SinkConfig::Fan(fan) => {
+            for child in &mut fan.sinks {
+                use_own_writer(&mut child.sink, command);
+            }
+        }
+        SinkConfig::Stdout(_)
+        | SinkConfig::FileJsonl(_)
+        | SinkConfig::Http(_)
+        | SinkConfig::Zerobus(_) => {}
+    }
+}
 
 /// Runs `command` and returns the process's exit code.
 pub async fn dispatch(command: Command, config_path: Option<&Path>) -> Result<i32, AppError> {

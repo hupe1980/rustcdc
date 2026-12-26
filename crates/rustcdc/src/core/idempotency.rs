@@ -509,6 +509,7 @@ mod tests {
                 tx_id: 42,
                 total_events: Some(2),
                 event_index,
+                log_order: None,
             }),
             envelope_version: EVENT_ENVELOPE_VERSION,
             shape: None,
@@ -673,6 +674,7 @@ mod tests {
             tx_id: 7,
             total_events: Some(2),
             event_index: 0,
+            log_order: None,
         });
 
         assert!(guard.should_process(&event).unwrap());
@@ -744,6 +746,7 @@ mod canonical_ordering_tests {
                 tx_id: 7,
                 total_events,
                 event_index,
+                log_order: None,
             });
             event
         };

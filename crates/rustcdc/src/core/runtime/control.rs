@@ -17,9 +17,9 @@
 //! [`RuntimeControl::incremental_snapshot_state`] is a plain non-blocking `fn` that cannot
 //! deadlock and cannot be starved by a busy pipeline. It is stale by at most one poll.
 //!
-//! Commands mutate the driver, so they go through the channel and complete when the runtime
-//! next services it. That makes them `async` and makes them depend on the loop still
-//! turning — see [`RuntimeControl`] for what happens when it is not.
+//! Commands mutate the driver, so they go through the channel, and are answered once the
+//! checkpoint holds their effect. That makes them `async` and makes them depend on the loop
+//! still turning — see [`RuntimeControl`] for what happens when it is not.
 
 use std::sync::{Arc, Mutex};
 
@@ -53,6 +53,38 @@ enum ControlCommand {
     },
 }
 
+impl ControlCommand {
+    /// Whether the caller dropped its future before the command was applied.
+    fn is_abandoned(&self) -> bool {
+        match self {
+            Self::RequestSnapshot { reply, .. } | Self::StopSnapshot { reply } => reply.is_closed(),
+            Self::SetSnapshotPaused { reply, .. } => reply.is_closed(),
+        }
+    }
+}
+
+/// An applied command whose caller waits until the checkpoint holds its effect.
+trait Unstored: Send + Sync {
+    fn is_abandoned(&self) -> bool;
+    fn answer(self: Box<Self>, stored: Result<()>);
+}
+
+struct Applied<T> {
+    value: T,
+    reply: oneshot::Sender<Result<T>>,
+}
+
+impl<T: Send + Sync> Unstored for Applied<T> {
+    fn is_abandoned(&self) -> bool {
+        self.reply.is_closed()
+    }
+
+    fn answer(self: Box<Self>, stored: Result<()>) {
+        let Self { value, reply } = *self;
+        let _ = reply.send(stored.map(|()| value));
+    }
+}
+
 /// Live state the runtime publishes for `&self` readers.
 #[derive(Debug, Default)]
 pub(super) struct ControlShared {
@@ -83,6 +115,7 @@ pub(super) struct ControlEndpoint {
     /// `recv()` never reports "no handles left".
     sender: mpsc::Sender<ControlCommand>,
     receiver: mpsc::Receiver<ControlCommand>,
+    unstored: Vec<Box<dyn Unstored>>,
 }
 
 impl ControlEndpoint {
@@ -92,6 +125,43 @@ impl ControlEndpoint {
             shared: Arc::new(ControlShared::default()),
             sender,
             receiver,
+            unstored: Vec::new(),
+        }
+    }
+
+    /// Answer a refused command now, and an applied one once it is stored.
+    fn applied<T: Send + Sync + 'static>(
+        &mut self,
+        result: Result<T>,
+        reply: oneshot::Sender<Result<T>>,
+    ) {
+        match result {
+            Ok(value) => self.unstored.push(Box::new(Applied { value, reply })),
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+
+    /// Whether anybody still waits for a change to be stored.
+    fn is_owed(&mut self) -> bool {
+        self.unstored.retain(|command| !command.is_abandoned());
+        !self.unstored.is_empty()
+    }
+
+    /// The checkpoint holds every applied change.
+    pub(super) fn answer_stored(&mut self) {
+        for command in self.unstored.drain(..) {
+            command.answer(Ok(()));
+        }
+    }
+
+    /// The stream that held the applied changes is gone, and they with it.
+    pub(super) fn answer_lost(&mut self, reason: &str) {
+        for command in self.unstored.drain(..) {
+            command.answer(Err(Error::StateError(format!(
+                "{reason} before the checkpoint held this change; send it again"
+            ))));
         }
     }
 
@@ -128,17 +198,19 @@ impl ControlEndpoint {
 /// # }
 /// ```
 ///
-/// # Commands are applied between polls
+/// # A command is applied between polls and answered once it is stored
 ///
-/// A command completes when the runtime next services the queue, which happens at the top
-/// of every [`poll_event_batch`](CdcRuntime::poll_event_batch). Two consequences worth
-/// designing around:
+/// The runtime services the queue at the top of every
+/// [`poll_event_batch`](CdcRuntime::poll_event_batch), writes the change into the checkpoint
+/// without moving the stream position, and then answers. `Ok` therefore survives a restart. A
+/// source without durable snapshot progress is answered as soon as the command is applied.
 ///
-/// * Latency is bounded by how often you poll, not by the command itself. A loop with a
-///   large `max_poll_wait_ms` on a quiet source makes control operations feel slow.
-/// * If the loop **stops turning**, a command waits indefinitely. Wrap calls in
-///   [`tokio::time::timeout`] if the caller has an SLO; a timeout firing here is a genuine
-///   signal that the pipeline is stalled, and `admin_snapshot().health` will say why.
+/// * Latency is bounded by how often you poll. A loop with a large `max_poll_wait_ms` on a
+///   quiet source makes control operations feel slow.
+/// * If the loop **stops turning**, or the checkpoint store refuses writes, a command waits
+///   until that ends. Wrap calls in [`tokio::time::timeout`] if the caller has an SLO.
+/// * A command whose caller stopped waiting before it was applied is not applied. One whose
+///   caller stopped waiting later may have been; sending it again is safe.
 ///
 /// Dropping the runtime resolves outstanding commands with an error rather than hanging.
 #[derive(Clone)]
@@ -237,8 +309,8 @@ impl RuntimeControl {
         })?;
         reply_rx.await.map_err(|_| {
             Error::StateError(
-                "the runtime stopped before it could apply this control operation; it was \
-                 not applied"
+                "the runtime stopped before the checkpoint held this control operation; send \
+                 it again after the restart"
                     .into(),
             )
         })?
@@ -266,28 +338,23 @@ impl CdcRuntime {
     /// bounded by the poll interval.
     pub(super) async fn service_control_commands(&mut self) -> Result<()> {
         while let Ok(command) = self.control.receiver.try_recv() {
+            // The caller stopped waiting and has reported a failure; applying the command
+            // now would make that report false.
+            if command.is_abandoned() {
+                continue;
+            }
             match command {
                 ControlCommand::RequestSnapshot { request, reply } => {
                     let result = self.request_incremental_snapshot_filtered(request).await;
-                    // A dropped receiver means the caller gave up (its timeout fired).
-                    // The operation still happened, so this is not an error — but it is
-                    // worth a log, because the caller now has no idea it took effect.
-                    if reply.send(result).is_err() {
-                        tracing::warn!(
-                            target: "rustcdc::core::runtime",
-                            "an incremental-snapshot request was applied after its caller \
-                             stopped waiting; the snapshot is running but the caller was \
-                             not told",
-                        );
-                    }
+                    self.control.applied(result, reply);
                 }
                 ControlCommand::SetSnapshotPaused { paused, reply } => {
                     let result = self.set_incremental_snapshot_paused(paused).await;
-                    let _ = reply.send(result);
+                    self.control.applied(result, reply);
                 }
                 ControlCommand::StopSnapshot { reply } => {
                     let result = self.stop_incremental_snapshot().await;
-                    let _ = reply.send(result);
+                    self.control.applied(result, reply);
                 }
             }
         }
@@ -295,6 +362,31 @@ impl CdcRuntime {
         self.control
             .shared()
             .publish(self.incremental_snapshot_state());
-        Ok(())
+        self.store_control_changes().await
+    }
+
+    /// Make applied commands durable and answer their callers.
+    ///
+    /// Sound at the top of a poll only: every delivered event is acknowledged there, and a
+    /// chunk's cursor moves only on the read after its last row was delivered. A store that
+    /// fails is retried by the next poll; the pipeline does not stop over an operator action.
+    async fn store_control_changes(&mut self) -> Result<()> {
+        if !self.control.is_owed() {
+            return Ok(());
+        }
+        match self.store_snapshot_progress().await {
+            // Written into a transaction that is still open: `confirm_external_commit` answers.
+            Ok(()) if self.config.checkpoint.awaits_external_commit() => {}
+            Ok(()) => self.control.answer_stored(),
+            Err(error) => {
+                self.record_runtime_error("runtime.control.checkpoint", &error);
+                tracing::warn!(
+                    target: "rustcdc::core::runtime",
+                    error = %error.report(),
+                    "could not store an applied control operation; retrying on the next poll",
+                );
+            }
+        }
+        self.config.checkpoint.ensure_active()
     }
 }

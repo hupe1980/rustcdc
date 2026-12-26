@@ -80,10 +80,9 @@ impl Consumed {
         if (snapshot && written != 0) || (!snapshot && written <= 0) {
             return Err("invalid timestamp");
         }
-        let byte = if snapshot { b's' } else { b'x' };
         if !row["payload"]
             .as_str()
-            .is_some_and(|p| p.len() == 200 && p.bytes().all(|b| b == byte))
+            .is_some_and(|p| p.len() == 200 && p.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             return Err("invalid payload");
         }
@@ -123,7 +122,7 @@ fn first_arrivals_reconcile_per_partition_and_replays_never_reset_progress() {
         rows: 3,
         passes: 0,
     };
-    let mut event = serde_json::json!({"op":"insert","after":{"id":"3","written_us":"200","n":0,"payload":"x".repeat(200)}});
+    let mut event = serde_json::json!({"op":"insert","after":{"id":"3","written_us":"200","n":0,"payload":"a".repeat(200)}});
     assert_eq!(c.observe(insert, 0, &event, 1), Ok(true));
     assert_eq!(c.observe(insert, 0, &event, 2), Ok(false));
     assert_eq!(c.duplicates, 1);

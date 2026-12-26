@@ -8,6 +8,7 @@ mod prometheus;
 mod rate_limit;
 mod routes;
 pub use routes::router;
+mod signal_ingress;
 mod signal_ledger;
 mod signals;
 mod tls;
@@ -18,16 +19,13 @@ mod ui;
 // and by the test modules, which is how they were written when they sat in this file.
 use probes::{healthz, livez, readyz};
 
-use auth::{
-    AdminScope, AuthSource, AuthState, bearer_token, constant_time_eq_str, load_auth_state,
-    rate_limited_response, token_sha256_hex, unauthorized_response,
-};
+use auth::{AdminScope, AuthState, rate_limited_response, unauthorized_response};
 
 use axum::{
     Json,
     extract::{ConnectInfo, State},
+    http::HeaderMap,
     http::StatusCode,
-    http::{HeaderMap, HeaderValue, header::RETRY_AFTER},
     response::{IntoResponse, Response},
 };
 use dashmap::DashMap;
@@ -35,7 +33,6 @@ use ed25519_dalek::{Signer, SigningKey};
 use futures::FutureExt as _;
 use jiff::Timestamp;
 use krafka::Record;
-use krafka::consumer::{AutoOffsetReset, ConsumerRecord};
 use krafka::producer::{Acks, Producer};
 use notify::*;
 use prometheus::*;
@@ -45,17 +42,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use signals::*;
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tower_http::timeout::TimeoutLayer;
 
 use crate::config::{
     AppConfig, schema::AdminNotificationKafkaConfig, schema::AdminProbeAuthMode,
-    schema::AdminSignalIngressKafkaConfig, schema::AdminTlsConfig,
+    schema::AdminTlsConfig,
 };
 use crate::error::AppError;
 use crate::redaction::redact_secrets;
@@ -99,14 +95,12 @@ pub struct AdminStateData {
     pub readiness_checks_total: u64,
     pub readiness_ready_total: u64,
     pub last_admin_api_latency_us: Option<u64>,
-    /// Cumulative histogram of admin API request latencies (microseconds).
-    /// Bucket upper bounds match `ADMIN_API_LATENCY_HISTOGRAM_BUCKETS_US`.
+    /// Admin API requests per latency bucket, each counted in the first bucket that holds it;
+    /// the renderer accumulates. Bounds: `ADMIN_API_LATENCY_HISTOGRAM_BUCKETS_US`.
     pub admin_api_latency_us_buckets: [u64; ADMIN_API_LATENCY_HISTOGRAM_BUCKETS_US.len()],
     pub admin_api_latency_us_sum: f64,
     pub admin_api_latency_us_count: u64,
     pub checkpoint_age_seconds: Option<f64>,
-    /// Replication slot lag in bytes, sampled every 15 s by the admin side-channel poller.
-    /// `None` before the first successful sample or for non-PostgreSQL sources.
     pub restart_recovery_seconds: Option<f64>,
     /// Consecutive source poll errors currently accumulated.
     ///
@@ -138,42 +132,12 @@ pub struct AdminStateData {
     pub streamed_transactions: Option<rustcdc::StreamedTransactions>,
     /// The source's replication slot, from its last sample; `None` for a source without one.
     pub replication_slot: Option<SlotStatus>,
-    pub shutdown_requests_os_signal_total: u64,
-    pub shutdown_completions_stopped_total: u64,
-    pub shutdown_completions_error_total: u64,
     pub admin_rate_limited_readyz_total: u64,
     pub admin_rate_limited_status_total: u64,
     pub admin_rate_limited_metrics_total: u64,
-    pub admin_rate_limiter_readyz_decisions_total: u64,
-    pub admin_rate_limiter_readyz_decision_latency_seconds_sum: f64,
-    pub admin_rate_limiter_readyz_decision_latency_seconds_max: f64,
-    pub admin_rate_limiter_status_decisions_total: u64,
-    pub admin_rate_limiter_status_decision_latency_seconds_sum: f64,
-    pub admin_rate_limiter_status_decision_latency_seconds_max: f64,
-    pub admin_rate_limiter_metrics_decisions_total: u64,
-    pub admin_rate_limiter_metrics_decision_latency_seconds_sum: f64,
-    pub admin_rate_limiter_metrics_decision_latency_seconds_max: f64,
     pub last_terminal_reason_code: Option<String>,
-    pub reconciliation_recoveries_total: u64,
-    pub reconciliation_recovery_last_unix_seconds: Option<f64>,
-    pub reconciliation_recovery_last_parse_ok: Option<bool>,
-    pub reconciliation_recovery_last_detail: Option<String>,
-    pub reconciliation_recovery_proof_last_unix_seconds: Option<f64>,
-    pub reconciliation_recovery_proof_last_ok: Option<bool>,
-    pub reconciliation_recovery_proof_last_detail: Option<String>,
-    pub signal_action_queue_rejections_total: u64,
-    pub signal_action_started_notification_rejections_total: u64,
-    pub signal_ingress_parse_rejections_total: u64,
-    pub signal_ingress_line_too_large_rejections_total: u64,
-    pub signal_ingress_validation_rejections_total: u64,
-    pub signal_action_queue_depth: usize,
-    /// On-demand snapshot requests the runtime accepted.
-    ///
-    /// Counted separately from the signal lifecycle because the audit trail is bounded to
-    /// 512 entries and lives only in memory: without these an operator scraping metrics
-    /// cannot tell a pipeline that has been asked to backfill four tables from one that
-    /// has been asked and refused every time.
-    pub snapshot_requests_accepted_total: u64,
+    /// Records of the Kafka signal channel that were not a usable signal.
+    pub signal_ingress_rejections_total: u64,
     /// On-demand snapshot requests the runtime refused, for any reason.
     pub snapshot_requests_refused_total: u64,
     /// Tables the runtime actually enqueued across all accepted requests.
@@ -190,14 +154,11 @@ pub struct AdminStateData {
     pub snapshot_requests_available: bool,
     pub notification_log_enabled: bool,
     pub notification_kafka_enabled: bool,
-    pub notification_log_emitted_total: u64,
-    pub notification_log_emit_failures_total: u64,
     pub notification_channel_emitted_total: HashMap<String, u64>,
     pub notification_channel_emit_failures_total: HashMap<String, u64>,
     pub audit_entries_total: u64,
     pub audit_recent_entries: Vec<AuditTrailEntry>,
-    /// Signal actions that panicked and were recovered. Counted because the only other trace,
-    /// `signal_actions_without_terminal_total`, moves 30 s later and names a different thing.
+    /// Signal actions that panicked and were recovered.
     pub signal_worker_panics_total: u64,
     /// Ed25519 signing key loaded from `CDC_AUDIT_SIGNING_KEY_HEX` at startup.
     #[serde(skip)]
@@ -245,16 +206,11 @@ const AUDIT_TRAIL_MAX_ENTRIES: usize = 512;
 /// by submitting signals with arbitrarily long `message` payloads.
 /// At 512 entries × 4 KiB per detail the ring buffer is bounded to ~2 MiB.
 const AUDIT_DETAIL_MAX_BYTES: usize = 4096;
-const SIGNAL_TERMINAL_TIMEOUT_SECONDS: i64 = 30;
-
-/// How often the Kafka ingress loop re-reads a dispatched signal's lifecycle state.
-///
-/// Short enough that a fast action (the common case — `execute_snapshot` returns once the
-/// tables are enqueued, not once they are read) does not add perceptible latency to the
-/// offset commit, long enough not to spin on the state lock.
-const SIGNAL_TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SIGNAL_ACTION_QUEUE_CAPACITY: usize = 128;
-const SIGNAL_INGRESS_MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// The largest signal, over HTTP and from Kafka.
+const SIGNAL_MAX_BYTES: usize = 1024 * 1024;
+
 /// Number of consecutive source poll errors that must accumulate before `/readyz`
 /// returns `503 Service Unavailable`.
 ///
@@ -275,64 +231,11 @@ struct AuditLogWriter {
     drop_counter: Arc<std::sync::atomic::AtomicU64>,
 }
 
-#[derive(Debug, Clone)]
-struct QueuedSignalAction {
-    signal_id: String,
-    correlation_id: String,
-    action_type: SignalActionType,
-    message: String,
-    traceparent: Option<String>,
-    additional_data: serde_json::Value,
-    /// Fully-qualified `"schema.table"` names an `execute_snapshot` applies to.
-    tables: Vec<String>,
-    /// Per-request row filters, overriding `incremental_snapshot.table_conditions`.
-    conditions: BTreeMap<String, String>,
-    actor_source_ip: Option<String>,
-    actor_token_id: String,
-}
-
-/// How long a queued `execute_snapshot` waits for the event loop to answer.
+/// How long a signal waits for the event loop to apply it.
 ///
-/// The loop picks requests up between polls, so the healthy wait is bounded by
-/// `runtime.max_poll_wait_ms` plus one batch's delivery — well under a second in any
-/// ordinary configuration. This ceiling exists so a wedged pipeline reports a timeout
-/// instead of pinning a signal-worker slot forever.
-///
-/// **Derived from [`SIGNAL_TERMINAL_TIMEOUT_SECONDS`] rather than chosen.** That constant
-/// is the budget after which a `STARTED` signal with no terminal state is counted as
-/// unhealthy and surfaces in the SLO reasons. A request timeout *above* it would make an
-/// ordinary in-flight snapshot look like a stuck worker, and the operator would be paged
-/// for a request that was about to answer. Staying inside it means the timeout always
-/// produces an explicit `ABORTED` — with a diagnostic naming the pipeline — before the
-/// health check has anything to complain about.
-const SNAPSHOT_REQUEST_TIMEOUT: Duration =
-    Duration::from_secs(SIGNAL_TERMINAL_TIMEOUT_SECONDS as u64 - 5);
-
-const _: () = assert!(
-    SNAPSHOT_REQUEST_TIMEOUT.as_secs() < SIGNAL_TERMINAL_TIMEOUT_SECONDS as u64,
-    "a snapshot request must time out before an unterminated signal is reported unhealthy"
-);
-
-#[derive(Debug, Clone)]
-struct SignalActionEnvelope {
-    signal_id: String,
-    correlation_id: String,
-    action_type: SignalActionType,
-    message: String,
-    traceparent: Option<String>,
-    additional_data: serde_json::Value,
-    tables: Vec<String>,
-    /// Per-request row filters, already validated against `tables`.
-    conditions: BTreeMap<String, String>,
-    actor_source_ip: Option<String>,
-    actor_token_id: String,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum SignalIngressSource {
-    File,
-    Kafka,
-}
+/// The loop applies commands between polls, so an answer normally takes one poll and one
+/// delivery. The limit lets a blocked pipeline answer `ABORTED` instead of nothing.
+const SNAPSHOT_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 
 impl AdminStateData {
     /// Latch the runtime's verdict, tracking how long the *current* stall has lasted.
@@ -360,82 +263,6 @@ impl AdminStateData {
     fn stalled_for(&self) -> Option<Duration> {
         self.stalled_since.map(|since| since.elapsed())
     }
-}
-
-impl SignalIngressSource {
-    fn channel_label(self) -> &'static str {
-        match self {
-            Self::File => "file",
-            Self::Kafka => "kafka",
-        }
-    }
-
-    fn actor_source_ip(self) -> &'static str {
-        match self {
-            Self::File => "signal_ingress_file",
-            Self::Kafka => "signal_ingress_kafka",
-        }
-    }
-
-    fn actor_token_id(self) -> &'static str {
-        match self {
-            Self::File => "signal-ingress-file",
-            Self::Kafka => "signal-ingress-kafka",
-        }
-    }
-}
-
-/// What one polled batch of Kafka signal records produced.
-struct KafkaIngestOutcome {
-    /// Records whose action reached a terminal state.
-    ingested: u64,
-    /// Whether the consumer may advance its committed offset past this batch.
-    ///
-    /// `false` means an action is still in flight past its terminal budget, and losing it
-    /// to a crash is worse than redelivering it — which the ledger makes a no-op anyway.
-    commit: bool,
-}
-
-/// A signal handed to the action pipeline, identified well enough to wait on.
-///
-/// The pair is the same key `signal_inflight` and `latest_signal_action_state` use — a
-/// signal id alone is not enough, because one id can carry several action types.
-#[derive(Debug, Clone)]
-struct DispatchedSignal {
-    signal_id: String,
-    action_type: String,
-}
-
-#[derive(Debug, Clone)]
-enum SignalActionExecutionResult {
-    ExistingState {
-        signal_id: String,
-        correlation_id: String,
-        action_type: String,
-        current_state: String,
-        expected_terminal_state: String,
-    },
-    Started {
-        signal_id: String,
-        correlation_id: String,
-        action_type: String,
-        expected_terminal_state: String,
-    },
-    Terminal {
-        signal_id: String,
-        correlation_id: String,
-        action_type: String,
-        current_state: String,
-        expected_terminal_state: String,
-    },
-    Aborted {
-        signal_id: String,
-        correlation_id: String,
-        action_type: String,
-        expected_terminal_state: String,
-        error: String,
-        retry_after_seconds: Option<u64>,
-    },
 }
 
 impl AuditLogWriter {
@@ -504,18 +331,16 @@ impl AuditLogWriter {
             .map_err(|e| AppError::Other(format!("failed to serialize {value_label}: {e}")))?;
         line.push(b'\n');
 
-        // Non-blocking try_send: if the channel is full, count the drop and
-        // return Ok so the hot path is never stalled.
+        // `try_send`, so that a slow disk never stalls the caller.
         match self.tx.try_send(line) {
             Ok(()) => Ok(()),
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 self.drop_counter
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                tracing::warn!(
-                    path = %self.path.display(),
-                    "audit log channel full — entry dropped (increment rustcdc_audit_log_drop_total)"
-                );
-                Ok(())
+                Err(AppError::Other(format!(
+                    "{value_label} dropped: writing {} does not keep up",
+                    self.path.display()
+                )))
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                 Err(AppError::Other(format!(
@@ -525,11 +350,6 @@ impl AuditLogWriter {
             }
         }
     }
-
-    #[allow(dead_code)]
-    fn drop_count(&self) -> u64 {
-        self.drop_counter.load(std::sync::atomic::Ordering::Relaxed)
-    }
 }
 
 #[derive(Clone)]
@@ -537,11 +357,11 @@ pub struct AdminState {
     pub data: Arc<RwLock<AdminStateData>>,
     abuse_guard: Arc<AdminAbuseGuard>,
     readiness_auth_mode: AdminProbeAuthMode,
-    auth_state: Arc<std::sync::RwLock<AuthState>>,
+    auth_state: Arc<AuthState>,
     audit_log: Option<Arc<AuditLogWriter>>,
     notification_log: Option<Arc<AuditLogWriter>>,
     notification_kafka: Option<Arc<KafkaNotificationPublisher>>,
-    signal_action_tx: mpsc::Sender<QueuedSignalAction>,
+    signal_action_tx: mpsc::Sender<SignalActionEnvelope>,
     /// The runtime's control handle, installed once the runtime exists.
     ///
     /// A `OnceLock` rather than a constructor argument because `AdminState` is built
@@ -557,22 +377,11 @@ pub struct AdminState {
     runtime_control: Arc<std::sync::OnceLock<rustcdc::core::RuntimeControl>>,
     /// Read at every scrape: a stalled pipeline commits no batch that could refresh the age.
     checkpoint_age_source: Arc<std::sync::OnceLock<crate::state::CheckpointAgeSource>>,
+    /// Signals between their start and their outcome, by [`SignalActionEnvelope::key`].
     signal_inflight: Arc<DashMap<(String, String), ()>>,
-    /// How long the Kafka ingress loop waits for a dispatched signal to reach a terminal
-    /// state before holding the offset.
-    ///
-    /// A field rather than the bare constant so tests can exercise the timeout path in
-    /// milliseconds. At the production budget of 30 s the case where this matters — an
-    /// action still in flight, so the offset must *not* advance and the record must *not*
-    /// be ledgered — is not something a unit test can wait for, and it is exactly the
-    /// ordering that distinguishes this from the at-most-once version.
-    signal_terminal_budget: Duration,
-    /// Signal-ingress records whose action already reached a terminal state.
-    ///
-    /// Durable, unlike `signal_inflight` and the audit ring, so the Kafka ingress channel
-    /// can commit its offsets *after* an action completes rather than before it starts.
-    /// `None` only where the state directory is unavailable — in hand-built test states.
-    signal_ledger: Option<Arc<signal_ledger::ProcessedSignalLedger>>,
+    /// Kafka signal records that have an outcome. Durable, so their offsets can be committed
+    /// after the command and not before it.
+    signal_ledger: Arc<signal_ledger::ProcessedSignalLedger>,
     /// Aggregate audit-log drop counter sourced directly from the `AuditLogWriter`
     /// atomics — does not require holding the `RwLock<AdminStateData>` write lock.
     audit_log_drop_counter: Option<Arc<std::sync::atomic::AtomicU64>>,
@@ -645,12 +454,6 @@ impl AdminWorkers {
 }
 
 impl AdminState {
-    #[cfg(test)]
-    fn dormant_signal_action_tx() -> mpsc::Sender<QueuedSignalAction> {
-        let (tx, _rx) = mpsc::channel(1);
-        tx
-    }
-
     fn redacted_config_snapshot(config: &AppConfig) -> String {
         match serde_json::to_string_pretty(config) {
             Ok(json) => redact_secrets(&json),
@@ -665,7 +468,7 @@ impl AdminState {
 
     pub async fn new(config: &AppConfig) -> Result<Self, AppError> {
         let config_json = Self::redacted_config_snapshot(config);
-        let auth_state = load_auth_state(config)?;
+        let auth_state = AuthState::from_config(&config.admin)?;
         let audit_log = config
             .admin
             .audit_log_file
@@ -686,14 +489,9 @@ impl AdminState {
             None
         };
         let (signal_action_tx, signal_action_rx) = mpsc::channel(SIGNAL_ACTION_QUEUE_CAPACITY);
-        // Built unconditionally rather than only when the Kafka channel is configured: the
-        // ledger is cheap when unused, and building it lazily would mean the one path that
-        // needs durability is the one that could silently fail to get it.
-        let signal_ledger = Some(Arc::new(signal_ledger::ProcessedSignalLedger::open(
+        let signal_ledger = Arc::new(signal_ledger::ProcessedSignalLedger::open(
             &config.state.offset.dir,
-        )?));
-        let signal_ingress_file = config.admin.signal_ingress_file.clone();
-        let signal_ingress_kafka = config.admin.signal_ingress_kafka.clone();
+        )?);
         let state = Self {
             data: Arc::new(RwLock::new(AdminStateData {
                 state: InstanceState::Starting,
@@ -718,43 +516,16 @@ impl AdminState {
                 stalled_since: None,
                 streamed_transactions: None,
                 replication_slot: None,
-                shutdown_requests_os_signal_total: 0,
-                shutdown_completions_stopped_total: 0,
-                shutdown_completions_error_total: 0,
                 admin_rate_limited_readyz_total: 0,
                 admin_rate_limited_status_total: 0,
                 admin_rate_limited_metrics_total: 0,
-                admin_rate_limiter_readyz_decisions_total: 0,
-                admin_rate_limiter_readyz_decision_latency_seconds_sum: 0.0,
-                admin_rate_limiter_readyz_decision_latency_seconds_max: 0.0,
-                admin_rate_limiter_status_decisions_total: 0,
-                admin_rate_limiter_status_decision_latency_seconds_sum: 0.0,
-                admin_rate_limiter_status_decision_latency_seconds_max: 0.0,
-                admin_rate_limiter_metrics_decisions_total: 0,
-                admin_rate_limiter_metrics_decision_latency_seconds_sum: 0.0,
-                admin_rate_limiter_metrics_decision_latency_seconds_max: 0.0,
                 last_terminal_reason_code: None,
-                reconciliation_recoveries_total: 0,
-                reconciliation_recovery_last_unix_seconds: None,
-                reconciliation_recovery_last_parse_ok: None,
-                reconciliation_recovery_last_detail: None,
-                reconciliation_recovery_proof_last_unix_seconds: None,
-                reconciliation_recovery_proof_last_ok: None,
-                reconciliation_recovery_proof_last_detail: None,
-                signal_action_queue_rejections_total: 0,
-                signal_action_started_notification_rejections_total: 0,
-                signal_ingress_parse_rejections_total: 0,
-                signal_ingress_line_too_large_rejections_total: 0,
-                signal_ingress_validation_rejections_total: 0,
-                signal_action_queue_depth: 0,
-                snapshot_requests_accepted_total: 0,
+                signal_ingress_rejections_total: 0,
                 snapshot_requests_refused_total: 0,
                 snapshot_tables_enqueued_total: 0,
                 snapshot_requests_available: false,
                 notification_log_enabled: notification_log.is_some(),
                 notification_kafka_enabled: notification_kafka.is_some(),
-                notification_log_emitted_total: 0,
-                notification_log_emit_failures_total: 0,
                 notification_channel_emitted_total: HashMap::new(),
                 notification_channel_emit_failures_total: HashMap::new(),
                 audit_entries_total: 0,
@@ -769,7 +540,7 @@ impl AdminState {
             })),
             abuse_guard: Arc::new(AdminAbuseGuard::new(&config.admin)),
             readiness_auth_mode: config.admin.probe_auth_mode,
-            auth_state: Arc::new(std::sync::RwLock::new(auth_state)),
+            auth_state: Arc::new(auth_state),
             audit_log_drop_counter: audit_log.as_ref().map(|w| Arc::clone(&w.drop_counter)),
             audit_log,
             notification_log,
@@ -778,7 +549,6 @@ impl AdminState {
             runtime_control: Arc::new(std::sync::OnceLock::new()),
             checkpoint_age_source: Arc::new(std::sync::OnceLock::new()),
             signal_inflight: Arc::new(DashMap::new()),
-            signal_terminal_budget: Duration::from_secs(SIGNAL_TERMINAL_TIMEOUT_SECONDS as u64),
             signal_ledger,
             workers: AdminWorkers::new(),
             delivered_shapes: Default::default(),
@@ -789,33 +559,16 @@ impl AdminState {
         };
         state.spawn_signal_action_worker(signal_action_rx);
         state.spawn_rate_limit_sweep_worker();
-        if let Some(path) = signal_ingress_file {
-            state.spawn_signal_ingress_file_worker(path);
-        }
-        if let Some(kafka_config) = signal_ingress_kafka {
-            state.spawn_signal_ingress_kafka_worker(kafka_config);
+        if let Some(kafka) = config.admin.signal_ingress_kafka.clone() {
+            state.spawn_signal_ingress_worker(kafka);
         }
         Ok(state)
     }
 
-    /// Periodically sweep stale entries from all rate-limit maps.
+    /// Stop the background workers and wait for them.
     ///
-    /// The insert-time eviction path only runs when a new key tries to join a
-    /// full map.  Under a sustained attack from rotating IPs the map fills,
-    /// eviction stops, and legitimate clients can be blocked.  This background
-    /// task sweeps every `RATE_LIMIT_STALE_CLIENT_TTL / 2` regardless of map
-    /// size, keeping the maps current.
-    /// Stop the background workers and wait for them to finish.
-    ///
-    /// Called once, on the pipeline's way out. Ordering matters: the signal-action worker
-    /// mutates `AdminStateData`, so leaving it running while shutdown counters are
-    /// written means the numbers reported at exit race the worker producing them.
-    ///
-    /// Each worker is given `AdminWorkerShutdownTimeout` to observe the watch and return;
-    /// one that does not — a Kafka poll wedged on an unresponsive broker — is aborted
-    /// rather than allowed to hold up process exit. Nothing here is on a durability path:
-    /// the workers ingest signals and sweep rate-limit maps, so an abort loses at most an
-    /// unprocessed signal, which the sender retries.
+    /// One that overruns its time is aborted: a signal it was running keeps no outcome, so
+    /// the Kafka channel runs it again in the next process.
     pub async fn shutdown_workers(&self) {
         // A send failure means every receiver is already gone, which is the state we want.
         let _ = self.workers.shutdown_tx.send(true);
@@ -825,21 +578,26 @@ impl AdminState {
             Err(_) => return,
         };
 
-        for handle in handles {
-            match tokio::time::timeout(ADMIN_WORKER_SHUTDOWN_TIMEOUT, handle).await {
+        for mut handle in handles {
+            match tokio::time::timeout(ADMIN_WORKER_SHUTDOWN_TIMEOUT, &mut handle).await {
                 Ok(Ok(())) => {}
                 Ok(Err(join_error)) if join_error.is_cancelled() => {}
                 Ok(Err(join_error)) => {
                     tracing::warn!(error = %join_error, "admin worker panicked before shutdown")
                 }
-                Err(_) => tracing::warn!(
-                    timeout_ms = ADMIN_WORKER_SHUTDOWN_TIMEOUT.as_millis(),
-                    "admin worker did not stop within its shutdown budget; abandoning it"
-                ),
+                Err(_) => {
+                    handle.abort();
+                    tracing::warn!(
+                        timeout_ms = ADMIN_WORKER_SHUTDOWN_TIMEOUT.as_millis(),
+                        "admin worker did not stop in time; stopped it"
+                    );
+                }
             }
         }
     }
 
+    /// Drop idle clients from the rate-limit maps, so that a flood of new addresses does not
+    /// keep the maps full after it ended.
     fn spawn_rate_limit_sweep_worker(&self) {
         let abuse_guard = Arc::clone(&self.abuse_guard);
         let mut shutdown = self.workers.subscribe();
@@ -872,51 +630,21 @@ impl AdminState {
             .unwrap_or(true)
     }
 
-    fn spawn_signal_action_worker(&self, mut rx: mpsc::Receiver<QueuedSignalAction>) {
+    fn spawn_signal_action_worker(&self, mut rx: mpsc::Receiver<SignalActionEnvelope>) {
         let worker_state = self.clone();
         let mut shutdown = self.workers.subscribe();
         let handle = tokio::spawn(async move {
             loop {
                 let action = tokio::select! {
+                    // A queued signal must not start once the process is stopping.
+                    biased;
+                    _ = shutdown.changed() => break,
                     action = rx.recv() => match action {
                         Some(action) => action,
                         None => break,
                     },
-                    _ = shutdown.changed() => break,
                 };
-                {
-                    let mut data = worker_state.data.write().await;
-                    data.signal_action_queue_depth =
-                        data.signal_action_queue_depth.saturating_sub(1);
-                }
-                // Without this a panic ends the task while the pipeline keeps capturing and
-                // `POST /signals` keeps answering `STARTED`, and no queued action runs until a restart.
-                // `panic_guard()` covers only the HTTP handlers.
-                let signal_id = action.signal_id.clone();
-                let inflight_key = (
-                    action.signal_id.clone(),
-                    action.action_type.as_str().to_string(),
-                );
-                let outcome =
-                    std::panic::AssertUnwindSafe(worker_state.process_queued_signal_action(action))
-                        .catch_unwind()
-                        .await;
-
-                if let Err(panic) = outcome {
-                    // Release the in-flight guard, or this (signal_id, action_type) is
-                    // permanently unusable: `execute_signal_action_envelope` reads a
-                    // present entry as "already running" and refuses every retry.
-                    worker_state.signal_inflight.remove(&inflight_key);
-                    worker_state.record_signal_worker_panic().await;
-                    tracing::error!(
-                        target: "rustcdc_audit",
-                        action = "signal_action_panicked",
-                        signal_id = %signal_id,
-                        panic = %panic_message(&panic),
-                        "a signal action panicked; the worker has recovered and the signal \
-                         is released for retry"
-                    );
-                }
+                worker_state.process_queued_signal_action(action).await;
             }
         });
         // Tracked twice on purpose: `workers.handles` owns shutdown, and `signal_worker`
@@ -926,575 +654,6 @@ impl AdminState {
             *slot = Some(handle.abort_handle());
         }
         self.workers.track(handle);
-    }
-
-    /// Count a recovered worker panic, for `rustcdc_admin_signal_worker_panics_total`.
-    async fn record_signal_worker_panic(&self) {
-        let mut data = self.data.write().await;
-        data.signal_worker_panics_total = data.signal_worker_panics_total.saturating_add(1);
-    }
-
-    fn spawn_signal_ingress_file_worker(&self, path: PathBuf) {
-        let worker_state = self.clone();
-        let mut shutdown = self.workers.subscribe();
-
-        // Start at the end of the file. Nothing persists this offset, so starting at 0 would run
-        // every signal again on each restart, and a repeated `execute_snapshot` reads a finished
-        // table once more. A signal appended while the server is down is not run; the Kafka
-        // ingress channel is the durable one.
-        //
-        // Read here and not inside the task, or a signal appended before the task's first poll
-        // would be lost.
-        let mut offset: u64 = std::fs::metadata(&path).map_or(0, |m| m.len());
-
-        self.workers.track(tokio::spawn(async move {
-            {
-                loop {
-                    if let Ok(metadata) = std::fs::metadata(&path) {
-                        // Truncated or rotated: the bytes this offset described are gone,
-                        // so re-read from the start of whatever replaced them.
-                        if metadata.len() < offset {
-                            offset = 0;
-                        }
-                    }
-
-                    let mut ingested_lines = 0_u64;
-                    if let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) {
-                        let mut reader = BufReader::new(file);
-                        if reader.seek(SeekFrom::Start(offset)).is_ok() {
-                            let mut line = Vec::new();
-                            let mut drain = Vec::new();
-                            loop {
-                                line.clear();
-                                let mut limited_reader = reader
-                                    .by_ref()
-                                    .take((SIGNAL_INGRESS_MAX_LINE_BYTES as u64) + 1);
-                                let read = limited_reader.read_until(b'\n', &mut line).unwrap_or(0);
-                                if read == 0 {
-                                    break;
-                                }
-
-                                offset = offset.saturating_add(read as u64);
-
-                                let line_too_large = line.len() > SIGNAL_INGRESS_MAX_LINE_BYTES
-                                    && !line.ends_with(b"\n");
-                                if line_too_large {
-                                    worker_state
-                                        .record_signal_ingress_line_too_large_rejection()
-                                        .await;
-
-                                    drain.clear();
-                                    let drained = reader.read_until(b'\n', &mut drain).unwrap_or(0);
-                                    if drained > 0 {
-                                        offset = offset.saturating_add(drained as u64);
-                                    }
-
-                                    tracing::warn!(
-                                        target: "rustcdc_audit",
-                                        action = "signal_ingress_line_too_large",
-                                        file = %path.display(),
-                                        max_line_bytes = SIGNAL_INGRESS_MAX_LINE_BYTES,
-                                        "rejected oversized signal ingress line"
-                                    );
-                                    continue;
-                                }
-
-                                // The file channel has no durable cursor to protect —
-                                // it deliberately starts at EOF and never replays — so it
-                                // only counts what it dispatched, and does not wait for a
-                                // terminal state the way the Kafka loop must.
-                                if worker_state
-                                    .process_signal_ingress_payload(
-                                        &line,
-                                        SignalIngressSource::File,
-                                    )
-                                    .await
-                                    .is_some()
-                                {
-                                    ingested_lines = ingested_lines.saturating_add(1);
-                                }
-                            }
-                        }
-                    }
-
-                    if ingested_lines > 0 {
-                        tracing::info!(
-                            target: "rustcdc_audit",
-                            action = "signal_ingress_batch_processed",
-                            file = %path.display(),
-                            records = ingested_lines,
-                            "processed signal ingress records"
-                        );
-                    }
-
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                        _ = shutdown.changed() => break,
-                    }
-                }
-            }
-        }));
-    }
-
-    fn spawn_signal_ingress_kafka_worker(&self, config: AdminSignalIngressKafkaConfig) {
-        let worker_state = self.clone();
-        let mut shutdown = self.workers.subscribe();
-        self.workers.track(tokio::spawn(async move {
-            {
-                // Every reconnect backoff races the shutdown watch, so a stop request is
-                // honoured within the current poll rather than after a full backoff.
-                macro_rules! backoff_or_stop {
-                    ($d:expr_2021) => {
-                        tokio::select! {
-                            _ = tokio::time::sleep($d) => {}
-                            _ = shutdown.changed() => break,
-                        }
-                    };
-                }
-
-                loop {
-                    if *shutdown.borrow_and_update() {
-                        break;
-                    }
-                    let auth = match config.security.to_auth_config() {
-                        Ok(auth) => auth,
-                        Err(error) => {
-                            tracing::error!(
-                                target: "rustcdc_audit",
-                                action = "signal_ingress_kafka_init_failed",
-                                error = %error,
-                                "invalid signal ingress kafka security configuration"
-                            );
-                            backoff_or_stop!(Duration::from_secs(1));
-                            continue;
-                        }
-                    };
-
-                    // **A signal is a command, not state.** `Earliest` meant that a group with
-                    // no committed offset — a first start, a renamed `group_id`, or a group
-                    // whose offsets aged out of `offsets.retention.minutes` — replayed the
-                    // entire signal topic and **re-executed every `execute_snapshot` in its
-                    // history**: a full re-scan of every table ever requested, plus the
-                    // duplicate `read` events downstream.
-                    //
-                    // The in-memory idempotency guard (`audit_recent_entries`: 512 entries,
-                    // empty on every boot) does not cover it. `Latest` keeps the useful case —
-                    // a committed offset still wins, so signals sent during a brief restart
-                    // are processed — and drops only commands to a consumer that never ran.
-                    let consumer = async {
-                        crate::sink::kafka_builder(
-                            config.normalized_brokers().join(","),
-                            config.client_id.clone(),
-                            Duration::from_millis(1_000),
-                            auth,
-                        )
-                        .connect()
-                        .await?
-                        .consumer(config.group_id.clone())
-                        .auto_offset_reset(AutoOffsetReset::Latest)
-                        .enable_auto_commit(false)
-                        .build()
-                        .await
-                    };
-                    let consumer = match consumer.await {
-                        Ok(consumer) => consumer,
-                        Err(error) => {
-                            tracing::warn!(
-                                target: "rustcdc_audit",
-                                action = "signal_ingress_kafka_connect_failed",
-                                error = %error,
-                                "failed to connect kafka signal ingress consumer"
-                            );
-                            backoff_or_stop!(Duration::from_secs(1));
-                            continue;
-                        }
-                    };
-
-                    if let Err(error) = consumer.subscribe([config.topic.as_str()]).await {
-                        tracing::warn!(
-                            target: "rustcdc_audit",
-                            action = "signal_ingress_kafka_subscribe_failed",
-                            topic = %config.topic,
-                            error = %error,
-                            "failed to subscribe kafka signal ingress consumer"
-                        );
-                        let _ = consumer.close().await;
-                        backoff_or_stop!(Duration::from_secs(1));
-                        continue;
-                    }
-
-                    loop {
-                        if *shutdown.borrow_and_update() {
-                            break;
-                        }
-                        let records = match consumer
-                            .poll(Duration::from_millis(config.poll_timeout_ms))
-                            .await
-                        {
-                            Ok(records) => records,
-                            Err(error) => {
-                                tracing::warn!(
-                                    target: "rustcdc_audit",
-                                    action = "signal_ingress_kafka_poll_failed",
-                                    error = %error,
-                                    "failed polling kafka signal ingress records"
-                                );
-                                break;
-                            }
-                        };
-
-                        if records.is_empty() {
-                            continue;
-                        }
-
-                        let outcome = worker_state.ingest_kafka_signal_batch(records).await;
-                        let ingested_records = outcome.ingested;
-
-                        if outcome.commit
-                            && let Err(error) = consumer.commit().await
-                        {
-                            tracing::warn!(
-                                target: "rustcdc_audit",
-                                action = "signal_ingress_kafka_commit_failed",
-                                error = %error,
-                                "failed committing kafka signal ingress offsets"
-                            );
-                        }
-
-                        if ingested_records > 0 {
-                            tracing::info!(
-                                target: "rustcdc_audit",
-                                action = "signal_ingress_kafka_batch_processed",
-                                topic = %config.topic,
-                                records = ingested_records,
-                                "processed kafka signal ingress records"
-                            );
-                        }
-                    }
-
-                    let _ = consumer.close().await;
-                    backoff_or_stop!(Duration::from_secs(1));
-                }
-            }
-        }));
-    }
-
-    /// Feed one ingress payload through the signal pipeline.
-    ///
-    /// Returns the `(signal_id, action_type)` that was dispatched, so a caller that owns a
-    /// durable cursor — the Kafka ingress loop — can wait for the action to reach a
-    /// terminal state before committing past it. `None` means nothing was dispatched:
-    /// blank, oversized, unparseable, or rejected by validation. Those are settled
-    /// decisions, not pending work.
-    async fn process_signal_ingress_payload(
-        &self,
-        payload: &[u8],
-        source: SignalIngressSource,
-    ) -> Option<DispatchedSignal> {
-        if payload.iter().all(|b| b.is_ascii_whitespace()) {
-            return None;
-        }
-
-        if payload.len() > SIGNAL_INGRESS_MAX_LINE_BYTES {
-            self.record_signal_ingress_line_too_large_rejection().await;
-            tracing::warn!(
-                target: "rustcdc_audit",
-                action = "signal_ingress_payload_too_large",
-                ingress_channel = source.channel_label(),
-                max_line_bytes = SIGNAL_INGRESS_MAX_LINE_BYTES,
-                payload_bytes = payload.len(),
-                "rejected oversized signal ingress payload"
-            );
-            return None;
-        }
-
-        let record = match serde_json::from_slice::<SignalIngressRecord>(payload) {
-            Ok(record) => record,
-            Err(error) => {
-                self.record_signal_ingress_parse_rejection().await;
-                tracing::warn!(
-                    target: "rustcdc_audit",
-                    action = "signal_ingress_parse_failed",
-                    ingress_channel = source.channel_label(),
-                    error = %error,
-                    "failed to parse signal ingress record"
-                );
-                return None;
-            }
-        };
-
-        self.process_signal_ingress_record(record, source).await
-    }
-
-    #[cfg(test)]
-    async fn process_file_signal_ingress_record(&self, record: SignalIngressRecord) {
-        self.process_signal_ingress_record(record, SignalIngressSource::File)
-            .await;
-    }
-
-    async fn process_signal_ingress_record(
-        &self,
-        record: SignalIngressRecord,
-        source: SignalIngressSource,
-    ) -> Option<DispatchedSignal> {
-        let message = record.message.unwrap_or_default().trim().to_string();
-        if matches!(record.action_type, SignalActionType::LogMarker) && message.is_empty() {
-            self.record_signal_ingress_validation_rejection().await;
-            tracing::warn!(
-                target: "rustcdc_audit",
-                action = "signal_ingress_rejected",
-                reason = "empty_log_marker_message",
-                ingress_channel = source.channel_label(),
-                "ignoring log_marker ingress record with empty message"
-            );
-            return None;
-        }
-
-        let tables = match validate_signal_tables(record.action_type, record.tables) {
-            Ok(tables) => tables,
-            Err(error) => {
-                self.record_signal_ingress_validation_rejection().await;
-                tracing::warn!(
-                    target: "rustcdc_audit",
-                    action = "signal_ingress_rejected",
-                    reason = "invalid_tables",
-                    ingress_channel = source.channel_label(),
-                    error = %error,
-                    "ignoring ingress record with an unusable table list"
-                );
-                return None;
-            }
-        };
-
-        let (signal_id, correlation_id) = match validate_signal_ids(
-            record.signal_id.as_deref(),
-            record.correlation_id.as_deref(),
-        ) {
-            Ok(ids) => ids,
-            Err(error) => {
-                self.record_signal_ingress_validation_rejection().await;
-                tracing::warn!(
-                    target: "rustcdc_audit",
-                    action = "signal_ingress_rejected",
-                    reason = "invalid_id",
-                    ingress_channel = source.channel_label(),
-                    error = %error,
-                    "ignoring ingress record with an unusable id"
-                );
-                return None;
-            }
-        };
-        let traceparent = normalize_traceparent(record.traceparent.as_deref());
-        let conditions =
-            match validate_signal_conditions(record.action_type, &tables, record.conditions) {
-                Ok(conditions) => conditions,
-                Err(error) => {
-                    self.record_signal_ingress_validation_rejection().await;
-                    tracing::warn!(
-                        target: "rustcdc_audit",
-                        action = "signal_ingress_rejected",
-                        reason = "invalid_conditions",
-                        ingress_channel = source.channel_label(),
-                        error = %error,
-                        "ignoring ingress record with an unusable row filter"
-                    );
-                    return None;
-                }
-            };
-
-        let envelope = SignalActionEnvelope {
-            signal_id,
-            correlation_id,
-            action_type: record.action_type,
-            message,
-            traceparent,
-            additional_data: record.additional_data.unwrap_or(serde_json::Value::Null),
-            tables,
-            conditions,
-            actor_source_ip: Some(source.actor_source_ip().to_string()),
-            actor_token_id: source.actor_token_id().to_string(),
-        };
-
-        let result = self.execute_signal_action_envelope(envelope).await;
-        match result {
-            SignalActionExecutionResult::Aborted {
-                signal_id,
-                action_type,
-                error,
-                ..
-            } => {
-                tracing::warn!(
-                    target: "rustcdc_audit",
-                    action = "signal_ingress_aborted",
-                    ingress_channel = source.channel_label(),
-                    signal_id = %signal_id,
-                    action_type = %action_type,
-                    error = %error,
-                    "ingress signal action aborted"
-                );
-                // Terminal already: the ABORTED lifecycle entry is written. Reporting it
-                // as still-pending would make the ingress loop wait out its whole terminal
-                // budget for a state that will never change.
-                None
-            }
-            SignalActionExecutionResult::ExistingState {
-                signal_id,
-                action_type,
-                ..
-            }
-            | SignalActionExecutionResult::Started {
-                signal_id,
-                action_type,
-                ..
-            }
-            | SignalActionExecutionResult::Terminal {
-                signal_id,
-                action_type,
-                ..
-            } => Some(DispatchedSignal {
-                signal_id,
-                action_type,
-            }),
-        }
-    }
-
-    /// Ingest one polled batch of Kafka signal records, reporting whether to commit.
-    ///
-    /// Extracted from the ingress worker so a test can drive it directly. The worker's
-    /// remaining job is polling and committing; everything that decides *whether* the
-    /// offset may advance lives here, which is the part with a correctness argument.
-    async fn ingest_kafka_signal_batch(&self, records: Vec<ConsumerRecord>) -> KafkaIngestOutcome {
-        // **Commit after the action is decided, never before it starts.**
-        //
-        // Committing once a record is merely *queued* makes the channel at-most-once:
-        // a crash before an async action (every `execute_snapshot`) runs loses the
-        // command. Redelivery is safe instead because `ProcessedSignalLedger` durably
-        // marks a record whose action reached a terminal state, so a redelivered one is
-        // skipped rather than re-executed.
-        let mut ingested_records = 0_u64;
-        let mut commit_batch = true;
-        for record in records {
-            let ledger_key =
-                signal_ledger::kafka_ingress_key(&record.topic, record.partition, record.offset);
-            if self.signal_ingress_already_processed(&ledger_key) {
-                // Decided in a previous life; the offset simply had not
-                // been committed before the process went away.
-                continue;
-            }
-
-            let Some(value) = &record.value else {
-                self.mark_signal_ingress_processed(&ledger_key);
-                continue;
-            };
-
-            let dispatched = self
-                .process_signal_ingress_payload(value.as_ref(), SignalIngressSource::Kafka)
-                .await;
-
-            match dispatched {
-                // Rejected outright — blank, oversized, unparseable, or
-                // invalid. That verdict will not change on redelivery, so
-                // it is settled and the offset may advance past it.
-                None => self.mark_signal_ingress_processed(&ledger_key),
-                Some(dispatched) => {
-                    if self.await_signal_terminal(&dispatched).await {
-                        ingested_records = ingested_records.saturating_add(1);
-                        self.mark_signal_ingress_processed(&ledger_key);
-                    } else {
-                        // Still running past its terminal budget. Hold the
-                        // offset: the next poll redelivers this record and
-                        // the in-flight guard makes that a no-op until it
-                        // finishes. Committing here is the loss this whole
-                        // block exists to prevent.
-                        tracing::warn!(
-                            target: "rustcdc_audit",
-                            action = "signal_ingress_kafka_commit_deferred",
-                            topic = %record.topic,
-                            partition = record.partition,
-                            offset = record.offset,
-                            signal_id = %dispatched.signal_id,
-                            action_type = %dispatched.action_type,
-                            "signal action has not reported a terminal state; \
-                             holding the ingress offset rather than risking \
-                             the command being lost"
-                        );
-                        commit_batch = false;
-                        break;
-                    }
-                }
-            }
-        }
-
-        KafkaIngestOutcome {
-            ingested: ingested_records,
-            commit: commit_batch,
-        }
-    }
-
-    /// Has this ingress record's action already been decided in an earlier process?
-    ///
-    /// Without a ledger this is always `false`, which is the pre-existing behaviour: the
-    /// caller then relies on the offset commit alone.
-    fn signal_ingress_already_processed(&self, key: &str) -> bool {
-        self.signal_ledger
-            .as_ref()
-            .is_some_and(|ledger| ledger.contains(key))
-    }
-
-    /// Durably mark an ingress record as decided, before its offset is committed.
-    ///
-    /// A write failure is logged and not propagated: the cost is a possible duplicate after a
-    /// crash, and refusing to commit would stall the channel over a recoverable condition.
-    fn mark_signal_ingress_processed(&self, key: &str) {
-        let Some(ledger) = self.signal_ledger.as_ref() else {
-            return;
-        };
-        if let Err(error) = ledger.record(key) {
-            tracing::warn!(
-                target: "rustcdc_audit",
-                action = "signal_ingress_ledger_write_failed",
-                error = %error,
-                key = %key,
-                "could not durably record a processed signal; a crash before the offset \
-                 commit could redeliver and re-execute it"
-            );
-        }
-    }
-
-    /// Wait for a dispatched signal to reach a terminal lifecycle state.
-    ///
-    /// Returns `false` on timeout, which the Kafka ingress loop reads as "do not commit
-    /// past this record yet". A slow action therefore holds the consumer offset instead of
-    /// risking the command being lost, and the next poll redelivers the same record — the
-    /// in-flight guard makes that a no-op while it is still running.
-    ///
-    /// Bounded by [`SIGNAL_TERMINAL_TIMEOUT_SECONDS`], the same budget the SLO uses for
-    /// "accepted but never reported a terminal state", so a signal that trips this is
-    /// already visible as `signal_actions_without_terminal_total`.
-    async fn await_signal_terminal(&self, dispatched: &DispatchedSignal) -> bool {
-        let deadline = tokio::time::Instant::now() + self.signal_terminal_budget;
-        loop {
-            {
-                let data = self.data.read().await;
-                match latest_signal_action_state(
-                    &data,
-                    &dispatched.signal_id,
-                    &dispatched.action_type,
-                ) {
-                    // Absent means the audit ring has already evicted it under load, which
-                    // this loop cannot distinguish from "never recorded". Treating it as
-                    // terminal is the safe reading: the alternative is holding the offset
-                    // forever on a signal whose outcome is unknowable from here.
-                    None => return true,
-                    Some(state) if state != "STARTED" => return true,
-                    Some(_) => {}
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(SIGNAL_TERMINAL_POLL_INTERVAL).await;
-        }
     }
 
     /// Hand the admin API the channel the event loop listens on for snapshot requests.
@@ -1539,8 +698,6 @@ impl AdminState {
         let mut data = self.data.write().await;
         match &outcome {
             Ok(enqueued) => {
-                data.snapshot_requests_accepted_total =
-                    data.snapshot_requests_accepted_total.saturating_add(1);
                 data.snapshot_tables_enqueued_total = data
                     .snapshot_tables_enqueued_total
                     .saturating_add(*enqueued as u64);
@@ -1593,11 +750,9 @@ impl AdminState {
 
     /// Run a control operation against the runtime, with the shared budget and messaging.
     ///
-    /// The timeout is ours, not rustcdc's: commands are applied between polls, so a loop
-    /// that has stopped turning leaves one waiting, and the crate documents that a caller
-    /// with an SLO should impose one. Ours is derived from
-    /// [`SIGNAL_TERMINAL_TIMEOUT_SECONDS`] so a request always resolves before an
-    /// unterminated signal is reported unhealthy.
+    /// The timeout is ours, not rustcdc's: commands are applied between polls and answered once
+    /// the checkpoint holds them, so a loop that has stopped turning or a state backend that is
+    /// down leaves one waiting.
     async fn with_control<T, F, Fut>(&self, action: &str, call: F) -> Result<T, String>
     where
         F: FnOnce(rustcdc::core::RuntimeControl) -> Fut,
@@ -1614,275 +769,78 @@ impl AdminState {
         match tokio::time::timeout(SNAPSHOT_REQUEST_TIMEOUT, call(control.clone())).await {
             Ok(result) => result.map_err(|error| error.to_string()),
             Err(_) => Err(format!(
-                "the pipeline did not answer '{action}' within {}s; control commands are \
-                 applied between polls, so it may be blocked on the source or the sink",
+                "the pipeline did not store '{action}' within {}s; it may be blocked on the \
+                 source, the sink or the state backend. Check /status and send the signal again \
+                 under a new signal_id: repeating it is safe",
                 SNAPSHOT_REQUEST_TIMEOUT.as_secs()
             )),
         }
     }
 
-    async fn handle_signal_action_queue_unavailable(&self, action: QueuedSignalAction) {
-        {
-            let mut data = self.data.write().await;
-            data.signal_action_queue_rejections_total =
-                data.signal_action_queue_rejections_total.saturating_add(1);
-        }
-
-        let action_type = action.action_type.as_str().to_string();
-        let signal_id = action.signal_id;
-        let correlation_id = action.correlation_id;
-        let message = action.message;
-        let traceparent = action.traceparent;
-        let additional_data = action.additional_data;
-        let actor_source_ip = action.actor_source_ip;
-        let actor_token_id = action.actor_token_id;
-
-        let terminal_entry = self
-            .append_signal_lifecycle_entry(
-                &signal_id,
-                &correlation_id,
-                action.action_type,
-                action.action_type.queue_rejected_audit_action(),
-                "rejected",
-                "ABORTED",
-                &message,
-                traceparent,
-                additional_data,
-                actor_source_ip,
-                Some(actor_token_id),
-            )
-            .await;
-        drop(terminal_entry);
-
-        self.signal_inflight
-            .remove(&(signal_id.clone(), action_type.clone()));
-    }
-
+    /// Start a signal, or say why it cannot start.
     async fn execute_signal_action_envelope(
         &self,
         envelope: SignalActionEnvelope,
-    ) -> SignalActionExecutionResult {
-        let SignalActionEnvelope {
-            signal_id,
-            correlation_id,
-            action_type,
-            message,
-            traceparent,
-            additional_data,
-            tables,
-            conditions,
-            actor_source_ip,
-            actor_token_id,
-        } = envelope;
-
-        let action_type_text = action_type.as_str().to_string();
-        let expected_terminal_state = action_type.terminal_state().to_string();
-        let async_action = signal_action_requires_async_worker(action_type);
-        let inflight_key = (signal_id.clone(), action_type_text.clone());
-
-        let current_state = {
-            let data = self.data.read().await;
-            latest_signal_action_state(&data, &signal_id, &action_type_text)
-        };
-        if let Some(existing_state) = current_state {
-            return SignalActionExecutionResult::ExistingState {
-                signal_id,
-                correlation_id,
-                action_type: action_type_text,
-                current_state: existing_state,
-                expected_terminal_state,
+    ) -> SignalOutcome {
+        let key = envelope.key();
+        if self.signal_inflight.insert(key.clone(), ()).is_some() {
+            return SignalOutcome::Accepted {
+                state: "STARTED".to_string(),
+                replay: true,
             };
         }
-
-        if async_action && !self.has_non_admin_notification_channels() {
-            let rejected_entry = self
-                .append_signal_lifecycle_entry(
-                    &signal_id,
-                    &correlation_id,
-                    action_type,
-                    action_type.queue_rejected_audit_action(),
-                    "rejected",
-                    "ABORTED",
-                    &message,
-                    traceparent.clone(),
-                    additional_data.clone(),
-                    actor_source_ip.clone(),
-                    Some(actor_token_id.clone()),
-                )
-                .await;
-            drop(rejected_entry);
-
-            return SignalActionExecutionResult::Aborted {
-                signal_id,
-                correlation_id,
-                action_type: action_type_text,
-                expected_terminal_state,
-                error: "no non-admin notification channels are enabled for async signal actions"
-                    .to_string(),
-                retry_after_seconds: Some(1),
-            };
-        }
-
-        if async_action
-            && self
-                .signal_inflight
-                .insert(inflight_key.clone(), ())
-                .is_some()
+        let outcome = self.start_claimed_signal(envelope).await;
+        if !matches!(&outcome, SignalOutcome::Accepted { state, replay: false } if state == "STARTED")
         {
-            return SignalActionExecutionResult::ExistingState {
-                signal_id,
-                correlation_id,
-                action_type: action_type_text,
-                current_state: "STARTED".to_string(),
-                expected_terminal_state,
+            self.signal_inflight.remove(&key);
+        }
+        outcome
+    }
+
+    async fn start_claimed_signal(&self, envelope: SignalActionEnvelope) -> SignalOutcome {
+        let previous = {
+            let data = self.data.read().await;
+            latest_signal_action_state(&data, &envelope.signal_id, envelope.action_type.as_str())
+        };
+        // `ABORTED` means it was not done, so the same id may try again.
+        if let Some(state) = previous.filter(|state| state != "ABORTED" && is_terminal_state(state))
+        {
+            return SignalOutcome::Accepted {
+                state,
+                replay: true,
             };
         }
 
-        let (started_entry, started_notification_emitted) = self
-            .append_signal_lifecycle_entry(
-                &signal_id,
-                &correlation_id,
-                action_type,
-                action_type.started_audit_action(),
-                "accepted",
-                "STARTED",
-                &message,
-                traceparent.clone(),
-                additional_data.clone(),
-                actor_source_ip.clone(),
-                Some(actor_token_id.clone()),
-            )
-            .await;
-        drop(started_entry);
-
-        if !started_notification_emitted {
-            self.record_signal_started_notification_rejection().await;
-            let notification_rejected_entry = self
-                .append_signal_lifecycle_entry(
-                    &signal_id,
-                    &correlation_id,
-                    action_type,
-                    action_type.queue_rejected_audit_action(),
-                    "rejected",
-                    "ABORTED",
-                    &message,
-                    traceparent.clone(),
-                    additional_data.clone(),
-                    actor_source_ip.clone(),
-                    Some(actor_token_id.clone()),
-                )
+        let action_type = envelope.action_type;
+        if matches!(action_type, SignalActionType::LogMarker) {
+            self.report_signal_started(&envelope).await;
+            self.report_signal_outcome(&envelope, Ok(serde_json::Value::Null))
                 .await;
-            drop(notification_rejected_entry);
-            if async_action {
-                self.signal_inflight.remove(&inflight_key);
-            }
-
-            return SignalActionExecutionResult::Aborted {
-                signal_id,
-                correlation_id,
-                action_type: action_type_text,
-                expected_terminal_state,
-                error: "failed to emit STARTED lifecycle notification to non-admin channels"
-                    .to_string(),
-                retry_after_seconds: Some(1),
+            return SignalOutcome::Accepted {
+                state: action_type.terminal_state().to_string(),
+                replay: false,
             };
         }
 
-        if async_action {
-            let queued_action = QueuedSignalAction {
-                signal_id: signal_id.clone(),
-                correlation_id: correlation_id.clone(),
-                action_type,
-                message,
-                traceparent,
-                additional_data,
-                tables,
-                conditions,
-                actor_source_ip,
-                actor_token_id,
-            };
-
-            // Reserve the queue-depth slot BEFORE handing the action to the
-            // worker. The worker decrements on dequeue from a separate thread;
-            // incrementing after `try_send` races it — the worker's
-            // `saturating_sub(1)` can land on a still-zero counter, floor at 0,
-            // and the late increment then strands the gauge at 1 forever.
-            {
-                let mut data = self.data.write().await;
-                data.signal_action_queue_depth = data.signal_action_queue_depth.saturating_add(1);
+        // Before the start is reported: a signal without a place in the queue did not start.
+        let place = match self.signal_action_tx.try_reserve() {
+            Ok(place) => place,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                return SignalOutcome::Refused {
+                    error: "too many signals are waiting; send this one again later",
+                };
             }
-
-            match self.signal_action_tx.try_send(queued_action) {
-                Ok(()) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Full(queued_action)) => {
-                    // The action never entered the queue — release the slot.
-                    {
-                        let mut data = self.data.write().await;
-                        data.signal_action_queue_depth =
-                            data.signal_action_queue_depth.saturating_sub(1);
-                    }
-                    self.handle_signal_action_queue_unavailable(queued_action)
-                        .await;
-                    return SignalActionExecutionResult::Aborted {
-                        signal_id,
-                        correlation_id,
-                        action_type: action_type_text,
-                        expected_terminal_state,
-                        error: "signal queue saturated".to_string(),
-                        retry_after_seconds: Some(1),
-                    };
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(queued_action)) => {
-                    // The action never entered the queue — release the slot.
-                    {
-                        let mut data = self.data.write().await;
-                        data.signal_action_queue_depth =
-                            data.signal_action_queue_depth.saturating_sub(1);
-                    }
-                    self.handle_signal_action_queue_unavailable(queued_action)
-                        .await;
-                    return SignalActionExecutionResult::Aborted {
-                        signal_id,
-                        correlation_id,
-                        action_type: action_type_text,
-                        expected_terminal_state,
-                        error: "signal worker unavailable".to_string(),
-                        retry_after_seconds: Some(1),
-                    };
-                }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                return SignalOutcome::Refused {
+                    error: "the pipeline is stopping; send this signal again after the restart",
+                };
             }
-
-            return SignalActionExecutionResult::Started {
-                signal_id,
-                correlation_id,
-                action_type: action_type_text,
-                expected_terminal_state,
-            };
-        }
-
-        let terminal_entry = self
-            .append_signal_lifecycle_entry(
-                &signal_id,
-                &correlation_id,
-                action_type,
-                action_type.terminal_audit_action(),
-                action_type.terminal_result(),
-                action_type.terminal_state(),
-                &message,
-                traceparent,
-                additional_data,
-                actor_source_ip,
-                Some(actor_token_id),
-            )
-            .await;
-        drop(terminal_entry);
-
-        SignalActionExecutionResult::Terminal {
-            signal_id,
-            correlation_id,
-            action_type: action_type_text,
-            current_state: action_type.terminal_state().to_string(),
-            expected_terminal_state,
+        };
+        self.report_signal_started(&envelope).await;
+        place.send(envelope);
+        SignalOutcome::Accepted {
+            state: "STARTED".to_string(),
+            replay: false,
         }
     }
 
@@ -1902,248 +860,46 @@ impl AdminState {
         }
     }
 
-    fn allow_abuse_scope(
+    /// The refusal of a client that spent its budget for `scope`.
+    async fn rate_limited(
         &self,
         scope: AbuseLimitScope,
+        endpoint: &str,
         headers: &HeaderMap,
-        peer_addr: Option<SocketAddr>,
-    ) -> (bool, Duration) {
-        self.abuse_guard.allow(scope, headers, peer_addr)
-    }
-
-    fn has_non_admin_notification_channels(&self) -> bool {
-        self.notification_log.is_some() || self.notification_kafka.is_some()
-    }
-
-    async fn record_rate_limiter_decision(&self, scope: AbuseLimitScope, latency: Duration) {
-        let mut d = self.data.write().await;
-        let latency_seconds = latency.as_secs_f64();
-        match scope {
-            AbuseLimitScope::Readyz => {
-                d.admin_rate_limiter_readyz_decisions_total = d
-                    .admin_rate_limiter_readyz_decisions_total
-                    .saturating_add(1);
-                d.admin_rate_limiter_readyz_decision_latency_seconds_sum += latency_seconds;
-                d.admin_rate_limiter_readyz_decision_latency_seconds_max = d
-                    .admin_rate_limiter_readyz_decision_latency_seconds_max
-                    .max(latency_seconds);
-            }
-            AbuseLimitScope::Status => {
-                d.admin_rate_limiter_status_decisions_total = d
-                    .admin_rate_limiter_status_decisions_total
-                    .saturating_add(1);
-                d.admin_rate_limiter_status_decision_latency_seconds_sum += latency_seconds;
-                d.admin_rate_limiter_status_decision_latency_seconds_max = d
-                    .admin_rate_limiter_status_decision_latency_seconds_max
-                    .max(latency_seconds);
-            }
-            AbuseLimitScope::Metrics => {
-                d.admin_rate_limiter_metrics_decisions_total = d
-                    .admin_rate_limiter_metrics_decisions_total
-                    .saturating_add(1);
-                d.admin_rate_limiter_metrics_decision_latency_seconds_sum += latency_seconds;
-                d.admin_rate_limiter_metrics_decision_latency_seconds_max = d
-                    .admin_rate_limiter_metrics_decision_latency_seconds_max
-                    .max(latency_seconds);
-            }
+        peer_addr: SocketAddr,
+    ) -> Option<Response> {
+        if self.abuse_guard.allow(scope, headers, Some(peer_addr)) {
+            return None;
         }
+        self.record_rate_limited_request(scope).await;
+        Some(rate_limited_response(endpoint))
     }
 
-    async fn record_signal_started_notification_rejection(&self) {
-        let mut data = self.data.write().await;
-        data.signal_action_started_notification_rejections_total = data
-            .signal_action_started_notification_rejections_total
-            .saturating_add(1);
-    }
-
-    async fn record_signal_ingress_parse_rejection(&self) {
-        let mut data = self.data.write().await;
-        data.signal_ingress_parse_rejections_total =
-            data.signal_ingress_parse_rejections_total.saturating_add(1);
-    }
-
-    async fn record_signal_ingress_line_too_large_rejection(&self) {
-        let mut data = self.data.write().await;
-        data.signal_ingress_line_too_large_rejections_total = data
-            .signal_ingress_line_too_large_rejections_total
-            .saturating_add(1);
-    }
-
-    async fn record_signal_ingress_validation_rejection(&self) {
-        let mut data = self.data.write().await;
-        data.signal_ingress_validation_rejections_total = data
-            .signal_ingress_validation_rejections_total
-            .saturating_add(1);
-    }
-
-    fn spawn_manifest_refresh_worker(&self) {
-        let refresh_interval = {
-            let Ok(auth) = self.auth_state.read() else {
-                return;
-            };
-
-            let AuthSource::Manifest {
-                refresh_interval, ..
-            } = auth.source
-            else {
-                return;
-            };
-
-            refresh_interval
-        };
-
-        let state = self.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(refresh_interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-            loop {
-                ticker.tick().await;
-                let worker_state = state.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    let Ok(mut auth) = worker_state.auth_state.write() else {
-                        return;
-                    };
-                    auth.maybe_refresh_manifest();
-                })
-                .await;
-
-                if let Err(error) = result {
-                    tracing::warn!(%error, "admin manifest refresh worker join error");
-                }
-            }
-        });
+    /// The refusal of a request that may not read: rate limited, or without the read token.
+    async fn refuse_read(
+        &self,
+        scope: AbuseLimitScope,
+        endpoint: &str,
+        headers: &HeaderMap,
+        peer_addr: SocketAddr,
+    ) -> Option<Response> {
+        if let Some(refusal) = self.rate_limited(scope, endpoint, headers, peer_addr).await {
+            return Some(refusal);
+        }
+        self.auth_state
+            .authorize(headers, AdminScope::Read)
+            .is_none()
+            .then(unauthorized_response)
     }
 
     fn authorize_readyz(&self, headers: &HeaderMap) -> bool {
         match self.readiness_auth_mode {
-            AdminProbeAuthMode::RequireReadToken => self.authorize_read(headers),
+            AdminProbeAuthMode::RequireReadToken => self
+                .auth_state
+                .authorize(headers, AdminScope::Read)
+                .is_some(),
             AdminProbeAuthMode::AllowUnauthenticatedLoopback => true,
         }
-    }
-
-    fn authorize_read(&self, headers: &HeaderMap) -> bool {
-        self.authorize_scope_token_id(headers, AdminScope::Read)
-            .is_some()
-    }
-
-    fn authorize_write_token_id(&self, headers: &HeaderMap) -> Option<String> {
-        self.authorize_scope_token_id(headers, AdminScope::Write)
-    }
-
-    fn authorize_scope_token_id(&self, headers: &HeaderMap, scope: AdminScope) -> Option<String> {
-        let Ok(mut auth) = self.auth_state.write() else {
-            return None;
-        };
-        auth.enforce_manifest_staleness_from_source();
-
-        if auth.manifest_stale_blocked {
-            tracing::warn!(
-                target: "rustcdc_audit",
-                action = "admin_auth_denied",
-                reason = "manifest_stale_blocked",
-                scope = match scope {
-                    AdminScope::Read => "read",
-                    AdminScope::Write => "write",
-                },
-                "admin auth denied"
-            );
-            return None;
-        }
-
-        let required_tokens = match scope {
-            AdminScope::Read => auth.read_tokens.clone(),
-            AdminScope::Write => auth.write_tokens.clone(),
-        };
-
-        if required_tokens.is_empty() {
-            // Fail closed when the scope has no configured tokens.
-            tracing::warn!(
-                target: "rustcdc_audit",
-                action = "admin_auth_denied",
-                reason = "no_tokens_for_scope",
-                scope = match scope {
-                    AdminScope::Read => "read",
-                    AdminScope::Write => "write",
-                },
-                "admin auth denied"
-            );
-            return None;
-        }
-
-        let Some(token) = bearer_token(headers) else {
-            tracing::warn!(
-                target: "rustcdc_audit",
-                action = "admin_auth_denied",
-                reason = "missing_bearer_token",
-                scope = match scope {
-                    AdminScope::Read => "read",
-                    AdminScope::Write => "write",
-                },
-                "admin auth denied"
-            );
-            return None;
-        };
-
-        let token_hash = token_sha256_hex(token);
-        let now = Timestamp::now();
-
-        for candidate in &required_tokens {
-            if !constant_time_eq_str(&candidate.token_sha256_hex, &token_hash) {
-                continue;
-            }
-
-            if candidate.revoked {
-                auth.revoked_token_hits_total += 1;
-                tracing::warn!(
-                    target: "rustcdc_audit",
-                    action = "admin_auth_denied",
-                    reason = "revoked_token",
-                    token_id = %candidate.id,
-                    scope = match scope {
-                        AdminScope::Read => "read",
-                        AdminScope::Write => "write",
-                    },
-                    "admin auth denied"
-                );
-                return None;
-            }
-
-            if candidate.not_before.is_some_and(|ts| now < ts) {
-                return None;
-            }
-
-            if candidate.expires_at.is_some_and(|ts| now >= ts) {
-                return None;
-            }
-
-            return Some(candidate.id.clone());
-        }
-
-        None
-    }
-
-    fn auth_status_json(&self) -> serde_json::Value {
-        let Ok(auth) = self.auth_state.read() else {
-            return serde_json::json!({
-                "status": "error",
-                "detail": "auth state lock poisoned",
-            });
-        };
-
-        let manifest_last_reload_age_seconds = auth
-            .last_reload_at
-            .and_then(|ts| SystemTime::now().duration_since(ts).ok())
-            .map(|d| d.as_secs_f64());
-
-        serde_json::json!({
-            "source": auth.source_name(),
-            "manifest_version": auth.manifest_version,
-            "manifest_reload_ok": auth.manifest_reload_ok,
-            "manifest_stale_blocked": auth.manifest_stale_blocked,
-            "manifest_last_reload_age_seconds": manifest_last_reload_age_seconds,
-            "revoked_token_hits_total": auth.revoked_token_hits_total,
-        })
     }
 
     /// The complete `/metrics` body, assembled from every renderer that contributes to it.
@@ -2167,7 +923,6 @@ impl AdminState {
         let data = self.data.read().await;
         let prom = runtime_metrics_prometheus(&data);
         let slo_prom = slo_prometheus(&data, self.signal_worker_alive());
-        let auth_prom = self.auth_prometheus();
         let audit_drop = self
             .audit_log_drop_counter
             .as_ref()
@@ -2179,52 +934,7 @@ impl AdminState {
              rustcdc_audit_log_drop_total {audit_drop}\n"
         );
         let lineage_prom = lineage_prometheus(self.lineage().map(crate::lineage::Lineage::stats));
-        format!("{prom}{slo_prom}{auth_prom}{audit_prom}{snapshot_prom}{lineage_prom}")
-    }
-
-    fn auth_prometheus(&self) -> String {
-        let Ok(auth) = self.auth_state.read() else {
-            return String::new();
-        };
-
-        let source_label = auth.source_name();
-        let reload_ok = if auth.manifest_reload_ok { 1 } else { 0 };
-        let stale_blocked = if auth.manifest_stale_blocked { 1 } else { 0 };
-        let reload_age_seconds = auth
-            .last_reload_at
-            .and_then(|ts| SystemTime::now().duration_since(ts).ok())
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(-1.0);
-
-        format!(
-            concat!(
-                "# HELP rustcdc_admin_auth_manifest_reload_ok Last token-manifest reload success state\n",
-                "# TYPE rustcdc_admin_auth_manifest_reload_ok gauge\n",
-                "rustcdc_admin_auth_manifest_reload_ok{{source=\"{}\"}} {}\n",
-                "# HELP rustcdc_admin_auth_manifest_version Token-manifest version counter (successful reloads)\n",
-                "# TYPE rustcdc_admin_auth_manifest_version gauge\n",
-                "rustcdc_admin_auth_manifest_version{{source=\"{}\"}} {}\n",
-                "# HELP rustcdc_admin_auth_manifest_last_reload_age_seconds Age since last successful manifest reload in seconds (-1 when unavailable)\n",
-                "# TYPE rustcdc_admin_auth_manifest_last_reload_age_seconds gauge\n",
-                "rustcdc_admin_auth_manifest_last_reload_age_seconds{{source=\"{}\"}} {}\n",
-                "# HELP rustcdc_admin_auth_manifest_stale_blocked Whether auth is currently blocked due to stale manifest policy\n",
-                "# TYPE rustcdc_admin_auth_manifest_stale_blocked gauge\n",
-                "rustcdc_admin_auth_manifest_stale_blocked{{source=\"{}\"}} {}\n",
-                "# HELP rustcdc_admin_auth_revoked_token_hits_total Requests that presented a known revoked token\n",
-                "# TYPE rustcdc_admin_auth_revoked_token_hits_total counter\n",
-                "rustcdc_admin_auth_revoked_token_hits_total{{source=\"{}\"}} {}\n"
-            ),
-            source_label,
-            reload_ok,
-            source_label,
-            auth.manifest_version,
-            source_label,
-            reload_age_seconds,
-            source_label,
-            stale_blocked,
-            source_label,
-            auth.revoked_token_hits_total,
-        )
+        format!("{prom}{slo_prom}{audit_prom}{snapshot_prom}{lineage_prom}")
     }
 
     /// Convenience helper called by the main loop after every batch.
@@ -2291,19 +1001,6 @@ impl AdminState {
                     Some(ready_at.duration_since(d.started_at).as_millis() as f64 / 1000.0);
             }
 
-            if matches!(previous, InstanceState::Stopping)
-                && matches!(state, InstanceState::Stopped)
-            {
-                d.shutdown_completions_stopped_total =
-                    d.shutdown_completions_stopped_total.saturating_add(1);
-            }
-
-            if matches!(previous, InstanceState::Stopping) && matches!(state, InstanceState::Error)
-            {
-                d.shutdown_completions_error_total =
-                    d.shutdown_completions_error_total.saturating_add(1);
-            }
-
             d.state = state;
             let new_state = d.state.clone();
             let audit_entry = append_audit_entry(
@@ -2332,8 +1029,6 @@ impl AdminState {
     pub async fn record_shutdown_request_os_signal(&self) {
         let audit_entry = {
             let mut d = self.data.write().await;
-            d.shutdown_requests_os_signal_total =
-                d.shutdown_requests_os_signal_total.saturating_add(1);
             append_audit_entry(
                 &mut d,
                 "shutdown_requested",
@@ -2393,31 +1088,6 @@ impl AdminState {
         self.data.write().await.last_terminal_reason_code = Some(reason_code.to_string());
     }
 
-    pub async fn record_reconciliation_recovery(&self, parse_ok: bool, detail: &str) {
-        let mut d = self.data.write().await;
-        d.reconciliation_recoveries_total = d.reconciliation_recoveries_total.saturating_add(1);
-        d.reconciliation_recovery_last_unix_seconds = Some(
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|dur| dur.as_secs_f64())
-                .unwrap_or(0.0),
-        );
-        d.reconciliation_recovery_last_parse_ok = Some(parse_ok);
-        d.reconciliation_recovery_last_detail = Some(detail.to_string());
-    }
-
-    pub async fn record_reconciliation_recovery_proof(&self, ok: bool, detail: &str) {
-        let mut d = self.data.write().await;
-        d.reconciliation_recovery_proof_last_unix_seconds = Some(
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|dur| dur.as_secs_f64())
-                .unwrap_or(0.0),
-        );
-        d.reconciliation_recovery_proof_last_ok = Some(ok);
-        d.reconciliation_recovery_proof_last_detail = Some(detail.to_string());
-    }
-
     fn persist_notification_event(&self, event: &serde_json::Value) -> Result<(), AppError> {
         let Some(notification_log) = &self.notification_log else {
             return Ok(());
@@ -2426,10 +1096,7 @@ impl AdminState {
         notification_log.append_json_value(event, "notification event")
     }
 
-    async fn publish_non_admin_notification(&self, notification: &ControlNotification) -> bool {
-        let mut emitted = 0_u64;
-        let mut failures = 0_u64;
-
+    async fn publish_non_admin_notification(&self, notification: &ControlNotification) {
         if self.notification_log.is_some() {
             let event = notification_to_cloudevent_with_source(
                 notification,
@@ -2437,11 +1104,9 @@ impl AdminState {
             );
             match self.persist_notification_event(&event) {
                 Ok(()) => {
-                    emitted = emitted.saturating_add(1);
                     self.record_notification_channel_result("file", 1, 0).await;
                 }
                 Err(error) => {
-                    failures = failures.saturating_add(1);
                     self.record_notification_channel_result("file", 0, 1).await;
                     tracing::error!(
                         target: "rustcdc_audit",
@@ -2465,11 +1130,9 @@ impl AdminState {
             );
             match notification_kafka.send_event(&event).await {
                 Ok(()) => {
-                    emitted = emitted.saturating_add(1);
                     self.record_notification_channel_result("kafka", 1, 0).await;
                 }
                 Err(error) => {
-                    failures = failures.saturating_add(1);
                     self.record_notification_channel_result("kafka", 0, 1).await;
                     tracing::error!(
                         target: "rustcdc_audit",
@@ -2485,22 +1148,6 @@ impl AdminState {
                 }
             }
         }
-
-        self.record_notification_log_emit_result(emitted, failures)
-            .await;
-        emitted > 0
-    }
-
-    async fn record_notification_log_emit_result(&self, emitted: u64, failures: u64) {
-        if emitted == 0 && failures == 0 {
-            return;
-        }
-
-        let mut d = self.data.write().await;
-        d.notification_log_emitted_total = d.notification_log_emitted_total.saturating_add(emitted);
-        d.notification_log_emit_failures_total = d
-            .notification_log_emit_failures_total
-            .saturating_add(failures);
     }
 
     async fn record_notification_channel_result(&self, channel: &str, emitted: u64, failures: u64) {
@@ -2521,28 +1168,21 @@ impl AdminState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)] // internal plumbing; audit fields arrive individually
     async fn append_signal_lifecycle_entry(
         &self,
-        signal_id: &str,
-        correlation_id: &str,
-        action_type: SignalActionType,
-        lifecycle_action: &str,
+        envelope: &SignalActionEnvelope,
+        step: &str,
         result: &str,
         state: &str,
-        message: &str,
-        traceparent: Option<String>,
         additional_data: serde_json::Value,
-        actor_source_ip: Option<String>,
-        actor_token_id: Option<String>,
-    ) -> (AuditTrailEntry, bool) {
+    ) {
         let detail = bounded_lifecycle_detail(serde_json::json!({
-            "signal_id": signal_id,
-            "correlation_id": correlation_id,
-            "action_type": action_type.as_str(),
+            "signal_id": envelope.signal_id,
+            "correlation_id": envelope.correlation_id,
+            "action_type": envelope.action_type.as_str(),
             "state": state,
-            "message": message,
-            "traceparent": traceparent,
+            "message": envelope.message,
+            "traceparent": envelope.traceparent,
             "additional_data": additional_data,
         }));
 
@@ -2550,94 +1190,100 @@ impl AdminState {
             let mut data = self.data.write().await;
             let entry = append_audit_entry(
                 &mut data,
-                lifecycle_action,
+                &format!("signal_{}_{step}", envelope.action_type.as_str()),
                 result,
                 &detail,
-                actor_source_ip,
-                actor_token_id,
+                Some(envelope.actor_source_ip.clone()),
+                Some(envelope.actor_token_id.to_string()),
             );
             let notification = notification_from_audit_entry(&entry, data.started_at);
             (entry, notification)
         };
 
         self.persist_audit_entry(&entry);
-        let notification_emitted = if let Some(notification) = notification {
+        if let Some(notification) = notification {
             // `send` fails only when `/notifications/stream` has no subscriber.
             let _ = self.notification_broadcast.send(notification.clone());
-            self.publish_non_admin_notification(&notification).await
-        } else {
-            true
-        };
-
-        (entry, notification_emitted)
+            self.publish_non_admin_notification(&notification).await;
+        }
     }
 
-    async fn process_queued_signal_action(&self, action: QueuedSignalAction) {
-        let key = (
-            action.signal_id.clone(),
-            action.action_type.as_str().to_string(),
-        );
+    async fn report_signal_started(&self, envelope: &SignalActionEnvelope) {
+        self.append_signal_lifecycle_entry(
+            envelope,
+            "started",
+            "accepted",
+            "STARTED",
+            envelope.additional_data.clone(),
+        )
+        .await;
+    }
 
-        if let Some(in_progress_action) = action.action_type.in_progress_audit_action() {
+    async fn report_signal_outcome(
+        &self,
+        envelope: &SignalActionEnvelope,
+        outcome: Result<serde_json::Value, String>,
+    ) {
+        let (state, detail) = match outcome {
+            Ok(detail) => (envelope.action_type.terminal_state(), detail),
+            Err(error) => ("ABORTED", serde_json::json!({ "error": error })),
+        };
+        let result = state.to_ascii_lowercase();
+        self.append_signal_lifecycle_entry(
+            envelope,
+            &result,
+            if state == "ABORTED" {
+                "failed"
+            } else {
+                &result
+            },
+            state,
+            merge_signal_detail(envelope.additional_data.clone(), detail),
+        )
+        .await;
+    }
+
+    /// Run a queued signal and report its outcome.
+    ///
+    /// The claim is released last and whatever happens: the Kafka channel reads its absence as
+    /// "has an outcome", and a claim that stayed would refuse the id for the rest of the run.
+    async fn process_queued_signal_action(&self, action: SignalActionEnvelope) {
+        if matches!(action.action_type, SignalActionType::ExecuteSnapshot) {
             self.append_signal_lifecycle_entry(
-                &action.signal_id,
-                &action.correlation_id,
-                action.action_type,
-                in_progress_action,
+                &action,
+                "in_progress",
                 "in_progress",
                 "IN_PROGRESS",
-                &action.message,
-                action.traceparent.clone(),
                 serde_json::Value::Null,
-                action.actor_source_ip.clone(),
-                Some(action.actor_token_id.clone()),
             )
             .await;
         }
 
-        // Do the work the signal names, then report what happened: the terminal audit
-        // entry and notification must reflect the outcome, never just the queueing.
-        let outcome = self.run_signal_action(&action).await;
-
-        let (lifecycle_action, result, state, detail) = match outcome {
-            Ok(detail) => (
-                action.action_type.terminal_audit_action(),
-                action.action_type.terminal_result(),
-                action.action_type.terminal_state(),
-                detail,
-            ),
-            Err(error) => (
-                action.action_type.queue_rejected_audit_action(),
-                "failed",
-                "ABORTED",
-                serde_json::json!({ "error": error }),
-            ),
+        // Without this a panic ends the worker, and no signal runs until a restart.
+        let outcome = match std::panic::AssertUnwindSafe(self.run_signal_action(&action))
+            .catch_unwind()
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(panic) => {
+                self.data.write().await.signal_worker_panics_total += 1;
+                tracing::error!(
+                    signal_id = %action.signal_id,
+                    panic = %panic_message(&panic),
+                    "a signal action panicked; this is a defect"
+                );
+                // The payload stays in the log: a read token sees the notification.
+                Err("the server failed to run this signal; its log says why".to_string())
+            }
         };
-
-        let additional_data = merge_signal_detail(action.additional_data, detail);
-
-        self.append_signal_lifecycle_entry(
-            &action.signal_id,
-            &action.correlation_id,
-            action.action_type,
-            lifecycle_action,
-            result,
-            state,
-            &action.message,
-            action.traceparent,
-            additional_data,
-            action.actor_source_ip,
-            Some(action.actor_token_id),
-        )
-        .await;
-
-        self.signal_inflight.remove(&key);
+        self.report_signal_outcome(&action, outcome).await;
+        self.signal_inflight.remove(&action.key());
     }
 
     /// Perform a queued signal action, returning detail to attach to its terminal record.
     async fn run_signal_action(
         &self,
-        action: &QueuedSignalAction,
+        action: &SignalActionEnvelope,
     ) -> Result<serde_json::Value, String> {
         // A deliberate panic, so the worker's recovery path can be tested through the real
         // code rather than a restatement of it. There is no way to make a *real* action
@@ -2728,20 +1374,13 @@ fn readiness_rate(data: &AdminStateData) -> f64 {
     }
 }
 
-fn latency_avg_seconds(total: u64, sum_ms: f64) -> f64 {
-    if total == 0 {
-        0.0
-    } else {
-        sum_ms / total as f64
-    }
-}
-
 fn observe_admin_api_latency_histogram(d: &mut AdminStateData, latency_us: u64) {
     d.admin_api_latency_us_sum += latency_us as f64;
     d.admin_api_latency_us_count += 1;
     for (i, &bound) in ADMIN_API_LATENCY_HISTOGRAM_BUCKETS_US.iter().enumerate() {
         if latency_us <= bound {
             d.admin_api_latency_us_buckets[i] += 1;
+            break;
         }
     }
 }
@@ -2897,8 +1536,7 @@ fn resolve_audit_ip_salt(cfg: &crate::config::schema::AdminConfig) -> Result<[u8
 /// Returns the first 8 bytes of `SHA-256(salt || ip)` as 16 lowercase hex chars.
 /// The output is deterministic for a given (salt, ip) pair and is not reversible.
 ///
-/// Non-IP actor labels (e.g. the `signal_ingress_kafka` / `signal_ingress_file`
-/// channel markers) are returned unchanged: they identify a machine channel, not
+/// Labels that are not an address (`signal_ingress_kafka`) are returned unchanged: they identify a machine channel, not
 /// a person, so hashing them would erase audit legibility without any privacy
 /// gain.
 fn pseudonymise_ip(ip: &str, salt: &[u8; 16]) -> String {
@@ -2912,13 +1550,8 @@ fn pseudonymise_ip(ip: &str, salt: &[u8; 16]) -> String {
     hex::encode(&hash[..8])
 }
 
-fn elapsed_ms(started_at: Timestamp, marker: Option<Timestamp>) -> Option<u64> {
-    marker.map(|ts| ts.duration_since(started_at).as_millis().max(0) as u64)
-}
-
 fn slo_reasons(data: &AdminStateData) -> Vec<String> {
     let mut reasons = Vec::new();
-    let signal_health = signal_notification_health(data, Timestamp::now());
     match data.state {
         InstanceState::Starting => {
             reasons.push("pipeline starting; awaiting first ready batch".to_string())
@@ -2961,63 +1594,17 @@ fn slo_reasons(data: &AdminStateData) -> Vec<String> {
         ));
     }
 
-    if signal_health.without_terminal_total > 0 {
+    if data.signal_ingress_rejections_total > 0 {
         reasons.push(format!(
-            "{} accepted signal actions exceeded terminal notification timeout budget",
-            signal_health.without_terminal_total
+            "{} records on the Kafka signal topic were not usable signals",
+            data.signal_ingress_rejections_total
         ));
     }
 
-    if data.signal_action_queue_rejections_total > 0 {
+    let undelivered: u64 = data.notification_channel_emit_failures_total.values().sum();
+    if undelivered > 0 {
         reasons.push(format!(
-            "{} async signal actions were rejected because the worker queue was saturated or unavailable",
-            data.signal_action_queue_rejections_total
-        ));
-    }
-
-    if data.signal_action_started_notification_rejections_total > 0 {
-        reasons.push(format!(
-            "{} signal actions were rejected because STARTED lifecycle notifications could not be emitted to non-admin channels",
-            data.signal_action_started_notification_rejections_total
-        ));
-    }
-
-    if data.signal_ingress_parse_rejections_total > 0 {
-        reasons.push(format!(
-            "{} signal ingress records were rejected due to malformed payloads",
-            data.signal_ingress_parse_rejections_total
-        ));
-    }
-
-    if data.signal_ingress_line_too_large_rejections_total > 0 {
-        reasons.push(format!(
-            "{} signal ingress records were rejected because they exceeded the line-size limit",
-            data.signal_ingress_line_too_large_rejections_total
-        ));
-    }
-
-    if data.signal_ingress_validation_rejections_total > 0 {
-        reasons.push(format!(
-            "{} signal ingress records were rejected by semantic validation",
-            data.signal_ingress_validation_rejections_total
-        ));
-    }
-
-    if !(data.notification_log_enabled || data.notification_kafka_enabled) {
-        reasons.push("no non-admin notification channels are enabled".to_string());
-    }
-
-    if data.notification_log_emit_failures_total > 0 {
-        reasons.push(format!(
-            "{} non-admin notification lifecycle events failed to emit",
-            data.notification_log_emit_failures_total
-        ));
-    }
-
-    if signal_health.duplicate_terminal_total > 0 {
-        reasons.push(format!(
-            "{} signal actions emitted duplicate terminal lifecycle notifications",
-            signal_health.duplicate_terminal_total
+            "{undelivered} signal notifications could not be written to a notification channel"
         ));
     }
 
@@ -3068,100 +1655,37 @@ pub(crate) fn stall_cause_from_label(label: &str) -> Option<StallCause> {
 }
 
 pub(crate) fn slo_json(data: &AdminStateData) -> serde_json::Value {
-    let cold_start_to_ready_ms = elapsed_ms(data.started_at, data.first_ready_at);
-    let cold_start_to_checkpoint_advance_ms =
-        elapsed_ms(data.started_at, data.first_checkpoint_advanced_at);
-    let signal_health = signal_notification_health(data, Timestamp::now());
-
     serde_json::json!({
         "readiness_checks_total": data.readiness_checks_total,
         "readiness_ready_total": data.readiness_ready_total,
         "readiness_rate": readiness_rate(data),
         "checkpoint_age_seconds": data.checkpoint_age_seconds,
-        "source_lag_seconds": data.checkpoint_age_seconds,
         "admin_api_latency_us": data.last_admin_api_latency_us,
         "restart_recovery_seconds": data.restart_recovery_seconds,
-        "cold_start_to_ready_ms": cold_start_to_ready_ms,
-        "cold_start_to_checkpoint_advance_ms": cold_start_to_checkpoint_advance_ms,
-        "shutdown": {
-            "requests_os_signal_total": data.shutdown_requests_os_signal_total,
-            "completions_stopped_total": data.shutdown_completions_stopped_total,
-            "completions_error_total": data.shutdown_completions_error_total,
-        },
-        "signal_notifications": {
-            "without_terminal_total": signal_health.without_terminal_total,
-            "duplicate_terminal_total": signal_health.duplicate_terminal_total,
-            "lag_seconds": signal_health.lag_seconds,
-            "terminal_timeout_budget_seconds": SIGNAL_TERMINAL_TIMEOUT_SECONDS,
-        },
-        "signal_actions": {
-            "queue_rejections_total": data.signal_action_queue_rejections_total,
-            "started_notification_rejections_total": data.signal_action_started_notification_rejections_total,
-            "queue_depth": data.signal_action_queue_depth,
-        },
         "snapshot_requests": {
             "available": data.snapshot_requests_available,
-            "accepted_total": data.snapshot_requests_accepted_total,
             "refused_total": data.snapshot_requests_refused_total,
             "tables_enqueued_total": data.snapshot_tables_enqueued_total,
         },
         "signal_ingress": {
-            "parse_rejections_total": data.signal_ingress_parse_rejections_total,
-            "line_too_large_rejections_total": data.signal_ingress_line_too_large_rejections_total,
-            "validation_rejections_total": data.signal_ingress_validation_rejections_total,
-            "max_line_bytes": SIGNAL_INGRESS_MAX_LINE_BYTES,
+            "rejections_total": data.signal_ingress_rejections_total,
         },
         "notification_channels": {
             "enabled": {
                 "file": data.notification_log_enabled,
                 "kafka": data.notification_kafka_enabled,
             },
-            "enabled_total": u64::from(data.notification_log_enabled)
-                + u64::from(data.notification_kafka_enabled),
-        },
-        "notification_log": {
-            "emitted_total": data.notification_log_emitted_total,
-            "emit_failures_total": data.notification_log_emit_failures_total,
-            "channels": {
-                "emitted_total": notification_channel_totals_json(
-                    &data.notification_channel_emitted_total,
-                ),
-                "emit_failures_total": notification_channel_totals_json(
-                    &data.notification_channel_emit_failures_total,
-                ),
-            },
+            "emitted_total": notification_channel_totals_json(
+                &data.notification_channel_emitted_total,
+            ),
+            "emit_failures_total": notification_channel_totals_json(
+                &data.notification_channel_emit_failures_total,
+            ),
         },
         "abuse": {
             "rate_limited_readyz_total": data.admin_rate_limited_readyz_total,
             "rate_limited_status_total": data.admin_rate_limited_status_total,
             "rate_limited_metrics_total": data.admin_rate_limited_metrics_total,
-            "rate_limiter_readyz_decisions_total": data.admin_rate_limiter_readyz_decisions_total,
-            "rate_limiter_readyz_decision_latency_seconds_avg": latency_avg_seconds(
-                data.admin_rate_limiter_readyz_decisions_total,
-                data.admin_rate_limiter_readyz_decision_latency_seconds_sum,
-            ),
-            "rate_limiter_readyz_decision_latency_seconds_max": data.admin_rate_limiter_readyz_decision_latency_seconds_max,
-            "rate_limiter_status_decisions_total": data.admin_rate_limiter_status_decisions_total,
-            "rate_limiter_status_decision_latency_seconds_avg": latency_avg_seconds(
-                data.admin_rate_limiter_status_decisions_total,
-                data.admin_rate_limiter_status_decision_latency_seconds_sum,
-            ),
-            "rate_limiter_status_decision_latency_seconds_max": data.admin_rate_limiter_status_decision_latency_seconds_max,
-            "rate_limiter_metrics_decisions_total": data.admin_rate_limiter_metrics_decisions_total,
-            "rate_limiter_metrics_decision_latency_seconds_avg": latency_avg_seconds(
-                data.admin_rate_limiter_metrics_decisions_total,
-                data.admin_rate_limiter_metrics_decision_latency_seconds_sum,
-            ),
-            "rate_limiter_metrics_decision_latency_seconds_max": data.admin_rate_limiter_metrics_decision_latency_seconds_max,
-        },
-        "reconciliation": {
-            "recoveries_total": data.reconciliation_recoveries_total,
-            "last_recovery_unix_seconds": data.reconciliation_recovery_last_unix_seconds,
-            "last_recovery_parse_ok": data.reconciliation_recovery_last_parse_ok,
-            "last_recovery_detail": data.reconciliation_recovery_last_detail,
-            "last_proof_unix_seconds": data.reconciliation_recovery_proof_last_unix_seconds,
-            "last_proof_ok": data.reconciliation_recovery_proof_last_ok,
-            "last_proof_detail": data.reconciliation_recovery_proof_last_detail,
         },
         "last_terminal_reason_code": data.last_terminal_reason_code,
         "reasons": slo_reasons(data),
@@ -3176,43 +1700,18 @@ pub(crate) fn runtime_metrics_prometheus(data: &AdminStateData) -> String {
 // Handlers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The running configuration, with every credential redacted.
-///
-/// `AdminState` has built and redacted this snapshot on every startup since the beginning
-/// — and nothing served it. The field was written, the redaction rules were written, the
-/// property tests over those rules were written, and the value was unreachable. Two docs
-/// pages nevertheless described "the `/status` config snapshot a read-scoped token can
-/// read", which is how the gap survived: the documentation described the intent and
-/// everyone read it as the behaviour.
-///
-/// A separate endpoint rather than a field on `/status`. `/status` is polled by dashboards
-/// on a short interval; a whole configuration document in every response is bandwidth
-/// nobody asked for, and the question this answers — "what is this instance *actually*
-/// running, after env-var layering and config migration?" — is asked once during an
-/// incident, not continuously.
-///
-/// Read scope, and rate-limited on the `Status` budget, because it is the same class of
-/// disclosure: everything here has been through `redact_secrets`, but a configuration
-/// still describes hosts, topics, table lists and file paths.
+/// The running configuration, after files and variables were merged, with every credential
+/// redacted. Read scope: it still names hosts, topics, tables and paths.
 async fn config_authed(
     State(admin): State<AdminState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let (allowed, decision_latency) =
-        admin.allow_abuse_scope(AbuseLimitScope::Status, &headers, Some(peer_addr));
-    admin
-        .record_rate_limiter_decision(AbuseLimitScope::Status, decision_latency)
-        .await;
-    if !allowed {
-        admin
-            .record_rate_limited_request(AbuseLimitScope::Status)
-            .await;
-        return rate_limited_response("config");
-    }
-
-    if !admin.authorize_read(&headers) {
-        return unauthorized_response();
+    if let Some(refusal) = admin
+        .refuse_read(AbuseLimitScope::Status, "config", &headers, peer_addr)
+        .await
+    {
+        return refusal;
     }
 
     let start = std::time::Instant::now();
@@ -3238,20 +1737,11 @@ async fn status_authed(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let (allowed, decision_latency) =
-        admin.allow_abuse_scope(AbuseLimitScope::Status, &headers, Some(peer_addr));
-    admin
-        .record_rate_limiter_decision(AbuseLimitScope::Status, decision_latency)
-        .await;
-    if !allowed {
-        admin
-            .record_rate_limited_request(AbuseLimitScope::Status)
-            .await;
-        return rate_limited_response("status");
-    }
-
-    if !admin.authorize_read(&headers) {
-        return unauthorized_response();
+    if let Some(refusal) = admin
+        .refuse_read(AbuseLimitScope::Status, "status", &headers, peer_addr)
+        .await
+    {
+        return refusal;
     }
 
     let start = std::time::Instant::now();
@@ -3284,7 +1774,6 @@ async fn status_authed(
             "entries_total": data.audit_entries_total,
             "recent_entries": data.audit_recent_entries,
         },
-        "auth": admin.auth_status_json(),
     });
     drop(data);
     admin.record_status_probe(start.elapsed()).await;
@@ -3296,20 +1785,11 @@ async fn metrics(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let (allowed, decision_latency) =
-        admin.allow_abuse_scope(AbuseLimitScope::Metrics, &headers, Some(peer_addr));
-    admin
-        .record_rate_limiter_decision(AbuseLimitScope::Metrics, decision_latency)
-        .await;
-    if !allowed {
-        admin
-            .record_rate_limited_request(AbuseLimitScope::Metrics)
-            .await;
-        return rate_limited_response("metrics");
-    }
-
-    if !admin.authorize_read(&headers) {
-        return unauthorized_response();
+    if let Some(refusal) = admin
+        .refuse_read(AbuseLimitScope::Metrics, "metrics", &headers, peer_addr)
+        .await
+    {
+        return refusal;
     }
 
     (
@@ -3381,27 +1861,12 @@ async fn openapi_document(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    // Rate-limited like every other endpoint that does real work.
-    //
-    // It stays **unauthenticated** — it describes the shape of the API rather than any of
-    // this instance's state, carries no configuration, and requiring a credential to
-    // discover how to authenticate is a loop. But unauthenticated and unmetered are
-    // different things: unlimited, ~10 KB of freshly-built JSON per request is a cheap
-    // asymmetric-cost request against a process that is also running the pipeline.
-    //
-    // Shares the `Status` scope rather than adding a fourth limiter: the budget an operator
-    // tunes for "read-only admin surface" is the right one, and a separate knob for a
-    // constant document would be a setting nobody has a reason to set.
-    let (allowed, decision_latency) =
-        admin.allow_abuse_scope(AbuseLimitScope::Status, &headers, Some(peer_addr));
-    admin
-        .record_rate_limiter_decision(AbuseLimitScope::Status, decision_latency)
-        .await;
-    if !allowed {
-        admin
-            .record_rate_limited_request(AbuseLimitScope::Status)
-            .await;
-        return rate_limited_response("openapi");
+    // Unauthenticated, not unmetered: the process answering is also running the pipeline.
+    if let Some(refusal) = admin
+        .rate_limited(AbuseLimitScope::Status, "openapi", &headers, peer_addr)
+        .await
+    {
+        return refusal;
     }
 
     (
@@ -3444,8 +1909,6 @@ pub async fn serve(
     let addr: std::net::SocketAddr = bind_addr
         .parse()
         .map_err(|e| AppError::Other(format!("invalid admin bind address '{bind_addr}': {e}")))?;
-
-    state.spawn_manifest_refresh_worker();
 
     let app = router(state, console).layer(TimeoutLayer::with_status_code(
         StatusCode::REQUEST_TIMEOUT,
@@ -3495,11 +1958,10 @@ mod metrics_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
+mod signal_ingress_tests;
+#[cfg(test)]
 mod signal_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod wire_format_tests;
-
-#[cfg(test)]
-mod kafka_tests;

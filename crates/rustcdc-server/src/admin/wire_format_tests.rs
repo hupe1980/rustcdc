@@ -11,10 +11,10 @@ use axum::{
 };
 use jiff::{SignedDuration, Timestamp};
 
-use super::tests::{configure_test_read_write_tokens, sample_config};
+use super::tests::sample_config;
 use super::{
-    AdminState, AuditTrailEntry, notifications_authed, notifications_cloudevents_authed,
-    status_authed,
+    AdminState, AuditTrailEntry, collect_control_notifications, notification_to_cloudevent,
+    notifications_authed, status_authed,
 };
 
 /// The admin API's timestamps are wire format: dashboards and the audit-log verifier parse
@@ -25,7 +25,6 @@ use super::{
 async fn admin_timestamps_keep_their_wire_format() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     let started_at: Timestamp = "2026-11-30T12:24:56.12Z".parse().expect("started_at");
     {
@@ -87,11 +86,7 @@ async fn admin_timestamps_keep_their_wire_format() {
         "2026-11-30T12:25:00.123400Z"
     );
 
-    let cloudevents =
-        body_json(notifications_cloudevents_authed(State(admin), peer(), read_headers()).await)
-            .await;
-    assert_eq!(
-        cloudevents["events"][0]["time"],
-        "2026-11-30T12:25:00.123400+00:00"
-    );
+    let data = admin.data.read().await;
+    let event = notification_to_cloudevent(&collect_control_notifications(&data)[0]);
+    assert_eq!(event["time"], "2026-11-30T12:25:00.123400+00:00");
 }

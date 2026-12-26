@@ -74,8 +74,8 @@ Acknowledge only after the destination has stored the batch; earlier loses event
 ## Read this before writing a sink
 
 Not every event has a complete row. PostgreSQL leaves an unchanged large value out of its log, and
-writing such a row as if it were complete puts `NULL` over a value that never changed. `row_write()`
-says what may be written:
+writing such a row as if it were complete puts `NULL` over a value that never changed. `row_writes()`
+gives the writes that are correct, in order:
 
 ```rust
 use rustcdc::RowWrite;
@@ -88,18 +88,24 @@ use rustcdc::RowWrite;
 #     fn truncate(&self) {}
 # }
 # fn log_unwritable(_reason: rustcdc::NoRowWrite) {}
-# fn example(event: &Event, sink: &Sink) {
-match event.row_write() {
-    RowWrite::Replace { key, row } => sink.replace(key, row),  // complete row
-    RowWrite::Merge { key, columns, .. } => sink.update_only(key, columns), // partial: SET only these
-    RowWrite::Delete { key } => sink.delete(key),
-    RowWrite::Truncate => sink.truncate(),
-    RowWrite::None { reason } => log_unwritable(reason),       // DDL, or no addressable row
-    _ => {}
+# fn example(event: &Event, sink: &Sink) -> rustcdc::Result<()> {
+for write in event.row_writes()? {
+    match write {
+        RowWrite::Replace { key, row } => sink.replace(key, &row),  // complete row
+        RowWrite::Merge { key, columns, .. } => sink.update_only(key, columns), // partial: SET only these
+        RowWrite::Delete { key } => sink.delete(key),
+        RowWrite::Truncate => sink.truncate(),
+        RowWrite::None { reason } => log_unwritable(reason),       // DDL, or no addressable row
+        _ => {}
+    }
 }
+# Ok(())
 # }
 ```
 
+- **A changed key is two writes**: a delete under the old key, then the new row. When the source
+  did not send a value that only the old row has, `row_writes()` is an error instead, because the
+  delete would lose it. `REPLICA IDENTITY FULL` prevents that.
 - **Values are text.** Every scalar is a JSON string and SQL `NULL` is `null`, so a `bigint` or
   `numeric` keeps all its digits. `event.shape` has the column types.
 - **Binary values are encoded**, in a form that depends only on the connector
@@ -134,7 +140,7 @@ match event.row_write() {
 
 | | |
 |---|---|
-| **Snapshots** | Blocking, or incremental beside the live stream: resumable, and controlled with pause, resume and stop. The incremental one writes nothing to the source. [Limit on MariaDB, and on MySQL without GTID mode](https://hupe1980.github.io/rustcdc/docs/architecture/#the-low-watermark-is-not-the-whole-bracket) |
+| **Snapshots** | Blocking, or incremental beside the live stream: resumable, and controlled with pause, resume and stop. The incremental one writes nothing to the source. [Limit on MySQL without GTID mode](https://hupe1980.github.io/rustcdc/docs/architecture/#the-low-watermark-is-not-the-whole-bracket) |
 | **Checkpoints** | In memory and in a file (atomic, fsynced, one writer), or your own `Checkpoint` |
 | **Transforms** | Mask, filter, project, map fields, route, unwrap, outbox, WASM, or your own `Transform` |
 | **Codecs** | JSON, Avro, Protobuf, CloudEvents, with Confluent, Apicurio and AWS Glue registries; experimental Debezium-compatible JSON for PostgreSQL rows |
@@ -187,8 +193,8 @@ source. On an Apple M-series laptop:
 
 | Checkpoint | 64 events per acknowledgement | 1,024 events |
 |---|---|---|
-| `InMemoryCheckpoint` | ~1.17 M events/s | ~1.33 M events/s |
-| `FileCheckpoint` | ~6.5 K events/s | ~90 K events/s |
+| `InMemoryCheckpoint` | ~1.36 M events/s | ~1.42 M events/s |
+| `FileCheckpoint` | ~6 K events/s | ~63 K events/s |
 
 There is no database in this number. Each file checkpoint waits for the disk, so the batch size decides the
 rate. [Method](https://hupe1980.github.io/rustcdc/docs/reliability-testing/#end-to-end-runtime-throughput)

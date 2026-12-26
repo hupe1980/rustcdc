@@ -438,14 +438,6 @@ impl<S: SinkAdapter> SinkAdapter for TableRouter<S> {
         if any { Some(total) } else { None }
     }
 
-    fn flush_tick_interval(&self) -> Option<std::time::Duration> {
-        self.routes
-            .iter()
-            .filter_map(|r| r.sink.flush_tick_interval())
-            .chain(self.default.iter().filter_map(|d| d.flush_tick_interval()))
-            .min()
-    }
-
     fn delivery_metrics(&self) -> Option<SinkDeliveryMetrics> {
         let mut any = false;
         let mut agg = SinkDeliveryMetrics::default();
@@ -490,6 +482,14 @@ impl<S: SinkAdapter> SinkAdapter for TableRouter<S> {
         {
             sink.end_batch();
         }
+    }
+
+    fn reshapes_events(&self) -> bool {
+        self.routes
+            .iter()
+            .map(|route| &route.sink)
+            .chain(self.default.as_ref())
+            .any(SinkAdapter::reshapes_events)
     }
 
     // ── Checkpoint barrier (2PC semantics) ────────────────────────────────────

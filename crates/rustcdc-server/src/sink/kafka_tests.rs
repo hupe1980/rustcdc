@@ -123,8 +123,6 @@ fn sample_kafka_config(brokers: &str, topic: &str) -> KafkaSinkConfig {
         compression: KafkaCompression::None,
         compression_level: None,
         batch_size: 16 * 1024,
-        linger_ms: 0,
-        max_pipelined_sends: 128,
         transport: Default::default(),
         delivery_mode: crate::config::schema::KafkaDeliveryMode::AtLeastOnceIdempotent,
         transactional_id: None,
@@ -812,11 +810,7 @@ async fn pipelined_sends_reach_the_partition_in_submission_order() {
     let topic = "cdc.fake.pipeline.order";
     broker.create_topic(topic, 1);
 
-    let mut cfg = sample_kafka_config(&broker.bootstrap_servers(), topic);
-    cfg.max_pipelined_sends = 256;
-    // A non-zero linger forces records to coalesce in the accumulator, which is exactly
-    // where a reordering would happen.
-    cfg.linger_ms = 5;
+    let cfg = sample_kafka_config(&broker.bootstrap_servers(), topic);
     let mut sink = KafkaSink::new(&cfg).await.expect("kafka sink");
 
     let expected: Vec<String> = (0..200).map(|i| format!("value-{i:04}")).collect();
@@ -853,9 +847,7 @@ async fn flush_collects_every_outstanding_acknowledgement() {
     let topic = "cdc.fake.pipeline.flush";
     broker.create_topic(topic, 1);
 
-    let mut cfg = sample_kafka_config(&broker.bootstrap_servers(), topic);
-    cfg.max_pipelined_sends = 512;
-    cfg.linger_ms = 20;
+    let cfg = sample_kafka_config(&broker.bootstrap_servers(), topic);
     let mut sink = KafkaSink::new(&cfg).await.expect("kafka sink");
 
     for i in 0..100u32 {
@@ -884,108 +876,69 @@ async fn flush_collects_every_outstanding_acknowledgement() {
     sink.close().await.expect("close");
 }
 
-/// `max_pipelined_sends` is a ceiling, not a hint. An inert tuning knob is worse than
-/// no knob, so this asserts the window is bounded
-/// while sends are outstanding, not merely that the field is read.
+/// **What a pipeline batch costs the broker.** A thousand rows of 1.7 KB in one partition are
+/// two full produce batches, and one request more at most when the linger ran out early. Every
+/// request is a round trip, so the count is what throughput on a real network follows.
 #[tokio::test]
-async fn the_pipeline_window_is_bounded_by_its_configured_depth() {
+async fn a_batch_takes_as_many_requests_as_its_bytes_need() {
     let broker = krafka::testing::FakeBroker::start()
         .await
         .expect("fake broker");
-    let topic = "cdc.fake.pipeline.window";
+    let topic = "cdc.fake.pipeline.requests";
     broker.create_topic(topic, 1);
-
-    let mut cfg = sample_kafka_config(&broker.bootstrap_servers(), topic);
-    cfg.max_pipelined_sends = 8;
-    cfg.linger_ms = 20;
+    let cfg: KafkaSinkConfig = serde_json::from_value(serde_json::json!({
+        "brokers": broker.bootstrap_servers(), "topic": topic,
+    }))
+    .expect("the defaults");
     let mut sink = KafkaSink::new(&cfg).await.expect("kafka sink");
+    let value = bytes::Bytes::from(vec![b'x'; 1_700]);
 
-    for i in 0..50u32 {
+    broker.clear_requests();
+    for i in 0..1_000u32 {
         sink.send_encoded(
             &sample_event(),
-            &cfg.topic,
+            topic,
             Some(bytes::Bytes::from(format!("k{i}"))),
+            value.clone(),
+        )
+        .await
+        .expect("send accepted");
+    }
+    sink.flush().await.expect("flush");
+    let requests = broker.request_count(krafka::testing::ApiKey::Produce);
+    assert_eq!(broker.next_offset(topic, 0).expect("partition"), 1_000);
+    assert!((2..=3).contains(&requests), "{requests} produce requests");
+    sink.close().await.expect("close");
+}
+
+/// **A lone change does not wait for company.** The flush sends the open batch at once, so
+/// the linger is never charged to a quiet pipeline.
+#[tokio::test]
+async fn a_flush_does_not_wait_for_the_linger() {
+    let broker = krafka::testing::FakeBroker::start()
+        .await
+        .expect("fake broker");
+    let topic = "cdc.fake.pipeline.linger";
+    broker.create_topic(topic, 1);
+    let cfg = sample_kafka_config(&broker.bootstrap_servers(), topic);
+    let mut sink = KafkaSink::new(&cfg).await.expect("kafka sink");
+
+    let mut fastest = Duration::MAX;
+    for i in 0..50u32 {
+        let started = std::time::Instant::now();
+        sink.send_encoded(
+            &sample_event(),
+            topic,
+            None,
             bytes::Bytes::from(format!("v{i}")),
         )
         .await
         .expect("send accepted");
-        assert!(
-            sink.inflight.len() <= 8,
-            "window grew to {} with max_pipelined_sends = 8",
-            sink.inflight.len()
-        );
-    }
-
-    sink.flush().await.expect("flush");
-    sink.close().await.expect("close");
-}
-
-/// The throughput claim, measured rather than asserted in prose.
-///
-/// A depth-1 window is precisely the original sink: one broker round-trip per
-/// record. Both runs go through the same code against the same in-process broker, so
-/// the ratio isolates pipelining from everything else. The threshold is deliberately
-/// loose — this runs on shared CI hardware, and the point is to catch the window
-/// silently reverting to serial, not to publish a number.
-#[tokio::test]
-async fn pipelining_outperforms_one_round_trip_per_record() {
-    async fn run(broker_servers: &str, topic: &str, depth: usize) -> Duration {
-        let mut cfg = sample_kafka_config(broker_servers, topic);
-        cfg.max_pipelined_sends = depth;
-        cfg.linger_ms = 2;
-        let mut sink = KafkaSink::new(&cfg).await.expect("kafka sink");
-
-        let started = std::time::Instant::now();
-        for i in 0..300u32 {
-            sink.send_encoded(
-                &sample_event(),
-                &cfg.topic,
-                Some(bytes::Bytes::from(format!("k{i}"))),
-                bytes::Bytes::from(format!("v{i}")),
-            )
-            .await
-            .expect("send accepted");
-        }
         sink.flush().await.expect("flush");
-        let elapsed = started.elapsed();
-        sink.close().await.expect("close");
-        elapsed
+        fastest = fastest.min(started.elapsed());
     }
-
-    let broker = krafka::testing::FakeBroker::start()
-        .await
-        .expect("fake broker");
-    broker.create_topic("cdc.fake.perf.serial", 1);
-    broker.create_topic("cdc.fake.perf.pipelined", 1);
-
-    broker.clear_requests();
-    let serial = run(&broker.bootstrap_servers(), "cdc.fake.perf.serial", 1).await;
-    let serial_produces = broker.request_count(krafka::testing::ApiKey::Produce);
-
-    broker.clear_requests();
-    let pipelined = run(&broker.bootstrap_servers(), "cdc.fake.perf.pipelined", 256).await;
-    let pipelined_produces = broker.request_count(krafka::testing::ApiKey::Produce);
-
-    eprintln!(
-        "pipelining: serial {serial:?} / {serial_produces} produce requests \
-         vs pipelined {pipelined:?} / {pipelined_produces} produce requests"
-    );
-
-    // The round-trip count is the deterministic signal and the one that actually
-    // governs throughput on a real network; wall-clock on shared CI hardware is not.
-    assert_eq!(
-        serial_produces, 300,
-        "a depth-1 window is one broker round-trip per record, by definition"
-    );
-    assert!(
-        pipelined_produces * 10 < serial_produces,
-        "pipelining must coalesce records into batches (serial {serial_produces} \
-         produce requests, pipelined {pipelined_produces})"
-    );
-    assert!(
-        pipelined < serial,
-        "pipelining must not be slower (serial {serial:?}, pipelined {pipelined:?})"
-    );
+    assert!(fastest < super::LINGER, "{fastest:?} for the fastest of 50");
+    sink.close().await.expect("close");
 }
 
 // ── Transactional (effectively-once) coverage ────────────────────────────
@@ -1213,10 +1166,7 @@ async fn aborting_before_the_window_drains_publishes_nothing() {
     let topic = "cdc.fake.txn.abort.undrained";
     broker.create_topic(topic, 1);
 
-    let mut cfg =
-        transactional_kafka_config(&broker.bootstrap_servers(), topic, "cdc-txn-undrained");
-    cfg.max_pipelined_sends = 128;
-    cfg.linger_ms = 50;
+    let cfg = transactional_kafka_config(&broker.bootstrap_servers(), topic, "cdc-txn-undrained");
     let mut sink = KafkaSink::new(&cfg).await.expect("transactional sink");
 
     sink.begin_checkpoint_barrier()
@@ -1247,6 +1197,105 @@ async fn aborting_before_the_window_drains_publishes_nothing() {
     );
 
     sink.close().await.expect("close");
+}
+
+/// krafka splits a refused batch until it fits, also inside a transaction, so a topic with a low
+/// `max.message.bytes` needs no setting. A row that is too large alone is named.
+#[tokio::test]
+async fn a_batch_above_the_topics_limit_is_split_and_a_row_above_it_is_named() {
+    use krafka::testing::{ApiKey, FakeBroker};
+    let event = sample_event();
+    for transactional in [false, true] {
+        let broker = FakeBroker::start().await.unwrap();
+        let topic = "cdc.fake.size";
+        let bootstrap = broker.bootstrap_servers();
+        let limited = krafka::admin::NewTopic::new(topic, 1, 1)
+            .unwrap()
+            .with_config("max.message.bytes", "20000");
+        let admin = broker.kafka().connect().await.unwrap().admin();
+        let created = admin.create_topics(vec![limited], Default::default());
+        created.await.unwrap();
+        let mut cfg = if transactional {
+            transactional_kafka_config(&bootstrap, topic, "cdc-size")
+        } else {
+            sample_kafka_config(&bootstrap, topic)
+        };
+        cfg.batch_size = 1_000_000;
+        let mut sink = KafkaSink::new(&cfg).await.unwrap();
+
+        let values: Vec<String> = (0..40).map(|n| format!("{n:05}").repeat(1_000)).collect();
+        sink.begin_checkpoint_barrier().await.unwrap();
+        for value in &values {
+            let sent = sink.send_encoded(&event, topic, None, value.clone().into());
+            sent.await.unwrap();
+        }
+        sink.flush().await.unwrap();
+        sink.commit_checkpoint_barrier().await.unwrap();
+        // 200 KB of rows, at most 20,000 bytes each time.
+        assert!(broker.request_count(ApiKey::Produce) > 10);
+        let visible = read_committed_values(&bootstrap, topic).await;
+        assert!(visible == values, "every row once, in order");
+
+        let mut large = sample_event();
+        large.table = "large_table".into();
+        large.source.offset = "0/BEEF".into();
+        sink.begin_checkpoint_barrier().await.unwrap();
+        for (event, bytes) in [
+            (&sample_event(), 10),
+            (&large, 30_000),
+            (&sample_event(), 10),
+        ] {
+            let sent = sink.send_encoded(event, topic, None, "x".repeat(bytes).into());
+            sent.await.unwrap();
+        }
+        let error = sink.flush().await.unwrap_err();
+        assert!(!error.is_recoverable(), "it can never pass: {error}");
+        assert!(!error.is_record_attributable(), "{error}");
+        let error = error.to_string();
+        for named in ["large_table", "0/BEEF", "runtime.max_event_bytes"] {
+            assert!(
+                error.contains(named),
+                "{named} is what to look for: {error}"
+            );
+        }
+        sink.abort_checkpoint_barrier().await.unwrap();
+    }
+}
+
+/// The broker's code decides: the transaction is repeated only when that can help.
+#[tokio::test]
+async fn a_transaction_the_broker_wants_aborted_is_repeated() {
+    use krafka::{
+        error::ErrorCode,
+        testing::{ApiKey, Control, FakeBroker},
+    };
+    let event = sample_event();
+    for (code, recoverable) in [
+        (ErrorCode::TransactionAbortable, true),
+        (ErrorCode::TopicAuthorizationFailed, false),
+        (ErrorCode::OutOfOrderSequenceNumber, false),
+    ] {
+        let broker = FakeBroker::start().await.unwrap();
+        let topic = "cdc.fake.abortable";
+        broker.create_topic(topic, 1);
+        let cfg = transactional_kafka_config(&broker.bootstrap_servers(), topic, "cdc-abortable");
+        let mut sink = KafkaSink::new(&cfg).await.unwrap();
+        broker.on_once(ApiKey::Produce, move |_| Control::Error(code));
+        sink.begin_checkpoint_barrier().await.unwrap();
+        let sent = sink.send_encoded(&event, topic, None, "row".into());
+        sent.await.unwrap();
+        let error = sink.flush().await.unwrap_err();
+        assert_eq!(error.is_recoverable(), recoverable, "{code:?}: {error}");
+        sink.abort_checkpoint_barrier().await.unwrap();
+
+        sink.begin_checkpoint_barrier().await.unwrap();
+        let sent = sink.send_encoded(&event, topic, None, "row".into());
+        sent.await.unwrap();
+        sink.flush().await.unwrap();
+        sink.commit_checkpoint_barrier().await.unwrap();
+        let visible = read_committed_values(&broker.bootstrap_servers(), topic).await;
+        assert_eq!(visible, ["row"], "{code:?}");
+    }
 }
 
 // ── Sink error classification ────────────────────────────────────────────
@@ -1443,50 +1492,6 @@ async fn fake_broker_reinit_fences_the_previous_producer_epoch() {
 
     drop(first);
     second.close().await.expect("close");
-}
-
-/// `linger_ms` must default to 0.
-///
-/// `send_encoded` does not await each record's broker confirmation: it returns once the
-/// record is in the accumulator, and acknowledgements are collected in submission order or
-/// by `flush`. The default is 0 because CDC consumers are latency-sensitive, not because
-/// linger is charged per record. The assertion below measures exactly that.
-#[tokio::test]
-async fn linger_is_not_charged_per_record_at_the_default() {
-    let broker = krafka::testing::FakeBroker::start()
-        .await
-        .expect("fake broker");
-    broker.create_topic("cdc.fake.linger", 1);
-
-    let cfg = sample_kafka_config(&broker.bootstrap_servers(), "cdc.fake.linger");
-    assert_eq!(
-        cfg.linger_ms, 0,
-        "the default linger must be 0: CDC consumers are latency-sensitive, and the \
-         first record of a partially-filled batch waits it out"
-    );
-
-    let mut sink = KafkaSink::new(&cfg).await.expect("kafka sink");
-    let started = std::time::Instant::now();
-    for i in 0..20u32 {
-        sink.send_encoded(
-            &sample_event(),
-            &cfg.topic,
-            Some(bytes::Bytes::from(format!("k{i}"))),
-            bytes::Bytes::from("v"),
-        )
-        .await
-        .expect("send");
-    }
-    let elapsed = started.elapsed();
-    sink.close().await.expect("close");
-
-    // 20 pipelined sends against an in-process broker, drained by `close`. With a
-    // 5 ms linger this took >100 ms; with 0 it is bounded by the round-trips alone.
-    assert!(
-        elapsed < std::time::Duration::from_millis(500),
-        "20 confirmed sends took {elapsed:?}; the default linger is charging \
-         per-record latency"
-    );
 }
 
 /// The headline behaviour: one sink, one template, four topics.
@@ -2826,7 +2831,7 @@ async fn topic_write_requires_positive_evidence_for_every_topic() {
 }
 
 #[tokio::test]
-async fn a_cancelled_kafka_drain_keeps_the_first_failure() {
+async fn a_cancelled_flush_keeps_the_first_failure() {
     use krafka::testing::{ApiKey, Control, FakeBroker};
     let broker = FakeBroker::start().await.unwrap();
     let topic = "cdc.cancel.drain";
@@ -2854,17 +2859,10 @@ async fn a_cancelled_kafka_drain_keeps_the_first_failure() {
         .await
         .unwrap();
 
-    // Drop the flush future after it has consumed the rejection but before the
-    // other acknowledgement arrives. Its replacement must still see that error.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while sink.inflight.len() == 2 {
-            assert!(futures::poll!(Box::pin(sink.flush())).is_pending());
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(sink.inflight.len(), 1);
+    // Drop the flush while the other acknowledgement is outstanding, as a timeout does.
+    // Its replacement must still see the rejection.
+    assert!(futures::poll!(Box::pin(sink.flush())).is_pending());
+    assert_eq!(sink.inflight.len(), 2);
     let err = sink
         .flush()
         .await
@@ -2873,4 +2871,66 @@ async fn a_cancelled_kafka_drain_keeps_the_first_failure() {
     assert!(!err.is_recoverable());
     assert!(sink.inflight.is_empty());
     sink.close().await.unwrap();
+}
+
+/// Redpanda can acknowledge a batch it takes for an earlier one, with that one's offset.
+/// Truncating the topic makes the fake broker give out offsets a second time, which looks the
+/// same. The offsets of an aborted attempt count as well: its records were written.
+#[tokio::test]
+async fn an_acknowledgement_at_an_earlier_offset_is_not_a_delivery() {
+    use krafka::testing::{ApiKey, Control, FakeBroker};
+    for aborted in [false, true] {
+        let broker = FakeBroker::start().await.unwrap();
+        broker.set_idempotence(false);
+        let topic = "cdc.stale.ack";
+        broker.create_topic(topic, 1);
+        let cfg = sample_kafka_config(&broker.bootstrap_servers(), topic);
+        let mut sink = KafkaSink::new(&cfg).await.unwrap();
+        let event = sample_event();
+        for _ in 0..2 {
+            let sent = sink.send_encoded(&event, topic, None, "first".into());
+            sent.await.unwrap();
+        }
+        if aborted {
+            while broker.next_offset(topic, 0) < Some(2) {
+                tokio::task::yield_now().await;
+            }
+            sink.abort_checkpoint_barrier().await.unwrap();
+            sink.begin_checkpoint_barrier().await.unwrap();
+        } else {
+            sink.flush().await.unwrap();
+        }
+        broker.truncate(topic, 0, 0).unwrap();
+
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let sent = sink.send_encoded(&event, topic, None, "second".into());
+            sent.await.unwrap();
+            let Err(error) = sink.flush().await else {
+                break;
+            };
+            assert!(error.is_recoverable(), "{error}");
+            assert!(!error.is_record_attributable(), "{error}");
+            sink.abort_checkpoint_barrier().await.unwrap();
+            if attempts == 1 {
+                // What was not written is a gap in the sequence, which the broker refuses.
+                broker.on_once(ApiKey::Produce, |_| {
+                    Control::Error(krafka::error::ErrorCode::OutOfOrderSequenceNumber)
+                });
+            }
+        }
+        // Offsets 0 and 1 were given before, 2 was not, and one attempt was refused.
+        assert_eq!(attempts, 4, "aborted: {aborted}");
+
+        // Without such an answer before it, a gap means that the broker lost records.
+        broker.on_once(ApiKey::Produce, |_| {
+            Control::Error(krafka::error::ErrorCode::OutOfOrderSequenceNumber)
+        });
+        let sent = sink.send_encoded(&event, topic, None, "third".into());
+        sent.await.unwrap();
+        assert!(!sink.flush().await.unwrap_err().is_recoverable());
+        assert!(sink.inflight.is_empty());
+        sink.close().await.unwrap();
+    }
 }

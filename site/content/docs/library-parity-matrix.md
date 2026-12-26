@@ -63,7 +63,7 @@ you. go-mysql's `canal` package adds an initial dump of the tables.
 |---|---|
 | SQL Server is polled | Latency includes the poll interval and the capture job's delay |
 | MySQL and MariaDB timestamps have whole seconds | A lag computed from `source.timestamp` can be up to a second too high |
-| MariaDB, and MySQL without GTID mode | An incremental snapshot can deliver an older row last if the row changes while its chunk is read ([why](@/docs/architecture.md#the-low-watermark-is-not-the-whole-bracket)) |
+| MySQL without GTID mode | An incremental snapshot can deliver an older row last if the row changes while its chunk is read ([why](@/docs/architecture.md#the-low-watermark-is-not-the-whole-bracket)) |
 | No SCRAM channel binding on the PostgreSQL log connection | A server that offers only `SCRAM-SHA-256-PLUS` needs `SqlPeek` |
 | PostgreSQL prepared transactions | Delivered at `COMMIT PREPARED`, not at `PREPARE` |
 | Snowflake source | Polled net changes: a row changed three times in one window gives one event. Tested without a live account ([details](@/docs/snowflake.md#evidence-and-the-gap-in-it)) |

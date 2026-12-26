@@ -2,6 +2,9 @@
 title = "Supported versions"
 description = "Database and broker versions rustcdc is tested on: PostgreSQL 15–19, MySQL 8.4/9.7, MariaDB 10.11–12.3, SQL Server 2017–2025, Kafka and Redpanda."
 weight = 15
+
+[extra]
+seo_title = "Supported PostgreSQL, MySQL and Kafka versions"
 +++
 
 rustcdc is tested on PostgreSQL 15–19, MySQL 8.4 and 9.7, MariaDB 10.11, 11.4, 11.8 and 12.3,
@@ -31,7 +34,7 @@ MySQL Innovation releases (26.x) and MariaDB rolling releases (13.x) are not tes
 | SQL Server 2016 | Accepted | no |
 | SQL Server 2014 and earlier, Azure SQL Database | Refused | no |
 | A newer major than listed | Accepted | no |
-| Kafka 3.9 and later | Supported by the [Krafka](https://github.com/hupe1980/krafka/blob/v0.41.0/README.md) client | 4.4.0 only |
+| Kafka 3.9 and later | Supported by the [Krafka](https://github.com/hupe1980/krafka/blob/v0.43.1/README.md) client | 4.4.0 only |
 
 ## How to test another version
 

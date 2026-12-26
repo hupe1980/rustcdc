@@ -183,8 +183,6 @@ pub struct SqlServerProfileConfig {
     pub conn_timeout_secs: u64,
     #[serde(default = "SqlServerSourceConfig::default_cdc_enabled")]
     pub cdc_enabled: bool,
-    #[serde(default = "SqlServerSourceConfig::default_prereq_pool_size")]
-    pub prereq_pool_size: usize,
     #[serde(default = "SqlServerSourceConfig::default_stream_poll_interval_ms")]
     pub stream_poll_interval_ms: u64,
     #[serde(default = "SqlServerSourceConfig::default_max_events_per_poll")]
@@ -208,7 +206,6 @@ impl SqlServerProfileConfig {
             transport: self.transport.clone(),
             conn_timeout_secs: self.conn_timeout_secs,
             cdc_enabled: self.cdc_enabled,
-            prereq_pool_size: self.prereq_pool_size,
             stream_poll_interval_ms: self.stream_poll_interval_ms,
             max_events_per_poll: self.max_events_per_poll,
             table_include_list: self.table_include_list.clone(),

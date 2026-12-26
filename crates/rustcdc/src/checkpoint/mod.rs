@@ -1,6 +1,5 @@
 //! Checkpoint abstractions and in-memory implementations.
 
-mod barrier;
 pub(crate) mod owner_lease;
 
 use std::{
@@ -14,8 +13,6 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Offset, Result};
-
-pub use barrier::{BarrierState, CommitBarrier};
 
 const FILE_CHECKPOINT_FORMAT_VERSION: u16 = 1;
 #[cfg(unix)]
@@ -340,14 +337,14 @@ impl Offset for MysqlOffset {
 
 /// Concrete SQL Server checkpoint offset.
 ///
-/// `cursor` is either a bare `"{lsn}"` window boundary or `"{lsn}:{seqval}:{op}"`,
-/// a resume point *inside* a window that a previous poll truncated. The three-part
+/// `cursor` is either a bare `"{lsn}"` window boundary or `"{lsn}:{command}:{seqval}:{op}"`,
+/// a resume point *inside* a window that a previous poll truncated. The long
 /// form is what makes a mid-LSN resume representable at all: a single commit can
 /// produce more rows than `max_events_per_poll`, and `__$operation` is part of the
-/// key because `'all update old'` emits op=3 and op=4 sharing one `(lsn, seqval)`.
+/// key because `'all update old'` emits op=3 and op=4 alike in all else.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlServerOffset {
-    /// Encoded CDC cursor — `"{lsn}"` or `"{lsn}:{seqval}:{op}"`.
+    /// Encoded CDC cursor — `"{lsn}"` or `"{lsn}:{command}:{seqval}:{op}"`.
     pub cursor: String,
     /// Progress of an in-flight incremental (DBLog) snapshot, when one is running.
     ///
@@ -427,6 +424,12 @@ pub struct SnowflakeOffset {
     /// so re-using it as the next `AT` marker is what makes consecutive windows join
     /// without a gap and without re-reading the boundary change.
     pub window_end_nanos: u64,
+    /// Width of the window that opens at `window_end_nanos`, in nanoseconds.
+    ///
+    /// Stored, because `CHANGES` nets a window as a whole: a window that was delivered but not
+    /// yet checkpointed has to be read again with the same end, whatever the configuration
+    /// says by then.
+    pub window_nanos: u64,
     /// Database the window was read from — part of the identity, so a checkpoint cannot be
     /// carried to a different database and silently resumed there.
     pub database: String,
@@ -438,11 +441,13 @@ impl SnowflakeOffset {
     /// Construct an offset at a window boundary.
     pub fn new(
         window_end_nanos: u64,
+        window_nanos: u64,
         database: impl Into<String>,
         schema: impl Into<String>,
     ) -> Self {
         Self {
             window_end_nanos,
+            window_nanos,
             database: database.into(),
             schema: schema.into(),
         }
@@ -1096,10 +1101,11 @@ impl FileCheckpoint {
 ///
 /// 1. The committed-event count must not go backwards — that is a checkpoint forgetting progress.
 /// 2. Two records with the same count must carry the same offset, or one of them is wrong about
-///    what that count covers. There are two exceptions, both written by the runtime: a snapshot's
-///    record followed by its stream's, when the handoff completes, and a stream that moved
-///    **forward** without delivering an event. The second needs a position this crate can compare;
-///    see [`compares_stream_position`].
+///    what that count covers. There are three exceptions, all written by the runtime: a snapshot's
+///    record followed by its stream's, when the handoff completes; the same position with other
+///    progress of an incremental snapshot; and a stream that moved **forward** without delivering
+///    an event. The last needs a position this crate can compare; see
+///    [`compares_stream_position`].
 /// 3. The connector-native stream coordinate must not regress while the count advances — see
 ///    [`stream_position_regression`] for why that is checked per source rather than generically.
 ///
@@ -1145,6 +1151,7 @@ pub fn validate_checkpoint_progress(
     if existing.committed_event_count == next.committed_event_count
         && existing.offset != next.offset
         && !handoff
+        && !same_position(existing, next)
         && !moved_on_quietly(existing, next)
     {
         return Err(crate::core::Error::CheckpointError(format!(
@@ -1169,6 +1176,20 @@ pub fn validate_checkpoint_progress(
     }
 
     Ok(())
+}
+
+/// Whether the two differ in nothing but the progress of an incremental snapshot.
+pub(crate) fn same_position(
+    existing: &StoredCheckpointRecord,
+    next: &StoredCheckpointRecord,
+) -> bool {
+    let position = |record: &StoredCheckpointRecord| {
+        let mut offset = record.offset.as_object()?.clone();
+        offset.remove("incremental_snapshot");
+        Some(offset)
+    };
+    existing.source_type == next.source_type
+        && position(existing).is_some_and(|before| position(next) == Some(before))
 }
 
 /// Whether `next` can be the later position of a stream that delivered nothing since
@@ -1353,10 +1374,10 @@ pub fn stream_position_regression(
             })
         }
         "sqlserver" => {
-            // The cursor is `"{lsn}"` or `"{lsn}:{seqval}:{op}"`, and **both forms occur in
+            // The cursor is `"{lsn}"` or `"{lsn}:{command}:{seqval}:{op}"`, and **both forms occur in
             // the same stream**: per-event checkpoints carry a bare commit LSN, while an
-            // orderly shutdown records the three-part within-window position. Comparing
-            // the strings whole would make the bare form look *behind* the three-part form
+            // orderly shutdown records the long within-window position. Comparing
+            // the strings whole would make the bare form look *behind* the long form
             // at the same LSN — it is a prefix of it — so the first commit after a
             // graceful restart would be refused and the pipeline would wedge on a false
             // positive.
@@ -1371,9 +1392,8 @@ pub fn stream_position_regression(
         }
         "snowflake" => {
             // A window boundary in epoch nanoseconds, and unlike PostgreSQL's per-change
-            // LSN it is genuinely monotonic: it is the *end* of a closed interval, taken
-            // from `CURRENT_TIMESTAMP()` once per poll and advanced only by a commit. Any
-            // decrease means the connector lost its place, so this is compared outright
+            // LSN it is genuinely monotonic: it is the *end* of a closed interval, a fixed
+            // width after its start, and advanced only by a commit. Any decrease means the connector lost its place, so this is compared outright
             // rather than only against zero.
             //
             // A different database or schema is a different stream, not a regression —

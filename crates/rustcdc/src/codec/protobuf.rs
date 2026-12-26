@@ -499,6 +499,7 @@ impl ProtoEvent {
                 // it is not an empty transaction.
                 total_events: (t.total_events != 0).then_some(t.total_events),
                 event_index: t.event_index,
+                log_order: None,
             }),
             envelope_version: self.envelope_version as u16,
             shape: self
@@ -542,6 +543,7 @@ mod tests {
                 tx_id: 42,
                 total_events: Some(3),
                 event_index: 1,
+                log_order: None,
             }),
             envelope_version: EVENT_ENVELOPE_VERSION,
             shape: None,

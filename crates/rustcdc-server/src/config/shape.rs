@@ -54,6 +54,11 @@ impl Shape {
             .fold(Self::root(), |shape, key| shape.child(key))
     }
 
+    /// Whether the schema has this setting at all.
+    pub(super) fn is_known(&self) -> bool {
+        !self.0.is_empty()
+    }
+
     /// A table whose keys the operator chooses.
     pub(super) fn is_map(&self) -> bool {
         self.0.iter().any(|node| {

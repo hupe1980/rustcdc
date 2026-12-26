@@ -5,6 +5,7 @@
 //! can recover a pipeline to a different position than a restart would.
 
 use super::*;
+use crate::checkpoint::StoredCheckpointRecord;
 
 /// Why one attempt to read the source failed; decides whether another can help.
 enum ReadFailure {
@@ -148,9 +149,32 @@ impl CdcRuntime {
             .stream
             .as_ref()
             .and_then(|stream| stream.position_offset())
-            .map(|position| position.encode())
+            .filter(|position| crate::checkpoint::compares_stream_position(position.source_type()))
+            .map(|position| StoredCheckpointRecord::from_offset(position.as_ref(), 0))
             .transpose()?;
         Ok(())
+    }
+
+    /// Write the stream's incremental-snapshot progress into the stored checkpoint, whose
+    /// position stays where it is. Does nothing for a stream that keeps none.
+    ///
+    /// Call it only while every delivered event is acknowledged.
+    pub(super) async fn store_snapshot_progress(&mut self) -> Result<()> {
+        self.flush_checkpoint().await?;
+        let Some(stream) = self.stream.as_ref() else {
+            return Ok(());
+        };
+        let stored = match self.config.checkpoint.load().await? {
+            Some(stored) => stored,
+            None => match stream.position_offset() {
+                Some(position) => position,
+                None => return Ok(()),
+            },
+        };
+        let Some(progress) = stream.offset_with_snapshot_progress(stored.as_ref())? else {
+            return Ok(());
+        };
+        self.save_stream_start(progress.as_ref()).await
     }
 
     /// Make the position of a stream that has nothing to deliver durable.
@@ -163,37 +187,49 @@ impl CdcRuntime {
         // then does its position cover nothing that is still owed.
         let owed = !self.handoff_complete
             || !self.pending_source_events.is_empty()
-            || self.pending_delivery.is_some()
-            || self.commit_barrier.pending_count() > 0;
-        let interval = QUIET_POSITION_INTERVAL.max(self.config.options.checkpoint_interval);
-        if owed || self.deferred.last_durable_at.elapsed() < interval {
+            || self.pending_delivery.is_some();
+        let Some(stream) = self.stream.as_ref().filter(|_| !owed) else {
             return Ok(());
-        }
-        let Some(position) = self
-            .stream
-            .as_ref()
-            .and_then(|stream| stream.position_offset())
+        };
+        let Some(position) = stream
+            .position_offset()
+            .filter(|position| crate::checkpoint::compares_stream_position(position.source_type()))
         else {
             return Ok(());
         };
-        let encoded = position.encode()?;
-        // Compared with where the stream opened, not only with the last write: a checkpoint
-        // inside a transaction says how much of it was delivered, and the position does not.
-        if self.quiet_position.as_ref() == Some(&encoded)
-            || !crate::checkpoint::compares_stream_position(position.source_type())
+        // PostgreSQL alone keeps its log until it is told; the others have nothing to hear. A
+        // slot that is read from the confirmed position gives nothing new before it is told.
+        let postgres = position.source_type() == "postgres";
+        let interval = QUIET_POSITION_INTERVAL.max(self.config.options.checkpoint_interval);
+        if !(postgres && stream.confirms_at_once())
+            && self.deferred.last_durable_at.elapsed() < interval
         {
             return Ok(());
         }
-        self.flush_checkpoint().await?;
-        self.save_stream_start(position.as_ref()).await?;
+        let quiet = StoredCheckpointRecord::from_offset(position.as_ref(), 0)?;
+        // Compared with where the stream opened, not only with the last write: a checkpoint
+        // inside a transaction says how much of it was delivered, and the position does not.
+        if self.quiet_position.as_ref() == Some(&quiet) {
+            return Ok(());
+        }
+        let moved = !self
+            .quiet_position
+            .as_ref()
+            .is_some_and(|before| crate::checkpoint::same_position(before, &quiet));
+        if moved {
+            self.flush_checkpoint().await?;
+            self.save_stream_start(position.as_ref()).await?;
+        } else {
+            self.store_snapshot_progress().await?;
+        }
         self.deferred.last_durable_at = tokio::time::Instant::now();
         self.last_checkpoint_saved_at_ms = Some(now_millis());
-        // PostgreSQL alone keeps its log until it is told; the others have nothing to hear.
-        let lsn = serde_json::from_slice::<serde_json::Value>(&encoded)
-            .ok()
-            .filter(|_| position.source_type() == "postgres")
-            .and_then(|position| position.get("lsn")?.as_u64());
-        self.quiet_position = Some(encoded);
+        let lsn = quiet
+            .offset
+            .get("lsn")
+            .filter(|_| postgres && moved)
+            .and_then(serde_json::Value::as_u64);
+        self.quiet_position = Some(quiet);
         if self.config.checkpoint.awaits_external_commit() {
             self.awaiting_external_commit = lsn.or(self.awaiting_external_commit);
             return Ok(());
@@ -203,10 +239,9 @@ impl CdcRuntime {
     }
 
     async fn save_stream_start(&mut self, position: &dyn Offset) -> Result<()> {
-        let committed = self.commit_barrier.committed_event_count();
         self.config
             .checkpoint
-            .save(position, committed)
+            .save(position, self.committed_events)
             .await
             .inspect_err(|error| self.record_runtime_error("runtime.stream_start", error))
     }
@@ -215,6 +250,7 @@ impl CdcRuntime {
     async fn reopen(&mut self) -> std::result::Result<(), ReadFailure> {
         self.snapshot = None;
         self.stream = None;
+        self.control.answer_lost("the source was reopened");
         // Events withheld until their transaction is complete come again, whole. Keeping them
         // would deliver them twice, checkpointed at positions only the old handle knew.
         self.pending_source_events.clear();

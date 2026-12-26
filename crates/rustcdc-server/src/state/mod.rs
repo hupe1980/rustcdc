@@ -6,7 +6,7 @@ use rustcdc::checkpoint::Checkpoint;
 use rustcdc::core::{Offset, Result as RtResult};
 use rustcdc::schema_history::{DDLEvent, SchemaHistory, SchemaHistoryRetention, TableSchema};
 
-use crate::config::schema::StateConfig;
+use crate::config::schema::{StateBackend, StateConfig};
 use crate::error::AppError;
 
 pub(crate) mod file_lock;
@@ -105,18 +105,8 @@ impl SchemaHistory for SchemaHistoryBox {
 }
 
 pub(crate) use metrics::{
-    kafka_topic_state_bootstrap_seeded_total, kafka_topic_state_corruption_detected_total,
-    opendal_state_write_failures_total,
+    kafka_topic_state_corruption_detected_total, opendal_state_write_failures_total,
 };
-
-/// Callers must call `cdc init-state` first; after that this function always
-/// succeeds or returns a descriptive error.
-pub(crate) async fn initialize_kafka_topic_state(
-    config: &crate::config::schema::KafkaTopicStateConfig,
-    force: bool,
-) -> Result<(), AppError> {
-    offset::kafka::initialize(config, force).await
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Core types
@@ -190,25 +180,16 @@ impl CheckpointAgeSource {
             Self::KafkaTopic { writer } => writer.checkpoint_age_seconds().await,
         }
     }
-
-    pub(crate) fn backend_name(&self) -> &'static str {
-        match self {
-            Self::Remote(owner) => owner.backend_name(),
-            Self::LocalFs { .. } => "local_fs",
-            Self::KafkaTopic { .. } => "kafka_topic",
-        }
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Build
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Build both offset and schema-history backends from configuration.
 /// Build the runtime's state backends.
 ///
 /// `sink_transaction` is a share in the Kafka sink's transaction, when there is one. The
-/// `kafka_topic` offset backend uses it to write each checkpoint *inside* the transaction
+/// `kafka_topic` checkpoint uses it to write each checkpoint *inside* the transaction
 /// that carries the batch's data, which is what makes `effectively_once` exactly-once
 /// end to end rather than only at the sink. Every other backend ignores it.
 ///
@@ -219,16 +200,62 @@ pub(crate) async fn build(
     sink_transaction: Option<crate::sink::KafkaTransactionHandle>,
     durable: DurableCheckpoint,
 ) -> Result<RuntimeState, AppError> {
-    let (checkpoint, checkpoint_age_source, state_lease) =
-        offset::build(&config.offset.backend, &config.offset.dir, sink_transaction).await?;
-    let schema_history =
-        schema_history::build(&config.schema_history.backend, &config.schema_history.dir).await?;
-    durable.set(
-        checkpoint
-            .get_committed_count()
-            .await
-            .map_err(AppError::from)?,
-    );
+    let dir = &config.offset.dir;
+    let mut checkpoint_topic = None;
+    let (checkpoint, checkpoint_age_source, state_lease): (Box<dyn Checkpoint>, _, _) =
+        match &config.offset.backend {
+            StateBackend::LocalFs => {
+                let (checkpoint, age_source, owner) =
+                    offset::local_fs::build_checkpoint(dir).await?;
+                let lease = StateLease::LocalFs(owner);
+                (Box::new(checkpoint), age_source, Some(lease))
+            }
+            // Fenced at the broker by the producer epoch: there is no lease to release.
+            StateBackend::KafkaTopic(kafka) => {
+                let topic = offset::kafka::KafkaStateTopic::open(kafka, sink_transaction).await?;
+                let checkpoint = topic.checkpoint()?;
+                let writer = topic.writer();
+                checkpoint_topic = Some(topic);
+                let age_source = CheckpointAgeSource::KafkaTopic { writer };
+                (Box::new(checkpoint), age_source, None)
+            }
+            backend @ (StateBackend::Redis(_) | StateBackend::Postgresql(_)) => {
+                let checkpoint = offset::remote::RemoteCheckpoint::open(backend).await?;
+                let owner = checkpoint.owner.clone();
+                let age_source = CheckpointAgeSource::Remote(owner.clone());
+                (
+                    Box::new(checkpoint),
+                    age_source,
+                    Some(StateLease::Remote(owner)),
+                )
+            }
+        };
+
+    // From here on the lease is held: a failure gives it back, or the next start waits it out.
+    let rest = async {
+        let schema_history = schema_history::build(
+            &config.schema_history.backend,
+            &config.schema_history.dir,
+            checkpoint_topic.as_ref(),
+        )
+        .await?;
+        durable.set(
+            checkpoint
+                .get_committed_count()
+                .await
+                .map_err(AppError::from)?,
+        );
+        Ok(schema_history)
+    };
+    let schema_history = match rest.await {
+        Ok(schema_history) => schema_history,
+        Err(error) => {
+            if let Some(lease) = state_lease {
+                lease.release().await;
+            }
+            return Err(error);
+        }
+    };
 
     Ok(RuntimeState {
         checkpoint: CheckpointBox {
@@ -319,5 +346,205 @@ mod checkpoint_box_tests {
         assert!(checkpoint.awaits_external_commit());
         checkpoint.external_commit_succeeded().await.unwrap();
         assert!(!checkpoint.awaits_external_commit());
+    }
+}
+
+/// Both stores in Kafka, built the way `run` builds them, against an in-process broker.
+#[cfg(test)]
+pub(crate) mod kafka_state_tests {
+    use super::*;
+    use crate::config::schema::{KafkaTopicStateConfig, StateBackend};
+    use krafka::testing::FakeBroker;
+    use rustcdc::checkpoint::PostgresOffset;
+
+    pub(crate) fn topic(broker: &FakeBroker, topic: &str) -> KafkaTopicStateConfig {
+        broker.create_topic(topic, 1);
+        broker.with_state(|cluster| {
+            let configs = &mut cluster.topics.get_mut(topic).expect("topic").configs;
+            configs.insert("cleanup.policy".into(), "compact".into());
+            configs.insert("min.insync.replicas".into(), "1".into());
+        });
+        serde_json::from_value(serde_json::json!({
+            "brokers": broker.bootstrap_servers(),
+            "topic": topic,
+            "request_timeout_ms": 2_000,
+            "readback_poll_timeout_ms": 500,
+            "min_replication_factor": 1,
+            "min_insync_replicas": 1,
+            "durability_profile": "development",
+        }))
+        .expect("state config")
+    }
+
+    pub(crate) fn config(
+        dir: &std::path::Path,
+        offset: StateBackend,
+        schema: StateBackend,
+    ) -> StateConfig {
+        let mut config = StateConfig::default();
+        config.offset.dir = dir.to_path_buf();
+        config.offset.backend = offset;
+        config.schema_history.dir = dir.to_path_buf();
+        config.schema_history.backend = schema;
+        config
+    }
+
+    async fn transactional_sink(broker: &FakeBroker) -> crate::sink::KafkaSink {
+        broker.create_topic("data", 1);
+        let config = serde_json::from_value(serde_json::json!({
+            "brokers": broker.bootstrap_servers(),
+            "topic": "data",
+            "delivery_mode": "transactional",
+            "transactional_id": "cdc-restart",
+        }))
+        .expect("sink config");
+        crate::sink::KafkaSink::new(&config).await.expect("sink")
+    }
+
+    fn ddl(run: u64) -> DDLEvent {
+        DDLEvent::CreateTable(TableSchema {
+            schema: "public".into(),
+            table: format!("orders_{run}"),
+            columns: Vec::new(),
+            primary_keys: Vec::new(),
+            version: 0,
+        })
+    }
+
+    async fn position(state: &RuntimeState) -> (Option<Vec<u8>>, u64) {
+        let offset = state.checkpoint.load().await.expect("load");
+        (
+            offset.map(|offset| offset.encode().expect("encode")),
+            state.checkpoint.get_committed_count().await.expect("count"),
+        )
+    }
+
+    /// A stop and a start, twice, with every store written in between.
+    async fn restarts(broker: &FakeBroker, transactional: bool) {
+        let kafka = topic(broker, "state");
+        offset::kafka::initialize(&kafka, false)
+            .await
+            .expect("init-state");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = config(
+            dir.path(),
+            StateBackend::KafkaTopic(kafka.clone()),
+            StateBackend::KafkaTopic(kafka),
+        );
+
+        for run in 1..=3_u64 {
+            let sink = transactional.then(|| transactional_sink(broker));
+            let sink = match sink {
+                Some(sink) => Some(sink.await),
+                None => None,
+            };
+            let handle = sink.as_ref().and_then(|sink| sink.transaction_handle());
+            let mut state = build(&config, handle, DurableCheckpoint::default())
+                .await
+                .unwrap_or_else(|error| panic!("start {run}: {error}"));
+
+            let expected =
+                (run > 1).then(|| PostgresOffset::new(run - 1, "slot").encode().unwrap());
+            assert_eq!(position(&state).await, (expected, run - 1), "start {run}");
+
+            state
+                .checkpoint
+                .save(&PostgresOffset::new(run, "slot"), run)
+                .await
+                .unwrap_or_else(|error| panic!("checkpoint of run {run}: {error}"));
+            state
+                .schema_history
+                .record_ddl(&format!("ddl-{run}"), ddl(run))
+                .await
+                .unwrap_or_else(|error| panic!("schema history of run {run}: {error}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn kafka_state_restarts_with_its_own_producer() {
+        restarts(&FakeBroker::start().await.expect("broker"), false).await;
+    }
+
+    #[tokio::test]
+    async fn kafka_state_restarts_inside_the_sinks_transaction() {
+        restarts(&FakeBroker::start().await.expect("broker"), true).await;
+    }
+
+    /// The schema history's topic says nothing about the position another store holds.
+    #[tokio::test]
+    async fn kafka_schema_history_leaves_a_local_checkpoint_alone() {
+        let broker = FakeBroker::start().await.expect("broker");
+        let kafka = topic(&broker, "schemas");
+        offset::kafka::initialize(&kafka, false)
+            .await
+            .expect("init-state");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = config(
+            dir.path(),
+            StateBackend::LocalFs,
+            StateBackend::KafkaTopic(kafka),
+        );
+
+        let mut state = build(&config, None, DurableCheckpoint::default())
+            .await
+            .expect("first start");
+        state
+            .checkpoint
+            .save(&PostgresOffset::new(9, "slot"), 9)
+            .await
+            .expect("save");
+        drop(state);
+
+        let state = build(&config, None, DurableCheckpoint::default())
+            .await
+            .expect("second start");
+        assert_eq!(position(&state).await.1, 9);
+        assert!(position(&state).await.0.is_some());
+    }
+
+    /// What the previous owner wrote last counts, however late it wrote it: read before it is
+    /// fenced, and the position moves backwards.
+    #[tokio::test]
+    async fn a_checkpoint_written_during_the_takeover_is_not_lost() {
+        let broker = FakeBroker::start().await.expect("broker");
+        let kafka = topic(&broker, "state");
+        offset::kafka::initialize(&kafka, false)
+            .await
+            .expect("init-state");
+        // A directory for each owner, as on two hosts.
+        let start = async || {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = config(
+                dir.path(),
+                StateBackend::KafkaTopic(kafka.clone()),
+                StateBackend::LocalFs,
+            );
+            let state = build(&config, None, DurableCheckpoint::default()).await;
+            (dir, state.expect("start"))
+        };
+
+        let (mut dir, mut owner) = start().await;
+        for takeover in 1..=20 {
+            let first = position(&owner).await.1;
+            let old_dir = dir;
+            let writes = tokio::spawn(async move {
+                let mut accepted = first;
+                while owner
+                    .checkpoint
+                    .save(&PostgresOffset::new(accepted + 1, "slot"), accepted + 1)
+                    .await
+                    .is_ok()
+                {
+                    accepted += 1;
+                }
+                accepted
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            (dir, owner) = start().await;
+            let accepted = writes.await.expect("old owner");
+            assert!(accepted > first, "the old owner wrote nothing");
+            assert_eq!(position(&owner).await.1, accepted, "takeover {takeover}");
+            drop(old_dir);
+        }
     }
 }

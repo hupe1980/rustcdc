@@ -20,18 +20,28 @@ pub async fn execute(
         let cfg = config::load(cfg_path)?;
         use crate::config::schema::StateBackend;
         let backend = &cfg.state.offset.backend;
-        if matches!(
-            backend,
-            StateBackend::Postgresql(_) | StateBackend::Redis(_)
-        ) {
-            if args.schema_history {
-                return Err(AppError::Other("Remote checkpoint inspection does not include schema history. Omit --schema-history.".into()));
+        let record = match backend {
+            StateBackend::LocalFs => None,
+            StateBackend::KafkaTopic(kafka) => {
+                Some(crate::state::offset::kafka::inspect(kafka).await?)
             }
-            match crate::state::offset::remote::inspect(backend).await? {
+            StateBackend::Postgresql(_) | StateBackend::Redis(_) => {
+                Some(crate::state::offset::remote::inspect(backend).await?)
+            }
+        };
+        if let Some(record) = record {
+            if args.schema_history {
+                return Err(AppError::Other(
+                    "--schema-history reads a local directory: name it with --state-dir. The \
+                     checkpoint of this configuration is not in one."
+                        .into(),
+                ));
+            }
+            match record {
                 Some(record) => {
                     let offset = record
                         .decode_offset()
-                        .map_err(|_| AppError::Other("Invalid remote checkpoint".into()))?;
+                        .map_err(|_| AppError::Other("Invalid checkpoint".into()))?;
                     println!("Checkpoint offset: {offset:?}");
                     println!("Committed event count: {}", record.committed_event_count);
                 }

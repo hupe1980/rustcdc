@@ -49,7 +49,7 @@ pub(crate) mod oauth;
 pub mod redaction;
 
 pub mod pipeline;
-/// The RFC 3339 renderings the admin API, audit chain and token manifests put on the wire.
+/// The RFC 3339 renderings the admin API, and audit chain put on the wire.
 pub mod rfc3339;
 /// The capture pipeline's engine, extracted from `commands/`.
 pub mod runtime;
@@ -59,7 +59,6 @@ pub(crate) mod text;
 
 pub mod state;
 pub mod telemetry;
-pub mod token_manifest_policy;
 /// How a Kafka topic name is derived from an event: literal names and `${schema}` /
 /// `${table}` templates, with one parser shared by config validation, preflight and the
 /// hot path.

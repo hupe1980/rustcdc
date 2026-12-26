@@ -2,18 +2,15 @@
 
 use std::net::SocketAddr;
 
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION};
-use axum::{
-    Json,
-    extract::{ConnectInfo, State},
-};
 
 use super::AdminState;
 use super::signals::{
-    SignalActionRequest, SignalActionType, collect_control_notifications,
-    notification_to_cloudevent, signal_action,
+    SignalActionEnvelope, SignalActionRequest, SignalActionType, collect_control_notifications,
+    notification_to_cloudevent,
 };
-use super::tests::{configure_test_read_write_tokens, sample_config};
+use super::tests::{post_signal, sample_config};
 
 async fn log_marker(admin: &AdminState, id: &str, data: serde_json::Value, message: &str) {
     let mut headers = HeaderMap::new();
@@ -21,11 +18,10 @@ async fn log_marker(admin: &AdminState, id: &str, data: serde_json::Value, messa
         AUTHORIZATION,
         HeaderValue::from_static("Bearer write-secret"),
     );
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9010))),
+    let response = post_signal(
+        admin,
         headers,
-        Json(SignalActionRequest {
+        SignalActionRequest {
             signal_id: Some(id.to_string()),
             correlation_id: None,
             action_type: SignalActionType::LogMarker,
@@ -33,7 +29,8 @@ async fn log_marker(admin: &AdminState, id: &str, data: serde_json::Value, messa
             conditions: None,
             message: Some(message.to_string()),
             additional_data: Some(data),
-        }),
+            traceparent: None,
+        },
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -46,7 +43,6 @@ async fn an_oversized_signal_keeps_its_notifications() {
     let admin = AdminState::new(&sample_config())
         .await
         .expect("admin state");
-    configure_test_read_write_tokens(&admin);
     log_marker(
         &admin,
         "big-data",
@@ -86,7 +82,6 @@ async fn cloudevent_ids_are_not_reused_after_a_restart() {
         let admin = AdminState::new(&sample_config())
             .await
             .expect("admin state");
-        configure_test_read_write_tokens(&admin);
         log_marker(&admin, "marker", serde_json::Value::Null, "deploy").await;
         let data = admin.data.read().await;
         for notification in collect_control_notifications(&data) {
@@ -107,7 +102,6 @@ async fn a_stream_resumed_across_a_restart_gets_the_new_notifications() {
     let admin = AdminState::new(&sample_config())
         .await
         .expect("admin state");
-    configure_test_read_write_tokens(&admin);
     log_marker(&admin, "after-restart", serde_json::Value::Null, "deploy").await;
     for id in ["1700000000000000-417", "417"] {
         let stream = open_notification_stream(&admin, Some(id)).await;
@@ -129,7 +123,6 @@ async fn an_http_signal_over_the_ingress_limit_is_refused() {
     let admin = AdminState::new(&sample_config())
         .await
         .expect("admin state");
-    configure_test_read_write_tokens(&admin);
     let post = |message_bytes: usize| {
         let mut request = axum::http::Request::post("/signals")
             .header("authorization", "Bearer write-secret")
@@ -146,10 +139,7 @@ async fn an_http_signal_over_the_ingress_limit_is_refused() {
     };
     assert_eq!(post(1_000).await.unwrap().status(), StatusCode::OK);
     assert_eq!(
-        post(super::SIGNAL_INGRESS_MAX_LINE_BYTES)
-            .await
-            .unwrap()
-            .status(),
+        post(super::SIGNAL_MAX_BYTES).await.unwrap().status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
 }
@@ -158,9 +148,18 @@ async fn an_http_signal_over_the_ingress_limit_is_refused() {
 #[test]
 fn an_unusable_signal_id_is_refused() {
     for id in ["x".repeat(257), "a\nb".to_string()] {
-        let error = super::signals::validate_signal_ids(Some(&id), None).expect_err("refused");
-        assert!(error.contains("signal_id"), "{error}");
-        assert!(super::signals::validate_signal_ids(None, Some(&id)).is_err());
+        for field in ["signal_id", "correlation_id"] {
+            let mut request = serde_json::json!({ "action_type": "pause_snapshot" });
+            request[field] = id.as_str().into();
+            let error = SignalActionEnvelope::new(
+                serde_json::from_value(request).expect("request"),
+                || "default".to_string(),
+                "127.0.0.1".to_string(),
+                "test",
+            )
+            .expect_err("refused");
+            assert!(error.contains(field), "{error}");
+        }
         assert_eq!(super::signals::normalize_traceparent(Some(&id)), None);
     }
     // The longest ids that are accepted still leave a readable record.

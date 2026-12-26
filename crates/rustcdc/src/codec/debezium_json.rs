@@ -282,6 +282,11 @@ impl DebeziumJsonCodec {
                     .map_err(|e| format!("not an integer: {e}"))?
                     .into(),
             ),
+            "oid" => Value::Number(
+                text.parse::<u32>()
+                    .map_err(|e| format!("not an oid: {e}"))?
+                    .into(),
+            ),
             "real" | "double precision" => float(text)?,
             "numeric" => match (self.decimal, text) {
                 (DecimalHandlingMode::String, "NaN") => json!("NAN"),
@@ -314,14 +319,19 @@ impl DebeziumJsonCodec {
             "interval" => json!(interval_micros(text)?),
             "bytea" => json!(BASE64.encode(bytea(text)?)),
             "point" => point(text)?,
-            unsupported if UNSUPPORTED.contains(&unsupported) => {
+            // An extension's type carries its schema when that is not on the search path.
+            unsupported
+                if UNSUPPORTED.contains(&unsupported.rsplit('.').next().unwrap_or_default()) =>
+            {
                 return Err(format!(
                     "Debezium does not write `{unsupported}` as text, and this codec does not \
                      reproduce its form"
                 ));
             }
             // json, jsonb, uuid, text, character varying, character, enums, inet, cidr,
-            // macaddr, xml, ranges: Debezium writes the text form.
+            // macaddr, xml, ranges: Debezium writes the text form. A type this codec does not
+            // know, such as a composite, is indistinguishable from an enum here and is written
+            // the same way.
             _ => json!(text),
         })
     }
@@ -425,7 +435,9 @@ const UNSUPPORTED: &[&str] = &[
     "bit varying",
     "tsvector",
     "tsquery",
-    "money[]",
+    "vector",
+    "halfvec",
+    "sparsevec",
 ];
 
 /// Array element types whose Debezium form the corpus pins.
@@ -1018,6 +1030,28 @@ mod tests {
             .encode(&event)
             .unwrap_err();
         assert!(error.to_string().contains("`shape` (polygon)"), "{error}");
+    }
+
+    /// Debezium writes `oid` as int64 and the vector types under schemas of their own.
+    #[test]
+    fn oid_is_a_number_and_a_vector_is_refused() {
+        let encode = |ty: &str, text: &str| {
+            let event = shaped(Operation::Insert, &[("id", "integer"), ("v", ty)])
+                .after(json!({ "id": "1", "v": text }))
+                .build();
+            DebeziumJsonCodec::new("n", "db").encode(&event).map(|o| {
+                let value: Value = serde_json::from_slice(&o.value).unwrap();
+                value["after"]["v"].clone()
+            })
+        };
+        assert_eq!(
+            encode("oid", "4294967295").unwrap(),
+            json!(4_294_967_295_u64)
+        );
+        for ty in ["vector(3)", "halfvec(3)", "sparsevec(3)"] {
+            let error = encode(ty, "[1,2,3]").expect_err(ty).to_string();
+            assert!(error.contains(ty), "{error}");
+        }
     }
 
     #[test]

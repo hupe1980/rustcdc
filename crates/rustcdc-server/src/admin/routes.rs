@@ -9,7 +9,6 @@ use axum::{
 };
 use std::net::SocketAddr;
 
-use super::auth::{rate_limited_response, unauthorized_response};
 use super::rate_limit::AbuseLimitScope;
 use super::*;
 
@@ -25,15 +24,9 @@ pub fn router(state: AdminState, console: bool) -> Router {
         .route("/metrics", get(metrics))
         .route(
             "/signals",
-            post(signal_action).layer(axum::extract::DefaultBodyLimit::max(
-                SIGNAL_INGRESS_MAX_LINE_BYTES,
-            )),
+            post(signal_action).layer(axum::extract::DefaultBodyLimit::max(SIGNAL_MAX_BYTES)),
         )
         .route("/notifications", get(notifications_authed))
-        .route(
-            "/notifications/cloudevents",
-            get(notifications_cloudevents_authed),
-        )
         .route("/notifications/stream", get(notifications_stream_authed))
         .route("/schemas/{id}", get(row_shape_authed))
         .route("/lineage", get(lineage_authed))
@@ -87,19 +80,11 @@ async fn lineage_authed(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let (allowed, decision_latency) =
-        admin.allow_abuse_scope(AbuseLimitScope::Status, &headers, Some(peer_addr));
-    admin
-        .record_rate_limiter_decision(AbuseLimitScope::Status, decision_latency)
-        .await;
-    if !allowed {
-        admin
-            .record_rate_limited_request(AbuseLimitScope::Status)
-            .await;
-        return rate_limited_response("lineage");
-    }
-    if !admin.authorize_read(&headers) {
-        return unauthorized_response();
+    if let Some(refusal) = admin
+        .refuse_read(AbuseLimitScope::Status, "lineage", &headers, peer_addr)
+        .await
+    {
+        return refusal;
     }
     let body = match admin.lineage() {
         Some(lineage) => lineage.snapshot(),
@@ -118,19 +103,11 @@ async fn row_shape_authed(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let (allowed, decision_latency) =
-        admin.allow_abuse_scope(AbuseLimitScope::Status, &headers, Some(peer_addr));
-    admin
-        .record_rate_limiter_decision(AbuseLimitScope::Status, decision_latency)
-        .await;
-    if !allowed {
-        admin
-            .record_rate_limited_request(AbuseLimitScope::Status)
-            .await;
-        return rate_limited_response("schemas");
-    }
-    if !admin.authorize_read(&headers) {
-        return unauthorized_response();
+    if let Some(refusal) = admin
+        .refuse_read(AbuseLimitScope::Status, "schemas", &headers, peer_addr)
+        .await
+    {
+        return refusal;
     }
     if !rustcdc::RowShape::is_valid_id(&id) {
         return (

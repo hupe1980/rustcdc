@@ -1,6 +1,7 @@
 //! Row shapes at delivery: the `runtime.row_shape` mode, and the shapes `GET /schemas/{id}`
 //! resolves.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -51,12 +52,12 @@ impl RowShapeDeliveryPlan {
     }
 
     /// Apply the mode; returns the complete shape to record once the event is delivered.
-    pub fn prepare(&self, event: &mut rustcdc::Event) -> Option<Arc<RowShape>> {
+    pub fn prepare(&self, event: &mut Cow<'_, rustcdc::Event>) -> Option<Arc<RowShape>> {
         let shape = event.shape.clone().filter(|shape| !shape.is_compact())?;
         // A narrowed shape is in no source's history, so an id alone would leave a consumer
         // whose lookup misses (another replica, a restart) nothing to fall back on.
         if self.mode == RowShapeDelivery::Id && !shape.is_narrowed() {
-            event.shape = Some(Arc::new(shape.compact()));
+            event.to_mut().shape = Some(Arc::new(shape.compact()));
         }
         Some(shape)
     }
@@ -99,7 +100,7 @@ mod tests {
     #[test]
     fn compact_mode_keeps_only_the_id() {
         let plan = RowShapeDeliveryPlan::new(RowShapeDelivery::Id, DeliveredShapes::default());
-        let mut row = event(shape());
+        let mut row = Cow::Owned(event(shape()));
         let full = plan.prepare(&mut row).expect("a complete shape to record");
         let delivered = row.shape.as_deref().unwrap();
         assert!(delivered.is_compact());
@@ -107,9 +108,12 @@ mod tests {
 
         let inline =
             RowShapeDeliveryPlan::new(RowShapeDelivery::Inline, DeliveredShapes::default());
-        let mut row = event(shape());
+        let mut row = Cow::Owned(event(shape()));
         inline.prepare(&mut row);
-        assert!(!row.shape.unwrap().is_compact(), "inline is the default");
+        assert!(
+            !row.shape.as_ref().unwrap().is_compact(),
+            "inline is the default"
+        );
     }
 
     #[tokio::test]
@@ -122,19 +126,20 @@ mod tests {
             })
             .unwrap(),
         );
-        let mut row = pipeline.apply(event(shape())).await.unwrap().unwrap();
+        let mut row: Cow<'_, Event> =
+            Cow::Owned(pipeline.apply(event(shape())).await.unwrap().unwrap());
         assert!(row.shape.as_ref().unwrap().is_narrowed());
 
         let plan = RowShapeDeliveryPlan::new(RowShapeDelivery::Id, DeliveredShapes::default());
         plan.prepare(&mut row);
-        assert!(!row.shape.unwrap().is_compact());
+        assert!(!row.shape.as_ref().unwrap().is_compact());
     }
 
     #[test]
     fn only_delivered_shapes_resolve() {
         let delivered = DeliveredShapes::default();
         let plan = RowShapeDeliveryPlan::new(RowShapeDelivery::Id, delivered.clone());
-        let mut row = event(shape());
+        let mut row = Cow::Owned(event(shape()));
         let full = plan.prepare(&mut row).unwrap();
         assert!(
             delivered.get(full.id()).is_none(),

@@ -6,7 +6,7 @@ use crate::core::{
 use super::{
     CaptureInstanceMeta, OpenTransaction, SqlServerCdcCursor, SqlServerRawChange,
     SqlServerStreamHandle, increment_lsn, lsn_bytes_to_hex, lsn_hex_to_bytes,
-    parser::{build_cdc_poll_sql, decode_row_json, is_sqlserver_cdc_window_error, tx_id_from_lsn},
+    parser::{build_cdc_poll_sql, decode_row_json, tx_id_from_lsn},
     query, validate_capture_instance_name,
 };
 use crate::checkpoint::SqlServerOffset;
@@ -181,135 +181,123 @@ impl SqlServerStreamHandle {
 
     /// Read one page of changes for a single capture instance in the current window.
     ///
-    /// The instance's own [`CaptureInstanceMeta::capture_floor`] raises the lower bound:
-    /// capture instances do not all start at the same LSN, and asking one for changes
-    /// below its floor makes SQL Server raise the same error 313 it raises for purged
-    /// retention. Clamping keeps the ordinary case — a table added to CDC after the
-    /// stream started, or simply enabled second — out of the error path entirely, so the
-    /// error that does reach [`Self::classify_cdc_window_error`] is the one that
-    /// genuinely means changes were cleaned up.
+    /// The instance's own [`CaptureInstanceMeta::capture_floor`] raises the lower bound: a table
+    /// added to CDC after the stream started has nothing before it, and a window that opens
+    /// below what an instance retains otherwise means that cleanup removed unread changes.
     async fn fetch_changes_for_capture_instance(
         &self,
         meta: &CaptureInstanceMeta,
         limit: usize,
     ) -> Result<InstanceRead> {
         let capture_instance = meta.capture_instance.as_str();
-        // Names only: the projection and the row decoder address columns by name, while
-        // the declared types on the same metadata feed the schema event.
-        let column_names = meta.column_names();
-        let columns = column_names.as_slice();
+        let columns = meta.projection.as_slice();
         validate_capture_instance_name(capture_instance)?;
 
-        let window_start = if meta.capture_floor > self.stream.lsn_start {
-            // The instance begins after the window opens, so there is nothing for it
-            // before its floor. If the floor is also past the window's end it has no
-            // rows in this window at all.
-            if meta.capture_floor > self.stream.lsn_end {
-                tracing::debug!(
-                    target: "rustcdc::source::sqlserver",
-                    capture_instance,
-                    capture_floor = %lsn_bytes_to_hex(&meta.capture_floor),
-                    window_end = %lsn_bytes_to_hex(&self.stream.lsn_end),
-                    "sqlserver capture instance starts after this window; skipping it",
-                );
-                return Ok(InstanceRead::Changes(Vec::new()));
-            }
-            meta.capture_floor
-        } else {
-            self.stream.lsn_start
-        };
-
+        let window_start = meta.capture_floor.max(self.stream.lsn_start);
+        if window_start > self.stream.lsn_end {
+            return Ok(InstanceRead::Changes(Vec::new()));
+        }
         let before = self.successor_floor(meta);
-        if let Some(before) = before
-            && before <= window_start
-        {
+        if before.is_some_and(|before| before <= window_start) {
             // A newer instance of this table serves the whole window.
             return Ok(InstanceRead::Changes(Vec::new()));
         }
-        let before_hex = before.map(|lsn| lsn_bytes_to_hex(&lsn));
-        let floor_established = meta.capture_floor != [0u8; 10];
-
-        let mut client = query::connect_client(&self.config).await?;
-        let start_lsn_hex = lsn_bytes_to_hex(&window_start);
-        let end_lsn_hex = lsn_bytes_to_hex(&self.stream.lsn_end);
 
         let sql = build_cdc_poll_sql(
             capture_instance,
             columns,
             &meta.large_columns,
             limit,
-            (&start_lsn_hex, &end_lsn_hex),
+            (&window_start, &self.stream.lsn_end),
             self.stream.cursor.as_ref(),
-            before_hex.as_deref(),
+            before.as_ref(),
         );
-
-        let query_result = match client.query(&sql, &[]).await {
-            Ok(value) => value,
-            Err(error) => {
-                let text = error.to_string();
-                if is_sqlserver_cdc_window_error(&text) {
-                    return self
-                        .classify_cdc_window_error(
-                            capture_instance,
-                            floor_established,
-                            &start_lsn_hex,
-                            &end_lsn_hex,
-                            &text,
-                        )
-                        .await;
-                }
-                return Err(Error::SourceError(format!(
-                    "sqlserver CDC poll failed for capture instance '{capture_instance}': {error}"
-                )));
-            }
+        let fail = |error: tiberius::error::Error| {
+            Error::SourceError(format!(
+                "sqlserver CDC poll failed for capture instance '{capture_instance}': {error}. \
+                 The user needs SELECT on cdc.{capture_instance}_CT"
+            ))
         };
-
-        let rows = match query_result.into_first_result().await {
-            Ok(value) => value,
-            Err(error) => {
-                let text = error.to_string();
-                if is_sqlserver_cdc_window_error(&text) {
-                    return self
-                        .classify_cdc_window_error(
-                            capture_instance,
-                            floor_established,
-                            &start_lsn_hex,
-                            &end_lsn_hex,
-                            &text,
-                        )
-                        .await;
-                }
-                return Err(Error::SourceError(format!(
-                    "sqlserver CDC poll decode failed for capture instance '{capture_instance}': {error}"
-                )));
-            }
-        };
-
+        let mut client = query::connect_client(&self.config).await?;
+        let mut results = client
+            .query(&sql, &[])
+            .await
+            .map_err(fail)?
+            .into_results()
+            .await
+            .map_err(fail)?
+            .into_iter();
         let missing = |column: &str| {
             Error::SourceError(format!(
                 "sqlserver CDC row missing {column} for capture instance '{capture_instance}'"
             ))
         };
+        let rows = results.next().unwrap_or_default();
+        let retained_from = results
+            .next()
+            .and_then(|rows| rows.into_iter().next())
+            .ok_or_else(|| missing("the low endpoint"))?
+            .get::<&str, _>(0)
+            .filter(|hex| !hex.is_empty())
+            .map(lsn_hex_to_bytes)
+            .transpose()?;
+
+        match window_verdict(
+            window_start,
+            retained_from,
+            meta.capture_floor != [0u8; 10],
+            rows.is_empty(),
+        ) {
+            WindowVerdict::Complete => {}
+            WindowVerdict::Purged => {
+                return Err(out_of_retention_error(
+                    capture_instance,
+                    &window_start,
+                    retained_from.as_ref(),
+                ));
+            }
+            WindowVerdict::Unknown => {
+                return Err(Error::SourceError(format!(
+                    "sqlserver does not say from where capture instance '{capture_instance}' \
+                     retains changes: it was disabled, or the user lacks SELECT on \
+                     '{}.{}' or membership in the instance's gating role",
+                    meta.schema, meta.table
+                )));
+            }
+            WindowVerdict::ReadAgain => {
+                tracing::debug!(
+                    target: "rustcdc::source::sqlserver",
+                    capture_instance,
+                    start_lsn = %lsn_bytes_to_hex(&window_start),
+                    "the low endpoint of a capture instance is not settled; reading again",
+                );
+                return Ok(InstanceRead::Unanswered);
+            }
+        }
+
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let lsn = row
                 .get::<&str, _>(0)
                 .ok_or_else(|| missing("__$start_lsn"))?;
-            let seqval = row.get::<&str, _>(1).ok_or_else(|| missing("__$seqval"))?;
+            let seqval = row.get::<&str, _>(2).ok_or_else(|| missing("__$seqval"))?;
             let position = SqlServerCdcCursor {
                 lsn: lsn_hex_to_bytes(lsn)?,
+                command: row
+                    .get::<i32, _>(1)
+                    .ok_or_else(|| missing("__$command_id"))?,
                 seqval: lsn_hex_to_bytes(seqval)?,
                 operation: row
-                    .get::<i32, _>(2)
+                    .get::<i32, _>(3)
                     .ok_or_else(|| missing("__$operation"))?,
             };
-            let row_json = row.get::<&str, _>(4).ok_or_else(|| missing("row_json"))?;
+            let row_json = row.get::<&str, _>(5).ok_or_else(|| missing("row_json"))?;
             let changed = row
-                .get::<&str, _>(5)
+                .get::<&str, _>(6)
                 .ok_or_else(|| missing("changed_large"))?;
             out.push(SqlServerRawChange {
                 position,
-                ts_ms: u64::try_from(row.get::<i64, _>(3).unwrap_or(0)).unwrap_or_default(),
+                ts_ms: u64::try_from(row.get::<i64, _>(4).unwrap_or(0)).unwrap_or_default(),
                 row: decode_row_json(row_json, columns)?,
                 changed_large: changed.bytes().map(|digit| digit == b'1').collect(),
             });
@@ -331,78 +319,17 @@ impl SqlServerStreamHandle {
         successor_floor(&self.metas, meta)
     }
 
-    /// Decide whether a SQL Server error 313 means data loss or "not yet captured".
-    ///
-    /// `cdc.fn_cdc_get_all_changes_*` raises 313 whenever the requested LSN range is "not
-    /// appropriate", and that covers **two opposite situations**:
-    ///
-    /// * `from_lsn` is **below** the capture instance's `min_lsn` — the CDC cleanup job purged rows
-    ///   we had not read. Unrecoverable: advancing past them loses data.
-    /// * `from_lsn` is **above** the highest captured LSN — the capture job simply has not
-    ///   populated this range yet, which is routine on a freshly enabled capture instance or an
-    ///   idle table. Entirely transient.
-    ///
-    /// The error text does not tell them apart, so ask the server for `min_lsn` and compare.
-    async fn classify_cdc_window_error(
-        &self,
-        capture_instance: &str,
-        floor_established: bool,
-        start_lsn_hex: &str,
-        end_lsn_hex: &str,
-        server_message: &str,
-    ) -> Result<InstanceRead> {
-        let mut client = query::connect_client(&self.config).await?;
-        // `Err` when the query fails, `Ok(None)` when SQL Server has no low endpoint for
-        // the instance yet: the two mean opposite things here.
-        let min_lsn_hex: std::result::Result<Option<String>, ()> = match client
-            .query(
-                "SELECT sys.fn_varbintohexstr(sys.fn_cdc_get_min_lsn(@P1))",
-                &[&capture_instance],
-            )
-            .await
-        {
-            Ok(result) => match result.into_first_result().await {
-                Ok(rows) => Ok(rows
-                    .into_iter()
-                    .next()
-                    .and_then(|row| row.get::<&str, _>(0).map(ToOwned::to_owned))
-                    .filter(|value| !value.is_empty())),
-                Err(_) => Err(()),
-            },
-            Err(_) => Err(()),
-        };
-        let min = min_lsn_hex
-            .as_ref()
-            .map(|hex| hex.as_deref().map(lsn_hex_to_bytes));
-        let min = match min {
-            Ok(Some(Ok(bytes))) => Ok(Some(bytes)),
-            Ok(None) => Ok(None),
-            Ok(Some(Err(_))) | Err(()) => Err(()),
-        };
-
-        match window_error_verdict(lsn_hex_to_bytes(start_lsn_hex).ok(), min, floor_established) {
-            WindowErrorVerdict::Purged => Err(out_of_retention_error(
-                capture_instance,
-                start_lsn_hex,
-                end_lsn_hex,
-                server_message,
-            )),
-            // It held no rows when this window opened, and has no low endpoint now.
-            WindowErrorVerdict::FloorJustEstablished if min == Ok(None) => {
-                Ok(InstanceRead::Changes(Vec::new()))
-            }
-            verdict => {
-                tracing::warn!(
-                    target: "rustcdc::source::sqlserver",
-                    capture_instance,
-                    start_lsn = %start_lsn_hex,
-                    end_lsn = %end_lsn_hex,
-                    ?verdict,
-                    "sqlserver refused a CDC window that no cleanup explains; reading it again",
-                );
-                Ok(InstanceRead::Unanswered)
-            }
-        }
+    /// The log its changes are ordered in. The capture instances read are part of it: under
+    /// others, a change before a stored one may never have been read.
+    fn log_scope(&self) -> Option<u64> {
+        let database = self.database_identity.clone()?;
+        let mut instances: Vec<String> = self
+            .metas
+            .iter()
+            .map(|meta| meta.capture_instance.clone())
+            .collect();
+        instances.sort_unstable();
+        Some(crate::source::stable_hash(&[&[database], &instances]))
     }
 
     /// Turn a page of changes into events, numbered within their transaction.
@@ -418,6 +345,7 @@ impl SqlServerStreamHandle {
         let mut events: Vec<Event> = Vec::with_capacity(changes.len());
         let mut first_of_transaction = 0;
         let delivered_through = self.stream.delivered_through;
+        let scope = self.log_scope();
         for (instance, change) in changes {
             let position = change.position;
             let ts = change.ts_ms;
@@ -444,7 +372,7 @@ impl SqlServerStreamHandle {
                     None,
                 ),
                 2 => (Operation::Insert, None, Some(change.row)),
-                // An update is two rows under one `(lsn, seqval)`: before, then after.
+                // An update is two rows alike in all but the operation: before, then after.
                 3 => {
                     self.pending_update_befores.insert(position, change);
                     continue;
@@ -492,6 +420,7 @@ impl SqlServerStreamHandle {
                     tx_id: tx_id_from_lsn(&position.lsn),
                     total_events: None,
                     event_index,
+                    log_order: scope.map(|scope| position.log_order(scope)),
                 }),
                 envelope_version: EVENT_ENVELOPE_VERSION,
                 // Built once per capture instance; a capture-instance change brings a new meta.
@@ -562,71 +491,53 @@ fn successor_floor(metas: &[CaptureInstanceMeta], meta: &CaptureInstanceMeta) ->
         .min()
 }
 
-/// What a SQL Server error 313 on a capture instance's window means.
+/// What the low endpoint of a capture instance says about a page read from its change table.
 #[derive(Debug, PartialEq, Eq)]
-enum WindowErrorVerdict {
-    /// The window starts below the instance's oldest retained change: cleanup purged rows
-    /// this connector had not read.
+enum WindowVerdict {
+    /// Everything from the window's start on was still there.
+    Complete,
+    /// Cleanup removed changes this connector had not read.
     Purged,
-    /// The instance had no floor at the last refresh, so it held no rows; its floor has
-    /// been established since, and the next refresh adopts it.
-    FloorJustEstablished,
-    /// The window is ahead of what the capture job has harvested.
-    NotYetCaptured,
+    /// The endpoint was established since the last refresh. The next one adopts it, and the
+    /// window is still owed.
+    ReadAgain,
+    /// The server names no instance to this user.
+    Unknown,
 }
 
-/// `start` is the window's start; `min` is `Err` when `fn_cdc_get_min_lsn` could not be
-/// read and `Ok(None)` when the instance has no low endpoint yet. An unreadable answer is
-/// a purge: a correctness-first connector does not assume the data is still there.
-fn window_error_verdict(
-    start: Option<[u8; 10]>,
-    min: std::result::Result<Option<[u8; 10]>, ()>,
+/// `retained_from` is `None` while the instance has no low endpoint, and zero when it is gone or
+/// the user may not see it.
+/// `floor_established` says whether it had one at the last refresh.
+fn window_verdict(
+    start: [u8; 10],
+    retained_from: Option<[u8; 10]>,
     floor_established: bool,
-) -> WindowErrorVerdict {
-    let Some(start) = start else {
-        return WindowErrorVerdict::Purged;
-    };
-    match min {
-        Err(()) => WindowErrorVerdict::Purged,
-        Ok(None) if floor_established => WindowErrorVerdict::Purged,
-        Ok(None) => WindowErrorVerdict::FloorJustEstablished,
-        Ok(Some(min)) if start < min => {
-            if floor_established {
-                WindowErrorVerdict::Purged
-            } else {
-                WindowErrorVerdict::FloorJustEstablished
-            }
-        }
-        Ok(Some(_)) => WindowErrorVerdict::NotYetCaptured,
+    empty: bool,
+) -> WindowVerdict {
+    match retained_from {
+        Some(lsn) if lsn == [0; 10] => WindowVerdict::Unknown,
+        Some(lsn) if lsn <= start => WindowVerdict::Complete,
+        _ if floor_established => WindowVerdict::Purged,
+        None if empty => WindowVerdict::Complete,
+        _ => WindowVerdict::ReadAgain,
     }
 }
 
-/// Build the hard error raised when SQL Server rejects the requested LSN window.
+/// The error for a window that opens below what cleanup left.
 ///
-/// SQL Server raises error 313 ("An insufficient number of arguments were supplied
-/// for the procedure or function") from `cdc.fn_cdc_get_all_changes_<capture_instance>`
-/// when `from_lsn` falls outside the capture instance's currently retained range —
-/// i.e. the CDC cleanup job has purged change rows we have not yet read.
-///
-/// This condition **must** fail loud.  Treating it as an empty result set would let
-/// the poll loop advance the window past the purged range, permanently and silently
-/// discarding every change the cleanup job removed.
+/// It **must** fail loud: read as an empty window, the purged changes would be passed over.
 fn out_of_retention_error(
     capture_instance: &str,
-    start_lsn_hex: &str,
-    end_lsn_hex: &str,
-    server_message: &str,
+    start: &[u8; 10],
+    retained_from: Option<&[u8; 10]>,
 ) -> Error {
     Error::Unrecoverable(format!(
-        "sqlserver CDC change data for capture instance '{capture_instance}' is no longer \
-         retained: the requested window [{start_lsn_hex}, {end_lsn_hex}] is outside the range \
-         currently available in the change tables, which means the CDC cleanup job has purged \
-         changes this connector had not yet read. Resuming would silently skip those changes, \
-         so the stream is stopped instead. Operator action required: re-snapshot the affected \
-         tables, then restart from a fresh checkpoint. To prevent recurrence, increase the CDC \
-         retention window (`sys.sp_cdc_change_job @job_type = 'cleanup', @retention = ...`) so \
-         it comfortably exceeds the maximum expected connector downtime. \
-         (server message: {server_message})"
+        "sqlserver CDC cleanup removed changes of capture instance '{capture_instance}' this stream \
+         has not read: it is at {}, and changes are no longer retained before {}. Snapshot the \
+         table again and start from a fresh checkpoint. Raise the CDC retention above the longest \
+         outage to expect",
+        lsn_bytes_to_hex(start),
+        retained_from.map_or_else(|| "now".to_string(), lsn_bytes_to_hex),
     ))
 }
 
@@ -733,8 +644,8 @@ mod window_advance_tests {
 }
 
 #[cfg(test)]
-mod window_error_verdict_tests {
-    use super::{WindowErrorVerdict, window_error_verdict};
+mod window_verdict_tests {
+    use super::{WindowVerdict, window_verdict};
 
     fn lsn(tail: u8) -> [u8; 10] {
         let mut bytes = [0u8; 10];
@@ -742,54 +653,31 @@ mod window_error_verdict_tests {
         bytes
     }
 
+    /// `ESTABLISHED`: the instance had a low endpoint at the last refresh.
     #[test]
-    fn below_an_established_floor_is_a_purge() {
-        assert_eq!(
-            window_error_verdict(Some(lsn(5)), Ok(Some(lsn(9))), true),
-            WindowErrorVerdict::Purged
-        );
-    }
-
-    /// An instance added to a running stream: its floor was not established at the last
-    /// refresh, so it held no rows, and a window below the floor SQL Server reports now
-    /// lost nothing.
-    #[test]
-    fn below_a_floor_established_since_the_last_refresh_is_not_a_purge() {
-        assert_eq!(
-            window_error_verdict(Some(lsn(5)), Ok(Some(lsn(9))), false),
-            WindowErrorVerdict::FloorJustEstablished
-        );
-        assert_eq!(
-            window_error_verdict(Some(lsn(5)), Ok(None), false),
-            WindowErrorVerdict::FloorJustEstablished
-        );
-    }
-
-    #[test]
-    fn ahead_of_the_harvest_is_transient() {
-        assert_eq!(
-            window_error_verdict(Some(lsn(9)), Ok(Some(lsn(5))), true),
-            WindowErrorVerdict::NotYetCaptured
-        );
-    }
-
-    #[test]
-    fn an_unreadable_answer_is_a_purge() {
-        for established in [true, false] {
+    fn a_page_counts_only_when_nothing_below_it_was_removed() {
+        const ESTABLISHED: bool = true;
+        const EMPTY: bool = true;
+        for (retained_from, established, empty, verdict) in [
+            (Some(5), ESTABLISHED, !EMPTY, WindowVerdict::Complete),
+            (Some(4), !ESTABLISHED, !EMPTY, WindowVerdict::Complete),
+            (Some(9), ESTABLISHED, EMPTY, WindowVerdict::Purged),
+            (Some(9), ESTABLISHED, !EMPTY, WindowVerdict::Purged),
+            (None, ESTABLISHED, EMPTY, WindowVerdict::Purged),
+            // Added to a running stream: it held nothing at the last refresh.
+            (None, !ESTABLISHED, EMPTY, WindowVerdict::Complete),
+            (None, !ESTABLISHED, !EMPTY, WindowVerdict::ReadAgain),
+            (Some(9), !ESTABLISHED, !EMPTY, WindowVerdict::ReadAgain),
+            // Read as "again", a missing grant would be a stream that is silent for ever.
+            (Some(0), ESTABLISHED, EMPTY, WindowVerdict::Unknown),
+            (Some(0), !ESTABLISHED, !EMPTY, WindowVerdict::Unknown),
+        ] {
             assert_eq!(
-                window_error_verdict(Some(lsn(5)), Err(()), established),
-                WindowErrorVerdict::Purged
-            );
-            assert_eq!(
-                window_error_verdict(None, Ok(Some(lsn(5))), established),
-                WindowErrorVerdict::Purged
+                window_verdict(lsn(5), retained_from.map(lsn), established, empty),
+                verdict,
+                "{retained_from:?}, established {established}, empty {empty}"
             );
         }
-        assert_eq!(
-            window_error_verdict(Some(lsn(5)), Ok(None), true),
-            WindowErrorVerdict::Purged,
-            "an established instance with no low endpoint has lost its history"
-        );
     }
 }
 
@@ -807,6 +695,7 @@ mod successor_floor_tests {
             primary_key: vec!["id".into()],
             captured_columns: Vec::new(),
             large_columns: Vec::new(),
+            projection: Vec::new(),
             capture_floor,
             created_at: created_at.into(),
             shape: None,

@@ -1,6 +1,9 @@
-{#- The SEO tags of every page. Callers set `title`, `description`, `current_url`, `og_type`
+{#- The SEO tags of every page. Callers set `title` (and `seo_title` where a
+    result list needs more words than the heading), `description`, `current_url`, `og_type`
     and optionally `robots` before including, and emit their own structured data. -#}
-{%- if title -%}
+{%- if seo_title -%}
+  {%- set full_title = seo_title ~ " · " ~ config.title -%}
+{%- elif title -%}
   {%- set full_title = title ~ " · " ~ config.title -%}
 {%- else -%}
   {%- set full_title = config.title ~ " — Change Data Capture in Rust" -%}

@@ -15,7 +15,7 @@ pub(super) const RATE_LIMIT_MAX_CLIENT_KEYS: usize = 4096;
 /// key would multiply their allowance by the burst size. Starting new clients at one
 /// token defeats that — but applied *unconditionally* it also means an ordinary client
 /// gets one request rather than the burst the operator configured, which makes
-/// `*_rate_limit_burst` inert for anyone who has not been seen before.
+/// `rate_limit_burst` inert for anyone who has not been seen before.
 ///
 /// A filling key table is the signature of the attack, so the restriction is applied
 /// only under that pressure. In steady state (a handful of scrapers and probes) the
@@ -69,16 +69,16 @@ impl AdminAbuseGuard {
     pub(super) fn new(config: &AdminConfig) -> Self {
         Self {
             readyz_limiter: EndpointRateLimiter::new(
-                config.readyz_rate_limit_rps,
-                config.readyz_rate_limit_burst,
+                config.rate_limit_rps,
+                config.rate_limit_burst,
             ),
             status_limiter: EndpointRateLimiter::new(
-                config.status_rate_limit_rps,
-                config.status_rate_limit_burst,
+                config.rate_limit_rps,
+                config.rate_limit_burst,
             ),
             metrics_limiter: EndpointRateLimiter::new(
-                config.metrics_rate_limit_rps,
-                config.metrics_rate_limit_burst,
+                config.rate_limit_rps,
+                config.rate_limit_burst,
             ),
             trusted_proxy_ips: config
                 .trusted_proxy_ips
@@ -93,16 +93,13 @@ impl AdminAbuseGuard {
         scope: AbuseLimitScope,
         headers: &HeaderMap,
         peer_addr: Option<SocketAddr>,
-    ) -> (bool, Duration) {
-        let started = Instant::now();
+    ) -> bool {
         let client_key = self.client_key(headers, peer_addr);
-        let allowed = match scope {
+        match scope {
             AbuseLimitScope::Readyz => self.readyz_limiter.allow(&client_key),
             AbuseLimitScope::Status => self.status_limiter.allow(&client_key),
             AbuseLimitScope::Metrics => self.metrics_limiter.allow(&client_key),
-        };
-
-        (allowed, started.elapsed())
+        }
     }
 
     /// Evict entries that have been idle longer than `RATE_LIMIT_STALE_CLIENT_TTL`.
@@ -321,7 +318,7 @@ mod tests {
     fn burst_allows_initial_requests() {
         let guard = make_guard(1, 5);
         // In steady state a new client gets the burst the operator configured. It used
-        // to get exactly one token regardless, which made `*_rate_limit_burst` inert
+        // to get exactly one token regardless, which made `rate_limit_burst` inert
         // for anyone not already in the table — an operator setting 40 got 1.
         for attempt in 0..5 {
             assert!(

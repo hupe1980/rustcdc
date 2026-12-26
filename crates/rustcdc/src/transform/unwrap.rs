@@ -53,8 +53,8 @@ impl UnwrapTransform {
     ///
     /// # Errors
     ///
-    /// Returns an error if flattening produces a key collision, which would otherwise
-    /// silently drop a field.
+    /// Returns an error if two fields flatten to one name, which would otherwise silently drop
+    /// one of them.
     pub fn apply_event(&self, event: &mut Event) -> Result<()> {
         if !self.config.enabled {
             return Ok(());
@@ -115,8 +115,7 @@ fn flatten_into(
     match value {
         Value::Object(map) => {
             if map.is_empty() {
-                out.insert(key.to_string(), Value::Object(Map::new()));
-                return Ok(());
+                return put(out, key, Value::Object(Map::new()));
             }
             for (child_key, child_value) in map {
                 let child = format!("{key}.{child_key}");
@@ -125,8 +124,7 @@ fn flatten_into(
         }
         Value::Array(items) if config.flatten_arrays => {
             if items.is_empty() {
-                out.insert(key.to_string(), Value::Array(Vec::new()));
-                return Ok(());
+                return put(out, key, Value::Array(Vec::new()));
             }
             for (index, item) in items.iter().enumerate() {
                 let child = format!("{key}.{index}");
@@ -134,11 +132,21 @@ fn flatten_into(
             }
         }
         _ => {
-            out.insert(key.to_string(), value.clone());
+            put(out, key, value.clone())?;
         }
     }
 
     Ok(())
+}
+
+fn put(out: &mut BTreeMap<String, Value>, key: &str, value: Value) -> Result<()> {
+    match out.insert(key.to_string(), value) {
+        None => Ok(()),
+        Some(_) => Err(Error::TransformError(format!(
+            "unwrap: two fields of the row become '{key}' once flattened, and one would be lost; \
+             rename or remove one of them before this transform"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -210,6 +218,14 @@ mod tests {
         });
         let mut event = event(json!({"a": {"b": {"c": 1}}}));
         assert!(transform.apply_event(&mut event).is_err());
+    }
+
+    #[test]
+    fn two_fields_flattening_to_one_name_are_refused() {
+        let transform = UnwrapTransform::default();
+        let mut event = event(json!({"a": {"b": 1}, "a.b": 2}));
+        let error = transform.apply_event(&mut event).expect_err("collision");
+        assert!(error.to_string().contains("a.b"), "{error}");
     }
 
     #[test]

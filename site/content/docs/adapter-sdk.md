@@ -28,7 +28,7 @@ Return an error, never panic. Use an error whose `kind()` is `Transient` for wha
 | `delivery_guarantee`, `idempotent_delivery_capable`, `transactional_checkpoint_barrier_capable` | You | What the sink promises. Default: at least once |
 | `delivery_metrics` | You | Counters for your metrics endpoint |
 | `begin_checkpoint_barrier`, `commit_…`, `abort_…` | Your loop | [Effectively-once](#how-does-the-effectivelyonce-barrier-protocol-work) |
-| `preflight_check`, `flush_tick_interval`, `queue_depth` | The server only | Connectivity check at startup, timed flushes, buffer depth |
+| `preflight_check`, `queue_depth` | The server only | Connectivity check at startup, buffer depth |
 | `is_closed`, `exported_events` | Conformance suite | Lets the suite check close and order |
 
 `CdcRuntime` does not call `preflight_check`: call it yourself before `register_sink`.
@@ -110,6 +110,11 @@ let router = HeterogeneousTableRouter::builder("demo")
 # Ok(())
 # }
 ```
+
+When some children reject the record and another fails for its own reason, the fan-out reports the
+second failure, so the event is retried. Only when every failing child rejects the record does the
+error say so. `SinkAdapter::reshapes_events` tells the caller that a child has its own transforms: an
+event such a sink refuses can still hold a value the transform removes.
 
 A fan-out without children is refused. Without a default sink, an event that matches no route is an
 error, or is discarded with `drop_unrouted(true)`.

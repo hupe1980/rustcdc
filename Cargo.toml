@@ -8,7 +8,7 @@ exclude = ["crates/rustcdc-server/fuzz"]
 resolver = "2"
 
 [workspace.package]
-version = "0.29.0"
+version = "0.30.0"
 edition = "2024"
 # Wasmtime 51 sets the MSRV for the all-features server.
 rust-version = "1.97.0"
@@ -27,7 +27,7 @@ homepage = "https://hupe1980.github.io/rustcdc"
 # two copies of the same crate. A member narrows what it takes with
 # `default-features = false` and adds the features it needs; it cannot pick its own version.
 [workspace.dependencies]
-rustcdc = { path = "crates/rustcdc", version = "0.29.0", default-features = false }
+rustcdc = { path = "crates/rustcdc", version = "0.30.0", default-features = false }
 
 base64 = "0.23"
 bytes = "1"

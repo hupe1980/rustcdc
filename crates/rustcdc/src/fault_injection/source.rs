@@ -283,6 +283,23 @@ impl StreamHandle for FaultInjectingStreamHandle {
     async fn confirm_lsn(&mut self, lsn: u64) -> Result<()> {
         self.inner.confirm_lsn(lsn).await
     }
+
+    fn confirms_at_once(&self) -> bool {
+        self.inner.confirms_at_once()
+    }
+
+    // Without these the runtime checkpoints other positions under injected faults than without.
+    fn position_offset(&self) -> Option<Box<dyn crate::core::Offset>> {
+        self.inner.position_offset()
+    }
+
+    fn resume_offset_for(&self, event: &Event) -> Option<String> {
+        self.inner.resume_offset_for(event)
+    }
+
+    fn resume_within(&self, event: &Event) -> Option<crate::checkpoint::TransactionResume> {
+        self.inner.resume_within(event)
+    }
 }
 
 #[async_trait]
@@ -372,6 +389,7 @@ mod tests {
                 tx_id: 1,
                 total_events: Some(1),
                 event_index: 0,
+                log_order: None,
             }),
             envelope_version: EVENT_ENVELOPE_VERSION,
             shape: None,

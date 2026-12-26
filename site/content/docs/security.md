@@ -2,6 +2,9 @@
 title = "Security model"
 description = "How rustcdc protects credentials and data: TLS by default, SCRAM, signed webhooks, secret references, the WASM sandbox and dependency policy."
 weight = 120
+
+[extra]
+seo_title = "CDC security: TLS, secrets and masking"
 +++
 
 rustcdc encrypts source connections with TLS by default, refuses secrets written into its config file, runs WebAssembly transforms in a

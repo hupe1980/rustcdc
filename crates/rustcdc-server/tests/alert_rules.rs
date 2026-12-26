@@ -4,13 +4,6 @@
 //! so a rule keying off a name the server never exports passes every gate and then
 //! sits silent forever. That is strictly worse than having no rule: the dashboard shows
 //! a configured alert, nobody is paged, and the absence of alerts reads as health.
-//!
-//! When this test was written, **18 of the 29** `rustcdc_*` metrics referenced by
-//! `monitoring/rustcdc_slo_alerts.yml` did not exist anywhere in the source. Among them
-//! were the checkpoint-age durability alert, the delivery-latency SLO, the revoked-token
-//! security alert, and both reconciliation-recovery alerts — the last of which are the
-//! ones that would report the `effectively_once` crash window the docs promise is
-//! "detected and reported".
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

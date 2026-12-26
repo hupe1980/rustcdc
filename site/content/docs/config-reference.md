@@ -2,6 +2,9 @@
 title = "Library configuration reference"
 description = "Every option for embedding rustcdc in Rust: runtime options, PostgreSQL, MySQL, MariaDB, SQL Server and Snowflake sources, checkpoints and metrics."
 weight = 40
+
+[extra]
+seo_title = "Rust CDC library configuration"
 +++
 
 This page lists every option for embedding rustcdc as a Rust library. The server's TOML file is
@@ -215,8 +218,7 @@ let enqueued = runtime
 | In progress | Nothing changes, so a retry is safe |
 | Complete | Read again from the start, with the new request's filter. The rows are delivered again |
 
-One unknown table fails the whole call before anything changes. Requested tables are durable from
-the next checkpoint. Snapshots page by primary key, so a table without one is rejected.
+One unknown table fails the whole call before anything changes. Snapshots page by primary key, so a table without one is rejected.
 
 A request can carry a row filter per table, which overrides `table_conditions` for that table:
 
@@ -262,8 +264,8 @@ let abandoned_tables = runtime.stop_incremental_snapshot().await?;
 | `stop_incremental_snapshot` | Abandons the remaining tables, configured ones included. Request them again to start over |
 
 The live stream continues in all three cases. Pause and resume are idempotent and return the
-previous state. A pause or stop survives a restart once the next checkpoint is written; after a
-crash before that, repeat it.
+previous state. A request, a pause or a stop survives a restart once the next checkpoint is written,
+at the latest by `stop()`; after a crash before that, repeat it.
 
 ### How do I control a running pipeline from another task?
 
@@ -284,9 +286,10 @@ runtime.run_to_completion(shutdown).await?;
 # }
 ```
 
-Commands run **between** polls, so a stalled loop leaves them waiting: wrap a call in
-`tokio::time::timeout` when the caller has a deadline. Dropping the runtime resolves waiting
-commands with an error. `RuntimeControl::incremental_snapshot_state()` never waits and is at most
+The handle answers once the checkpoint holds the change, so `Ok` survives a crash. Commands run
+**between** polls: a stalled loop, or a checkpoint store that is down, leaves them waiting. Wrap a call
+in `tokio::time::timeout` when the caller has a deadline; repeating it is safe. Stopping the runtime or
+reopening the source answers waiting commands with an error. `RuntimeControl::incremental_snapshot_state()` never waits and is at most
 one poll old.
 
 ## Transaction boundaries
@@ -323,8 +326,9 @@ assert!(!caps.handoff);
 assert!(!caps.ddl_capture);
 ```
 
-PostgreSQL, MySQL, MariaDB and SQL Server support `snapshot`, `handoff`, `ddl_capture`, `heartbeat`
-and `schema_introspection`. Configuring `snapshot_tables` with a source that cannot snapshot is
+PostgreSQL, MySQL, MariaDB and SQL Server support `snapshot`, `handoff`, `ddl_capture` and
+`schema_introspection`. `heartbeat` is true for all but SQL Server, whose polls each open a connection of their
+own. Configuring `snapshot_tables` with a source that cannot snapshot is
 rejected at construction.
 
 ## Table filter patterns
@@ -459,6 +463,8 @@ event's position:
 
 - a later update of that column can attach the newer value to the older event;
 - after a later delete the column stays unavailable, never `NULL`;
+- it also stays unavailable while the server does not show the event's own transaction to new reads,
+  as when its commit waits for a synchronous standby. An older value is never filled in;
 - the `before` image is never filled.
 
 ### `wal_transport`
@@ -708,7 +714,7 @@ The form never depends on the value, so use one decoder per source.
 | `auth_mode` | `DatabaseAuthMode` | `Password` | `AwsIamToken` needs TLS |
 | `database` | `String` | required | Database to capture |
 | `server_id` | `u32` | `0`, which is rejected | Unique id among all replication clients. Two clients with one id disconnect each other |
-| `server_flavor` | `ServerFlavor` | `Mysql` | `MariaDb` for MariaDB; `MariaDbSourceConfig` sets it |
+| `server_flavor` | `ServerFlavor` | `Mysql` | `MariaDb` for MariaDB; `MariaDbSourceConfig` sets it. Rust only: a serialised configuration does not contain it |
 | `gtid_mode_enabled` | `bool` | `false` | Resume by GTID set. Needs `gtid_mode = ON`; must be `false` for MariaDB |
 | `binlog_format_check` | `bool` | `true` | Check `binlog_format = ROW` before streaming |
 | `table_include_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to capture |
@@ -800,7 +806,6 @@ are not MySQL GTID sets. Verify binlog continuity before switching servers.
 | `table_exclude_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to leave out |
 | `transport` | `TransportConfig` | TLS | |
 | `conn_timeout_secs` | `u64` | 30 | 1–300 |
-| `prereq_pool_size` | `usize` | 4 | Connections for prerequisite checks, 1–64 |
 | `stream_poll_interval_ms` | `u64` | 5 000 | 1–60 000. Bounds the latency, see below |
 | `max_events_per_poll` | `usize` | 10 000 | 1–100 000, per **capture instance** |
 
@@ -840,9 +845,9 @@ runtime.register_source(Box::new(SnowflakeSource::new(snowflake_config, executor
 | `database` | `String` | required | Database with the tables |
 | `schema` | `String` | required | Schema with the tables |
 | `tables` | `Vec<String>` | required | Table names within `schema`, at least one. Each needs `CHANGE_TRACKING = TRUE` |
-| `primary_keys` | `HashMap<String, Vec<String>>` | `{}` | Key columns per table. Required for a snapshot; without them events carry no key |
+| `primary_keys` | `HashMap<String, Vec<String>>` | `{}` | Key columns per table. Required for a snapshot, as `NUMBER` or text; without them events carry no key |
 | `append_only` | `bool` | `false` | Cheaper, but updates and deletes are silently absent |
-| `poll_interval_ms` | `u64` | 30 000 | Shortest time between two reads. Must be > 0. See below |
+| `poll_interval_ms` | `u64` | 30 000 | Width of a window: how often changes are read. Must be > 0. See below |
 | `max_events_per_poll` | `usize` | 10 000 | Logs a warning past this; it does not truncate |
 | `snapshot_chunk_size` | `usize` | 10 000 | Rows per snapshot chunk |
 | `table_include_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to capture. Other tables are not queried |

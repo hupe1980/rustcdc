@@ -595,15 +595,13 @@ worst_repeated_critical_group_regression() {
 # A ceiling per benchmark, in nanoseconds. No baseline, no cache, no comparison against
 # another run — just "this must still finish in roughly the time it always has".
 #
-# Not a percentage against an earlier run: shared CI runners differ, and `snapshot_10k_rows`
+# Not a percentage against an earlier run: shared CI runners differ, and one benchmark
 # measured 229 µs and 636 µs on one laptop at the same commit. The ceilings are roughly 20x the
 # median on a developer laptop, so they catch an order of magnitude (an accidental O(n^2), a
 # lock held across an await, a rebuild per row) and nothing subtler.
 bench_budget_ns() {
   case "$1" in
-    quality_perf/quality_gates/snapshot_10k_rows)        echo 5000000 ;;   # 229-636 µs measured
-    quality_perf/quality_gates/stream_1k_events_target)  echo 15000000 ;;  # 518-694 µs
-    cdc_perf/quality_gates/snapshot_10k_rows)            echo 5000000 ;;   # 224-245 µs
+    quality_perf/quality_gates/stream_1k_events_target)  echo 15000000 ;;  # 518-694 µs measured
     cdc_perf/quality_gates/stream_1k_events_target)      echo 15000000 ;;  # 609-692 µs
     cdc_perf/wasm_transform/pass_through_single_event)   echo 50000 ;;     # 1.67 µs
     cdc_perf/wasm_transform/pass_through_100_events)     echo 4000000 ;;   # 170 µs
@@ -687,7 +685,7 @@ for bench in "${gated_benches[@]}"; do
   # A commit cannot regress against itself. When the baseline was bootstrapped in this
   # run there is no earlier commit in the comparison, so every delta is this machine's
   # run-to-run variance — and that variance is not random: measured locally, the
-  # bootstrap pass is consistently the fastest, and `snapshot_10k_rows` then "regressed"
+  # bootstrap pass is consistently the fastest, and a benchmark then "regressed"
   # in 3 of 3 confirmation runs against itself. Enforcing that would fail every release
   # for a drift the gate itself created.
   #

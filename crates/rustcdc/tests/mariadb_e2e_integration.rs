@@ -713,3 +713,125 @@ async fn mariadb_incremental_snapshot_reads_every_row_after_a_write() -> rustcdc
     assert_eq!(ids.len(), 5, "every row must be read: {ids:?}");
     Ok(())
 }
+
+/// A server that keeps the temporal format of MariaDB 5.3. Its binlog holds hours and sign of a
+/// `TIME` in decimal digits, and leaves out how many digits of a fraction a column has.
+#[tokio::test]
+async fn mariadb_old_temporal_columns_are_read_or_refused() -> rustcdc::Result<()> {
+    install_rustls_provider();
+    if std::env::var("CDC_RS_RUN_DOCKER_TESTS").as_deref() != Ok("1") {
+        eprintln!("skipping mariadb old temporal test (set CDC_RS_RUN_DOCKER_TESTS=1)");
+        return Ok(());
+    }
+    let container = GenericImage::new("mariadb", matrix::full(matrix::Engine::Mariadb))
+        .with_exposed_port(3306.tcp())
+        .with_wait_for(WaitFor::message_on_stderr("ready for connections"))
+        .with_cmd(vec![
+            "--log-bin=mysql-bin",
+            "--binlog-format=ROW",
+            "--binlog-row-metadata=FULL",
+            "--binlog-row-image=FULL",
+            "--server-id=1",
+            "--mysql56-temporal-format=OFF",
+        ])
+        .with_env_var("MYSQL_ROOT_PASSWORD", "rootpass")
+        .with_env_var("MYSQL_DATABASE", "cdc")
+        .start()
+        .await
+        .map_err(|error| rustcdc::Error::SourceError(error.to_string()))?;
+    let host = container
+        .get_host()
+        .await
+        .map_err(|error| rustcdc::Error::SourceError(error.to_string()))?
+        .to_string();
+    let port = container
+        .get_host_port_ipv4(3306.tcp())
+        .await
+        .map_err(|error| rustcdc::Error::SourceError(error.to_string()))?;
+    let admin_pool =
+        connect_admin_pool(&format!("mysql://root:rootpass@{host}:{port}/cdc")).await?;
+    let run = async |statement: &'static str| {
+        sqlx::query(statement)
+            .execute(&admin_pool)
+            .await
+            .map(|_| ())
+            .map_err(|error| rustcdc::Error::SourceError(error.to_string()))
+    };
+    run("CREATE TABLE plain (id INT PRIMARY KEY, a TIME, b TIME, c DATETIME)").await?;
+    run("CREATE TABLE fraction (id INT PRIMARY KEY, a TIME(3), b INT)").await?;
+
+    let config = |exclude: &[&str]| {
+        MariaDbSourceConfig::new(MysqlSourceConfig {
+            host: host.clone(),
+            port,
+            user: "root".to_string(),
+            password: "rootpass".to_string().into(),
+            database: "cdc".to_string(),
+            server_id: 311,
+            gtid_mode_enabled: false,
+            transport: TransportConfig::plaintext(),
+            stream_poll_interval_ms: 50,
+            table_exclude_list: exclude.iter().map(|table| (*table).to_string()).collect(),
+            ..Default::default()
+        })
+        .into_inner()
+    };
+
+    let mut connection = MariaDbConnection::new(config(&[]));
+    connection.connect().await?;
+    let refused = connection
+        .start_stream(None)
+        .await
+        .err()
+        .expect("the width of `a` is unknown")
+        .to_string();
+    assert!(
+        refused.contains("column 'a' of `cdc`.`fraction`"),
+        "{refused}"
+    );
+    connection.close().await;
+
+    let mut connection = MariaDbConnection::new(config(&["cdc.fraction"]));
+    connection.connect().await?;
+    let mut stream = connection.start_stream(None).await?;
+    run("INSERT INTO plain VALUES (1, '-838:59:58', '300:01:02', '2024-01-02 03:04:05')").await?;
+    let mut row = None;
+    for _ in 0..100 {
+        if let Some(event) = stream.next_events(250).await?.into_iter().next() {
+            row = event.after;
+            break;
+        }
+    }
+    let row = row.expect("the insert");
+    assert_eq!(row["a"], "-838:59:58");
+    assert_eq!(row["b"], "300:01:02");
+    assert_eq!(row["c"], "2024-01-02T03:04:05");
+
+    // Values whose wrong widths add up to the right one: only the declaration gives them away.
+    run("CREATE TABLE later (id INT PRIMARY KEY, a TIME(2), b DATETIME(3))").await?;
+    run("INSERT INTO later VALUES (1, '12:34:56.78', '2024-01-02 03:04:05.678')").await?;
+    let mut refused = None;
+    for _ in 0..100 {
+        match stream.next_events(250).await {
+            Ok(events) => assert!(events.iter().all(|event| event.op.is_schema_change())),
+            Err(error) => {
+                refused = Some(error.to_string());
+                break;
+            }
+        }
+    }
+    let refused = refused.expect("the row was misread");
+    assert!(refused.contains("column 'a' of `cdc`.`later`"), "{refused}");
+    run("DROP TABLE later").await?;
+    drop(stream);
+    connection.close().await;
+
+    // What the refusal advises.
+    run("SET GLOBAL mysql56_temporal_format = ON").await?;
+    run("ALTER TABLE fraction FORCE").await?;
+    let mut connection = MariaDbConnection::new(config(&[]));
+    connection.connect().await?;
+    connection.start_stream(None).await?;
+    connection.close().await;
+    Ok(())
+}

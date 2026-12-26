@@ -18,6 +18,8 @@ struct ScriptedExecutor {
     /// Result sets for non-clock statements, consumed in order.
     responses: Mutex<Vec<Result<SnowflakeResultSet>>>,
     statements: Mutex<Vec<String>>,
+    /// The catalog's type for every key column; `NUMBER` when unset.
+    key_type: Option<&'static str>,
 }
 
 impl ScriptedExecutor {
@@ -26,6 +28,7 @@ impl ScriptedExecutor {
             clock: Mutex::new(clock),
             responses: Mutex::new(responses),
             statements: Mutex::new(Vec::new()),
+            key_type: None,
         })
     }
 
@@ -52,6 +55,18 @@ impl SnowflakeQueryExecutor for ScriptedExecutor {
             return Ok(SnowflakeResultSet::new(
                 vec!["NOW_NANOS".into()],
                 vec![vec![Some(value.to_string())]],
+            ));
+        }
+
+        if statement.contains("INFORMATION_SCHEMA") {
+            let data_type = self.key_type.unwrap_or("NUMBER");
+            return Ok(SnowflakeResultSet::new(
+                vec![
+                    "TABLE_NAME".into(),
+                    "COLUMN_NAME".into(),
+                    "DATA_TYPE".into(),
+                ],
+                vec![vec![cell("ORDERS"), cell("ID"), cell(data_type)]],
             ));
         }
 
@@ -84,12 +99,10 @@ fn cell(value: &str) -> Option<String> {
 }
 
 #[tokio::test]
-async fn a_window_reads_from_the_committed_end_to_the_servers_current_instant() {
-    // The window contract in one test: the lower bound is the checkpointed position, the
-    // upper bound comes from the *server*, and the position only moves to the upper bound
-    // once the rows have been handed to the caller.
+async fn a_window_reads_its_width_from_the_committed_end() {
+    // The end depends on the start alone, however late the window is read.
     let executor = ScriptedExecutor::new(
-        vec![2_000],
+        vec![9_000],
         vec![Ok(SnowflakeResultSet::new(
             changes_columns(),
             vec![vec![
@@ -102,7 +115,8 @@ async fn a_window_reads_from_the_committed_end_to_the_servers_current_instant() 
         ))],
     );
 
-    let mut stream = SnowflakeStreamHandle::new(config(), executor.clone(), 1_000).expect("stream");
+    let mut stream =
+        SnowflakeStreamHandle::new(config(), executor.clone(), 1_000, 1_000).expect("stream");
     let events = stream.next_events(0).await.expect("poll");
 
     assert_eq!(events.len(), 1);
@@ -128,8 +142,8 @@ async fn consecutive_windows_join_without_a_gap_or_an_overlap() {
         ],
     );
 
-    let config = config().with_poll_interval_ms(1);
-    let mut stream = SnowflakeStreamHandle::new(config, executor.clone(), 1_000).expect("stream");
+    let mut stream =
+        SnowflakeStreamHandle::new(config(), executor.clone(), 1_000, 1_000).expect("stream");
     stream.next_events(0).await.expect("first poll");
     stream.next_events(100).await.expect("second poll");
 
@@ -148,12 +162,13 @@ async fn consecutive_windows_join_without_a_gap_or_an_overlap() {
 }
 
 #[tokio::test]
-async fn a_clock_that_has_not_advanced_yields_nothing_rather_than_a_backwards_window() {
+async fn a_clock_behind_the_position_reads_no_window() {
     // Two polls inside the same nanosecond are possible on a fast loop, and a server whose
     // clock steps back would otherwise produce a window with END before AT — which
     // Snowflake would reject, and which would rewind the position if it did not.
     let executor = ScriptedExecutor::new(vec![500], vec![]);
-    let mut stream = SnowflakeStreamHandle::new(config(), executor.clone(), 1_000).expect("stream");
+    let mut stream =
+        SnowflakeStreamHandle::new(config(), executor.clone(), 1_000, 1_000).expect("stream");
 
     let events = stream.next_events(0).await.expect("poll");
     assert!(events.is_empty());
@@ -205,7 +220,8 @@ async fn the_position_advances_only_after_every_selected_table_has_been_read() {
         ],
     );
 
-    let mut stream = SnowflakeStreamHandle::new(config, executor.clone(), 1_000).expect("stream");
+    let mut stream =
+        SnowflakeStreamHandle::new(config, executor.clone(), 1_000, 1_000).expect("stream");
     let events = stream.next_events(0).await.expect("poll");
 
     assert_eq!(events.len(), 2, "both tables' changes belong to one window");
@@ -235,7 +251,8 @@ async fn an_excluded_table_is_never_queried() {
         vec![2_000],
         vec![Ok(SnowflakeResultSet::new(changes_columns(), vec![]))],
     );
-    let mut stream = SnowflakeStreamHandle::new(config, executor.clone(), 1_000).expect("stream");
+    let mut stream =
+        SnowflakeStreamHandle::new(config, executor.clone(), 1_000, 1_000).expect("stream");
     stream.next_events(0).await.expect("poll");
 
     assert!(
@@ -254,7 +271,7 @@ async fn a_stream_over_no_tables_is_refused_rather_than_polling_forever() {
     config.table_include_list = vec!["other.nothing".into()];
     let executor = ScriptedExecutor::new(vec![1], vec![]);
 
-    let error = SnowflakeStreamHandle::new(config, executor, 0)
+    let error = SnowflakeStreamHandle::new(config, executor, 0, 1_000)
         .expect_err("a stream that can never deliver is a configuration error");
     assert_eq!(error.kind(), crate::core::ErrorKind::Configuration);
 }
@@ -269,7 +286,7 @@ async fn a_retention_failure_is_reported_as_data_loss_not_a_retry() {
             "Time travel data is not available for table ORDERS".into(),
         ))],
     );
-    let mut stream = SnowflakeStreamHandle::new(config(), executor, 1_000).expect("stream");
+    let mut stream = SnowflakeStreamHandle::new(config(), executor, 1_000, 1_000).expect("stream");
 
     let error = stream.next_events(0).await.expect_err("the window is gone");
     let text = error.to_string();
@@ -286,7 +303,7 @@ async fn a_missing_change_tracking_grant_names_the_alter_statement() {
             "Change tracking is not enabled on table 'ORDERS'".into(),
         ))],
     );
-    let mut stream = SnowflakeStreamHandle::new(config(), executor, 1_000).expect("stream");
+    let mut stream = SnowflakeStreamHandle::new(config(), executor, 1_000, 1_000).expect("stream");
 
     let error = stream.next_events(0).await.expect_err("tracking is off");
     assert!(
@@ -411,7 +428,7 @@ async fn resuming_from_another_databases_checkpoint_is_refused() {
     let executor = ScriptedExecutor::new(vec![9_000], vec![]);
     let mut source = SnowflakeSource::new(config(), executor).expect("source");
 
-    let foreign = crate::checkpoint::SnowflakeOffset::new(1_000, "OTHER", "PUBLIC");
+    let foreign = crate::checkpoint::SnowflakeOffset::new(1_000, 1_000, "OTHER", "PUBLIC");
     let error = match source.start_stream(Some(&foreign)).await {
         Err(error) => error,
         Ok(_) => panic!("a checkpoint from a different database is not a resume point"),
@@ -424,7 +441,7 @@ async fn resuming_from_a_checkpoint_opens_the_window_there() {
     let executor = ScriptedExecutor::new(vec![9_000], vec![]);
     let mut source = SnowflakeSource::new(config(), executor).expect("source");
 
-    let saved = crate::checkpoint::SnowflakeOffset::new(1_234, "ANALYTICS", "PUBLIC");
+    let saved = crate::checkpoint::SnowflakeOffset::new(1_234, 1_000, "ANALYTICS", "PUBLIC");
     let stream = source.start_stream(Some(&saved)).await.expect("resumes");
     let offset = stream.position_offset().expect("an offset");
     let read_back =
@@ -537,7 +554,7 @@ async fn save_position_reports_a_monotonic_committed_count() {
         ))],
     );
 
-    let mut stream = SnowflakeStreamHandle::new(config(), executor, 1_000).expect("stream");
+    let mut stream = SnowflakeStreamHandle::new(config(), executor, 1_000, 1_000).expect("stream");
     let events = stream.next_events(0).await.expect("poll");
     assert_eq!(events.len(), 2);
 
@@ -574,8 +591,13 @@ async fn the_event_timestamp_is_the_window_bound_not_the_decode_time() {
         ))],
     );
 
-    let mut stream =
-        SnowflakeStreamHandle::new(config(), executor, 1_700_000_000_000_000_000).expect("stream");
+    let mut stream = SnowflakeStreamHandle::new(
+        config(),
+        executor,
+        1_700_000_000_000_000_000,
+        60_000_000_000,
+    )
+    .expect("stream");
     let events = stream.next_events(0).await.expect("poll");
 
     assert_eq!(
@@ -687,7 +709,7 @@ fn runtime(directory: &std::path::Path, executor: Arc<ScriptedExecutor>) -> crat
         crate::schema_history::InMemorySchemaHistory::default(),
     ))
     .expect("runtime");
-    let config = config().with_poll_interval_ms(1);
+    let config = config().with_poll_interval_ms(30_000);
     runtime.register_source(Box::new(
         SnowflakeSource::new(config, executor).expect("source"),
     ));
@@ -714,7 +736,9 @@ async fn a_restarted_runtime_resumes_at_a_window_bound() {
             .expect("commit");
         drop(first);
 
-        let executor = ScriptedExecutor::new(vec![close + 1], vec![inserts(&[])]);
+        // Long after the crash: the replayed window must not grow up to now, or a row deleted
+        // meanwhile would net to nothing and its delete would never arrive.
+        let executor = ScriptedExecutor::new(vec![close + 3_600_000_000_000], vec![inserts(&[])]);
         let mut second = runtime(directory.path(), executor.clone());
         second
             .start()
@@ -733,6 +757,11 @@ async fn a_restarted_runtime_resumes_at_a_window_bound() {
             )),
             "{committed} of 3 committed: {window}"
         );
+        let ends_at = resumed_at + 30_000_000_000;
+        assert!(
+            window.contains(&format!("END(TIMESTAMP => TO_TIMESTAMP_LTZ({ends_at}, 9))")),
+            "{committed} of 3 committed: {window}"
+        );
     }
 }
 
@@ -740,26 +769,74 @@ async fn a_restarted_runtime_resumes_at_a_window_bound() {
 #[tokio::test]
 async fn every_event_of_a_window_has_its_own_offset() {
     let executor = ScriptedExecutor::new(vec![2_000], vec![inserts(&["1", "2"])]);
-    let mut stream = SnowflakeStreamHandle::new(config(), executor, 1_000).expect("stream");
+    let mut stream = SnowflakeStreamHandle::new(config(), executor, 1_000, 1_000).expect("stream");
     let events = stream.next_events(0).await.expect("poll");
     let offsets: Vec<&str> = events.iter().map(|e| e.source.offset.as_str()).collect();
     assert_eq!(offsets, ["1000-2000:0/2", "1000-2000:1/2"]);
 }
 
-/// Each poll is a billed query per table, so the interval binds however often the caller asks.
+/// Each poll is a billed query per table, so an open window is not asked about before its end.
 #[tokio::test]
-async fn windows_open_no_more_often_than_the_poll_interval() {
-    let executor = ScriptedExecutor::new(vec![2_000, 3_000], vec![inserts(&[]), inserts(&[])]);
-    let config = config().with_poll_interval_ms(300);
-    let mut stream = SnowflakeStreamHandle::new(config, executor.clone(), 1_000).expect("stream");
-    stream.next_events(10).await.expect("the first at once");
-    let first = executor.statements().len();
+async fn an_open_window_is_not_polled_before_it_ends() {
+    let second = 1_000_000_000;
+    let executor = ScriptedExecutor::new(vec![second, 2 * second], vec![inserts(&["1"])]);
+    let mut stream =
+        SnowflakeStreamHandle::new(config(), executor.clone(), second, second / 5).expect("stream");
     for _ in 0..5 {
-        stream.next_events(10).await.expect("not due");
+        assert!(stream.next_events(10).await.expect("open").is_empty());
     }
-    assert_eq!(executor.statements().len(), first);
-    stream.next_events(5_000).await.expect("due");
-    assert_eq!(executor.statements().len(), first * 2);
+    assert_eq!(executor.statements().len(), 1, "the server's time, once");
+    assert_eq!(stream.next_events(5_000).await.expect("over").len(), 1);
+}
+
+/// After an outage every missed window keeps its own bounds, and none waits.
+#[tokio::test]
+async fn missed_windows_are_read_one_after_the_other() {
+    let executor = ScriptedExecutor::new(
+        vec![2_600],
+        vec![inserts(&[]), inserts(&[]), inserts(&["1"])],
+    );
+    let mut stream =
+        SnowflakeStreamHandle::new(config(), executor.clone(), 1_000, 500).expect("stream");
+    for _ in 0..2 {
+        assert!(stream.next_events(0).await.expect("poll").is_empty());
+    }
+    let events = stream.next_events(0).await.expect("poll");
+    assert_eq!(events[0].source.offset, "2000-2500:0/1");
+    assert_eq!(executor.statements().len(), 4, "one time and three windows");
+}
+
+#[tokio::test]
+async fn a_changed_interval_waits_for_a_window_with_events() {
+    let executor = ScriptedExecutor::new(vec![9_000], vec![inserts(&[]), inserts(&["1", "2"])]);
+    let mut stream = SnowflakeStreamHandle::new(config(), executor, 1_000, 500).expect("stream");
+    assert!(stream.next_events(0).await.expect("poll").is_empty());
+    let events = stream.next_events(0).await.expect("poll");
+    assert_eq!(events[0].source.offset, "1500-2000:0/2");
+    let resumed = |event| {
+        let offset = stream.resume_offset_for(event).expect("an offset");
+        let saved = SnowflakeOffset::from_bytes(offset.as_bytes()).expect("offset");
+        (saved.window_end_nanos, saved.window_nanos)
+    };
+    assert_eq!(resumed(&events[0]), (1_500, 500));
+    assert_eq!(resumed(&events[1]), (2_000, 30_000_000_000));
+}
+
+#[tokio::test]
+async fn a_key_whose_text_does_not_compare_as_its_value_is_refused() {
+    for (key_type, usable) in [("DATE", false), ("TIMESTAMP_NTZ", false), ("TEXT", true)] {
+        let executor = Arc::new(ScriptedExecutor {
+            clock: Mutex::new(vec![5_000]),
+            key_type: Some(key_type),
+            ..Default::default()
+        });
+        let mut source = SnowflakeSource::new(config(), executor).expect("source");
+        let started = source.start_snapshot(&[]).await;
+        assert_eq!(started.is_ok(), usable, "{key_type}");
+        if let Err(error) = started {
+            assert!(error.to_string().contains(key_type), "got: {error}");
+        }
+    }
 }
 
 /// A snapshot that stopped half way goes on from its cursor, at the instant it began, and the
@@ -793,7 +870,7 @@ async fn an_interrupted_snapshot_resumes_from_its_checkpoint() {
     let rest = resumed.next_chunk(2).await.expect("chunk");
     assert_eq!(rest.len(), 1);
     assert_eq!(rest[0].source.offset, "5000:2");
-    let statement = &executor.statements()[0];
+    let statement = &executor.statements()[1];
     assert!(
         statement.contains("TO_TIMESTAMP_LTZ(5000, 9)") && statement.contains("> ('2')"),
         "{statement}"

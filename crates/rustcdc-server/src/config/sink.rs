@@ -270,10 +270,6 @@ pub struct SnowflakeSinkConfig {
     #[serde(default = "default_snowflake_batch_max_bytes")]
     pub batch_max_bytes: usize,
 
-    /// Flush after this long even if neither size threshold is reached.
-    #[serde(default = "default_snowflake_batch_max_delay_ms")]
-    pub batch_max_delay_ms: u64,
-
     /// How long `flush()` waits for the committed offset token to reach the batch.
     ///
     /// This is a durability bound, not a latency knob: exceeding it fails the flush, which
@@ -302,9 +298,6 @@ fn default_snowflake_batch_max_rows() -> usize {
 }
 fn default_snowflake_batch_max_bytes() -> usize {
     3 * 1024 * 1024
-}
-fn default_snowflake_batch_max_delay_ms() -> u64 {
-    1_000
 }
 fn default_snowflake_commit_timeout_ms() -> u64 {
     // Deliberately below `runtime.sink_flush_timeout_ms` (60 000) with room for the append
@@ -445,10 +438,6 @@ pub struct ZerobusSinkConfig {
     #[serde(default = "default_zerobus_ack_timeout_ms")]
     pub ack_timeout_ms: u64,
 
-    /// Flush after this long even if nothing else forces one.
-    #[serde(default = "default_zerobus_flush_interval_ms")]
-    pub flush_interval_ms: u64,
-
     /// Let the SDK re-establish a dropped stream and re-send unacknowledged records.
     ///
     /// On by default. The records it replays were never acknowledged, so re-sending them
@@ -481,9 +470,6 @@ fn default_zerobus_max_inflight_records() -> usize {
 }
 fn default_zerobus_ack_timeout_ms() -> u64 {
     45_000
-}
-fn default_zerobus_flush_interval_ms() -> u64 {
-    1_000
 }
 fn default_zerobus_recovery_enabled() -> bool {
     true
@@ -560,10 +546,6 @@ impl ZerobusSinkConfig {
                     .to_string(),
             );
         }
-        if self.flush_interval_ms == 0 {
-            return Err("sink.zerobus.flush_interval_ms must be > 0".to_string());
-        }
-
         Ok(())
     }
 }
@@ -651,10 +633,6 @@ pub struct HttpSinkConfig {
     /// Maximum events per HTTP batch request payload.
     #[serde(default = "default_http_batch_max_events")]
     pub batch_max_events: usize,
-
-    /// Maximum enqueue delay in milliseconds before a pending batch is flushed.
-    #[serde(default = "default_http_batch_max_delay_ms")]
-    pub batch_max_delay_ms: u64,
 
     /// Maximum aggregate bytes buffered in-memory before forcing flush/fail-close.
     #[serde(default = "default_http_max_pending_bytes")]
@@ -787,9 +765,6 @@ impl HttpSinkConfig {
         if self.batch_max_events == 0 {
             return Err("sink.http.batch_max_events must be > 0".to_string());
         }
-        if self.batch_max_delay_ms == 0 {
-            return Err("sink.http.batch_max_delay_ms must be > 0".to_string());
-        }
         if self.max_pending_bytes == 0 {
             return Err("sink.http.max_pending_bytes must be > 0".to_string());
         }
@@ -841,10 +816,6 @@ fn default_http_timeout_ms() -> u64 {
 
 fn default_http_batch_max_events() -> usize {
     256
-}
-
-fn default_http_batch_max_delay_ms() -> u64 {
-    250
 }
 
 fn default_http_max_pending_bytes() -> u64 {
@@ -1519,10 +1490,12 @@ pub enum KafkaSaslMechanism {
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KafkaCompression {
-    #[default]
     None,
     Gzip,
     Snappy,
+    /// The default: change events repeat their field names, so the bytes to send and store
+    /// shrink several times over for little CPU, and every Kafka client since 0.10 reads it.
+    #[default]
     Lz4,
     Zstd,
 }
@@ -1816,7 +1789,7 @@ pub struct KafkaSinkConfig {
     #[serde(default = "default_kafka_max_retries")]
     pub retry_max_attempts: u32,
 
-    /// Message compression applied by the producer.
+    /// Message compression applied by the producer (default `lz4`).
     #[serde(default)]
     pub compression: KafkaCompression,
 
@@ -1828,33 +1801,15 @@ pub struct KafkaSinkConfig {
     #[serde(default)]
     pub compression_level: Option<i32>,
 
-    /// Kafka producer batch target in bytes per partition (default 256 KiB).
+    /// The most a produce batch holds, in bytes per partition (default 1,000,000).
     ///
-    /// Larger batches can reduce requests during bursts and use more memory.
-    /// A flush or the linger deadline can send a smaller batch.
+    /// The flush at the end of each pipeline batch sends what is there, so this decides how
+    /// many requests a large pipeline batch takes. Keep it below the topic's
+    /// `max.message.bytes`, whose default is 1,048,588: a batch above it is refused and sent
+    /// again in smaller requests.
     #[serde(default = "default_kafka_batch_size")]
     #[cfg_attr(test, schemars(range(min = 1, max = KAFKA_PRODUCER_BUFFER_BYTES)))]
     pub batch_size: usize,
-
-    /// How long a partially-filled batch waits for more events (default: `0`).
-    ///
-    /// This is standard Kafka linger: the trade of a bounded latency increase for larger,
-    /// better-compressed batches and fewer round-trips. Up to `max_pipelined_sends`
-    /// records are in flight at once, so a batch fills from concurrent sends and the
-    /// linger is amortised across all of them.
-    ///
-    /// The default remains `0` because it is the lowest-latency setting and CDC consumers
-    /// are usually latency-sensitive; raise it if you have measured that your workload
-    /// prefers throughput.
-    #[serde(default = "default_kafka_linger_ms")]
-    pub linger_ms: u64,
-
-    /// Maximum queued Kafka records awaiting confirmation per sink (default 128).
-    /// At the limit the next send waits for the oldest acknowledgement. A flush
-    /// drains all responses. A delete and its tombstone count separately.
-    /// The preparation queue has its own limit. Neither limit bounds bytes.
-    #[serde(default = "default_kafka_max_pipelined_sends")]
-    pub max_pipelined_sends: usize,
 
     /// Transport-level tuning, shared with the preflight admin client.
     #[serde(default)]
@@ -2066,22 +2021,6 @@ impl KafkaSinkConfig {
 
         if self.retry_max_attempts == 0 {
             return Err("sink.kafka.retry_max_attempts must be > 0".to_string());
-        }
-
-        if self.max_pipelined_sends == 0 {
-            return Err(
-                "sink.kafka.max_pipelined_sends must be > 0; use 1 for one broker \
-                 round-trip per record"
-                    .to_string(),
-            );
-        }
-
-        if self.max_pipelined_sends > KAFKA_MAX_PIPELINED_SENDS_LIMIT {
-            return Err(format!(
-                "sink.kafka.max_pipelined_sends must be <= {KAFKA_MAX_PIPELINED_SENDS_LIMIT}; \
-                 every outstanding send holds its encoded payload in memory, and a window \
-                 this deep already exceeds any useful batch size"
-            ));
         }
 
         self.transport.validate(self.security.protocol)?;
@@ -2415,21 +2354,8 @@ fn default_kafka_delivery_mode() -> KafkaDeliveryMode {
 }
 
 fn default_kafka_batch_size() -> usize {
-    256 * 1024
+    1_000_000
 }
-
-fn default_kafka_linger_ms() -> u64 {
-    0
-}
-
-/// The preparation queue can refill while these confirmations are outstanding.
-fn default_kafka_max_pipelined_sends() -> usize {
-    128
-}
-
-/// A window this deep already exceeds any useful batch size, and every entry is a
-/// retained encoded payload. Past this the setting buys nothing and costs memory.
-pub(crate) const KAFKA_MAX_PIPELINED_SENDS_LIMIT: usize = 100_000;
 
 /// Matches krafka's own default and the Kafka Java client's
 /// `max.in.flight.requests.per.connection`.
@@ -2473,7 +2399,7 @@ pub struct AdminNotificationKafkaConfig {
     #[serde(default = "default_kafka_max_retries")]
     pub retry_max_attempts: u32,
 
-    /// Message compression applied by the producer.
+    /// Message compression applied by the producer (default `lz4`).
     #[serde(default)]
     pub compression: KafkaCompression,
 

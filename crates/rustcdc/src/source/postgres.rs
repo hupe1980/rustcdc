@@ -40,7 +40,7 @@ mod validation;
 mod wire;
 
 // Import decoder types used directly in this module.
-use self::decoder::{PgOutputMessageProvider, PgRelation};
+use self::decoder::PgOutputMessageProvider;
 
 use self::handoff::postgres_handoff_result;
 #[cfg(test)]
@@ -94,10 +94,7 @@ pub struct PostgresStreamHandle {
     source_name: String,
     stream: PostgresStream,
     provider: Box<dyn PgOutputMessageProvider>,
-    relation_map: HashMap<u32, PgRelation>,
-    /// Per relation, the shape its rows carry, rebuilt on each changed `RELATION` message;
-    /// see [`Event::shape`](crate::Event::shape).
-    relation_shapes: HashMap<u32, std::sync::Arc<crate::RowShape>>,
+    relation_map: HashMap<u32, stream_messages::Relation>,
     /// Resolves what a `RELATION` message does not carry. `None` only in unit tests, which
     /// then describe types from the wire OID alone.
     relation_catalog: Option<Box<dyn relation_catalog::RelationCatalog>>,
@@ -161,6 +158,8 @@ pub struct PostgresStreamHandle {
     /// Fingerprint of what this stream captures; see
     /// [`TransactionResume::filter`](crate::checkpoint::TransactionResume::filter).
     capture_filter: String,
+    /// The log its changes are ordered in; `None` when the server does not name its WAL.
+    log_scope: Option<u64>,
     events_polled: u64,
     max_events_per_poll: usize,
     /// Changes requested from the next peek.
@@ -308,7 +307,6 @@ impl PostgresStreamHandle {
             stream,
             provider,
             relation_map: HashMap::new(),
-            relation_shapes: HashMap::new(),
             relation_catalog: None,
             publication_coverage: None,
             type_names: HashMap::new(),
@@ -328,6 +326,7 @@ impl PostgresStreamHandle {
             committed_tx_ends: std::collections::VecDeque::new(),
             pending_resume: None,
             capture_filter: String::new(),
+            log_scope: None,
             events_polled: 0,
             max_events_per_poll: max_events_per_poll.max(1),
             peek_window: max_events_per_poll.max(1),
@@ -360,6 +359,16 @@ impl PostgresStreamHandle {
     ) -> Self {
         self.pending_resume = resume;
         self.capture_filter = capture_filter;
+        self
+    }
+
+    /// Order changes in the WAL `identity` names; see
+    /// [`query_wal_identity`](query::query_wal_identity). After
+    /// [`with_resume_within`](Self::with_resume_within), whose filter is part of the scope.
+    fn with_wal_identity(mut self, identity: Option<String>) -> Self {
+        self.log_scope = identity.map(|identity| {
+            crate::source::stable_hash(&[&[identity, self.capture_filter.clone()]])
+        });
         self
     }
 
@@ -421,12 +430,13 @@ pub struct PostgresSnapshotHandle {
     source_name: String,
     snapshot: PostgresSnapshot,
     tables: Vec<TableSnapshotState>,
+    /// `None` in unit tests alone.
     client: Option<Arc<Client>>,
     transaction_open: bool,
     /// Where the stream must start: at or before every change the snapshot cannot see.
     snapshot_watermark: u64,
-    /// The slot `snapshot_watermark` belongs to; `None` for an offline snapshot.
-    slot_name: Option<String>,
+    /// The slot `snapshot_watermark` belongs to.
+    slot_name: String,
     offset_key: SnapshotOffsetKey,
     /// Holds the exported snapshot every reader transaction imports; `None` once it is gone.
     anchor: Option<snapshot_start::SnapshotAnchor>,
@@ -442,17 +452,17 @@ impl PostgresSnapshotHandle {
         snapshot: PostgresSnapshot,
         tables: Vec<TableSnapshotState>,
         client: Option<Arc<Client>>,
-        transaction_open: bool,
+        slot_name: String,
         snapshot_watermark: u64,
     ) -> Result<Self> {
         Ok(Self {
             source_name,
             snapshot,
             tables,
+            transaction_open: client.is_some(),
             client,
-            transaction_open,
             snapshot_watermark,
-            slot_name: None,
+            slot_name,
             offset_key: SnapshotOffsetKey::generate()?,
             anchor: None,
             current_table: 0,
@@ -472,17 +482,6 @@ impl PostgresSnapshotHandle {
             .iter()
             .map(|table| table.snapshot.clone())
             .collect();
-    }
-
-    fn total_expected_rows(&self) -> u64 {
-        self.tables
-            .iter()
-            .map(|table| table.snapshot.total_rows)
-            .sum()
-    }
-
-    fn has_live_query_tables(&self) -> bool {
-        self.tables.iter().any(|table| table.live_query)
     }
 
     fn decode_pk_cursor(cursor: &str, expected_columns: usize) -> Result<Vec<String>> {
@@ -537,31 +536,15 @@ impl PostgresSnapshotHandle {
             }
 
             table_state.snapshot = saved.clone();
-            if table_state.live_query {
-                if let Some(cursor) = table_state.snapshot.cursor_position.as_deref() {
-                    Self::decode_pk_cursor(cursor, table_state.primary_key_columns.len()).map_err(
-                        |error| {
-                            Error::CheckpointError(format!(
-                                "invalid postgres snapshot cursor for table '{}': {error}",
-                                saved.table
-                            ))
-                        },
-                    )?;
-                }
-                table_state.next_row = 0;
-            } else {
-                table_state.next_row = usize::try_from(saved.rows_processed).map_err(|_| {
-                    Error::CheckpointError(format!(
-                        "rows_processed does not fit into usize for table {}",
-                        saved.table
-                    ))
-                })?;
-                if table_state.next_row > table_state.rows.len() {
-                    return Err(Error::CheckpointError(format!(
-                        "rows_processed exceeds available rows for table {}",
-                        saved.table
-                    )));
-                }
+            if let Some(cursor) = table_state.snapshot.cursor_position.as_deref() {
+                Self::decode_pk_cursor(cursor, table_state.primary_key_columns.len()).map_err(
+                    |error| {
+                        Error::CheckpointError(format!(
+                            "invalid postgres snapshot cursor for table '{}': {error}",
+                            saved.table
+                        ))
+                    },
+                )?;
             }
 
             self.emitted_rows += saved.rows_processed;
@@ -588,130 +571,40 @@ impl PostgresSnapshotHandle {
         Ok(self)
     }
 
-    async fn fetch_live_rows(
-        &self,
-        table: &str,
-        key_columns: &[String],
-        key_types: &[String],
-        cursor: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<(Vec<String>, serde_json::Value)>> {
+    /// Read up to `limit` rows of the current table past its cursor.
+    async fn fetch_rows(&self, limit: usize) -> Result<Vec<(Vec<String>, serde_json::Value)>> {
         let client = self.client.as_ref().ok_or_else(|| {
-            Error::StateError(
-                "postgres snapshot live query requires an active client connection".into(),
+            Error::StateError("postgres snapshot requires an active client connection".into())
+        })?;
+        let table = &self.tables[self.current_table];
+        let cursor = table
+            .snapshot
+            .cursor_position
+            .as_deref()
+            .map(|cursor| Self::decode_pk_cursor(cursor, table.primary_key_columns.len()))
+            .transpose()?;
+        table
+            .source
+            .read_rows(
+                client,
+                &table.snapshot.table,
+                (&table.primary_key_columns, &table.primary_key_types),
+                None,
+                cursor.as_deref(),
+                limit,
             )
-        })?;
-        let (schema, table_name) = parse_table_reference(table)?;
-        let table_ref = qualified_table_name(&schema, &table_name);
-        let limit = i64::try_from(limit).map_err(|_| {
-            Error::SourceError(format!("snapshot chunk size exceeds i64 limit: {limit}"))
-        })?;
-
-        if key_columns.is_empty() || key_types.is_empty() || key_columns.len() != key_types.len() {
-            return Err(Error::SourceError(format!(
-                "missing or invalid primary key metadata for snapshot table '{schema}.{table_name}'"
-            )));
-        }
-
-        let order_expr = key_columns
-            .iter()
-            .map(|column| format!("t.{}", quote_pg_identifier(column)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let key_value_expr = key_columns
-            .iter()
-            .map(|column| format!("t.{}::text", quote_pg_identifier(column)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        // The row payload is built column by column so its text matches what pgoutput
-        // produces on the streaming path. See `query::row_as_text_json`.
-        let all_columns = query::query_all_columns(client, &schema, &table_name).await?;
-        let row_json = query::row_as_text_json(&all_columns);
-
-        let rows = if let Some(last_pk_cursor) = cursor {
-            let key_values =
-                Self::decode_pk_cursor(last_pk_cursor, key_columns.len()).map_err(|error| {
-                    Error::SourceError(format!(
-                        "invalid snapshot cursor for table '{table}': {error}"
-                    ))
-                })?;
-
-            // Bind snapshot keyset cursor values as text and cast inside SQL.
-            // This keeps checkpoint cursor encoding stable across restarts while
-            // avoiding driver-side serialization mismatches for typed PK columns.
-            let predicate_expr = key_types
-                .iter()
-                .enumerate()
-                .map(|(index, pg_type)| format!("${}::text::{pg_type}", index + 1))
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            let query = format!(
-                "SELECT ARRAY[{key_value_expr}], {row_json} \
-                 FROM {table_ref} t \
-                 WHERE ({order_expr}) > ({predicate_expr}) \
-                 ORDER BY {order_expr} \
-                 LIMIT ${}",
-                key_columns.len() + 1,
-            );
-
-            let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-                Vec::with_capacity(key_values.len() + 1);
-            for value in &key_values {
-                params.push(value as &(dyn tokio_postgres::types::ToSql + Sync));
-            }
-            params.push(&limit as &(dyn tokio_postgres::types::ToSql + Sync));
-
-            client
-                .query(&query, &params)
-                .await
-                .map_err(PgError::from).map_err(|error| {
-                    Error::SourceError(format!(
-                        "failed fetching snapshot rows for table '{schema}.{table_name}' after cursor {last_pk_cursor}: {error}"
-                    ))
-                })?
-        } else {
-            let query = format!(
-                "SELECT ARRAY[{key_value_expr}], {row_json} \
-                 FROM {table_ref} t \
-                 ORDER BY {order_expr} \
-                 LIMIT $1"
-            );
-            client
-                .query(&query, &[&limit])
-                .await
-                .map_err(PgError::from)
-                .map_err(|error| {
-                    Error::SourceError(format!(
-                        "failed fetching snapshot rows for table '{schema}.{table_name}': {error}"
-                    ))
-                })?
-        };
-
-        let mut decoded = Vec::with_capacity(rows.len());
-        for row in rows {
-            let key_values: Vec<Option<String>> = row.get(0);
-            let key_values = key_values
-                .into_iter()
-                .map(|value| {
-                    value.ok_or_else(|| {
-                        Error::SourceError(format!(
-                            "primary key column returned null value for table '{schema}.{table_name}'"
-                        ))
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let payload: String = row.get(1);
-            let json = serde_json::from_str(&payload).map_err(|error| {
-                Error::SerializationError(format!(
-                    "failed decoding live snapshot JSON row for table '{schema}.{table_name}': {error}"
-                ))
-            })?;
-            decoded.push((key_values, json));
-        }
-
-        Ok(decoded)
+            .await
     }
+}
+
+/// Say that a snapshot of an inheritance parent leaves its children's rows out.
+fn warn_of_children(table: &str) {
+    tracing::warn!(
+        target: "rustcdc::source::postgres",
+        table,
+        "other tables inherit from this one. Their changes arrive under their own names, so this \
+         table's snapshot reads only its own rows; snapshot the children as tables of their own",
+    );
 }
 
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
@@ -775,9 +668,8 @@ pub struct PostgresSourceConfig {
     /// When no committed events are delivered (e.g., during bursts of rolled-back
     /// transactions or when the upstream database is idle), the replication slot's
     /// `confirmed_flush_lsn` stays pinned and PostgreSQL cannot recycle WAL segments.
-    /// Setting this interval causes the connector to periodically call
-    /// `pg_replication_slot_advance(pg_current_wal_lsn())` when no events have
-    /// been observed for the configured duration.
+    /// After this long without one the connector confirms how far the server has read, and
+    /// never past a change that has not been delivered.
     ///
     /// - Set to `0` to disable idle advances (not recommended for long-lived streams).
     /// - Default: 30 000 ms.
@@ -832,7 +724,10 @@ pub struct PostgresSourceConfig {
     /// **Limits:** the value is read *now*, not at the event's LSN. The window is narrow —
     /// PostgreSQL omits the value precisely because the statement did not modify it — but a
     /// later `UPDATE` to that column can attach a newer value to this event, and a later
-    /// `DELETE` leaves the columns absent. Holes in the `before` image are never filled.
+    /// `DELETE` leaves the columns absent. They also stay absent when the server does not show
+    /// the event's own transaction to a new read yet, as while its commit waits for a
+    /// synchronous standby; an older value is never attached. Holes in the `before` image are
+    /// never filled.
     ///
     /// Default: `false`.
     #[serde(default)]
@@ -1252,8 +1147,15 @@ impl PostgresConnection {
         let resume_state = crate::source::incremental_snapshot_state_from_offset(resume_from);
         let inner = start_postgres_stream(self, resume_from).await?;
         let source_name = self.source_type().to_string();
-        let handle =
-            incremental_snapshot::start(inner, client, config, source_name, resume_state).await?;
+        let handle = incremental_snapshot::start(
+            inner,
+            client,
+            self.config.publication_name.clone(),
+            config,
+            source_name,
+            resume_state,
+        )
+        .await?;
         Ok(Box::new(handle))
     }
 
@@ -1367,11 +1269,8 @@ impl Source for PostgresConnection {
             snapshot_checkpoint_resume: true,
             handoff: true,
             ddl_capture: true,
-            // heartbeat = false: the SELECT 1 keepalive prevents TCP idle-timeout
-            // but does NOT send a pgoutput StandbyStatusUpdate to the primary.
-            // WAL keepalive is handled instead by the idle_advance mechanism
-            // (slot_idle_advance_interval_ms) which periodically calls
-            // pg_replication_slot_advance(pg_current_wal_lsn()).
+            // It means heartbeat *events*, and this connector emits none; an idle slot is
+            // moved by `slot_idle_advance_interval_ms` instead.
             heartbeat: false,
             tls: cfg!(feature = "tls"),
             schema_introspection: true,
@@ -1402,7 +1301,7 @@ impl SnapshotHandle for PostgresSnapshotHandle {
     fn stream_start(&self) -> Option<Box<dyn Offset>> {
         Some(Box::new(PostgresOffset::new(
             self.snapshot_watermark,
-            self.slot_name.clone()?,
+            self.slot_name.clone(),
         )))
     }
 }
@@ -1481,6 +1380,7 @@ impl StreamHandle for PostgresStreamHandle {
                         self.peek_window = shrunk;
                     }
                 }
+                decoder::PollOutcome::Unconfirmed => {}
                 decoder::PollOutcome::Data(_) => {
                     // Recover toward the configured ceiling so a transient load spike does
                     // not permanently cap throughput.
@@ -1492,7 +1392,7 @@ impl StreamHandle for PostgresStreamHandle {
                     }
                 }
             }
-            // Only a *completed* poll that returned nothing proves the slot is caught
+            // Only a *completed* poll the slot had nothing for proves it is caught
             // up. A timed-out poll means the opposite — there is more backlog than
             // could be decoded in the budget — so it must never reach the idle branch.
             let slot_is_caught_up = poll_outcome.is_caught_up();
@@ -1698,6 +1598,11 @@ impl StreamHandle for PostgresStreamHandle {
         self.last_slot_state.as_ref()?.decoding
     }
 
+    fn confirms_at_once(&self) -> bool {
+        // The provider that does not wait on a socket is the one that peeks.
+        !self.provider.waits_for_data()
+    }
+
     fn streamed_transactions(&self) -> Option<crate::core::StreamedTransactions> {
         self.provider.streamed_transactions()
     }
@@ -1711,10 +1616,6 @@ impl Drop for PostgresStreamHandle {
 
 fn parse_table_reference(table: &str) -> Result<(String, String)> {
     parser::parse_table_reference(table)
-}
-
-fn quote_pg_identifier(identifier: &str) -> String {
-    parser::quote_pg_identifier(identifier)
 }
 
 fn qualified_table_name(schema: &str, table: &str) -> String {
@@ -2295,7 +2196,10 @@ mod tests {
     }
 
     fn xlog(lsn: u64, data: Vec<u8>) -> PgOutputXLogData {
-        PgOutputXLogData { lsn, data }
+        PgOutputXLogData {
+            lsn,
+            data: data.into(),
+        }
     }
 
     /// Row events only, with the schema-change events a changed `RELATION` emits filtered out.
@@ -2999,10 +2903,13 @@ mod tests {
 
             assert_eq!(events[0].unavailable_columns, vec!["big".to_string()]);
             assert!(
-                matches!(events[0].row_write(), crate::core::RowWrite::Merge { .. }),
+                events[0]
+                    .row_writes()
+                    .unwrap()
+                    .all(|write| write.is_partial()),
                 "an unchanged-TOAST update must still merge; it wrote nothing when the \
                  unavailable column was treated as part of the key: {:?}",
-                events[0].row_write()
+                events[0].after
             );
         }
 
@@ -3205,9 +3112,7 @@ mod tests {
         let data = build_commit(900, 1000, 0);
         match decode_pgoutput_message(&data).unwrap() {
             PgOutputMessage::Commit(c) => {
-                assert_eq!(c.commit_lsn, 900);
                 assert_eq!(c.end_lsn, 1000);
-                assert_eq!(c.flags, 0);
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -4009,6 +3914,72 @@ mod tests {
         assert_eq!(second[0].table, "items");
     }
 
+    /// Nothing says what became of the first transaction, so its rows are neither delivered nor
+    /// dropped: the stream ends and the slot sends them again.
+    #[tokio::test]
+    async fn a_begin_inside_an_open_transaction_ends_the_stream() {
+        const OID: u32 = 5;
+        let provider = MockPgOutputProvider::new(vec![vec![
+            xlog(100, build_begin(200, 0, 10)),
+            xlog(100, build_relation(OID, "public", "items", &[("id", true)])),
+            xlog(150, build_insert(OID, &[Some("1")])),
+            xlog(250, build_begin(300, 0, 11)),
+            xlog(280, build_insert(OID, &[Some("2")])),
+            xlog(300, build_commit(300, 350, 0)),
+        ]]);
+        let mut handle = make_stream_handle(0, provider);
+        let error = handle
+            .next_events(50)
+            .await
+            .expect_err("row 1 is unaccounted for");
+        assert!(error.to_string().contains("transaction 10"), "{error}");
+    }
+
+    /// Everything kept per relation follows its latest `RELATION`, inside a batch as well.
+    #[tokio::test]
+    async fn an_alter_table_in_mid_stream_changes_the_rows_after_it() {
+        const OID: u32 = 5;
+        let before = [("id", true), ("note", false)];
+        let after = [("id", false), ("note", false), ("code", true)];
+        let provider = MockPgOutputProvider::new(vec![vec![
+            xlog(100, build_begin(200, 0, 10)),
+            xlog(100, build_relation(OID, "public", "items", &before)),
+            xlog(150, build_insert(OID, &[Some("1"), Some("a")])),
+            xlog(200, build_commit(200, 250, 0)),
+            xlog(250, build_begin(400, 0, 11)),
+            xlog(250, build_relation(OID, "app", "goods", &after)),
+            xlog(300, build_insert(OID, &[Some("2"), Some("b"), Some("c")])),
+            xlog(400, build_commit(400, 450, 0)),
+        ]]);
+        let mut handle = make_stream_handle(0, provider);
+        let rows = rows_only(handle.next_events(50).await.unwrap());
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.qualified_table_name(),
+                    row.primary_key.clone().unwrap(),
+                    row.after.clone().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    "public.items".to_string(),
+                    vec!["id".to_string()],
+                    serde_json::json!({"id": "1", "note": "a"}),
+                ),
+                (
+                    "app.goods".to_string(),
+                    vec!["code".to_string()],
+                    serde_json::json!({"id": "2", "note": "b", "code": "c"}),
+                ),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn stream_schema_qualified_table_name() {
         const OID: u32 = 7;
@@ -4125,7 +4096,10 @@ mod tests {
             "a filled column is not unavailable: {:?}",
             event.unavailable_columns
         );
-        assert!(matches!(event.row_write(), RowWrite::Replace { .. }));
+        assert!(matches!(
+            event.row_writes().unwrap().next(),
+            Some(RowWrite::Replace { .. })
+        ));
         event.validate().unwrap();
     }
 
@@ -5087,105 +5061,6 @@ mod tests {
             .expect("origin = any works everywhere");
     }
 
-    #[tokio::test]
-    async fn snapshot_handle_chunks_rows_and_finishes_consistently() {
-        let snapshot = super::PostgresSnapshot {
-            tables: vec![TableSnapshot {
-                table: "users".into(),
-                total_rows: 3,
-                rows_processed: 0,
-                cursor_position: None,
-                is_complete: false,
-            }],
-            snapshot_id: "snap-1".into(),
-            snapshot_start_ts: 1,
-            snapshot_end_ts: 0,
-        };
-        let mut handle = PostgresSnapshotHandle::new(
-            "postgres".into(),
-            snapshot,
-            vec![TableSnapshotState {
-                snapshot: TableSnapshot {
-                    table: "users".into(),
-                    total_rows: 3,
-                    rows_processed: 0,
-                    cursor_position: None,
-                    is_complete: false,
-                },
-                rows: vec![
-                    serde_json::json!({"id": 1}),
-                    serde_json::json!({"id": 2}),
-                    serde_json::json!({"id": 3}),
-                ],
-                next_row: 0,
-                live_query: false,
-                primary_key_columns: vec![],
-                primary_key_types: vec![],
-                catalog_columns: Vec::new(),
-                shape: None,
-            }],
-            None,
-            false,
-            0,
-        )
-        .unwrap();
-
-        let first = handle.next_chunk(2).await.unwrap();
-        assert_eq!(first.len(), 2);
-        let second = handle.next_chunk(2).await.unwrap();
-        assert_eq!(second.len(), 1);
-        let none = handle.next_chunk(2).await.unwrap();
-        assert!(none.is_empty());
-
-        let end = handle.finish().await.unwrap();
-        assert!(end.snapshot_end_ts > 0);
-    }
-
-    #[tokio::test]
-    async fn snapshot_checkpoint_persists_cursor_state() {
-        let snapshot = super::PostgresSnapshot {
-            tables: vec![TableSnapshot {
-                table: "users".into(),
-                total_rows: 1,
-                rows_processed: 0,
-                cursor_position: None,
-                is_complete: false,
-            }],
-            snapshot_id: "snap-1".into(),
-            snapshot_start_ts: 1,
-            snapshot_end_ts: 0,
-        };
-        let mut handle = PostgresSnapshotHandle::new(
-            "postgres".into(),
-            snapshot,
-            vec![TableSnapshotState {
-                snapshot: TableSnapshot {
-                    table: "users".into(),
-                    total_rows: 1,
-                    rows_processed: 0,
-                    cursor_position: None,
-                    is_complete: false,
-                },
-                rows: vec![serde_json::json!({"id": 1})],
-                next_row: 0,
-                live_query: false,
-                primary_key_columns: vec![],
-                primary_key_types: vec![],
-                catalog_columns: Vec::new(),
-                shape: None,
-            }],
-            None,
-            false,
-            0,
-        )
-        .unwrap();
-
-        handle.next_chunk(1).await.unwrap();
-        let mut checkpoint = InMemoryCheckpoint::default();
-        handle.checkpoint(&mut checkpoint, 7).await.unwrap();
-        assert!(checkpoint.load().await.unwrap().is_some());
-    }
-
     /// The offset outlives any transform that masks the key, and a row read again after a
     /// restart must carry the one it had.
     #[tokio::test]
@@ -5206,31 +5081,37 @@ mod tests {
             };
             let state = TableSnapshotState {
                 snapshot: table,
-                rows: vec![
-                    serde_json::json!({"email": "a@secret"}),
-                    serde_json::json!({"email": "b@secret"}),
-                ],
-                next_row: 0,
-                live_query: false,
+                source: Default::default(),
                 primary_key_columns: vec!["email".into()],
                 primary_key_types: vec!["text".into()],
-                catalog_columns: Vec::new(),
                 shape: None,
             };
-            PostgresSnapshotHandle::new("postgres".into(), snapshot, vec![state], None, false, 0)
-                .unwrap()
+            PostgresSnapshotHandle::new(
+                "postgres".into(),
+                snapshot,
+                vec![state],
+                None,
+                "slot".into(),
+                0,
+            )
+            .unwrap()
         }
+        let rows = || {
+            ["a@secret", "b@secret"]
+                .map(|email| (vec![email.to_string()], serde_json::json!({"email": email})))
+                .to_vec()
+        };
 
         let mut first = handle();
         let mut checkpoint = InMemoryCheckpoint::default();
         first.checkpoint(&mut checkpoint, 0).await.unwrap();
-        let read = first.next_chunk(10).await.unwrap();
+        let read = super::snapshot_chunk::record_rows(&mut first, rows()).unwrap();
         assert_eq!(read.len(), 2);
         assert_ne!(read[0].source.offset, read[1].source.offset);
 
         let saved = checkpoint.load().await.unwrap().unwrap().encode().unwrap();
         let mut resumed = handle().resume_from_checkpoint_payload(&saved).unwrap();
-        let again = resumed.next_chunk(10).await.unwrap();
+        let again = super::snapshot_chunk::record_rows(&mut resumed, rows()).unwrap();
         for (before, after) in read.iter().zip(&again) {
             assert_eq!(before.source.offset, after.source.offset);
             assert!(
@@ -5275,16 +5156,13 @@ mod tests {
                     cursor_position: None,
                     is_complete: false,
                 },
-                rows: vec![],
-                next_row: 0,
-                live_query: true,
+                source: Default::default(),
                 primary_key_columns: vec!["id".into()],
                 primary_key_types: vec!["bigint".into()],
-                catalog_columns: Vec::new(),
                 shape: None,
             }],
             None,
-            false,
+            "slot".into(),
             0,
         )
         .unwrap();
@@ -5319,151 +5197,6 @@ mod tests {
             }
             other => panic!("unexpected error: {other}"),
         }
-    }
-
-    #[tokio::test]
-    async fn snapshot_empty_table_emits_no_rows() {
-        let snapshot = super::PostgresSnapshot {
-            tables: vec![TableSnapshot {
-                table: "users".into(),
-                total_rows: 0,
-                rows_processed: 0,
-                cursor_position: None,
-                is_complete: true,
-            }],
-            snapshot_id: "snap-1".into(),
-            snapshot_start_ts: 1,
-            snapshot_end_ts: 1,
-        };
-        let mut handle = PostgresSnapshotHandle::new(
-            "postgres".into(),
-            snapshot,
-            vec![TableSnapshotState {
-                snapshot: TableSnapshot {
-                    table: "users".into(),
-                    total_rows: 0,
-                    rows_processed: 0,
-                    cursor_position: None,
-                    is_complete: true,
-                },
-                rows: vec![],
-                next_row: 0,
-                live_query: false,
-                primary_key_columns: vec![],
-                primary_key_types: vec![],
-                catalog_columns: Vec::new(),
-                shape: None,
-            }],
-            None,
-            false,
-            0,
-        )
-        .unwrap();
-
-        assert!(handle.next_chunk(10).await.unwrap().is_empty());
-        assert!(handle.finish().await.unwrap().snapshot_end_ts > 0);
-    }
-
-    #[tokio::test]
-    async fn snapshot_offsets_do_not_repeat_across_chunks() {
-        let snapshot = super::PostgresSnapshot {
-            tables: vec![TableSnapshot {
-                table: "users".into(),
-                total_rows: 4,
-                rows_processed: 0,
-                cursor_position: None,
-                is_complete: false,
-            }],
-            snapshot_id: "snap-1".into(),
-            snapshot_start_ts: 1,
-            snapshot_end_ts: 0,
-        };
-        let mut handle = PostgresSnapshotHandle::new(
-            "postgres".into(),
-            snapshot,
-            vec![TableSnapshotState {
-                snapshot: TableSnapshot {
-                    table: "users".into(),
-                    total_rows: 4,
-                    rows_processed: 0,
-                    cursor_position: None,
-                    is_complete: false,
-                },
-                rows: vec![
-                    serde_json::json!({"id": 1}),
-                    serde_json::json!({"id": 2}),
-                    serde_json::json!({"id": 3}),
-                    serde_json::json!({"id": 4}),
-                ],
-                next_row: 0,
-                live_query: false,
-                primary_key_columns: vec![],
-                primary_key_types: vec![],
-                catalog_columns: Vec::new(),
-                shape: None,
-            }],
-            None,
-            false,
-            0,
-        )
-        .unwrap();
-
-        let mut seen = std::collections::HashSet::new();
-        for chunk in [2_usize, 1_usize, 10_usize] {
-            for event in handle.next_chunk(chunk).await.unwrap() {
-                assert!(seen.insert(event.source.offset));
-            }
-        }
-        assert_eq!(seen.len(), 4);
-        assert!(handle.finish().await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn snapshot_finish_allows_row_count_drift_for_live_query_tables() {
-        let snapshot = super::PostgresSnapshot {
-            tables: vec![TableSnapshot {
-                table: "users".into(),
-                total_rows: 10,
-                rows_processed: 0,
-                cursor_position: None,
-                is_complete: false,
-            }],
-            snapshot_id: "snap-1".into(),
-            snapshot_start_ts: 1,
-            snapshot_end_ts: 0,
-        };
-        let mut handle = PostgresSnapshotHandle::new(
-            "postgres".into(),
-            snapshot,
-            vec![TableSnapshotState {
-                snapshot: TableSnapshot {
-                    table: "users".into(),
-                    total_rows: 10,
-                    rows_processed: 0,
-                    cursor_position: None,
-                    is_complete: false,
-                },
-                rows: vec![
-                    serde_json::json!({"id": 1}),
-                    serde_json::json!({"id": 2}),
-                    serde_json::json!({"id": 3}),
-                ],
-                next_row: 0,
-                live_query: true,
-                primary_key_columns: vec!["id".into()],
-                primary_key_types: vec!["bigint".into()],
-                catalog_columns: Vec::new(),
-                shape: None,
-            }],
-            None,
-            false,
-            0,
-        )
-        .unwrap();
-
-        let events = handle.next_chunk(10).await.unwrap();
-        assert_eq!(events.len(), 3);
-        assert!(handle.finish().await.is_ok());
     }
 
     #[test]

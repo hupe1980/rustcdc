@@ -2,6 +2,9 @@
 title = "API guide"
 description = "The rustcdc Rust API by task: run CdcRuntime, read events and partial rows, acknowledge batches, snapshot tables, transform events and use schema registries."
 weight = 30
+
+[extra]
+seo_title = "Rust CDC API guide"
 +++
 
 The rustcdc library API centres on four types: `RuntimeConfig` builds a runtime, `CdcRuntime`
@@ -153,7 +156,8 @@ fn as_i64(value: Option<&Value>) -> Option<i64> {
 ### Partial payloads — read this before writing a sink
 
 Some events do not carry a complete row. Writing one as if it were complete puts `NULL` into
-columns that never changed. Use `Event::row_write()` instead of reading `after`:
+columns that never changed. Use `Event::row_writes()` instead of reading `after`. It
+returns the writes to make, in order:
 
 ```rust
 use rustcdc::{Event, RowWrite};
@@ -165,28 +169,47 @@ use rustcdc::{Event, RowWrite};
 #     fn truncate(&self) {}
 # }
 # fn log_unwritable(_reason: rustcdc::NoRowWrite) {}
-# fn example(event: &Event, sink: &Sink) {
-match event.row_write() {
-    // Complete row: write every column.
-    RowWrite::Replace { key, row } => sink.replace(key, row),
-    // Incomplete row: `UPDATE ... SET <columns> WHERE <key>`, never a full upsert.
-    RowWrite::Merge { key, columns, .. } => sink.update_only(key, columns),
-    RowWrite::Delete { key } => sink.delete(key),
-    RowWrite::Truncate => sink.truncate(),
-    // DDL, a message, or no usable primary key.
-    RowWrite::None { reason } => log_unwritable(reason),
-    _ => {}
+# fn example(event: &Event, sink: &Sink) -> rustcdc::Result<()> {
+for write in event.row_writes()? {
+    match write {
+        // Complete row: write every column.
+        RowWrite::Replace { key, row } => sink.replace(key, &row),
+        // Incomplete row: `UPDATE ... SET <columns> WHERE <key>`, never a full upsert.
+        RowWrite::Merge { key, columns, .. } => sink.update_only(key, columns),
+        RowWrite::Delete { key } => sink.delete(key),
+        RowWrite::Truncate => sink.truncate(),
+        // DDL, a message, or no usable primary key.
+        RowWrite::None { reason } => log_unwritable(reason),
+        _ => {}
+    }
 }
+# Ok(())
 # }
 ```
 
 `RowWrite::is_partial()` is `true` for exactly `Merge`: branch on it if your sink cannot express a
 partial update.
 
+#### When does the key change?
+
+An update that changes the primary key yields two writes: `Delete` with the old key, then `Replace`
+with the new key and the complete row. Apply both in one transaction where the destination has them.
+
+The key counts as changed only when `before` and `after` both hold every key column and one differs.
+
+If a column is unavailable (see below) and `before` does not have it either, `row_writes()` returns
+a `ValidationError` that names the column. Only the destination's row under the old key still has
+the value, and that row must be deleted. Set `REPLICA IDENTITY FULL` on the table so that updates
+carry every value. The error is
+[about this record](https://docs.rs/rustcdc/latest/rustcdc/core/enum.Error.html#method.is_record_attributable),
+so a dead-letter policy applies to it.
+
+`codec::split_key_change` makes the same decision for a sink that sends encoded events.
+
 #### When is the key missing?
 
 `Event::primary_key_values()`, which also produces message keys, is all-or-nothing: if one key
-column is missing from the row image it returns `None`, and `row_write()` returns
+column is missing from the row image it returns `None`, and `row_writes()` yields
 `RowWrite::None { reason: NoRowWrite::MissingPrimaryKey }`. A truncated composite key would address
 other rows.
 
@@ -490,7 +513,7 @@ impl IncrementalSnapshotBackend for MyBackend {
 
     async fn current_position(&mut self) -> Result<u64> {
         # unimplemented!()
-        // The log's current head. Called twice per chunk.
+        // The log's current head. Called at least twice per chunk.
     }
 
     async fn fetch_chunk(
@@ -500,7 +523,7 @@ impl IncrementalSnapshotBackend for MyBackend {
         limit: usize,
     ) -> Result<Vec<ChunkRow>> {
         # unimplemented!()
-        // Rows after `cursor`, ordered by primary key, outside any transaction.
+        // Rows after `cursor`, ordered by primary key.
     }
 
     fn position_of_event(&self, event: &Event) -> Option<u64> {
@@ -522,6 +545,7 @@ impl IncrementalSnapshotBackend for MyBackend {
 | Optional method | Default |
 |---|---|
 | `describe_shape` | Chunk rows carry no `shape` |
+| `chunk_position` | `current_position`. Override it to open a read view and return its log position; `fetch_chunk` then reads in that view |
 | `render_position` | How a position appears in a chunk row's offset |
 | `event_in_bracket` | Compares positions; see below |
 
@@ -535,7 +559,8 @@ rows do: the chunk then misses the change, and its old row overwrites the new on
 |---|---|
 | PostgreSQL | The snapshot's `xmin`, `xmax` and in-progress transactions |
 | MySQL with `gtid_mode = ON` | Difference of the executed GTID sets |
-| MySQL without GTIDs, MariaDB | Default. *Limit:* a commit in flight during the chunk's read can be classified wrongly |
+| MySQL without GTIDs | Default. *Limit:* a commit in flight during the chunk's read can be classified wrongly |
+| MariaDB | Default. The chunk is read in a view whose log position is the low watermark, see `chunk_position` |
 | SQL Server | Default. Changes reach the change tables after they are visible |
 
 Take both bounds from the same kind of position.
@@ -614,7 +639,7 @@ Match on `source_kind()`, not on the text. PostgreSQL errors are classified by S
 | `ErrorKind` | What to do |
 |---|---|
 | `Transient` | Retry with backoff |
-| `Backpressure` | Acknowledge the outstanding batch, then poll again. Not a failure |
+| `Backpressure` | `enqueue_event` found the buffer full: poll and acknowledge a batch, then enqueue again. Not a failure |
 | `Configuration` | Fix the configuration |
 | `Terminal` | Stop; a retry gives the same result |
 

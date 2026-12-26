@@ -24,7 +24,7 @@ const status = () => ({
   last_batch_at: new Date().toISOString(),
   events_processed: 1240,
   batches_processed: 31,
-  slo: { source_lag_seconds: 1.2 },
+  slo: { checkpoint_age_seconds: 1.2 },
   source: { open_transaction: null, slot },
   // After a snapshot signal: the signal completes (tables queued), and the table reports done.
   incremental_snapshot: signals.length

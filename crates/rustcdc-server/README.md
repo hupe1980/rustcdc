@@ -31,7 +31,7 @@ docker compose -f demo/compose.yml up --build
 ```
 
 For your own database, install the binary (macOS on Apple Silicon, Linux on x86_64 or arm64), or use
-`ghcr.io/hupe1980/rustcdc-server:0.29.0` (linux/amd64, linux/arm64):
+`ghcr.io/hupe1980/rustcdc-server:0.30.0` (linux/amd64, linux/arm64):
 
 ```bash
 brew install hupe1980/tap/rustcdc
@@ -69,8 +69,8 @@ dir = "./state"
 
 ```bash
 export POSTGRES_PASSWORD="mysecret"
-rustcdc validate-config -c cdc.toml
-rustcdc run -c cdc.toml
+rustcdc validate-config   # reads ./cdc.toml, or -c FILE
+rustcdc run
 ```
 
 [Getting started](https://hupe1980.github.io/rustcdc/docs/getting-started/) has the PostgreSQL setup, the Docker command and a production
@@ -127,8 +127,8 @@ running server:
 rustcdc snapshot public.invoices   # uses $RUSTCDC_ADMIN_WRITE_TOKEN
 ```
 
-This needs an `[incremental_snapshot]` section, with `tables = []` for none at startup. On MariaDB, and on MySQL without
-GTID mode, a row changed while its chunk is read can arrive with its older value last
+This needs an `[incremental_snapshot]` section, with `tables = []` for none at startup. On MySQL without GTID mode, a
+row changed while its chunk is read can arrive with its older value last
 ([why](https://hupe1980.github.io/rustcdc/docs/architecture/#the-low-watermark-is-not-the-whole-bracket)).
 
 ## Transforms

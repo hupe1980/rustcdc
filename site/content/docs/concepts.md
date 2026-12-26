@@ -2,6 +2,9 @@
 title = "Core concepts"
 description = "The ideas behind rustcdc: the change event, at-least-once and effectively-once delivery, transforms, checkpoints, state backends and retry behaviour."
 weight = 20
+
+[extra]
+seo_title = "CDC concepts: events and delivery guarantees"
 +++
 
 A rustcdc pipeline reads **events** from a database, optionally **transforms** them, delivers them
@@ -90,7 +93,7 @@ or `before_unavailable_columns`.
   nothing.
 - `reselect_unavailable_columns` reads the value from the table by key. It is the value at that
   moment, not at the change, and it stays missing when the row is gone by then.
-- In Rust, `Event::row_write()` returns `Replace`, `Merge`, `Delete`, `Truncate` or `None`, so a
+- In Rust, `Event::row_writes()` yields `Replace`, `Merge`, `Delete`, `Truncate` or `None`, so a
   partial row cannot be mistaken for a full one.
 - Iceberg's typed tables send a partial row to the dead-letter table. Its event log adds a
   `has_complete_after_image` column.
@@ -101,6 +104,14 @@ An `UPDATE` that changes a primary-key value is one event: `before` holds the ol
 the new one. The Kafka and HTTP sinks deliver it as a delete of the old key followed by an insert
 of the new one, in every format, so a compacted topic does not keep the old row. With
 `tombstones_on_delete` a tombstone follows the delete.
+
+The delete removes the only downstream copy of a value the source did not send again. If a column is
+unavailable and `before` does not have it either, the event is therefore refused with an error that
+names the column, and goes to the [dead-letter queue](@/docs/configuration.md#what-gets-quarantined)
+if there is one. Set `REPLICA IDENTITY FULL` on such a table.
+
+Nothing is sent when the new row cannot be encoded or is too large. If the destination takes the
+delete and then rejects the new row, the pipeline stops instead of setting the event aside.
 
 The two keys may be on different partitions, so a consumer can see the insert before the delete.
 The key counts as changed only when `before` holds every key column: PostgreSQL sends the old key
@@ -132,7 +143,7 @@ delivery_contract = "at_least_once"   # default
 | | `at_least_once` | `effectively_once` |
 |---|---|---|
 | Lost events | none | none |
-| Repeated events after a crash | every event since the last saved checkpoint | none that the destination committed |
+| Repeated events after a crash | every event since the last saved checkpoint | Kafka: none. Snowflake and Iceberg: snapshot rows and schema changes; [see the limits](#what-you-still-need-to-know) |
 | Checkpoint | saved after delivery | commits together with the batch |
 | Sinks | all | transactional Kafka, Snowflake, Iceberg |
 
@@ -146,14 +157,15 @@ every batch and costs throughput.
 ### `effectively_once`
 
 A batch and its position commit together, so after a crash the destination holds both or neither.
+No contract ever skips an event the destination lacks.
 There are two ways:
 
 - **A Kafka transaction.** Set `sink.type = "kafka"`, `sink.delivery_mode = "transactional"`, a
   `sink.transactional_id` that no other pipeline uses, and `state.offset.backend = "kafka_topic"`
   on the sink's own cluster.
 - **A position at the destination.** A Snowflake channel's offset token or a marker in each Iceberg
-  snapshot records the last committed event. After a crash the sink skips what the destination
-  already has. Any state backend works. See [Snowflake](@/docs/configuration.md#snowflake-type-snowflake)
+  snapshot records the last committed change by its place in the source's log. After a crash the
+  sink skips the replayed changes up to that one. Any state backend works. See [Snowflake](@/docs/configuration.md#snowflake-type-snowflake)
   and [Iceberg](@/docs/configuration.md#apache-iceberg).
 
 The loader refuses a configuration that cannot keep the contract, and names the sink:
@@ -176,8 +188,14 @@ commits would repeat the batch. If state and sink are on different clusters, use
 #### Limits {#what-you-still-need-to-know}
 
 - Kafka consumers must read with `isolation.level = read_committed`. Others see aborted records.
-- Snowflake and Iceberg skip by counting events after the checkpoint, so transforms must drop the
-  same events on a replay.
+- Only a change read from the log has a place in it. After a crash, Snowflake and Iceberg can hold
+  a **snapshot row**, a **schema change** or a non-transactional logical message of the last
+  unsaved batches twice.
+- A place in the log is only compared within one log and one pipeline. If you change the sinks,
+  routes, transforms or captured tables, upgrade rustcdc, or fail over to another server right after
+  a crash, the last unsaved batches can repeat. After a clean stop nothing repeats.
+- SQL Server: a restored database continues its log numbering. rustcdc tells the two apart by the
+  recovery fork, which it can read only with permission to see the database's recovery status.
 - The contract ends at the destination. What a consumer does with an event is its own concern.
 
 ## 4. How do transforms change events? {#4-transform-pipeline}
@@ -204,6 +222,9 @@ A `[[pipeline.transforms]]` rule has an optional `when` condition and one or mor
 `unwrap` and `flatten` read a JSON object or the text of one, which is how connectors deliver a
 `json`/`jsonb` column. They rewrite `after`, and a full `before` image that has the field. On an
 insert, update or snapshot row, a missing field or one that is not an object is a transform error.
+So is a `flatten` whose document has a key that is already a column of the row with another value:
+set another `prefix`. A number that 64 bits or a double cannot hold becomes a column of text, as a
+`NUMERIC` column is.
 
 **Events without a row.** A delete or truncate has no `after`, so `metadata_projection` and
 `key_shaping` leave it unchanged, and so do `unwrap` and `flatten` when the field is not there: a
@@ -304,7 +325,7 @@ The state backend holds two things:
 
 A new Kafka, PostgreSQL or Redis checkpoint needs `rustcdc init-state` once.
 
-`rustcdc migrate-state` copies file or Kafka state into a new directory
+`rustcdc migrate-state` copies remote state into a local directory
 ([procedure](@/docs/operations.md#6-migrate-state)).
 
 ## 6. When does rustcdc stop retrying? {#6-circuit-breaker}

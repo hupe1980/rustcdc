@@ -134,9 +134,19 @@ pub(super) async fn inspect(
     if let Capture::Observed {
         selected: 1..,
         floors_known,
+        rows_readable,
         ..
     } = observed.captures
     {
+        rows.push(check(
+            "source.rows",
+            "Object SELECT is visible on the change table of each selected capture.",
+            Some(rows_readable),
+            "sqlserver_rows_readable",
+            "sqlserver_rows_denied",
+            "sqlserver_rows_unknown",
+            "Grant the capture login SELECT on cdc.<capture instance>_CT.",
+        ));
         let (status, code, action) = if floors_known {
             (
                 "pass",

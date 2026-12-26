@@ -1,10 +1,10 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::time::Instant;
 
+use rustcdc::Event;
 use rustcdc::core::RuntimeAdminSnapshot;
-use rustcdc::{Event, fingerprint_event_transient};
 
 use super::batch;
 use super::recovery::RecoverableErrorSnapshot;
@@ -72,19 +72,6 @@ pub(crate) fn observe_latency_histogram_bucket(
     }
 }
 
-/// Plain arithmetic mean. No unit conversion — use for ratios and counts.
-///
-/// Separate from [`average_latency_seconds`], which converts to seconds: used for a
-/// reorder **ratio**, it would silently divide it by a million. A helper whose name
-/// promises a unit must not be reachable from a call site that has no unit.
-fn mean(total: u64, sample_count: u64) -> f64 {
-    if sample_count == 0 {
-        0.0
-    } else {
-        total as f64 / sample_count as f64
-    }
-}
-
 /// Milliseconds to seconds, for the few signals captured at millisecond scale.
 pub(crate) fn millis_to_seconds(millis: u64) -> f64 {
     millis as f64 / 1_000.0
@@ -130,94 +117,60 @@ fn quantile_u64_histogram_upper_bound(
     *upper_bounds.last().unwrap_or(&0)
 }
 
-const MAX_CORRECTNESS_STREAMS: usize = 128;
+const MAX_DELIVERED_STREAMS: usize = 128;
 
 /// Cap on `rustcdc_transform_rules_unmatched` series.
 ///
 /// Cardinality is bounded by *configured* rules rather than by data, so this is a
-/// backstop rather than a live risk — but the correctness-stream metric next to it is
+/// backstop rather than a live risk — but the per-stream metric next to it is
 /// capped, and an uncapped neighbour is how the next metric ends up uncapped too. A
 /// config with hundreds of mask paths would otherwise emit hundreds of series.
 const MAX_UNMATCHED_RULE_SERIES: usize = 64;
 const MILLIS_THRESHOLD: u64 = 1_000_000_000_000;
 
-#[derive(Debug, Clone)]
-pub(crate) struct CorrectnessSample {
-    pub(crate) schema: Option<String>,
-    pub(crate) table: String,
-    pub(crate) source_name: String,
-    pub(crate) source_offset: String,
-    pub(crate) source_timestamp: u64,
-    pub(crate) event_timestamp: u64,
-    /// In-process only: the window it is compared against never leaves this process.
-    pub(crate) fingerprint: Option<u128>,
+/// What one batch delivered, per stream: how many events, and when each was committed at the
+/// source. Collected while sending and counted only once the batch is durable.
+#[derive(Debug, Default)]
+pub(crate) struct DeliveredEvents {
+    streams: Vec<DeliveredStream>,
 }
 
-impl CorrectnessSample {
-    pub(crate) fn from_event(event: &Event) -> Self {
-        Self {
-            schema: event.schema.clone(),
-            table: event.table.clone(),
-            source_name: event.source.source_name.clone(),
-            source_offset: event.source.offset.clone(),
-            source_timestamp: event.source.timestamp,
-            event_timestamp: event.ts,
-            fingerprint: fingerprint_event_transient(event).ok(),
-        }
+#[derive(Debug)]
+struct DeliveredStream {
+    schema: Option<String>,
+    table: String,
+    events: u64,
+    source_ts_ms: Vec<u64>,
+}
+
+impl DeliveredEvents {
+    pub(crate) fn record(&mut self, event: &Event) {
+        // Changes come in runs of one table, so the newest entry is nearly always the match.
+        let known = self
+            .streams
+            .iter()
+            .rposition(|s| s.table == event.table && s.schema == event.schema);
+        let index = known.unwrap_or_else(|| {
+            self.streams.push(DeliveredStream {
+                schema: event.schema.clone(),
+                table: event.table.clone(),
+                events: 0,
+                source_ts_ms: Vec::new(),
+            });
+            self.streams.len() - 1
+        });
+        let stream = &mut self.streams[index];
+        stream.events += 1;
+        stream.source_ts_ms.extend(source_timestamp_ms(event));
     }
 }
 
-fn normalize_stream_name_sample(sample: &CorrectnessSample) -> String {
-    match sample.schema.as_deref() {
-        Some(schema) if !schema.is_empty() => format!("{schema}.{}", sample.table),
-        _ => format!("unknown.{}", sample.table),
+fn source_timestamp_ms(event: &Event) -> Option<u64> {
+    match event.source.timestamp.max(event.ts) {
+        0 => None,
+        seconds if seconds < MILLIS_THRESHOLD => Some(seconds.saturating_mul(1000)),
+        millis => Some(millis),
     }
-}
-
-fn normalize_source_sequence_sample(sample: &CorrectnessSample) -> Option<u64> {
-    let source_name = sample.source_name.trim().to_ascii_lowercase();
-    let offset = sample.source_offset.trim();
-    if offset.is_empty() {
-        return None;
-    }
-
-    if source_name == "postgres" {
-        return parse_postgres_lsn(offset);
-    }
-
-    parse_numeric_offset_component(offset)
-}
-
-fn normalize_source_timestamp_ms_sample(sample: &CorrectnessSample) -> Option<u64> {
-    let mut ts = sample.source_timestamp.max(sample.event_timestamp);
-    if ts == 0 {
-        return None;
-    }
-
-    if ts < MILLIS_THRESHOLD {
-        ts = ts.saturating_mul(1000);
-    }
-
-    Some(ts)
-}
-
-fn parse_postgres_lsn(offset: &str) -> Option<u64> {
-    let (high, low) = offset.split_once('/')?;
-    let high = u64::from_str_radix(high, 16).ok()?;
-    let low = u64::from_str_radix(low, 16).ok()?;
-    Some((high << 32) | low)
-}
-
-fn parse_numeric_offset_component(offset: &str) -> Option<u64> {
-    if let Ok(value) = offset.parse::<u64>() {
-        return Some(value);
-    }
-
-    offset
-        .split(|ch: char| !ch.is_ascii_digit())
-        .rev()
-        .find(|part| !part.is_empty())
-        .and_then(|part| part.parse::<u64>().ok())
 }
 
 fn now_unix_ms() -> u64 {
@@ -397,10 +350,7 @@ pub(crate) struct RecoverableErrorMetrics {
     breaker_open_total: u64,
     breaker_open_consecutive: u64,
     kafka_topic_state_corruption_detected_total: u64,
-    kafka_topic_state_bootstrap_seeded_total: u64,
     opendal_state_write_failures_total: u64,
-    /// Monotonic count of circuit-breaker open events since process start.
-    lifetime_breaker_open_total: u64,
 }
 
 impl RecoverableErrorMetrics {
@@ -449,22 +399,10 @@ impl RecoverableErrorMetrics {
             self.kafka_topic_state_corruption_detected_total,
         );
         encoder.counter(
-            "rustcdc_runtime_state_kafka_bootstrap_seeded_total",
-            "Total kafka topic state bootstrap initializations seeded via init-state",
-            &[],
-            self.kafka_topic_state_bootstrap_seeded_total,
-        );
-        encoder.counter(
             "rustcdc_runtime_state_opendal_write_failures_total",
             "Total OpenDAL schema history write failures",
             &[],
             self.opendal_state_write_failures_total,
-        );
-        encoder.counter(
-            "rustcdc_runtime_recoverable_breaker_lifetime_open_total",
-            "Monotonic count of circuit-breaker open events since process start",
-            &[],
-            self.lifetime_breaker_open_total,
         );
         encoder.finish()
     }
@@ -514,7 +452,6 @@ pub(crate) struct SinkMetricsSnapshot {
     runtime_soak_duration_seconds: u64,
     sink_retry_rate: f64,
     sink_retries_total: u64,
-    sink_dlq_total: u64,
     dlq_events_quarantined_total: u64,
     sink_http_requests_total: u64,
     sink_http_request_amplification: f64,
@@ -551,13 +488,10 @@ pub(crate) struct SinkMetricsSnapshot {
     sink_iceberg_dead_letter_rows_total: [u64; crate::sink::DEAD_LETTER_REASONS],
     sink_snowflake_channel_reopens_total: u64,
     sink_snowflake_commit_wait_ms_total: u64,
-    sink_resume_boundary_mismatches_total: u64,
     sink_zerobus_records_ingested_total: u64,
     sink_zerobus_ack_wait_ms_total: u64,
     sink_zerobus_stream_opens_total: u64,
     data_events_total: u64,
-    data_duplicates_total: u64,
-    data_reorders_total: u64,
     end_to_end_ack_lag_samples_total: u64,
     end_to_end_ack_lag_ms_total: u64,
     end_to_end_ack_lag_ms_last: u64,
@@ -565,25 +499,21 @@ pub(crate) struct SinkMetricsSnapshot {
     /// express one: 99% at 200 ms and 1% at ten minutes reports a healthy
     /// average and pages nobody.
     end_to_end_ack_lag_ms_buckets: [u64; END_TO_END_LAG_BUCKETS_MS.len()],
-    stream_correctness: Vec<StreamCorrectnessMetricsSnapshot>,
+    delivered_streams: Vec<DeliveredStreamMetricsSnapshot>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct StreamCorrectnessMetricsSnapshot {
+struct DeliveredStreamMetricsSnapshot {
     stream: String,
     events_total: u64,
-    duplicates_total: u64,
-    reorders_total: u64,
     ack_lag_samples_total: u64,
     ack_lag_ms_total: u64,
     ack_lag_ms_last: u64,
 }
 
 #[derive(Debug, Clone, Default)]
-struct StreamCorrectnessMetricsAccumulator {
+struct DeliveredStreamMetricsAccumulator {
     events_total: u64,
-    duplicates_total: u64,
-    reorders_total: u64,
     ack_lag_samples_total: u64,
     ack_lag_ms_total: u64,
     ack_lag_ms_last: u64,
@@ -724,7 +654,7 @@ impl SinkMetricsSnapshot {
         // anything: eight slots that are never more than one-deep look identical from the
         // outside to a pool of one, while costing eight instances' memory. This
         // is the number to compare against `..._pool_size` when tuning
-        // `wasm.instance_pool_size` or `runtime.prepare_parallelism`.
+        // `wasm.instance_pool_size`.
         encoder.gauge(
             "rustcdc_runtime_transform_wasm_instance_pool_peak_in_use",
             "High-water mark of simultaneously-busy WASM instance pool slots",
@@ -813,7 +743,7 @@ impl SinkMetricsSnapshot {
         }
         encoder.counter(
             "rustcdc_runtime_prepare_ops_total",
-            "Total event preparations (transform, correctness sample and row shape)",
+            "Total event preparations (transform and row shape)",
             &sink_labels,
             self.prepare_ops_total,
         );
@@ -900,12 +830,6 @@ impl SinkMetricsSnapshot {
             "Sink retry ratio retries_total/send_ops_total",
             &sink_labels,
             self.sink_retry_rate,
-        );
-        encoder.counter(
-            "rustcdc_sink_dlq_total",
-            "Total sink events written to DLQ",
-            &sink_labels,
-            self.sink_dlq_total,
         );
         encoder.counter(
             "rustcdc_dlq_events_total",
@@ -1172,44 +1096,14 @@ impl SinkMetricsSnapshot {
                  — so it is also a duplicate source",
                 self.sink_zerobus_stream_opens_total,
             ),
-            (
-                "rustcdc_sink_resume_boundary_mismatches_total",
-                "Resumes whose replay did not reproduce the event the destination committed last. \
-                 Rows near that resume point may be duplicated — alert on any increase",
-                self.sink_resume_boundary_mismatches_total,
-            ),
         ] {
             encoder.counter(name, help, &sink_labels, value);
         }
         encoder.counter(
             "rustcdc_data_events_total",
-            "Total source events observed by runtime correctness tracker",
+            "Events delivered to the sink and committed",
             &sink_labels,
             self.data_events_total,
-        );
-        encoder.counter(
-            "rustcdc_data_duplicates_total",
-            "Total duplicate source events observed by runtime correctness tracker",
-            &sink_labels,
-            self.data_duplicates_total,
-        );
-        encoder.gauge(
-            "rustcdc_data_duplicate_rate",
-            "Duplicate event ratio duplicates_total/events_total",
-            &sink_labels,
-            mean(self.data_duplicates_total, self.data_events_total),
-        );
-        encoder.counter(
-            "rustcdc_data_reorders_total",
-            "Total source-order regressions observed by runtime correctness tracker",
-            &sink_labels,
-            self.data_reorders_total,
-        );
-        encoder.gauge(
-            "rustcdc_data_reorder_rate",
-            "Reordered event ratio reorders_total/events_total",
-            &sink_labels,
-            mean(self.data_reorders_total, self.data_events_total),
         );
         encoder.gauge(
             "rustcdc_end_to_end_ack_lag_seconds_avg",
@@ -1241,7 +1135,7 @@ impl SinkMetricsSnapshot {
             self.end_to_end_ack_lag_samples_total,
         );
 
-        for stream in &self.stream_correctness {
+        for stream in &self.delivered_streams {
             let labels = [
                 MetricLabel {
                     key: "sink",
@@ -1257,26 +1151,6 @@ impl SinkMetricsSnapshot {
                 "rustcdc_data_events_total",
                 &labels,
                 stream.events_total,
-            );
-            encoder.write_metric_value_line(
-                "rustcdc_data_duplicates_total",
-                &labels,
-                stream.duplicates_total,
-            );
-            encoder.write_metric_value_line(
-                "rustcdc_data_duplicate_rate",
-                &labels,
-                mean(stream.duplicates_total, stream.events_total),
-            );
-            encoder.write_metric_value_line(
-                "rustcdc_data_reorders_total",
-                &labels,
-                stream.reorders_total,
-            );
-            encoder.write_metric_value_line(
-                "rustcdc_data_reorder_rate",
-                &labels,
-                mean(stream.reorders_total, stream.events_total),
             );
             encoder.write_metric_value_line(
                 "rustcdc_end_to_end_ack_lag_seconds_avg",
@@ -1345,252 +1219,6 @@ impl SinkMetricsSnapshot {
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)] // test shim mirroring sink_metrics_snapshot's field list
-pub(crate) fn sink_metrics_prometheus(
-    sink_name: &str,
-    requested_delivery_contract: &str,
-    delivery_contract_satisfied: bool,
-    sink_delivery_guarantee: &str,
-    sink_idempotent_delivery_capable: bool,
-    sink_transactional_checkpoint_barrier_capable: bool,
-    sink_send_ops_total: u64,
-    sink_send_latency_us_total: u64,
-    sink_send_latency_us_last: u64,
-    sink_send_latency_us_buckets: &[u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    sink_flush_ops_total: u64,
-    sink_flush_latency_us_total: u64,
-    sink_flush_latency_us_last: u64,
-    sink_flush_latency_us_buckets: &[u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    transform_ops_total: u64,
-    transform_latency_us_total: u64,
-    transform_latency_us_last: u64,
-    transform_latency_us_buckets: &[u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    prepare_ops_total: u64,
-    prepare_latency_us_total: u64,
-    prepare_latency_us_last: u64,
-    prepare_latency_us_buckets: &[u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    batch_delivery_ops_total: u64,
-    batch_delivery_latency_us_total: u64,
-    batch_delivery_latency_us_last: u64,
-    batch_delivery_latency_us_buckets: &[u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    checkpoint_commit_ops_total: u64,
-    checkpoint_commit_latency_us_total: u64,
-    checkpoint_commit_latency_us_last: u64,
-    checkpoint_commit_latency_us_buckets: &[u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    sink_queue_depth_last: u64,
-    sink_queue_depth_p95: u64,
-    runtime_soak_duration_seconds: u64,
-    sink_retry_rate: f64,
-    sink_retries_total: u64,
-    sink_dlq_total: u64,
-    sink_retryable_status_429_total: u64,
-    sink_retryable_status_5xx_total: u64,
-    sink_retryable_error_timeout_total: u64,
-    sink_retryable_error_other_total: u64,
-    sink_terminal_status_4xx_total: u64,
-    sink_terminal_status_other_total: u64,
-    sink_terminal_error_timeout_total: u64,
-    sink_terminal_error_other_total: u64,
-    sink_iceberg_orphaned_data_files_total: u64,
-) -> String {
-    sink_metrics_snapshot(
-        sink_name,
-        requested_delivery_contract,
-        delivery_contract_satisfied,
-        sink_delivery_guarantee,
-        sink_idempotent_delivery_capable,
-        sink_transactional_checkpoint_barrier_capable,
-        sink_send_ops_total,
-        sink_send_latency_us_total,
-        sink_send_latency_us_last,
-        sink_send_latency_us_buckets,
-        sink_flush_ops_total,
-        sink_flush_latency_us_total,
-        sink_flush_latency_us_last,
-        sink_flush_latency_us_buckets,
-        transform_ops_total,
-        transform_latency_us_total,
-        transform_latency_us_last,
-        transform_latency_us_buckets,
-        &rustcdc::wasm::WasmRuntimeMetrics::default(),
-        prepare_ops_total,
-        prepare_latency_us_total,
-        prepare_latency_us_last,
-        prepare_latency_us_buckets,
-        batch_delivery_ops_total,
-        batch_delivery_latency_us_total,
-        batch_delivery_latency_us_last,
-        batch_delivery_latency_us_buckets,
-        checkpoint_commit_ops_total,
-        checkpoint_commit_latency_us_total,
-        checkpoint_commit_latency_us_last,
-        checkpoint_commit_latency_us_buckets,
-        sink_queue_depth_last,
-        sink_queue_depth_p95,
-        runtime_soak_duration_seconds,
-        sink_retry_rate,
-        sink_retries_total,
-        sink_dlq_total,
-        sink_retryable_status_429_total,
-        sink_retryable_status_5xx_total,
-        sink_retryable_error_timeout_total,
-        sink_retryable_error_other_total,
-        sink_terminal_status_4xx_total,
-        sink_terminal_status_other_total,
-        sink_terminal_error_timeout_total,
-        sink_terminal_error_other_total,
-        sink_iceberg_orphaned_data_files_total,
-    )
-    .render_prometheus()
-}
-
-#[allow(clippy::too_many_arguments)] // flat metric field list mirrors the accumulator layout
-pub(crate) fn sink_metrics_snapshot(
-    sink_name: &str,
-    requested_delivery_contract: &str,
-    delivery_contract_satisfied: bool,
-    sink_delivery_guarantee: &str,
-    sink_idempotent_delivery_capable: bool,
-    sink_transactional_checkpoint_barrier_capable: bool,
-    sink_send_ops_total: u64,
-    sink_send_latency_us_total: u64,
-    sink_send_latency_us_last: u64,
-    sink_send_latency_us_buckets: &[u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    sink_flush_ops_total: u64,
-    sink_flush_latency_us_total: u64,
-    sink_flush_latency_us_last: u64,
-    sink_flush_latency_us_buckets: &[u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    transform_ops_total: u64,
-    transform_latency_us_total: u64,
-    transform_latency_us_last: u64,
-    transform_latency_us_buckets: &[u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    wasm_metrics: &rustcdc::wasm::WasmRuntimeMetrics,
-    prepare_ops_total: u64,
-    prepare_latency_us_total: u64,
-    prepare_latency_us_last: u64,
-    prepare_latency_us_buckets: &[u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    batch_delivery_ops_total: u64,
-    batch_delivery_latency_us_total: u64,
-    batch_delivery_latency_us_last: u64,
-    batch_delivery_latency_us_buckets: &[u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    checkpoint_commit_ops_total: u64,
-    checkpoint_commit_latency_us_total: u64,
-    checkpoint_commit_latency_us_last: u64,
-    checkpoint_commit_latency_us_buckets: &[u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
-    sink_queue_depth_last: u64,
-    sink_queue_depth_p95: u64,
-    runtime_soak_duration_seconds: u64,
-    sink_retry_rate: f64,
-    sink_retries_total: u64,
-    sink_dlq_total: u64,
-    sink_retryable_status_429_total: u64,
-    sink_retryable_status_5xx_total: u64,
-    sink_retryable_error_timeout_total: u64,
-    sink_retryable_error_other_total: u64,
-    sink_terminal_status_4xx_total: u64,
-    sink_terminal_status_other_total: u64,
-    sink_terminal_error_timeout_total: u64,
-    sink_terminal_error_other_total: u64,
-    sink_iceberg_orphaned_data_files_total: u64,
-) -> SinkMetricsSnapshot {
-    SinkMetricsSnapshot {
-        dlq_events_quarantined_total: 0,
-        sink_name: sink_name.to_string(),
-        requested_delivery_contract: requested_delivery_contract.to_string(),
-        delivery_contract_satisfied,
-        sink_delivery_guarantee: sink_delivery_guarantee.to_string(),
-        sink_idempotent_delivery_capable,
-        sink_transactional_checkpoint_barrier_capable,
-        sink_send_ops_total,
-        sink_send_latency_us_total,
-        sink_send_latency_us_last,
-        sink_send_latency_us_buckets: *sink_send_latency_us_buckets,
-        sink_flush_ops_total,
-        sink_flush_latency_us_total,
-        sink_flush_latency_us_last,
-        sink_flush_latency_us_buckets: *sink_flush_latency_us_buckets,
-        transform_ops_total,
-        transform_latency_us_total,
-        transform_latency_us_last,
-        transform_latency_us_buckets: *transform_latency_us_buckets,
-        transform_wasm_instance_pool_size: wasm_metrics.instance_pool_size as u64,
-        transform_wasm_instance_pool_peak_in_use: wasm_metrics.instance_pool_peak_in_use as u64,
-        transform_wasm_invocations_total: wasm_metrics.transform_total,
-        transform_wasm_errors_total: wasm_metrics.transform_error_total,
-        transform_wasm_filtered_total: wasm_metrics.filtered_total,
-        transform_wasm_timeout_total: wasm_metrics.timeout_total,
-        unmatched_transform_rules: Vec::new(),
-        prepare_ops_total,
-        prepare_latency_us_total,
-        prepare_latency_us_last,
-        prepare_latency_us_buckets: *prepare_latency_us_buckets,
-        batch_delivery_ops_total,
-        batch_delivery_latency_us_total,
-        batch_delivery_latency_us_last,
-        batch_delivery_latency_us_buckets: *batch_delivery_latency_us_buckets,
-        checkpoint_commit_ops_total,
-        checkpoint_commit_latency_us_total,
-        checkpoint_commit_latency_us_last,
-        checkpoint_commit_latency_us_buckets: *checkpoint_commit_latency_us_buckets,
-        sink_queue_depth_last,
-        sink_queue_depth_p95,
-        runtime_soak_duration_seconds,
-        sink_retry_rate,
-        sink_retries_total,
-        sink_dlq_total,
-        sink_http_requests_total: 0,
-        sink_http_request_amplification: 0.0,
-        sink_http_batch_size_p50: 0,
-        sink_http_batch_size_p95: 0,
-        sink_http_batch_oldest_event_age_ms_last: 0,
-        sink_http_pending_events: 0,
-        sink_http_pending_bytes: 0,
-        sink_http_pending_bytes_high_watermark: 0,
-        sink_http_retry_delay_ms_p50: 0,
-        sink_http_retry_delay_ms_p95: 0,
-        sink_http_batch_retry_duration_ms_total: 0,
-        sink_http_batch_retry_duration_ms_avg: 0.0,
-        sink_http_batch_retry_duration_ms_last: 0,
-        sink_http_batch_retry_duration_ms_p50: 0,
-        sink_http_batch_retry_duration_ms_p95: 0,
-        sink_retryable_status_429_total,
-        sink_retryable_status_5xx_total,
-        sink_retryable_error_timeout_total,
-        sink_retryable_error_other_total,
-        sink_terminal_status_4xx_total,
-        sink_terminal_status_other_total,
-        sink_terminal_error_timeout_total,
-        sink_terminal_error_other_total,
-        sink_iceberg_orphaned_data_files_total,
-        // Populated by `with_kafka_oauth` and `with_snowflake` at the one call site that
-        // holds the accumulator; not part of this function's positional argument list,
-        // which is already at the clippy limit.
-        sink_kafka_oauth_token_fetches_total: 0,
-        sink_kafka_oauth_token_fetch_failures_total: 0,
-        sink_snowflake_rows_appended_total: 0,
-        sink_rows_skipped_on_resume_total: 0,
-        sink_iceberg_dead_letter_rows_total: [0; crate::sink::DEAD_LETTER_REASONS],
-        sink_snowflake_channel_reopens_total: 0,
-        sink_snowflake_commit_wait_ms_total: 0,
-        sink_resume_boundary_mismatches_total: 0,
-        sink_zerobus_records_ingested_total: 0,
-        sink_zerobus_ack_wait_ms_total: 0,
-        sink_zerobus_stream_opens_total: 0,
-        sink_kafka_oauth_token_expiry_epoch_ms: 0,
-        sink_kafka_tombstones_total: 0,
-        sink_kafka_unkeyed_deletes_total: 0,
-        data_events_total: 0,
-        data_duplicates_total: 0,
-        data_reorders_total: 0,
-        end_to_end_ack_lag_samples_total: 0,
-        end_to_end_ack_lag_ms_total: 0,
-        end_to_end_ack_lag_ms_last: 0,
-        end_to_end_ack_lag_ms_buckets: [0; END_TO_END_LAG_BUCKETS_MS.len()],
-        stream_correctness: Vec::new(),
-    }
-}
-
-#[cfg(test)]
 pub(crate) fn recoverable_error_metrics_prometheus(
     total: u64,
     consecutive: u64,
@@ -1606,7 +1234,6 @@ pub(crate) fn recoverable_error_metrics_prometheus(
         backoff_last_ms,
         breaker_open_total,
         breaker_open_consecutive,
-        0, // lifetime_breaker_open_total not exercised in unit tests
     )
     .render_prometheus()
 }
@@ -1618,7 +1245,6 @@ pub(crate) fn recoverable_error_metrics_snapshot(
     backoff_last_ms: u64,
     breaker_open_total: u64,
     breaker_open_consecutive: u64,
-    lifetime_breaker_open_total: u64,
 ) -> RecoverableErrorMetrics {
     RecoverableErrorMetrics {
         total,
@@ -1629,9 +1255,7 @@ pub(crate) fn recoverable_error_metrics_snapshot(
         breaker_open_consecutive,
         kafka_topic_state_corruption_detected_total:
             state::kafka_topic_state_corruption_detected_total(),
-        kafka_topic_state_bootstrap_seeded_total: state::kafka_topic_state_bootstrap_seeded_total(),
         opendal_state_write_failures_total: state::opendal_state_write_failures_total(),
-        lifetime_breaker_open_total,
     }
 }
 
@@ -1660,7 +1284,6 @@ pub(crate) struct RuntimeLoopMetricsAccumulator {
     checkpoint_commit_latency_us_last: u64,
     checkpoint_commit_latency_us_buckets: [u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
     sink_retries_total: u64,
-    sink_dlq_total: u64,
     sink_http_requests_total: u64,
     sink_http_batch_size_samples_total: u64,
     sink_http_batch_size_bucket_counts: [u64; HTTP_BATCH_SIZE_BUCKETS.len()],
@@ -1694,13 +1317,10 @@ pub(crate) struct RuntimeLoopMetricsAccumulator {
     sink_iceberg_dead_letter_rows_total: [u64; crate::sink::DEAD_LETTER_REASONS],
     sink_snowflake_channel_reopens_total: u64,
     sink_snowflake_commit_wait_ms_total: u64,
-    sink_resume_boundary_mismatches_total: u64,
     sink_zerobus_records_ingested_total: u64,
     sink_zerobus_ack_wait_ms_total: u64,
     sink_zerobus_stream_opens_total: u64,
     data_events_total: u64,
-    data_duplicates_total: u64,
-    data_reorders_total: u64,
     end_to_end_ack_lag_samples_total: u64,
     end_to_end_ack_lag_ms_total: u64,
     end_to_end_ack_lag_ms_last: u64,
@@ -1708,12 +1328,7 @@ pub(crate) struct RuntimeLoopMetricsAccumulator {
     /// express one: 99% at 200 ms and 1% at ten minutes reports a healthy
     /// average and pages nobody.
     end_to_end_ack_lag_ms_buckets: [u64; END_TO_END_LAG_BUCKETS_MS.len()],
-    stream_correctness: BTreeMap<String, StreamCorrectnessMetricsAccumulator>,
-    stream_last_source_ts_ms: HashMap<String, u64>,
-    stream_last_source_sequence: HashMap<String, u64>,
-    recent_fingerprints: HashSet<(String, u128)>,
-    recent_fingerprint_window: VecDeque<(String, u128)>,
-    dedup_window_size: usize,
+    delivered_streams: BTreeMap<String, DeliveredStreamMetricsAccumulator>,
     sink_queue_depth_last: u64,
     sink_queue_depth_window: VecDeque<u64>,
     queue_depth_p95_window_samples: usize,
@@ -1744,7 +1359,6 @@ impl RuntimeLoopMetricsAccumulator {
         sink_idempotent_delivery_capable: bool,
         sink_transactional_checkpoint_barrier_capable: bool,
         queue_depth_p95_window_samples: usize,
-        dedup_window_size: usize,
     ) -> Self {
         Self {
             dlq_events_total: 0,
@@ -1767,7 +1381,6 @@ impl RuntimeLoopMetricsAccumulator {
             checkpoint_commit_latency_us_last: 0,
             checkpoint_commit_latency_us_buckets: [0; LATENCY_HISTOGRAM_BUCKETS_US.len()],
             sink_retries_total: 0,
-            sink_dlq_total: 0,
             sink_http_requests_total: 0,
             sink_http_batch_size_samples_total: 0,
             sink_http_batch_size_bucket_counts: [0; HTTP_BATCH_SIZE_BUCKETS.len()],
@@ -1801,23 +1414,15 @@ impl RuntimeLoopMetricsAccumulator {
             sink_iceberg_dead_letter_rows_total: [0; crate::sink::DEAD_LETTER_REASONS],
             sink_snowflake_channel_reopens_total: 0,
             sink_snowflake_commit_wait_ms_total: 0,
-            sink_resume_boundary_mismatches_total: 0,
             sink_zerobus_records_ingested_total: 0,
             sink_zerobus_ack_wait_ms_total: 0,
             sink_zerobus_stream_opens_total: 0,
             data_events_total: 0,
-            data_duplicates_total: 0,
-            data_reorders_total: 0,
             end_to_end_ack_lag_samples_total: 0,
             end_to_end_ack_lag_ms_total: 0,
             end_to_end_ack_lag_ms_last: 0,
             end_to_end_ack_lag_ms_buckets: [0; END_TO_END_LAG_BUCKETS_MS.len()],
-            stream_correctness: BTreeMap::new(),
-            stream_last_source_ts_ms: HashMap::new(),
-            stream_last_source_sequence: HashMap::new(),
-            recent_fingerprints: HashSet::new(),
-            recent_fingerprint_window: VecDeque::with_capacity(dedup_window_size),
-            dedup_window_size,
+            delivered_streams: BTreeMap::new(),
             sink_queue_depth_last: 0,
             sink_queue_depth_window: VecDeque::with_capacity(queue_depth_p95_window_samples),
             queue_depth_p95_window_samples,
@@ -1932,9 +1537,6 @@ impl RuntimeLoopMetricsAccumulator {
         self.sink_retries_total = self
             .sink_retries_total
             .saturating_add(after.retries_total.saturating_sub(before.retries_total));
-        self.sink_dlq_total = self
-            .sink_dlq_total
-            .saturating_add(after.dlq_total.saturating_sub(before.dlq_total));
         self.sink_http_requests_total = self.sink_http_requests_total.saturating_add(
             after
                 .http_requests_total
@@ -2104,11 +1706,6 @@ impl RuntimeLoopMetricsAccumulator {
                 after.snowflake_commit_wait_ms_total,
             ),
             (
-                &mut self.sink_resume_boundary_mismatches_total,
-                before.resume_boundary_mismatches_total,
-                after.resume_boundary_mismatches_total,
-            ),
-            (
                 &mut self.sink_zerobus_records_ingested_total,
                 before.zerobus_records_ingested_total,
                 after.zerobus_records_ingested_total,
@@ -2128,87 +1725,32 @@ impl RuntimeLoopMetricsAccumulator {
         }
     }
 
-    pub(crate) fn record_correctness_sample(&mut self, sample: &CorrectnessSample) {
-        let stream_name = normalize_stream_name_sample(sample);
-        let stream_slot = if self.stream_correctness.contains_key(&stream_name)
-            || self.stream_correctness.len() < MAX_CORRECTNESS_STREAMS
-        {
-            stream_name
-        } else {
-            "__other__".to_string()
-        };
-        self.data_events_total = self.data_events_total.saturating_add(1);
-
-        let mut duplicate = false;
-        let mut reordered = false;
-        let mut ack_lag_ms: Option<u64> = None;
-
-        if let Some(fingerprint) = sample.fingerprint {
-            let fp_key = (stream_slot.clone(), fingerprint);
-            if self.recent_fingerprints.contains(&fp_key) {
-                duplicate = true;
-            } else {
-                self.recent_fingerprints.insert(fp_key.clone());
-                self.recent_fingerprint_window.push_back(fp_key);
-                if self.recent_fingerprint_window.len() > self.dedup_window_size
-                    && let Some(old) = self.recent_fingerprint_window.pop_front()
-                {
-                    self.recent_fingerprints.remove(&old);
-                }
-            }
-        }
-
-        let source_sequence = normalize_source_sequence_sample(sample);
-        if let Some(source_sequence) = source_sequence {
-            if let Some(previous) = self.stream_last_source_sequence.get(&stream_slot)
-                && source_sequence < *previous
+    /// Count a batch that is delivered and committed.
+    pub(crate) fn record_delivered_events(&mut self, delivered: &DeliveredEvents) {
+        let now_ms = now_unix_ms();
+        for batch in &delivered.streams {
+            let schema = batch.schema.as_deref().filter(|schema| !schema.is_empty());
+            let mut name = format!("{}.{}", schema.unwrap_or("unknown"), batch.table);
+            if !self.delivered_streams.contains_key(&name)
+                && self.delivered_streams.len() >= MAX_DELIVERED_STREAMS
             {
-                reordered = true;
+                name = "__other__".to_string();
             }
-            self.stream_last_source_sequence
-                .insert(stream_slot.clone(), source_sequence);
-        } else if let Some(source_ts_ms) = normalize_source_timestamp_ms_sample(sample) {
-            if let Some(previous) = self.stream_last_source_ts_ms.get(&stream_slot)
-                && source_ts_ms < *previous
-            {
-                reordered = true;
+            let stream = self.delivered_streams.entry(name).or_default();
+            stream.events_total = stream.events_total.saturating_add(batch.events);
+            self.data_events_total = self.data_events_total.saturating_add(batch.events);
+            for source_ts_ms in &batch.source_ts_ms {
+                let lag_ms = now_ms.saturating_sub(*source_ts_ms);
+                self.end_to_end_ack_lag_samples_total =
+                    self.end_to_end_ack_lag_samples_total.saturating_add(1);
+                self.end_to_end_ack_lag_ms_total =
+                    self.end_to_end_ack_lag_ms_total.saturating_add(lag_ms);
+                self.end_to_end_ack_lag_ms_last = lag_ms;
+                observe_lag_histogram_bucket(&mut self.end_to_end_ack_lag_ms_buckets, lag_ms);
+                stream.ack_lag_samples_total = stream.ack_lag_samples_total.saturating_add(1);
+                stream.ack_lag_ms_total = stream.ack_lag_ms_total.saturating_add(lag_ms);
+                stream.ack_lag_ms_last = lag_ms;
             }
-            self.stream_last_source_ts_ms
-                .insert(stream_slot.clone(), source_ts_ms);
-        }
-
-        if let Some(source_ts_ms) = normalize_source_timestamp_ms_sample(sample) {
-            let now_ms = now_unix_ms();
-            ack_lag_ms = Some(now_ms.saturating_sub(source_ts_ms));
-        }
-
-        if duplicate {
-            self.data_duplicates_total = self.data_duplicates_total.saturating_add(1);
-        }
-        if reordered {
-            self.data_reorders_total = self.data_reorders_total.saturating_add(1);
-        }
-        if let Some(lag_ms) = ack_lag_ms {
-            self.end_to_end_ack_lag_samples_total =
-                self.end_to_end_ack_lag_samples_total.saturating_add(1);
-            self.end_to_end_ack_lag_ms_total =
-                self.end_to_end_ack_lag_ms_total.saturating_add(lag_ms);
-            self.end_to_end_ack_lag_ms_last = lag_ms;
-            observe_lag_histogram_bucket(&mut self.end_to_end_ack_lag_ms_buckets, lag_ms);
-        }
-
-        let stream = self.stream_correctness.entry(stream_slot).or_default();
-        stream.events_total = stream.events_total.saturating_add(1);
-        if duplicate {
-            stream.duplicates_total = stream.duplicates_total.saturating_add(1);
-        }
-        if reordered {
-            stream.reorders_total = stream.reorders_total.saturating_add(1);
-        }
-        if let Some(lag_ms) = ack_lag_ms {
-            stream.ack_lag_samples_total = stream.ack_lag_samples_total.saturating_add(1);
-            stream.ack_lag_ms_total = stream.ack_lag_ms_total.saturating_add(lag_ms);
-            stream.ack_lag_ms_last = lag_ms;
         }
     }
 
@@ -2223,54 +1765,61 @@ impl RuntimeLoopMetricsAccumulator {
             self.sink_retries_total as f64 / self.sink_send.count as f64
         };
 
-        let mut sink_metrics = sink_metrics_snapshot(
-            &self.sink_name,
-            &self.requested_delivery_contract,
-            self.delivery_contract_satisfied,
-            &self.sink_delivery_guarantee,
-            self.sink_idempotent_delivery_capable,
-            self.sink_transactional_checkpoint_barrier_capable,
-            self.sink_send.count,
-            self.sink_send.elapsed.as_micros() as u64,
-            self.sink_send.last_us,
-            &self.sink_send.buckets,
-            self.sink_flush.count,
-            self.sink_flush.elapsed.as_micros() as u64,
-            self.sink_flush.last_us,
-            &self.sink_flush.buckets,
-            self.transform.count,
-            self.transform.elapsed.as_micros() as u64,
-            self.transform.last_us,
-            &self.transform.buckets,
-            &self.wasm_metrics,
-            self.prepare.count,
-            self.prepare.elapsed.as_micros() as u64,
-            self.prepare.last_us,
-            &self.prepare.buckets,
-            self.batch_delivery_ops_total,
-            self.batch_delivery_latency_us_total,
-            self.batch_delivery_latency_us_last,
-            &self.batch_delivery_latency_us_buckets,
-            self.checkpoint_commit_ops_total,
-            self.checkpoint_commit_latency_us_total,
-            self.checkpoint_commit_latency_us_last,
-            &self.checkpoint_commit_latency_us_buckets,
-            self.sink_queue_depth_last,
-            p95_u64_window(&self.sink_queue_depth_window),
-            self.pipeline_started.elapsed().as_secs(),
+        let mut sink_metrics = SinkMetricsSnapshot {
+            sink_name: self.sink_name.clone(),
+            requested_delivery_contract: self.requested_delivery_contract.clone(),
+            delivery_contract_satisfied: self.delivery_contract_satisfied,
+            sink_delivery_guarantee: self.sink_delivery_guarantee.clone(),
+            sink_idempotent_delivery_capable: self.sink_idempotent_delivery_capable,
+            sink_transactional_checkpoint_barrier_capable: self
+                .sink_transactional_checkpoint_barrier_capable,
+            sink_send_ops_total: self.sink_send.count,
+            sink_send_latency_us_total: self.sink_send.elapsed.as_micros() as u64,
+            sink_send_latency_us_last: self.sink_send.last_us,
+            sink_send_latency_us_buckets: self.sink_send.buckets,
+            sink_flush_ops_total: self.sink_flush.count,
+            sink_flush_latency_us_total: self.sink_flush.elapsed.as_micros() as u64,
+            sink_flush_latency_us_last: self.sink_flush.last_us,
+            sink_flush_latency_us_buckets: self.sink_flush.buckets,
+            transform_ops_total: self.transform.count,
+            transform_latency_us_total: self.transform.elapsed.as_micros() as u64,
+            transform_latency_us_last: self.transform.last_us,
+            transform_latency_us_buckets: self.transform.buckets,
+            transform_wasm_instance_pool_size: self.wasm_metrics.instance_pool_size as u64,
+            transform_wasm_instance_pool_peak_in_use: self.wasm_metrics.instance_pool_peak_in_use
+                as u64,
+            transform_wasm_invocations_total: self.wasm_metrics.transform_total,
+            transform_wasm_errors_total: self.wasm_metrics.transform_error_total,
+            transform_wasm_filtered_total: self.wasm_metrics.filtered_total,
+            transform_wasm_timeout_total: self.wasm_metrics.timeout_total,
+            prepare_ops_total: self.prepare.count,
+            prepare_latency_us_total: self.prepare.elapsed.as_micros() as u64,
+            prepare_latency_us_last: self.prepare.last_us,
+            prepare_latency_us_buckets: self.prepare.buckets,
+            batch_delivery_ops_total: self.batch_delivery_ops_total,
+            batch_delivery_latency_us_total: self.batch_delivery_latency_us_total,
+            batch_delivery_latency_us_last: self.batch_delivery_latency_us_last,
+            batch_delivery_latency_us_buckets: self.batch_delivery_latency_us_buckets,
+            checkpoint_commit_ops_total: self.checkpoint_commit_ops_total,
+            checkpoint_commit_latency_us_total: self.checkpoint_commit_latency_us_total,
+            checkpoint_commit_latency_us_last: self.checkpoint_commit_latency_us_last,
+            checkpoint_commit_latency_us_buckets: self.checkpoint_commit_latency_us_buckets,
+            sink_queue_depth_last: self.sink_queue_depth_last,
+            sink_queue_depth_p95: p95_u64_window(&self.sink_queue_depth_window),
+            runtime_soak_duration_seconds: self.pipeline_started.elapsed().as_secs(),
             sink_retry_rate,
-            self.sink_retries_total,
-            self.sink_dlq_total,
-            self.sink_retryable_status_429_total,
-            self.sink_retryable_status_5xx_total,
-            self.sink_retryable_error_timeout_total,
-            self.sink_retryable_error_other_total,
-            self.sink_terminal_status_4xx_total,
-            self.sink_terminal_status_other_total,
-            self.sink_terminal_error_timeout_total,
-            self.sink_terminal_error_other_total,
-            self.sink_iceberg_orphaned_data_files_total,
-        );
+            sink_retries_total: self.sink_retries_total,
+            sink_retryable_status_429_total: self.sink_retryable_status_429_total,
+            sink_retryable_status_5xx_total: self.sink_retryable_status_5xx_total,
+            sink_retryable_error_timeout_total: self.sink_retryable_error_timeout_total,
+            sink_retryable_error_other_total: self.sink_retryable_error_other_total,
+            sink_terminal_status_4xx_total: self.sink_terminal_status_4xx_total,
+            sink_terminal_status_other_total: self.sink_terminal_status_other_total,
+            sink_terminal_error_timeout_total: self.sink_terminal_error_timeout_total,
+            sink_terminal_error_other_total: self.sink_terminal_error_other_total,
+            sink_iceberg_orphaned_data_files_total: self.sink_iceberg_orphaned_data_files_total,
+            ..Default::default()
+        };
 
         sink_metrics
             .unmatched_transform_rules
@@ -2289,14 +1838,10 @@ impl RuntimeLoopMetricsAccumulator {
         sink_metrics.sink_snowflake_channel_reopens_total =
             self.sink_snowflake_channel_reopens_total;
         sink_metrics.sink_snowflake_commit_wait_ms_total = self.sink_snowflake_commit_wait_ms_total;
-        sink_metrics.sink_resume_boundary_mismatches_total =
-            self.sink_resume_boundary_mismatches_total;
         sink_metrics.sink_zerobus_records_ingested_total = self.sink_zerobus_records_ingested_total;
         sink_metrics.sink_zerobus_ack_wait_ms_total = self.sink_zerobus_ack_wait_ms_total;
         sink_metrics.sink_zerobus_stream_opens_total = self.sink_zerobus_stream_opens_total;
         sink_metrics.data_events_total = self.data_events_total;
-        sink_metrics.data_duplicates_total = self.data_duplicates_total;
-        sink_metrics.data_reorders_total = self.data_reorders_total;
         sink_metrics.end_to_end_ack_lag_samples_total = self.end_to_end_ack_lag_samples_total;
         sink_metrics.end_to_end_ack_lag_ms_total = self.end_to_end_ack_lag_ms_total;
         sink_metrics.end_to_end_ack_lag_ms_last = self.end_to_end_ack_lag_ms_last;
@@ -2357,14 +1902,12 @@ impl RuntimeLoopMetricsAccumulator {
             self.sink_http_batch_retry_duration_samples_total,
             0.95,
         );
-        sink_metrics.stream_correctness = self
-            .stream_correctness
+        sink_metrics.delivered_streams = self
+            .delivered_streams
             .iter()
-            .map(|(stream, stats)| StreamCorrectnessMetricsSnapshot {
+            .map(|(stream, stats)| DeliveredStreamMetricsSnapshot {
                 stream: stream.clone(),
                 events_total: stats.events_total,
-                duplicates_total: stats.duplicates_total,
-                reorders_total: stats.reorders_total,
                 ack_lag_samples_total: stats.ack_lag_samples_total,
                 ack_lag_ms_total: stats.ack_lag_ms_total,
                 ack_lag_ms_last: stats.ack_lag_ms_last,
@@ -2380,7 +1923,6 @@ impl RuntimeLoopMetricsAccumulator {
                 recoverable.backoff_last_ms,
                 recoverable.breaker_open_total,
                 recoverable.breaker_open_consecutive,
-                recoverable.lifetime_breaker_open_total,
             ),
             sink: sink_metrics,
         }
@@ -2431,7 +1973,6 @@ mod tests {
 
     use super::RuntimeAdminSnapshot;
     use super::RuntimeLoopMetricsAccumulator;
-    use super::{CorrectnessSample, parse_numeric_offset_component, parse_postgres_lsn};
     use super::{MetricLabel, PrometheusTextEncoder};
     use std::borrow::Cow;
 
@@ -2521,7 +2062,6 @@ mod tests {
                 false,
                 false,
                 16,
-                16,
             );
 
             // The same stall, evaluated 50 times as the elapsed counter climbs.
@@ -2572,7 +2112,6 @@ mod tests {
                 false,
                 false,
                 16,
-                16,
             );
             accumulator.observe_health_transition(&stalled_snapshot(30_100));
 
@@ -2593,31 +2132,14 @@ mod tests {
         });
     }
 
-    fn sample_event(source_name: &str, offset: &str, source_timestamp: u64, ts: u64) -> Event {
-        Event::builder("orders", Operation::Insert)
-            .after(json!({"id": offset, "value": source_timestamp}))
-            .source(SourceMetadata::new(source_name, offset, source_timestamp))
+    fn sample_event(table: &str, ts: u64) -> Event {
+        Event::builder(table, Operation::Insert)
+            .after(json!({"id": 1}))
+            .source(SourceMetadata::new("postgres", "0/10", ts))
             .ts(ts)
             .schema("public")
             .primary_key(["id"])
             .build()
-    }
-
-    #[test]
-    fn parses_postgres_lsn_into_monotonic_sequence() {
-        assert_eq!(parse_postgres_lsn("0/16B6A70"), Some(23816816));
-        assert_eq!(parse_postgres_lsn("1/0"), Some(1u64 << 32));
-        assert_eq!(parse_postgres_lsn("invalid"), None);
-    }
-
-    #[test]
-    fn parses_generic_numeric_offset_component() {
-        assert_eq!(parse_numeric_offset_component("12345"), Some(12345));
-        assert_eq!(
-            parse_numeric_offset_component("mysql-bin.000001:42"),
-            Some(42)
-        );
-        assert_eq!(parse_numeric_offset_component("offset=abc"), None);
     }
 
     #[test]
@@ -2630,7 +2152,6 @@ mod tests {
             false,
             false,
             8,
-            128,
         );
         let mut stats = crate::runtime::batch::BatchProcessingStats::default();
         for _ in 0..3 {
@@ -2667,7 +2188,6 @@ mod tests {
             false,
             false,
             128,
-            50_000,
         );
         let mut stats = crate::runtime::batch::BatchProcessingStats::default();
         stats.prepare.dlq_events_total = 2;
@@ -2676,9 +2196,10 @@ mod tests {
         assert_eq!(metrics.dlq_events_total, 3);
     }
 
-    /// The same event delivered twice counts once as a duplicate; a different event does not.
+    /// Every committed event is counted once in total and once for its table, and an event
+    /// without any timestamp adds no lag sample.
     #[test]
-    fn a_redelivered_event_counts_as_a_duplicate_and_a_new_one_does_not() {
+    fn delivered_events_are_counted_per_stream_with_their_lag() {
         let mut metrics = RuntimeLoopMetricsAccumulator::new(
             "stdout",
             "at_least_once",
@@ -2687,83 +2208,241 @@ mod tests {
             false,
             false,
             128,
-            50_000,
         );
-        let first = sample_event("postgres", "0/10", 1_000, 1_000);
-        let second = sample_event("postgres", "0/11", 1_001, 1_001);
+        let now = super::now_unix_ms();
+        let mut delivered = super::DeliveredEvents::default();
+        delivered.record(&sample_event("orders", now - 2_000));
+        delivered.record(&sample_event("users", now - 2_000));
+        delivered.record(&sample_event("orders", 0));
+        metrics.record_delivered_events(&delivered);
 
-        metrics.record_correctness_sample(&CorrectnessSample::from_event(&first));
-        metrics.record_correctness_sample(&CorrectnessSample::from_event(&second));
-        assert_eq!(metrics.data_duplicates_total, 0);
-
-        metrics.record_correctness_sample(&CorrectnessSample::from_event(&first));
-        assert_eq!(metrics.data_duplicates_total, 1);
-        metrics.record_correctness_sample(&CorrectnessSample::from_event(&sample_event(
-            "postgres", "0/12", 1_002, 1_002,
-        )));
-
-        // One duplicate in four events, for the aggregate and for the stream.
         let rendered = metrics
             .build_runtime_metrics_snapshot(
                 healthy_snapshot(),
                 crate::runtime::recovery::RecoverableErrorState::new(1).snapshot(),
             )
             .render_prometheus();
-        let rates: Vec<_> = rendered
-            .lines()
-            .filter(|line| line.starts_with("rustcdc_data_duplicate_rate{"))
-            .collect();
-        assert_eq!(rates.len(), 2, "{rates:?}");
+        for line in [
+            r#"rustcdc_data_events_total{sink="stdout"} 3"#,
+            r#"rustcdc_data_events_total{sink="stdout",stream="public.orders"} 2"#,
+            r#"rustcdc_data_events_total{sink="stdout",stream="public.users"} 1"#,
+            r#"rustcdc_end_to_end_ack_lag_seconds_count{sink="stdout"} 2"#,
+        ] {
+            assert!(rendered.lines().any(|l| l == line), "{line}:\n{rendered}");
+        }
+        assert!(metrics.end_to_end_ack_lag_ms_last >= 2_000);
+    }
+
+    #[test]
+    fn sink_metrics_include_send_and_flush_signals() {
+        let sink_send_latency_buckets = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let sink_flush_latency_buckets = [0, 0, 1, 0, 1, 0, 0, 0, 0, 0];
+        let transform_latency_buckets = [0, 1, 0, 1, 0, 0, 0, 0, 0, 0];
+        let prepare_latency_buckets = [0, 0, 1, 1, 0, 0, 0, 0, 0, 0];
+        let batch_latency_buckets = [0, 1, 0, 1, 0, 0, 1, 0, 0, 0];
+        let checkpoint_latency_buckets = [0, 0, 1, 0, 1, 0, 0, 0, 0, 0];
+        let metrics = super::SinkMetricsSnapshot {
+            sink_name: "stdout".to_string(),
+            requested_delivery_contract: "at_least_once".to_string(),
+            delivery_contract_satisfied: true,
+            sink_delivery_guarantee: "at_least_once".to_string(),
+            sink_send_ops_total: 10,
+            sink_send_latency_us_total: 120,
+            sink_send_latency_us_last: 7,
+            sink_send_latency_us_buckets: sink_send_latency_buckets,
+            sink_flush_ops_total: 4,
+            sink_flush_latency_us_total: 80,
+            sink_flush_latency_us_last: 25,
+            sink_flush_latency_us_buckets: sink_flush_latency_buckets,
+            transform_ops_total: 12,
+            transform_latency_us_total: 48,
+            transform_latency_us_last: 6,
+            transform_latency_us_buckets: transform_latency_buckets,
+            prepare_ops_total: 14,
+            prepare_latency_us_total: 96,
+            prepare_latency_us_last: 8,
+            prepare_latency_us_buckets: prepare_latency_buckets,
+            batch_delivery_ops_total: 3,
+            batch_delivery_latency_us_total: 150,
+            batch_delivery_latency_us_last: 70,
+            batch_delivery_latency_us_buckets: batch_latency_buckets,
+            checkpoint_commit_ops_total: 2,
+            checkpoint_commit_latency_us_total: 14,
+            checkpoint_commit_latency_us_last: 9,
+            checkpoint_commit_latency_us_buckets: checkpoint_latency_buckets,
+            sink_queue_depth_last: 3,
+            sink_queue_depth_p95: 2,
+            runtime_soak_duration_seconds: 30,
+            sink_retry_rate: 0.2,
+            sink_retries_total: 2,
+            sink_retryable_status_429_total: 1,
+            sink_retryable_status_5xx_total: 2,
+            sink_retryable_error_timeout_total: 3,
+            sink_retryable_error_other_total: 4,
+            sink_terminal_status_4xx_total: 5,
+            sink_terminal_status_other_total: 6,
+            sink_terminal_error_timeout_total: 7,
+            sink_terminal_error_other_total: 8,
+            sink_iceberg_orphaned_data_files_total: 12,
+            ..Default::default()
+        }
+        .render_prometheus();
+        assert!(metrics.contains("rustcdc_sink_send_ops_total{sink=\"stdout\"} 10"));
+        assert!(metrics.contains("rustcdc_iceberg_orphaned_data_files_total{sink=\"stdout\"} 12"));
+        assert!(metrics.contains(
+            "rustcdc_sink_delivery_contract_requested{sink=\"stdout\",contract=\"at_least_once\"} 1"
+        ));
+        assert!(metrics.contains(
+            "rustcdc_sink_delivery_contract_satisfied{sink=\"stdout\",contract=\"at_least_once\"} 1"
+        ));
         assert!(
-            rates.iter().all(|line| line.ends_with(" 0.25")),
-            "{rates:?}"
+            metrics.contains(
+                "rustcdc_sink_delivery_guarantee{sink=\"stdout\",mode=\"at_least_once\"} 1"
+            )
         );
+        assert!(metrics.contains("rustcdc_sink_idempotent_delivery_capable{sink=\"stdout\"} 0"));
+        assert!(
+            metrics.contains(
+                "rustcdc_sink_transactional_checkpoint_barrier_capable{sink=\"stdout\"} 0"
+            )
+        );
+        assert!(metrics.contains("rustcdc_sink_flush_ops_total{sink=\"stdout\"} 4"));
+        assert!(
+            metrics.contains("rustcdc_sink_send_latency_seconds_last{sink=\"stdout\"} 0.000007")
+        );
+        assert!(
+            metrics.contains("rustcdc_sink_flush_latency_seconds_last{sink=\"stdout\"} 0.000025")
+        );
+        assert!(metrics.contains("rustcdc_runtime_transform_ops_total{sink=\"stdout\"} 12"));
+        assert!(
+            metrics.contains(
+                "rustcdc_runtime_transform_latency_seconds_last{sink=\"stdout\"} 0.000006"
+            )
+        );
+        assert!(
+            metrics
+                .contains("rustcdc_runtime_transform_wasm_instance_pool_size{sink=\"stdout\"} 0")
+        );
+        assert!(
+            metrics.contains("rustcdc_runtime_transform_wasm_invocations_total{sink=\"stdout\"} 0")
+        );
+        assert!(metrics.contains("rustcdc_runtime_transform_wasm_errors_total{sink=\"stdout\"} 0"));
+        assert!(
+            metrics.contains("rustcdc_runtime_transform_wasm_filtered_total{sink=\"stdout\"} 0")
+        );
+        assert!(
+            metrics.contains("rustcdc_runtime_transform_wasm_timeout_total{sink=\"stdout\"} 0")
+        );
+        assert!(metrics.contains("rustcdc_runtime_prepare_ops_total{sink=\"stdout\"} 14"));
+        assert!(
+            metrics
+                .contains("rustcdc_runtime_prepare_latency_seconds_last{sink=\"stdout\"} 0.000008")
+        );
+        assert!(metrics.contains(
+            "rustcdc_runtime_batch_delivery_latency_seconds_last{sink=\"stdout\"} 0.00007"
+        ));
+        assert!(metrics.contains(
+            "rustcdc_runtime_checkpoint_commit_latency_seconds_last{sink=\"stdout\"} 0.000009"
+        ));
+        assert!(
+            metrics.contains(
+                "rustcdc_sink_send_latency_seconds_bucket{sink=\"stdout\",le=\"0.0005\"}"
+            )
+        );
+        assert!(
+            metrics
+                .contains("rustcdc_sink_flush_latency_seconds_bucket{sink=\"stdout\",le=\"0.01\"}")
+        );
+        assert!(metrics.contains(
+            "rustcdc_runtime_transform_latency_seconds_bucket{sink=\"stdout\",le=\"0.005\"}"
+        ));
+        assert!(metrics.contains(
+            "rustcdc_runtime_prepare_latency_seconds_bucket{sink=\"stdout\",le=\"0.005\"}"
+        ));
+        assert!(metrics.contains(
+            "rustcdc_runtime_batch_delivery_latency_seconds_bucket{sink=\"stdout\",le=\"0.0005\"}"
+        ));
+        assert!(
+            metrics.contains(
+                "rustcdc_runtime_batch_delivery_latency_seconds_count{sink=\"stdout\"} 3"
+            )
+        );
+        assert!(metrics.contains(
+            "rustcdc_runtime_checkpoint_commit_latency_seconds_bucket{sink=\"stdout\",le=\"0.001\"}"
+        ));
+        assert!(metrics.contains(
+            "rustcdc_runtime_checkpoint_commit_latency_seconds_count{sink=\"stdout\"} 2"
+        ));
+        assert!(metrics.contains("rustcdc_sink_queue_depth{sink=\"stdout\"} 3"));
+        assert!(metrics.contains("rustcdc_sink_queue_depth_p95{sink=\"stdout\"} 2"));
+        assert!(metrics.contains("rustcdc_runtime_soak_duration_seconds{sink=\"stdout\"} 30"));
+        assert!(metrics.contains("rustcdc_sink_retries_total{sink=\"stdout\"} 2"));
+        assert!(metrics.contains("rustcdc_sink_retry_rate{sink=\"stdout\"} 0.2"));
+        assert!(metrics.contains("rustcdc_sink_http_requests_total{sink=\"stdout\"} 0"));
+        assert!(metrics.contains("rustcdc_sink_http_request_amplification{sink=\"stdout\"} 0"));
+        assert!(metrics.contains("rustcdc_sink_http_batch_size_p50{sink=\"stdout\"} 0"));
+        assert!(metrics.contains("rustcdc_sink_http_batch_size_p95{sink=\"stdout\"} 0"));
+        assert!(metrics.contains("rustcdc_sink_http_batch_oldest_event_age_ms{sink=\"stdout\"} 0"));
+        assert!(metrics.contains("rustcdc_sink_http_pending_events{sink=\"stdout\"} 0"));
+        assert!(metrics.contains("rustcdc_sink_http_retry_delay_seconds_p50{sink=\"stdout\"} 0"));
+        assert!(metrics.contains("rustcdc_sink_http_retry_delay_seconds_p95{sink=\"stdout\"} 0"));
+        assert!(metrics.contains("rustcdc_sink_retryable_status_429_total{sink=\"stdout\"} 1"));
+        assert!(metrics.contains("rustcdc_sink_retryable_status_5xx_total{sink=\"stdout\"} 2"));
+        assert!(metrics.contains("rustcdc_sink_retryable_error_timeout_total{sink=\"stdout\"} 3"));
+        assert!(metrics.contains("rustcdc_sink_retryable_error_other_total{sink=\"stdout\"} 4"));
+        assert!(metrics.contains("rustcdc_sink_terminal_status_4xx_total{sink=\"stdout\"} 5"));
+        assert!(metrics.contains("rustcdc_sink_terminal_status_other_total{sink=\"stdout\"} 6"));
+        assert!(metrics.contains("rustcdc_sink_terminal_error_timeout_total{sink=\"stdout\"} 7"));
+        assert!(metrics.contains("rustcdc_sink_terminal_error_other_total{sink=\"stdout\"} 8"));
+        assert!(metrics.contains("cdc_data_events_total{sink=\"stdout\"} 0"));
+        assert!(metrics.contains("cdc_end_to_end_ack_lag_seconds_avg{sink=\"stdout\"} 0"));
     }
 
     #[test]
-    fn reorder_detection_prefers_source_sequence_over_timestamp() {
-        let mut metrics = RuntimeLoopMetricsAccumulator::new(
-            "stdout",
-            "at_least_once",
-            true,
-            "at_least_once",
-            false,
-            false,
-            128,
-            50_000,
+    fn sink_metrics_include_idempotent_kafka_signals() {
+        let metrics = super::SinkMetricsSnapshot {
+            sink_name: "kafka".to_string(),
+            requested_delivery_contract: "effectively_once".to_string(),
+            sink_delivery_guarantee: "at_least_once_idempotent".to_string(),
+            sink_idempotent_delivery_capable: true,
+            sink_send_ops_total: 1,
+            sink_send_latency_us_total: 5,
+            sink_send_latency_us_last: 5,
+            sink_flush_ops_total: 1,
+            sink_flush_latency_us_total: 4,
+            sink_flush_latency_us_last: 4,
+            transform_ops_total: 1,
+            transform_latency_us_total: 3,
+            transform_latency_us_last: 3,
+            prepare_ops_total: 1,
+            prepare_latency_us_total: 2,
+            prepare_latency_us_last: 2,
+            batch_delivery_ops_total: 1,
+            batch_delivery_latency_us_total: 10,
+            batch_delivery_latency_us_last: 10,
+            checkpoint_commit_ops_total: 1,
+            checkpoint_commit_latency_us_total: 1,
+            checkpoint_commit_latency_us_last: 1,
+            runtime_soak_duration_seconds: 15,
+            ..Default::default()
+        }
+        .render_prometheus();
+
+        assert!(metrics.contains(
+            "rustcdc_sink_delivery_contract_requested{sink=\"kafka\",contract=\"effectively_once\"} 1"
+        ));
+        assert!(metrics.contains(
+            "rustcdc_sink_delivery_contract_satisfied{sink=\"kafka\",contract=\"effectively_once\"} 0"
+        ));
+        assert!(metrics.contains(
+            "rustcdc_sink_delivery_guarantee{sink=\"kafka\",mode=\"at_least_once_idempotent\"} 1"
+        ));
+        assert!(metrics.contains("rustcdc_sink_idempotent_delivery_capable{sink=\"kafka\"} 1"));
+        assert!(
+            metrics.contains(
+                "rustcdc_sink_transactional_checkpoint_barrier_capable{sink=\"kafka\"} 0"
+            )
         );
-
-        let first = sample_event("postgres", "0/10", 2_000, 2_000);
-        let second = sample_event("postgres", "0/11", 1_000, 1_000);
-
-        metrics.record_correctness_sample(&CorrectnessSample::from_event(&first));
-        metrics.record_correctness_sample(&CorrectnessSample::from_event(&second));
-
-        assert_eq!(parse_postgres_lsn("0/10"), Some(16));
-        assert_eq!(parse_postgres_lsn("0/11"), Some(17));
-        assert_eq!(metrics.data_reorders_total, 0);
-    }
-
-    #[test]
-    fn reorder_detection_flags_sequence_regression_even_if_timestamp_increases() {
-        let mut metrics = RuntimeLoopMetricsAccumulator::new(
-            "stdout",
-            "at_least_once",
-            true,
-            "at_least_once",
-            false,
-            false,
-            128,
-            50_000,
-        );
-
-        let first = sample_event("postgres", "0/20", 1_000, 1_000);
-        let second = sample_event("postgres", "0/1F", 2_000, 2_000);
-
-        metrics.record_correctness_sample(&CorrectnessSample::from_event(&first));
-        metrics.record_correctness_sample(&CorrectnessSample::from_event(&second));
-
-        assert_eq!(metrics.data_reorders_total, 1);
     }
 
     #[test]
@@ -3014,7 +2693,6 @@ mod tests {
             true,
             true,
             8,
-            50_000,
         );
 
         acc.record_sink_delivery_delta(
@@ -3129,7 +2807,6 @@ mod end_to_end_lag_tests {
             true,
             true,
             8,
-            50_000,
         );
         let mut rows = [0; crate::sink::DEAD_LETTER_REASONS];
         rows[3] = 4;

@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{load, load_and_migrate};
+use super::load;
 use crate::config::schema::AppConfig;
 
 /// Destructure a `SourceDriver` known to be PostgreSQL, under every feature set.
@@ -35,7 +35,7 @@ fn loads_valid_config_without_admin_or_observability_sections() {
         &config_path,
         format!(
             r#"
-api_version = "v1alpha1"
+api_version = "v1"
 delivery_contract = "at_least_once"
 
 [source.postgres]
@@ -163,47 +163,6 @@ dir = "/tmp/cdc-state"
 }
 
 #[test]
-fn load_and_migrate_uses_supported_target_only() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let config_path = dir.path().join("cdc.toml");
-
-    std::fs::write(
-        &config_path,
-        r#"
-api_version = "v1alpha1"
-
-[source.postgres]
-host = "localhost"
-port = 5432
-user = "cdc_user"
-password = { env = "CDC_TEST_SOURCE_PASSWORD" }
-database = "mydb"
-replication_slot_name = "cdc_slot"
-publication_name = "cdc_pub"
-conn_timeout_secs = 10
-stream_poll_interval_ms = 100
-max_events_per_poll = 1000
-table_include_list = []
-table_exclude_list = []
-
-[source.postgres.transport]
-mode = "plaintext"
-
-[sink]
-type = "stdout"
-
-[state]
-dir = "/tmp/cdc-state"
-"#,
-    )
-    .expect("write config");
-
-    let cfg = load_and_migrate(&config_path)
-        .expect("load_and_migrate should succeed for supported version");
-    assert_eq!(cfg.api_version, AppConfig::SUPPORTED_API_VERSION);
-}
-
-#[test]
 fn accepts_non_loopback_plaintext_postgres_source_transport() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path: PathBuf = dir.path().join("cdc.toml");
@@ -211,7 +170,7 @@ fn accepts_non_loopback_plaintext_postgres_source_transport() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "postgres.internal"
@@ -250,7 +209,7 @@ fn accepts_non_loopback_postgres_source_with_tls_transport() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "postgres.internal"
@@ -290,7 +249,7 @@ fn accepts_mysql_source_profile() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.mysql]
 host = "localhost"
@@ -331,7 +290,7 @@ fn accepts_mariadb_source_profile() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.mariadb]
 host = "localhost"
@@ -372,7 +331,7 @@ fn accepts_mssql_source_profile_alias() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.mssql]
 host = "localhost"
@@ -383,7 +342,6 @@ database = "mydb"
 instance_name = "SQLEXPRESS"
 conn_timeout_secs = 10
 cdc_enabled = true
-prereq_pool_size = 2
 stream_poll_interval_ms = 1000
 max_events_per_poll = 1000
 table_include_list = []
@@ -412,7 +370,7 @@ fn rejects_multiple_source_profiles() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 delivery_contract = "at_least_once"
 
 [source.postgres]
@@ -461,7 +419,7 @@ fn rejects_effectively_once_contract_for_non_idempotent_sink() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 delivery_contract = "effectively_once"
 
 [source.postgres]
@@ -507,7 +465,7 @@ fn rejects_effectively_once_contract_for_non_transactional_kafka_sink() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 delivery_contract = "effectively_once"
 
 [source.postgres]
@@ -562,7 +520,7 @@ fn accepts_effectively_once_contract_with_transactional_kafka_sink() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 delivery_contract = "effectively_once"
 
 [source.postgres]
@@ -609,7 +567,7 @@ fn rejects_transactional_kafka_sink_when_delivery_contract_is_at_least_once() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 delivery_contract = "at_least_once"
 
 [source.postgres]
@@ -687,7 +645,10 @@ dir = "/tmp/cdc-state"
         );
         std::fs::write(&path, with_kind).unwrap();
         let err = load(&path).expect_err("kind must never be silently discarded");
-        assert!(err.to_string().contains("remove source.kind"), "{err}");
+        assert!(
+            err.to_string().contains("unrecognised key source.kind"),
+            "{err}"
+        );
     }
 }
 
@@ -701,7 +662,7 @@ fn rejects_iceberg_write_mode_key() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "localhost"
@@ -790,7 +751,7 @@ fn rejects_http_sink_with_empty_url() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "localhost"
@@ -831,7 +792,7 @@ fn rejects_http_sink_with_invalid_backoff_range() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "localhost"
@@ -874,7 +835,7 @@ fn rejects_runtime_zero_max_event_bytes() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "localhost"
@@ -910,53 +871,6 @@ max_event_bytes = 0
 }
 
 #[test]
-fn rejects_runtime_flush_interval_above_max_buffer_size() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let config_path: PathBuf = dir.path().join("cdc.toml");
-
-    std::fs::write(
-        &config_path,
-        r#"
-api_version = "v1alpha1"
-
-[source.postgres]
-host = "localhost"
-port = 5432
-user = "cdc_user"
-password = { env = "CDC_TEST_SOURCE_PASSWORD" }
-database = "mydb"
-replication_slot_name = "cdc_slot"
-publication_name = "cdc_pub"
-conn_timeout_secs = 10
-stream_poll_interval_ms = 100
-max_events_per_poll = 1000
-table_include_list = []
-table_exclude_list = []
-
-[source.postgres.transport]
-mode = "plaintext"
-
-[sink]
-type = "stdout"
-
-[state]
-dir = "/tmp/cdc-state"
-
-[runtime]
-max_buffer_size = 50
-sink_flush_interval_events = 100
-"#,
-    )
-    .expect("write config");
-
-    let err = load(&config_path).expect_err("expected invalid runtime flush interval");
-    assert!(
-        err.to_string()
-            .contains("runtime.sink_flush_interval_events must be <= runtime.max_buffer_size")
-    );
-}
-
-#[test]
 fn rejects_kafka_sink_with_empty_brokers_or_topic() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path: PathBuf = dir.path().join("cdc.toml");
@@ -964,7 +878,7 @@ fn rejects_kafka_sink_with_empty_brokers_or_topic() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "localhost"
@@ -1009,7 +923,7 @@ fn rejects_kafka_topic_state_backend_with_invalid_thresholds() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "localhost"
@@ -1045,50 +959,6 @@ kafka_topic = { brokers = "kafka-1:9092", topic = "cdc-state", min_replication_f
 }
 
 #[test]
-fn rejects_avro_sink_with_empty_path() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let config_path: PathBuf = dir.path().join("cdc.toml");
-
-    std::fs::write(
-        &config_path,
-        r#"
-api_version = "v1alpha1"
-
-[source.postgres]
-host = "localhost"
-port = 5432
-user = "cdc_user"
-password = { env = "CDC_TEST_SOURCE_PASSWORD" }
-database = "mydb"
-replication_slot_name = "cdc_slot"
-publication_name = "cdc_pub"
-conn_timeout_secs = 10
-stream_poll_interval_ms = 100
-max_events_per_poll = 1000
-table_include_list = []
-table_exclude_list = []
-
-[source.postgres.transport]
-mode = "plaintext"
-
-[sink]
-type = "avro"
-path = ""
-
-[state]
-dir = "/tmp/cdc-state"
-"#,
-    )
-    .expect("write config");
-
-    let err = load(&config_path).expect_err("expected invalid avro sink config");
-    assert!(
-        err.to_string().contains("avro") && err.to_string().contains("no longer supported"),
-        "unexpected error: {err}"
-    );
-}
-
-#[test]
 fn rejects_wasm_runtime_without_module_path() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path: PathBuf = dir.path().join("cdc.toml");
@@ -1096,7 +966,7 @@ fn rejects_wasm_runtime_without_module_path() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "localhost"
@@ -1142,7 +1012,7 @@ fn rejects_transform_rule_with_empty_actions() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "localhost"
@@ -1187,7 +1057,7 @@ fn rejects_kafka_tls_with_verify_peer_disabled_and_missing_ca_file() {
         &config_path,
         format!(
             r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "localhost"
@@ -1240,7 +1110,7 @@ fn accepts_transactional_kafka_sink_mode() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 delivery_contract = "effectively_once"
 
 [source.postgres]
@@ -1287,7 +1157,7 @@ fn rejects_http_sink_with_non_https_non_loopback_url() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "localhost"
@@ -1331,7 +1201,7 @@ fn rejects_http_sink_with_inline_bearer_secret_literal() {
     std::fs::write(
         &config_path,
         r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "localhost"
@@ -1893,7 +1763,7 @@ fn write_postgres_config(
         &config_path,
         format!(
             r#"
-api_version = "v1alpha1"
+api_version = "v1"
 
 [source.postgres]
 host = "localhost"
@@ -1944,7 +1814,7 @@ fn eos_fixture(dir: &std::path::Path, contract: &str, sink: &str, extra: &str) -
         &config_path,
         format!(
             r#"
-api_version = "v1alpha1"
+api_version = "v1"
 delivery_contract = "{contract}"
 
 [source.postgres]
@@ -2429,7 +2299,7 @@ fn checkpoint_cadence_config(contract: &str, runtime: &str) -> Result<AppConfig,
         &config_path,
         format!(
             r#"
-api_version = "v1alpha1"
+api_version = "v1"
 delivery_contract = "{contract}"
 
 [source.postgres]
@@ -2612,4 +2482,16 @@ fn the_event_log_is_one_literal_table() {
         error.to_string().contains("event log is one table"),
         "{error}"
     );
+}
+
+/// A missing file is named, not read as an empty document or found in a parent directory.
+#[test]
+fn a_file_that_is_not_there_is_named() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("cdc.toml"), "api_version = \"v1\"\n").expect("parent file");
+    let below = dir.path().join("below");
+    std::fs::create_dir(&below).expect("directory");
+    let missing = below.join("cdc.toml");
+    let error = load(&missing).expect_err("refused").to_string();
+    assert!(error.contains(&missing.display().to_string()), "{error}");
 }

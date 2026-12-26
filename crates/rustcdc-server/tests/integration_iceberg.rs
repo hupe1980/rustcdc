@@ -28,7 +28,7 @@ use futures::TryStreamExt as _;
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Transform, Type, UnboundPartitionSpec};
 use iceberg::{Catalog, CatalogBuilder as _, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_catalog_rest::{REST_CATALOG_PROP_URI, RestCatalogBuilder};
-use rustcdc::core::Event;
+use rustcdc::core::{Event, LogOrder, TransactionMetadata};
 use rustcdc::sink::SinkAdapter as _;
 
 /// Fixed names, so a killed run leaves exactly these to clean up.
@@ -131,8 +131,11 @@ fn start() -> String {
         "public.ecr.aws/aws-cli/aws-cli:{}",
         matrix::full(matrix::Engine::AwsCli)
     );
+    // Pulled first, so that a refused pull is not reported as a store that never starts.
+    docker_ok(&["pull", "--quiet", &cli]);
+    let mut refused = String::new();
     wait_until("the object store", STORE, || {
-        docker(&[
+        let probe = docker(&[
             "run",
             "--rm",
             "--network",
@@ -149,9 +152,13 @@ fn start() -> String {
             "s3",
             "mb",
             "s3://warehouse",
-        ])
-        .status
-        .success()
+        ]);
+        let stderr = String::from_utf8_lossy(&probe.stderr).into_owned();
+        if !probe.status.success() && stderr != refused {
+            eprintln!("the object store is not ready: {stderr}");
+            refused = stderr;
+        }
+        probe.status.success()
     });
 
     // Created, given its configuration, then started: no bind mount, so the suite does not
@@ -299,8 +306,9 @@ fn ident(table: &str) -> TableIdent {
     )
 }
 
+/// Row `id`, at place `id` of the source's log.
 fn event(id: i64, ts_ms: u64) -> Event {
-    serde_json::from_value(serde_json::json!({
+    let mut event: Event = serde_json::from_value(serde_json::json!({
         "before": null,
         "after": { "id": id },
         "op": "insert",
@@ -313,7 +321,11 @@ fn event(id: i64, ts_ms: u64) -> Event {
         "transaction": null,
         "envelope_version": 1
     }))
-    .expect("event")
+    .expect("event");
+    let mut transaction = TransactionMetadata::new(id as u64, 0, None);
+    transaction.log_order = Some(LogOrder::new(7, [id as u64, 0, 0, 0]));
+    event.transaction = Some(transaction);
+    event
 }
 
 /// Deliver `events` through a fresh binding, the way one run of the pipeline does, resuming
@@ -465,12 +477,12 @@ fn every_replayed_file_is_delivered() {
             .collect();
         std::fs::write(&file, lines.join("\n") + "\n").expect("events");
         let output = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
-            .args(["replay", "--sink", "iceberg", "--config-file"])
+            .args(["replay", "--config-file"])
             .arg(&config)
             .arg(&file)
-            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
-            .env("RUSTCDC_IT_CATALOG_TOKEN", key)
-            .env("RUSTCDC_IT_S3_SECRET", SECRET_KEY)
+            .env("IT_PG_PASSWORD", "cdc_pw")
+            .env("IT_CATALOG_TOKEN", key)
+            .env("IT_S3_SECRET", SECRET_KEY)
             .output()
             .expect("rustcdc replay");
         assert!(
@@ -730,12 +742,14 @@ require_primary = false
 host = "127.0.0.1"
 port = {POSTGRES_PORT}
 user = "cdc_user"
-password = {{ env = "RUSTCDC_IT_PG_PASSWORD" }}
+password = {{ env = "IT_PG_PASSWORD" }}
 database = "cdc"
 replication_slot_name = "iceberg_outbox"
 publication_name = "cdc_pub"
 create_replication_slot_if_missing = true
 stream_poll_interval_ms = 100
+# An idle advance could move the slot between the noted position and the first order.
+slot_idle_advance_interval_ms = 0
 wal_transport = "streaming_replication"
 table_include_list = ["public.outbox"]
 
@@ -756,21 +770,20 @@ json_schemas = {{ "order.placed" = {{ file = "order_placed.json" }} }}
 
   [sink.catalog.rest]
   uri   = "{uri}"
-  token = {{ env = "RUSTCDC_IT_CATALOG_TOKEN" }}
+  token = {{ env = "IT_CATALOG_TOKEN" }}
 
   [sink.catalog.rest.properties]
   "s3.endpoint"          = "http://127.0.0.1:{STORE_PORT}"
   "s3.path-style-access" = "true"
   "s3.region"            = "us-east-1"
   "s3.access-key-id"     = "{ACCESS_KEY}"
-  "s3.secret-access-key" = {{ env = "RUSTCDC_IT_S3_SECRET" }}
+  "s3.secret-access-key" = {{ env = "IT_S3_SECRET" }}
 
 [state]
 dir = "{state}"
 
 [runtime]
 max_poll_wait_ms           = 100
-sink_flush_interval_events = 1
 checkpoint_interval_ms     = 3600000
 checkpoint_max_events      = 1000000
 
@@ -789,9 +802,9 @@ fn spawn_pipeline(config: &std::path::Path, key: &str, log: &std::path::Path) ->
     Command::new(env!("CARGO_BIN_EXE_rustcdc"))
         .args(["run", "--config-file"])
         .arg(config)
-        .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
-        .env("RUSTCDC_IT_CATALOG_TOKEN", key)
-        .env("RUSTCDC_IT_S3_SECRET", SECRET_KEY)
+        .env("IT_PG_PASSWORD", "cdc_pw")
+        .env("IT_CATALOG_TOKEN", key)
+        .env("IT_S3_SECRET", SECRET_KEY)
         .stdout(Stdio::null())
         // A file, not a pipe nobody reads: a full pipe would stall the pipeline.
         .stderr(Stdio::from(std::fs::File::create(log).expect("log file")))

@@ -210,8 +210,8 @@
         <h3>Backfill while changes stream</h3>
         <p>
           Incremental snapshots read tables in chunks beside the live stream and write nothing to the
-          source. A restart repeats at most one chunk. MariaDB, and MySQL without GTID mode, need a
-          table that is not being written.
+          source. A restart repeats at most one chunk. MySQL without GTID mode needs a table
+          that is not being written.
         </p>
         <a href="{{ get_url(path='/docs/architecture/', trailing_slash=true) }}#snapshot-and-stream-handoff">Snapshots →</a>
       </article>
@@ -255,11 +255,11 @@
       <article class="feature">
         <h3>Throughput you can reproduce</h3>
         <p>
-          PostgreSQL to one Kafka partition: 26,077–42,757 unique inserts/s with
-          <code>at_least_once</code>, in 200,000-row bursts on a laptop.
+          PostgreSQL to one Kafka partition on a laptop, with default settings: a median of 110,980
+          rows/s with <code>at_least_once</code> and 56,384 with <code>effectively_once</code>.
           <code>cargo xtask pipeline-bench</code> measures yours.
         </p>
-        <a href="{{ get_url(path='/docs/performance/', trailing_slash=true) }}#batch-bytes">Throughput and latency →</a>
+        <a href="{{ get_url(path='/docs/performance/', trailing_slash=true) }}#results">Throughput and latency →</a>
       </article>
 
       <article class="feature">

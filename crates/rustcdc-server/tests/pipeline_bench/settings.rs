@@ -31,8 +31,6 @@ impl Settings {
             "LONG_SECONDS" => (0, 45),
             "PARTITIONS" => (1, 64),
             "BATCH_BYTES" => (1, 1_048_576),
-            "WINDOW" => (1, 100_000),
-            "QUEUE" | "FLUSH_EVENTS" => (1, 1_000),
             "POLL_EVENTS" => (1, 1_000_000),
             "CHECKPOINT_MS" => (0, 3_600_000),
             "STREAM_TXNS" => (0, 1),
@@ -76,16 +74,11 @@ impl Settings {
     }
 
     pub fn runtime(&self, transactional: bool) -> String {
-        let mut section = self.section(&[
-            ("FLUSH_EVENTS", "sink_flush_interval_events"),
-            ("QUEUE", "sink_delivery_queue_capacity"),
-        ]);
         // A Kafka transaction must always contain its own checkpoint.
-        if !transactional {
-            section.push('\n');
-            section.push_str(&self.section(&[("CHECKPOINT_MS", "checkpoint_interval_ms")]));
+        if transactional {
+            return String::new();
         }
-        section
+        self.section(&[("CHECKPOINT_MS", "checkpoint_interval_ms")])
     }
 
     pub fn command(&self, smoke: bool) -> String {
@@ -105,13 +98,13 @@ impl Settings {
 fn settings_are_bounded_and_do_not_echo_arbitrary_text() {
     let mut s = Settings::default();
     for (key, value) in [
-        ("RUNTIME", "sink_flush_interval_events = 100 # CANARY_051"),
+        ("RUNTIME", "max_buffer_size = 100 # CANARY_051"),
         ("POSTGRES", "[admin]"),
         ("ROWS", "0"),
         ("PER_TXN", "0"),
         ("PARTITIONS", "65"),
         ("BATCH_BYTES", "1048577"),
-        ("WINDOW", "1\n[admin]"),
+        ("CHECKPOINT_MS", "1\n[admin]"),
         ("STREAM_TXNS", "2"),
     ] {
         assert!(!s.set(key, value).unwrap_err().contains("CANARY_051"));
@@ -133,8 +126,6 @@ fn settings_are_bounded_and_do_not_echo_arbitrary_text() {
 fn checkpoint_experiment_never_defers_transactional_state() {
     let mut s = Settings::default();
     s.set("CHECKPOINT_MS", "500").unwrap();
-    s.set("FLUSH_EVENTS", "1000").unwrap();
-    assert!(s.set("QUEUE", "1001").is_err());
     assert!(s.runtime(false).contains("checkpoint_interval_ms = 500"));
-    assert_eq!(s.runtime(true), "sink_flush_interval_events = 1000");
+    assert_eq!(s.runtime(true), "");
 }

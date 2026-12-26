@@ -187,7 +187,8 @@ const GATE: &[GateStep] = &[
         ],
     ),
     // A connector alone: code shared by two connectors and used by only one of them is dead
-    // here and nowhere else. MySQL, because it shares the transaction buffer with PostgreSQL.
+    // here and nowhere else, and code gated on the other one is missing. MySQL shares the
+    // transaction buffer with PostgreSQL, SQL Server only the parts all three use.
     (
         "lib-mysql",
         &[],
@@ -200,6 +201,23 @@ const GATE: &[GateStep] = &[
             "--no-default-features",
             "--features",
             "mysql",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    ),
+    (
+        "lib-sqlserver",
+        &[],
+        &[
+            "cargo",
+            "clippy",
+            "-p",
+            "rustcdc",
+            "--lib",
+            "--no-default-features",
+            "--features",
+            "sqlserver",
             "--",
             "-D",
             "warnings",
@@ -338,6 +356,9 @@ fn bench(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// macOS 27 refuses to load a stripped procedural macro ("mis-aligned LINKEDIT string pool").
+const UNSTRIPPED_MACROS: (&str, &str) = ("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP", "none");
+
 /// The pipeline bench, measuring the binary the image ships rather than the one cargo
 /// builds for integration tests: that one carries `test-harnesses`, and the release
 /// settings below are the Dockerfile's. Its own target directory keeps those settings from
@@ -347,7 +368,7 @@ fn pipeline_bench(args: &[String]) -> Result<(), String> {
 \
         Use Docker to measure both delivery contracts. --smoke checks correctness only.
 \
-        Example: PIPELINE_BENCH_PARTITIONS=4 PIPELINE_BENCH_BATCH_BYTES=262144 cargo xtask pipeline-bench
+        Example: PIPELINE_BENCH_PARTITIONS=4 PIPELINE_BENCH_BATCH_BYTES=16384 cargo xtask pipeline-bench
 \
         See site/content/docs/performance.md for controls. Save target/pipeline-bench.json before the next run.";
     // Passing arbitrary arguments to libtest allows a filter to skip the only benchmark.
@@ -377,6 +398,7 @@ fn pipeline_bench(args: &[String]) -> Result<(), String> {
         .arg(&target)
         .env("CARGO_PROFILE_RELEASE_LTO", "thin")
         .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1")
+        .env(UNSTRIPPED_MACROS.0, UNSTRIPPED_MACROS.1)
         .current_dir(&root))?;
 
     let rustflags = match std::env::var("RUSTFLAGS") {
@@ -396,6 +418,7 @@ fn pipeline_bench(args: &[String]) -> Result<(), String> {
         .args(["--", "--ignored", "--nocapture"])
         .args(["--exact", "pipeline_bench"])
         .env("RUSTFLAGS", rustflags)
+        .env(UNSTRIPPED_MACROS.0, UNSTRIPPED_MACROS.1)
         .env(
             "PIPELINE_BENCH_BINARY",
             target.join("release").join("rustcdc"),

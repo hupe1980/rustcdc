@@ -20,7 +20,8 @@
 //!
 //! `checkpoint ≤ committed token` therefore always holds. They diverge in one direction: a
 //! crash between a committed flush and the checkpoint write leaves Snowflake ahead, so
-//! `sink::resume` skips replayed rows up to and including the committed token.
+//! `sink::resume` skips replayed changes up to and including the committed token's. Snapshot
+//! rows and schema changes of that window are appended again.
 //!
 //! # Authentication
 //!
@@ -40,7 +41,7 @@ use rustcdc::core::{Error as RtError, Event};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::resume::{Decision, Position, Resume};
+use super::resume::{POSITION_FORM, Position, Resume, Sender};
 
 use crate::config::schema::SnowflakeSinkConfig;
 use crate::config::sink::SnowflakeAuthConfig;
@@ -147,9 +148,8 @@ pub struct SnowflakeSink {
     host: String,
     scoped_token: Option<(String, Instant)>,
     continuation_token: Option<String>,
+    sender: Sender,
     resume: Resume,
-    /// The durable checkpoint, moved by the state backend on every save.
-    durable: crate::state::DurableCheckpoint,
     /// Buffered NDJSON rows and the token of the last one, which becomes the batch's
     /// `endOffsetToken`.
     pending: Vec<u8>,
@@ -174,6 +174,7 @@ impl SnowflakeSink {
         config: &SnowflakeSinkConfig,
         max_event_bytes: usize,
         durable: crate::state::DurableCheckpoint,
+        pipeline: u64,
     ) -> Result<Self, crate::error::AppError> {
         config.validate().map_err(crate::error::AppError::Other)?;
 
@@ -208,8 +209,8 @@ impl SnowflakeSink {
             host,
             scoped_token: None,
             continuation_token: None,
+            sender: Sender::new(durable, pipeline),
             resume: Resume::default(),
-            durable,
             pending: Vec::new(),
             pending_rows: 0,
             pending_end: None,
@@ -226,12 +227,9 @@ impl SnowflakeSink {
         self.accounting
     }
 
-    /// Rows skipped on resume, and resume boundaries that did not match.
-    pub(crate) fn resume_counts(&self) -> (u64, u64) {
-        (
-            self.resume.skips.rows_skipped,
-            self.resume.skips.boundary_mismatches,
-        )
+    /// Events skipped because the channel holds them.
+    pub(crate) fn rows_skipped(&self) -> u64 {
+        self.sender.skipped
     }
 
     fn base(&self) -> String {
@@ -430,13 +428,13 @@ impl SnowflakeSink {
 
     // ── Channel lifecycle ────────────────────────────────────────────────────
 
-    /// Open (or reopen) the channel and adopt whatever Snowflake says is committed.
+    /// Open (or reopen) the channel and return what Snowflake says is committed.
     ///
     /// Called at preflight and again whenever a continuation token goes stale. Reopening is
     /// also what discards Snowflake-side uncommitted rows, so the committed token this
     /// returns is the true durable position — which is exactly why `flush` must not report
     /// success before that token has moved.
-    async fn open_channel(&mut self) -> Result<(), RtError> {
+    async fn open_channel(&mut self) -> Result<Option<Position>, RtError> {
         let token = self.scoped_token().await?;
         let response = self
             .client
@@ -476,9 +474,8 @@ impl SnowflakeSink {
         self.rows_rejected = Some(opened.channel_status.rows_error_count);
         self.continuation_token = Some(opened.next_continuation_token);
         self.uncommitted = None;
-        self.resume.arm(self.parse_committed(committed)?);
         self.accounting.channel_reopens += 1;
-        Ok(())
+        self.parse_committed(committed)
     }
 
     /// Snowflake's committed offset token, as a position this sink wrote.
@@ -492,7 +489,7 @@ impl SnowflakeSink {
             Some(token) => Position::parse(&token).map(Some).ok_or_else(|| {
                 RtError::StateError(format!(
                     "Snowflake channel '{}' holds offset token '{token}', which this sink did \
-                     not write (it writes '<checkpoint>:<index>:<digest>'). It cannot tell which \
+                     not write (it writes '{POSITION_FORM}'). It cannot tell which \
                      rows the channel already has. Point sink.snowflake.channel at a new \
                      channel, or drop this one if its rows are to be re-delivered.",
                     self.config.channel
@@ -552,7 +549,7 @@ impl SnowflakeSink {
 
         self.refuse_while_interrupted()?;
 
-        let checkpoint = self.durable.get();
+        let checkpoint = self.sender.checkpoint();
         // The replay from this checkpoint covers rows the table does not hold, and the offset
         // token covers them too: resuming would skip them for good.
         if let Some(rejected) = &self.last_rejected
@@ -568,12 +565,19 @@ impl SnowflakeSink {
             )));
         }
 
-        let position = match self
-            .resume
-            .admit(checkpoint, &event.source.offset, "snowflake")
-        {
-            Ok(Decision::Deliver(position)) => position,
-            Ok(Decision::Skip) => return Ok(()),
+        let mut row = serde_json::to_vec(event).map_err(|e| {
+            RtError::SourceError(format!("failed to encode an event as NDJSON: {e}"))
+        })?;
+        row.push(b'\n');
+
+        // Enforced here, on the bytes that go on the wire, rather than by `SinkBinding` on a
+        // second rendering made only to be measured. Before the row is numbered: a refused one
+        // was never sent.
+        super::enforce_size_limit(row.len(), self.max_event_bytes)?;
+
+        let position = match self.resume.admit(&mut self.sender, event) {
+            Ok(Some(position)) => position,
+            Ok(None) => return Ok(()),
             Err(committed) => {
                 return Err(RtError::StateError(format!(
                     "Snowflake channel '{}' has committed rows through checkpoint {} (offset \
@@ -588,16 +592,6 @@ impl SnowflakeSink {
                 )));
             }
         };
-
-        let mut row = serde_json::to_vec(event).map_err(|e| {
-            RtError::SourceError(format!("failed to encode an event as NDJSON: {e}"))
-        })?;
-        row.push(b'\n');
-
-        // Enforced here, on the bytes that go on the wire, rather than by `SinkBinding` on a
-        // second rendering made only to be measured. Exact and free — the row already
-        // exists.
-        super::enforce_size_limit(row.len(), self.max_event_bytes)?;
 
         // Append *before* adding the row that would breach the limit, not after: the API
         // rejects an over-sized body outright, and one 4 MiB event cannot be split.
@@ -624,15 +618,17 @@ impl SnowflakeSink {
     /// and Snowflake has not committed. Asking for the status instead would answer "nothing
     /// yet" for a commit that is merely late, and the re-sent rows would land beside it.
     pub(crate) async fn begin_batch(&mut self) -> Result<(), RtError> {
-        if self.resume.begin_batch() {
+        if self.sender.begin_batch() {
             self.discard_pending();
-            self.open_channel().await?;
+            let committed = self.open_channel().await?;
+            self.resume.arm(&self.sender, committed);
             self.interrupted = false;
         }
         Ok(())
     }
 
     pub(crate) fn end_batch(&mut self) {
+        self.sender.end_batch();
         self.resume.end_batch();
     }
 
@@ -695,11 +691,10 @@ impl SnowflakeSink {
                         "Snowflake continuation token went stale; reopening the channel"
                     );
                     let earlier = self.uncommitted.take();
-                    self.open_channel().await?;
-                    let committed = self.resume.committed();
-                    let holds = |end: &Position| committed.is_some_and(|c| c.covers(end));
+                    let committed = self.open_channel().await?;
+                    self.resume.observe(&self.sender, committed.clone());
+                    let holds = |end: &Position| committed.as_ref().is_some_and(|c| c.covers(end));
                     if holds(end) {
-                        self.resume.disarm();
                         return Ok(());
                     }
                     if earlier.is_some_and(|earlier| !holds(&earlier)) {
@@ -885,13 +880,12 @@ impl SnowflakeSink {
             }
         }
 
-        self.open_channel()
+        let committed = self
+            .open_channel()
             .await
-            .map_err(|e| crate::error::AppError::Other(format!("Snowflake sink preflight: {e}")))
-    }
-
-    pub(crate) fn flush_tick_interval(&self) -> Duration {
-        Duration::from_millis(self.config.batch_max_delay_ms)
+            .map_err(|e| crate::error::AppError::Other(format!("Snowflake sink preflight: {e}")))?;
+        self.resume.arm(&self.sender, committed);
+        Ok(())
     }
 
     pub(crate) fn pending_rows(&self) -> usize {
@@ -1042,7 +1036,6 @@ pub(crate) mod test_support {
             channel: "rustcdc".to_string(),
             batch_max_rows: 10_000,
             batch_max_bytes: 3 * 1024 * 1024,
-            batch_max_delay_ms: 1_000,
             commit_timeout_ms: 5_000,
             commit_poll_ms: 10,
             request_timeout_ms: 5_000,
@@ -1162,6 +1155,7 @@ mod tests {
             &super::test_support::config("https://acct.snowflakecomputing.com"),
             1 << 20,
             crate::state::DurableCheckpoint::default(),
+            0,
         )
         .await
         .expect("sink");
@@ -1206,6 +1200,7 @@ mod tests {
             &super::test_support::config("https://acct.snowflakecomputing.com"),
             1 << 20,
             crate::state::DurableCheckpoint::default(),
+            0,
         )
         .await
         .expect("sink");

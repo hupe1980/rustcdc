@@ -23,37 +23,6 @@ pub fn skip_docker_test(case_label: &str) -> bool {
     true
 }
 
-/// Returns `true` when `err` is the sentinel produced by
-/// [`start_sqlserver_container`] for an image-pull failure.
-///
-/// Use this to skip a test when the SQL Server image is unavailable in CI
-/// (MCR downtime, rate-limit, retired tag) rather than failing the suite:
-///
-/// ```rust,ignore
-/// let container = sqlserver_testkit::start_sqlserver_container(sqlserver_testkit::full_tag()).await;
-/// let container = match container {
-///     Ok(c) => c,
-///     Err(ref e) if sqlserver_testkit::is_skip_error(e) => return Ok(()),
-///     Err(e) => return Err(e),
-/// };
-/// ```
-pub fn is_skip_error(err: &rustcdc::Error) -> bool {
-    matches!(err, rustcdc::Error::SourceError(msg) if msg.starts_with("SKIP:"))
-}
-
-/// Returns `true` when the error message indicates that the container image
-/// could not be pulled from the registry (rate-limit, access denial, network
-/// partition, or retired tag).
-fn is_image_pull_failure(err: &rustcdc::Error) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("failed to pull")
-        || msg.contains("pull access denied")
-        || msg.contains("does not exist or may require")
-        || msg.contains("status code 404")
-        || msg.contains("request is blocked")
-        || msg.contains("toomanyrequests")
-}
-
 #[path = "support/matrix.rs"]
 mod matrix;
 
@@ -75,9 +44,10 @@ pub async fn start_sqlserver_container(
 ) -> rustcdc::Result<ContainerAsync<GenericImage>> {
     // SQL Server now and then crashes inside its own startup on a shared runner (its crash
     // handler dumps core and the container exits). Nothing under test has run yet, so a second
-    // container is a fair retry; a second failure is reported.
+    // container is a fair retry, and so is a second pull. A second failure fails the suite: a
+    // suite that did not run must not read as one that passed.
     match start_once(image_tag).await {
-        Err(error) if !is_skip_error(&error) => {
+        Err(error) => {
             // The error carries the whole startup log; its cause is at the end.
             let error = error.to_string();
             let tail = &error[error.floor_char_boundary(error.len().saturating_sub(1_500))..];
@@ -92,7 +62,7 @@ async fn start_once(image_tag: &str) -> rustcdc::Result<ContainerAsync<GenericIm
     // SQL Server listens before its startup is over; a suite that connects in that window can
     // be refused for longer than its retries allow on a loaded runner. "Recovery is complete" is
     // the last line of its startup on every tested release.
-    match GenericImage::new("mcr.microsoft.com/mssql/server", image_tag)
+    GenericImage::new("mcr.microsoft.com/mssql/server", image_tag)
         .with_exposed_port(1433.tcp())
         .with_wait_for(WaitFor::message_on_stdout("Recovery is complete"))
         .with_env_var("ACCEPT_EULA", "Y")
@@ -104,20 +74,6 @@ async fn start_once(image_tag: &str) -> rustcdc::Result<ContainerAsync<GenericIm
         .start()
         .await
         .map_err(|error| rustcdc::Error::SourceError(error.to_string()))
-    {
-        Ok(container) => Ok(container),
-        Err(err) if is_image_pull_failure(&err) => {
-            eprintln!(
-                "skipping sqlserver test: could not pull \
-                 'mcr.microsoft.com/mssql/server:{image_tag}' — \
-                 MCR may be unavailable or the tag may be retired."
-            );
-            Err(rustcdc::Error::SourceError(format!(
-                "SKIP: sqlserver image pull failed: {err}"
-            )))
-        }
-        Err(err) => Err(err),
-    }
 }
 
 pub async fn host_and_port(
@@ -152,7 +108,6 @@ pub fn source_config(
         transport: TransportConfig::plaintext(),
         conn_timeout_secs,
         cdc_enabled: true,
-        prereq_pool_size: 2,
         stream_poll_interval_ms: 250,
         max_events_per_poll: 5_000,
         ..Default::default()

@@ -34,7 +34,11 @@ WORKDIR /build
 # cargo-chef, which does handle workspaces.
 COPY . .
 COPY --from=console /ui/dist/ crates/rustcdc-server/ui/dist/
-RUN RUSTCDC_REQUIRE_CONSOLE=1 cargo build -p rustcdc-server --bin rustcdc --all-features
+# Without debug information, and with only the binary kept: this layer is over 10 GB otherwise.
+RUN RUSTCDC_REQUIRE_CONSOLE=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
+      cargo build -p rustcdc-server --bin rustcdc --all-features \
+    && mv target/debug/rustcdc /usr/local/bin/rustcdc \
+    && rm -rf target "$CARGO_HOME/registry"
 
 # Self-signed TLS cert for the admin API (demo only — the server refuses a
 # non-loopback admin bind without TLS, and the demo port-maps admin to the host).
@@ -55,7 +59,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /build/target/debug/rustcdc /usr/local/bin/rustcdc
+COPY --from=builder /usr/local/bin/rustcdc /usr/local/bin/rustcdc
 COPY --from=builder /build/tls /etc/rustcdc/tls
 
 EXPOSE 8080

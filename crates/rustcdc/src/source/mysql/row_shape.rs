@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use mysql_common::{binlog::events::TableMapEvent, constants::ColumnType};
 
 use crate::RowShape;
-use crate::core::Result;
+use crate::core::{Error, Result};
 
 /// Coarse type classes the binlog table map and a declared type can both be mapped onto.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,7 +33,8 @@ pub(super) enum TypeFamily {
     Time,
     DateTime,
     Timestamp,
-    /// `char`, `varchar`, `binary`, `varbinary`.
+    /// `char`, `varchar`, `binary`, `varbinary`, and MariaDB's `uuid`, `inet4` and `inet6`,
+    /// which its binlog writes as `binary(n)`.
     String,
     /// Every `text` and `blob` variant, and MariaDB's `json` (a `longtext` alias).
     Blob,
@@ -95,7 +96,9 @@ impl TypeFamily {
             "time" => Self::Time,
             "datetime" => Self::DateTime,
             "timestamp" => Self::Timestamp,
-            "char" | "varchar" | "binary" | "varbinary" => Self::String,
+            "char" | "varchar" | "binary" | "varbinary" | "uuid" | "inet4" | "inet6" => {
+                Self::String
+            }
             "tinytext" | "text" | "mediumtext" | "longtext" | "tinyblob" | "blob"
             | "mediumblob" | "longblob" => Self::Blob,
             "enum" => Self::Enum,
@@ -113,74 +116,121 @@ impl TypeFamily {
 /// One column as a row's binlog table map describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TableMapColumn {
-    /// `None` when the table map carries no names (`binlog_row_metadata` below `FULL`).
-    pub(super) name: Option<String>,
+    pub(super) name: String,
     pub(super) family: TypeFamily,
     pub(super) nullable: bool,
+    /// `n` of a `BINARY(n)`.
+    pub(super) binary_length: Option<usize>,
+    /// Stored in the format before MySQL 5.6. MariaDB then leaves the precision out of the binlog.
+    pub(super) old_temporal: bool,
 }
 
 /// What a row's binlog table map says about its table, shared by the rows of one rows event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TableMapColumns {
     pub(super) columns: Vec<TableMapColumn>,
-    /// Key column names in key order; empty when the table has none. Meaningful only when
-    /// the names are present, which is what says the metadata is `FULL`.
+    /// Key column names in key order; empty when the table has none.
     pub(super) primary_key: Vec<String>,
 }
 
 impl TableMapColumns {
-    pub(super) fn from_table_map(table_map: &TableMapEvent<'_>) -> Self {
-        use mysql_common::binlog::events::OptionalMetadataField;
+    /// # Errors
+    ///
+    /// A table map written with less than `binlog_row_metadata = FULL`: without names and key
+    /// its rows name no column.
+    pub(super) fn from_table_map(table_map: &TableMapEvent<'_>) -> Result<Self> {
+        use mysql_common::binlog::events::{OptionalMetaExtractor, OptionalMetadataField};
 
+        let unreadable = |error: &dyn std::fmt::Display| {
+            Error::SourceError(format!(
+                "unreadable mysql table map of `{}`.`{}`: {error}",
+                table_map.database_name(),
+                table_map.table_name()
+            ))
+        };
         let count = usize::try_from(table_map.columns_count()).unwrap_or(usize::MAX);
         let mut names: Vec<String> = Vec::new();
         let mut key_indexes: Vec<u64> = Vec::new();
         for field in table_map.iter_optional_meta() {
-            let Ok(field) = field else { continue };
-            match field {
+            match field.map_err(|error| unreadable(&error))? {
                 OptionalMetadataField::ColumnName(column_names) => {
-                    names = column_names
-                        .iter_names()
-                        .filter_map(|name| name.ok().map(|name| name.name().into_owned()))
-                        .collect();
+                    for name in column_names.iter_names() {
+                        let name = name.map_err(|error| unreadable(&error))?;
+                        names.push(name.name().into_owned());
+                    }
                 }
                 OptionalMetadataField::SimplePrimaryKey(keys) => {
-                    key_indexes.extend(keys.iter_indexes().filter_map(|index| index.ok()));
+                    for index in keys.iter_indexes() {
+                        key_indexes.push(index.map_err(|error| unreadable(&error))?);
+                    }
                 }
                 OptionalMetadataField::PrimaryKeyWithPrefix(keys) => {
-                    key_indexes.extend(
-                        keys.iter_keys()
-                            .filter_map(|key| key.ok().map(|key| key.column_index())),
-                    );
+                    for key in keys.iter_keys() {
+                        key_indexes.push(key.map_err(|error| unreadable(&error))?.column_index());
+                    }
                 }
                 _ => {}
             }
         }
-        // A partial name list is no better than none: positions would no longer line up.
-        let names_complete = names.len() == count;
+        if names.len() != count {
+            return Err(Error::Unrecoverable(format!(
+                "the binlog names {} of the {count} columns of `{}`.`{}`. binlog_row_metadata was \
+                 not FULL when it was written; set it to FULL, then take a new snapshot and start \
+                 from its position",
+                names.len(),
+                table_map.database_name(),
+                table_map.table_name()
+            )));
+        }
+        let metadata = OptionalMetaExtractor::new(table_map.iter_optional_meta())
+            .map_err(|error| unreadable(&error))?;
+        let mut charsets = metadata.iter_charset();
         let nulls = table_map.null_bitmask();
-        let columns = (0..count)
-            .map(|index| TableMapColumn {
-                name: names_complete.then(|| names[index].clone()),
-                family: match table_map.get_column_type(index) {
-                    Ok(Some(column_type)) => TypeFamily::of_binlog(column_type),
-                    _ => TypeFamily::Other,
-                },
+        let mut columns = Vec::with_capacity(count);
+        for (index, name) in names.iter().enumerate() {
+            // Not fatal here: a type this connector does not know only keeps the row's shape off.
+            let column_type = table_map.get_column_type(index).ok().flatten();
+            let charset = column_type
+                .filter(ColumnType::is_character_type)
+                .and_then(|_| charsets.next()?.ok());
+            let binary = column_type == Some(ColumnType::MYSQL_TYPE_STRING)
+                && charset == Some(super::query::MYSQL_BINARY_CHARSET);
+            columns.push(TableMapColumn {
+                name: name.clone(),
+                family: column_type.map_or(TypeFamily::Other, TypeFamily::of_binlog),
                 nullable: nulls.get(index).is_some_and(|bit| *bit),
-            })
+                // Two bytes: the real type, then the length.
+                binary_length: table_map
+                    .get_column_metadata(index)
+                    .filter(|_| binary)
+                    .and_then(|metadata| metadata.get(1))
+                    .map(|length| usize::from(*length)),
+                old_temporal: matches!(
+                    column_type,
+                    Some(
+                        ColumnType::MYSQL_TYPE_TIME
+                            | ColumnType::MYSQL_TYPE_DATETIME
+                            | ColumnType::MYSQL_TYPE_TIMESTAMP
+                    )
+                ),
+            });
+        }
+        let primary_key = key_indexes
+            .iter()
+            .filter_map(|index| names.get(usize::try_from(*index).ok()?).cloned())
             .collect();
-        let primary_key = if names_complete {
-            key_indexes
-                .iter()
-                .filter_map(|index| names.get(usize::try_from(*index).ok()?).cloned())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Self {
+        Ok(Self {
             columns,
             primary_key,
-        }
+        })
+    }
+
+    /// Columns that a MariaDB binlog does not describe in full: `uuid`, `inet4` and `inet6` look
+    /// like `binary(16)` or `binary(4)`, and an old `time(3)` like a `time`.
+    pub(super) fn undescribed_by_mariadb(&self) -> impl Iterator<Item = &TableMapColumn> {
+        self.columns
+            .iter()
+            .filter(|column| column.old_temporal || matches!(column.binary_length, Some(4 | 16)))
     }
 }
 
@@ -197,7 +247,7 @@ pub(super) fn agrees(shape: &RowShape, table_map: &TableMapColumns) -> bool {
             .zip(&table_map.columns)
             .all(|(declared, mapped)| {
                 let family = TypeFamily::of_declared(&declared.data_type);
-                mapped.name.as_deref() == Some(declared.name.as_str())
+                mapped.name == declared.name
                     && family != TypeFamily::Other
                     && family == mapped.family
                     && declared.nullable == mapped.nullable
@@ -340,6 +390,22 @@ impl StreamShapes {
         }
     }
 
+    /// What the catalogue declares for `table`, `None` when it has no such table. Call after
+    /// [`Self::shape_for`], which reads the catalogue when a read is owed.
+    ///
+    /// # Errors
+    ///
+    /// The catalogue could not be read.
+    pub(super) fn declared(&self, schema: &str, table: &str) -> Result<Option<Arc<RowShape>>> {
+        match self.tables.get(&(schema.to_string(), table.to_string())) {
+            Some(state) if !state.due => Ok(state.catalogue.clone()),
+            _ => Err(Error::SourceError(format!(
+                "could not read how `{schema}`.`{table}` is declared, and its binlog rows do not \
+                 tell a uuid, inet4 or inet6 from a binary column"
+            ))),
+        }
+    }
+
     /// The shape to stamp on a row written under `table_map`, if the catalogue agrees.
     pub(super) async fn shape_for(
         &mut self,
@@ -405,9 +471,11 @@ pub(super) mod tests {
             columns: columns
                 .iter()
                 .map(|(name, family, nullable)| TableMapColumn {
-                    name: Some((*name).to_string()),
+                    name: (*name).to_string(),
                     family: *family,
                     nullable: *nullable,
+                    binary_length: None,
+                    old_temporal: false,
                 })
                 .collect(),
             primary_key: primary_key.iter().map(|key| (*key).to_string()).collect(),
@@ -491,24 +559,6 @@ pub(super) mod tests {
                 "column count",
                 table_map(&[("id", TypeFamily::Integer, false)], &["id"]),
             ),
-            (
-                "no names in the table map",
-                Arc::new(TableMapColumns {
-                    columns: vec![
-                        TableMapColumn {
-                            name: None,
-                            family: TypeFamily::Integer,
-                            nullable: false,
-                        },
-                        TableMapColumn {
-                            name: None,
-                            family: TypeFamily::String,
-                            nullable: true,
-                        },
-                    ],
-                    primary_key: Vec::new(),
-                }),
-            ),
         ];
         for (case, map) in cases {
             assert!(!agrees(&users(), &map), "{case}");
@@ -531,7 +581,8 @@ pub(super) mod tests {
             ("timestamp", TypeFamily::Timestamp),
             ("json", TypeFamily::Json),
             ("bit(8)", TypeFamily::Bit),
-            ("inet6", TypeFamily::Other),
+            ("inet6", TypeFamily::String),
+            ("xmltype", TypeFamily::Other),
         ] {
             assert_eq!(TypeFamily::of_declared(declared), family, "{declared}");
         }

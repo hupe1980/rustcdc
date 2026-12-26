@@ -11,7 +11,7 @@ pub(super) use crate::core::transport_tls::build_tls_client_config;
 use crate::core::{Error, Result};
 use crate::source::schema_catalog::{CatalogColumn, CatalogSchemas};
 
-use super::parser::quote_pg_identifier;
+use super::parser::{qualified_table_name, quote_pg_identifier};
 use super::relation_catalog::{CoveredTable, PublicationCoverage};
 
 use super::parser::{format_pg_lsn, parse_pg_lsn};
@@ -188,6 +188,44 @@ pub(super) async fn query_publication_coverage(
     })
 }
 
+/// Which WAL this server writes: its system identifier and timeline.
+///
+/// `None` when it does not say. A failover that lost WAL writes other changes at the same
+/// positions on a new timeline, so without the timeline no position proves which change it is.
+pub(super) async fn query_wal_identity(client: &Client) -> Option<String> {
+    let row = client
+        .query_one(
+            "SELECT (SELECT system_identifier::text FROM pg_catalog.pg_control_system()),
+                    CASE WHEN pg_catalog.pg_is_in_recovery()
+                         THEN (SELECT timeline_id::text FROM pg_catalog.pg_control_checkpoint())
+                         ELSE pg_catalog.substr(
+                             pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_lsn()), 1, 8)
+                    END",
+            &[],
+        )
+        .await;
+    match row.map(|row| {
+        (
+            row.get::<_, Option<String>>(0),
+            row.get::<_, Option<String>>(1),
+        )
+    }) {
+        Ok((Some(system), Some(timeline))) => Some(format!("{system}/{timeline}")),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(
+                target: "rustcdc::source::postgres",
+                error = %PgError::from(error),
+                "the server does not tell its system identifier and timeline, so changes carry no \
+                 log order: after a crash a sink that resumes by it repeats changes instead of \
+                 skipping them. Grant EXECUTE on pg_control_system(), pg_control_checkpoint() and \
+                 pg_walfile_name() to the replication user",
+            );
+            None
+        }
+    }
+}
+
 /// The slot's confirmed position and the end of the WAL this server can decode.
 pub(super) async fn query_slot_and_wal_end(client: &Client, slot_name: &str) -> Result<(u64, u64)> {
     let confirmed = query_slot_confirmed_lsn(client, slot_name).await?;
@@ -210,8 +248,7 @@ pub(super) async fn query_slot_and_wal_end(client: &Client, slot_name: &str) -> 
 /// Read one table's declared column types, for a path that knows its table but has no
 /// publication to enumerate.
 ///
-/// The snapshot reads configured tables, which need not be in any publication — a
-/// snapshot-only deployment has no publication at all. Same projection as
+/// The snapshot reads configured tables, which need not be in the publication. Same projection as
 /// [`query_publication_column_types`] so the snapshot and the stream describe one table
 /// identically; a disagreement between the two phases is the failure class
 /// `split_qualified_table_name` exists to prevent, applied to the schema instead of the
@@ -540,32 +577,224 @@ pub(super) async fn query_slot_confirmed_lsn(client: &Client, slot_name: &str) -
     parse_pg_lsn(&lsn_text)
 }
 
-/// Every column of `schema.table`, in ordinal order.
+/// What a snapshot reads of a table: the rows and columns the stream publishes of it.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SnapshotSource {
+    /// The `FROM` item, aliased `t`.
+    from: String,
+    /// Column names in table order.
+    pub(super) columns: Vec<String>,
+    /// The publication's row filter.
+    row_filter: Option<String>,
+    /// Tables inherit from this one. Their rows are not read; see [`query_snapshot_source`].
+    pub(super) has_children: bool,
+}
+
+/// Read what a snapshot of `schema.table` covers, `None` when there is no such table.
 ///
-/// Needed because the row payload is built column by column: see [`row_as_text_json`] for
-/// why a whole-row conversion cannot produce the same text the live stream does.
-pub(super) async fn query_all_columns(
-    client: &tokio_postgres::Client,
+/// The publication's column list and row filter apply here as they do to the stream: a column the
+/// operator left out must not reach the sink through a snapshot, and a row outside the filter would
+/// arrive with no later change to correct or delete it. A table the publication does not name is
+/// read whole, since a snapshot needs no publication.
+///
+/// A partition is published under its own entry or, with `publish_via_partition_root`, an
+/// ancestor's. The rows of an inheritance parent are read with `ONLY`: a child's changes arrive
+/// under the child's name, so its rows must too.
+pub(super) async fn query_snapshot_source(
+    client: &Client,
+    publication: &str,
     schema: &str,
     table: &str,
-) -> Result<Vec<String>> {
-    let rows = client
-        .query(
-            "SELECT attname \
-             FROM pg_attribute \
-             WHERE attrelid = format('%I.%I', $1::text, $2::text)::regclass \
-               AND attnum > 0 AND NOT attisdropped \
-             ORDER BY attnum",
-            &[&schema, &table],
+) -> Result<Option<SnapshotSource>> {
+    let row = client
+        .query_opt(
+            // Through `to_jsonb`, so a server before 15, whose view has neither column, needs no
+            // statement of its own. `attnames` names generated columns only from 18 on.
+            "
+            SELECT
+              class_def.relkind = 'p',
+              EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent = class_def.oid),
+              published.entry->>'rowfilter',
+              ARRAY(
+                SELECT attribute.attname::text
+                FROM pg_catalog.pg_attribute attribute
+                WHERE attribute.attrelid = class_def.oid
+                  AND attribute.attnum > 0
+                  AND NOT attribute.attisdropped
+                  AND (published.entry IS NULL
+                    OR ((attribute.attgenerated = ''
+                         OR current_setting('server_version_num')::int >= 180000)
+                      AND (published.entry->'attnames' IS NULL
+                        OR published.entry->'attnames' ? attribute.attname::text)))
+                ORDER BY attribute.attnum
+              )
+            FROM pg_catalog.pg_class class_def
+            JOIN pg_catalog.pg_namespace namespace_def
+              ON namespace_def.oid = class_def.relnamespace
+            LEFT JOIN LATERAL (
+              SELECT to_jsonb(entry) AS entry
+              FROM pg_catalog.pg_publication_tables entry
+              JOIN pg_catalog.pg_namespace entry_schema ON entry_schema.nspname = entry.schemaname
+              JOIN pg_catalog.pg_class entry_table
+                ON entry_table.relnamespace = entry_schema.oid
+               AND entry_table.relname = entry.tablename
+              WHERE entry.pubname = $1
+                AND (entry_table.oid = class_def.oid
+                  OR entry_table.oid IN (
+                    SELECT relid FROM pg_catalog.pg_partition_ancestors(class_def.oid)))
+              ORDER BY entry_table.oid = class_def.oid DESC
+              LIMIT 1
+            ) published ON true
+            WHERE namespace_def.nspname = $2 AND class_def.relname = $3
+            ",
+            &[&publication, &schema, &table],
         )
         .await
         .map_err(PgError::from)
         .map_err(|error| {
             Error::SourceError(format!(
-                "failed reading columns for '{schema}.{table}': {error}"
+                "failed reading what publication '{publication}' publishes of \
+                 '{schema}.{table}': {error}"
             ))
         })?;
-    Ok(rows.iter().map(|row| row.get::<_, String>(0)).collect())
+    Ok(row.map(|row| {
+        let partitioned: bool = row.get(0);
+        let only = if partitioned { "" } else { "ONLY " };
+        SnapshotSource {
+            from: format!("{only}{} t", qualified_table_name(schema, table)),
+            has_children: !partitioned && row.get::<_, bool>(1),
+            row_filter: row.get(2),
+            columns: row.get(3),
+        }
+    }))
+}
+
+impl SnapshotSource {
+    /// Refuse a key the publication leaves out: such rows could not be told apart, nor matched
+    /// with their changes.
+    pub(super) fn require_key(&self, table: &str, key: &[String]) -> Result<()> {
+        let Some(missing) = key.iter().find(|column| !self.columns.contains(column)) else {
+            return Ok(());
+        };
+        Err(Error::ConfigError(format!(
+            "a snapshot of '{table}' needs its primary key, and the publication's column list \
+             leaves out '{missing}'. Add the column to the list with ALTER PUBLICATION"
+        )))
+    }
+
+    /// The columns of `catalog` this snapshot reads.
+    pub(super) fn published(&self, mut catalog: Vec<CatalogColumn>) -> Vec<CatalogColumn> {
+        catalog.retain(|column| self.columns.contains(&column.name));
+        catalog
+    }
+
+    /// `WHERE` over the row filter and `conditions`.
+    ///
+    /// Each is parenthesised so an `OR` inside one cannot widen the others: `a > b AND x = 1 OR
+    /// y = 2` would return rows before the cursor.
+    fn where_clause<'a>(&'a self, conditions: impl IntoIterator<Item = &'a str>) -> String {
+        let all: Vec<String> = self
+            .row_filter
+            .as_deref()
+            .into_iter()
+            .chain(conditions)
+            .map(|condition| format!("({condition})"))
+            .collect();
+        if all.is_empty() {
+            return String::new();
+        }
+        format!(" WHERE {}", all.join(" AND "))
+    }
+
+    /// Count the rows this snapshot covers.
+    pub(super) async fn count_rows(&self, client: &Client, table: &str) -> Result<u64> {
+        let count: i64 = client
+            .query_one(
+                &format!(
+                    "SELECT COUNT(*) FROM {}{}",
+                    self.from,
+                    self.where_clause([])
+                ),
+                &[],
+            )
+            .await
+            .map_err(PgError::from)
+            .map_err(|error| {
+                Error::SourceError(format!("failed counting rows for table '{table}': {error}"))
+            })?
+            .get(0);
+        Ok(count.unsigned_abs())
+    }
+
+    /// Read up to `limit` rows beyond `cursor` in key order, each with its key as text.
+    ///
+    /// The cursor is bound as text and cast in SQL to the key's own types, so one path serves
+    /// every key type and the checkpoint holds what the server printed.
+    pub(super) async fn read_rows(
+        &self,
+        client: &Client,
+        table: &str,
+        key: (&[String], &[String]),
+        condition: Option<&str>,
+        cursor: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<String>, serde_json::Value)>> {
+        let (columns, types) = key;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let quoted: Vec<String> = columns
+            .iter()
+            .map(|column| format!("t.{}", quote_pg_identifier(column)))
+            .collect();
+        let order = quoted.join(", ");
+        let key_values = quoted
+            .iter()
+            .map(|column| format!("{column}::text"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let seek = cursor.map(|_| {
+            let bound = types
+                .iter()
+                .enumerate()
+                .map(|(index, pg_type)| format!("${}::text::{pg_type}", index + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({order}) > ({bound})")
+        });
+        let query = format!(
+            "SELECT ARRAY[{key_values}], {row} FROM {from}{filter} ORDER BY {order} LIMIT $1",
+            row = row_as_text_json(&self.columns),
+            from = self.from,
+            filter = self.where_clause(seek.as_deref().into_iter().chain(condition)),
+        );
+        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&limit];
+        for value in cursor.unwrap_or_default() {
+            params.push(value);
+        }
+        client
+            .query(&query, &params)
+            .await
+            .map_err(PgError::from)
+            .map_err(|error| {
+                Error::SourceError(format!(
+                    "failed reading snapshot rows of '{table}': {error}"
+                ))
+            })?
+            .into_iter()
+            .map(|row| {
+                let key: Option<Vec<String>> =
+                    row.get::<_, Vec<Option<String>>>(0).into_iter().collect();
+                let key = key.ok_or_else(|| {
+                    Error::SourceError(format!("a primary-key column of '{table}' is NULL"))
+                })?;
+                let payload = serde_json::from_str(row.get(1)).map_err(|error| {
+                    Error::SerializationError(format!(
+                        "failed decoding a snapshot row of '{table}': {error}"
+                    ))
+                })?;
+                Ok((key, payload))
+            })
+            .collect()
+    }
 }
 
 /// Build the row-payload projection: every column cast with its own type output function.
@@ -580,7 +809,8 @@ pub(super) async fn query_all_columns(
 ///    which is what `format('%s', …)` invokes.
 ///
 /// `format` renders SQL NULL as the empty string, so each column is guarded by a `CASE`, leaving
-/// NULL as SQL NULL for `json_object` to render as JSON `null`.
+/// NULL as SQL NULL for `json_object` to render as JSON `null`. The guard is not `IS NULL`, which is
+/// also true for a composite value whose fields are all NULL.
 ///
 /// The object is `json_object(keys text[], values text[])`, not `json_build_object(k, v, …)`, which
 /// PostgreSQL caps at 100 arguments, or 50 columns. The values array is cast to `text[]` because an
@@ -598,7 +828,10 @@ pub(super) fn row_as_text_json(columns: &[String]) -> String {
         .iter()
         .map(|column| {
             let quoted = quote_pg_identifier(column);
-            format!("CASE WHEN t.{quoted} IS NULL THEN NULL ELSE format('%s', t.{quoted}) END")
+            format!(
+                "CASE WHEN t.{quoted} IS NOT DISTINCT FROM NULL THEN NULL \
+                 ELSE format('%s', t.{quoted}) END"
+            )
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -606,7 +839,7 @@ pub(super) fn row_as_text_json(columns: &[String]) -> String {
 }
 
 /// Quote a string as a SQL literal, doubling any embedded quote.
-fn quote_pg_literal(value: &str) -> String {
+pub(super) fn quote_pg_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 

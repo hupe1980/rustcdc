@@ -15,8 +15,14 @@
 //! # What bounds the staleness
 //!
 //! `'u'` means the statement did **not** modify that column, so the row still holds the value
-//! the event was written with — unless a *later* transaction changed it before this query
-//! ran. A later `DELETE` leaves nothing to read, and the columns stay absent.
+//! the event was written with — unless a *later* change replaced it before this query ran, and
+//! the event then carries that newer value. A later `DELETE` leaves nothing to read, and the
+//! columns stay absent.
+//!
+//! The value is never older than the event's. A transaction reaches the stream before a new read
+//! sees it, for as long as a synchronous standby takes to answer, and until then the row still
+//! holds what an earlier transaction wrote. The query reports the snapshot it read with, and a
+//! row read without the event's transaction in it is not used.
 //!
 //! # Type fidelity
 //!
@@ -31,8 +37,9 @@ use tokio_postgres::Client;
 
 use crate::core::{Error, Event, Result};
 
-use super::parser::quote_pg_identifier;
-use super::query::row_as_text_json;
+use super::incremental_snapshot::PgSnapshotFence;
+use super::parser::{qualified_table_name, quote_pg_identifier};
+use super::query::{quote_pg_literal, row_as_text_json};
 
 /// Declared type of every column, per `(schema, table)`, read when a table is first needed.
 ///
@@ -92,8 +99,8 @@ pub(super) async fn reselect_events(
     stats
 }
 
-/// Returns how many columns were filled. `0` means the row was not addressable or no longer
-/// exists — both ordinary outcomes, not errors.
+/// Returns how many columns were filled. `0` means the row was not addressable, no longer exists
+/// or does not show the event's transaction yet — ordinary outcomes, not errors.
 async fn reselect_one(
     client: &Client,
     event: &mut Event,
@@ -170,11 +177,18 @@ async fn reselect_one(
         .collect::<Vec<_>>()
         .join(" AND ");
 
+    let Some(xid) = event.transaction.as_ref().map(|tx| tx.tx_id) else {
+        return Ok(0);
+    };
+
+    // A child of an inheritance parent is another table to the stream, and may hold the same key.
     let sql = format!(
-        "SELECT {projection} FROM {schema}.{table} t WHERE {predicate}",
+        "SELECT {projection}, pg_current_snapshot()::text FROM {table} t \
+         WHERE {predicate} AND (t.tableoid = {literal}::regclass \
+           OR (SELECT relkind = 'p' FROM pg_catalog.pg_class WHERE oid = {literal}::regclass))",
         projection = row_as_text_json(&holes),
-        schema = quote_pg_identifier(&schema),
-        table = quote_pg_identifier(&event.table),
+        table = qualified_table_name(&schema, &event.table),
+        literal = quote_pg_literal(&qualified_table_name(&schema, &event.table)),
     );
 
     let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = key_values
@@ -198,6 +212,9 @@ async fn reselect_one(
     let Some(row) = rows.first() else {
         return Ok(0);
     };
+    if PgSnapshotFence::parse(row.get(1))?.was_invisible(xid) {
+        return Ok(0);
+    }
 
     let recovered: serde_json::Value =
         serde_json::from_str(row.get::<usize, &str>(0)).map_err(|error| {

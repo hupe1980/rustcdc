@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -70,8 +71,8 @@ pub(in crate::source::postgres) enum WalMessage {
         wal_start: u64,
         /// Server's current end-of-WAL. May be zero for a mid-transaction record.
         wal_end: u64,
-        /// Raw plugin payload.
-        data: Vec<u8>,
+        /// Raw plugin payload, sharing the read buffer's memory.
+        data: Bytes,
     },
     /// Server heartbeat carrying its current WAL end.
     Keepalive {
@@ -384,7 +385,7 @@ impl ReplicationStream {
                 )));
             }
 
-            let mut body = message.payload.as_slice();
+            let mut body = message.payload.as_ref();
             let kind = read_i32(&mut body)?;
             match kind {
                 auth_kind::OK => {
@@ -628,8 +629,8 @@ impl ReplicationStream {
 
     /// Read one WAL message, or `None` if `timeout` expired first.
     ///
-    /// A `timeout` of zero means "whatever is already buffered, without waiting", which is
-    /// how a caller drains a batch after the first record has arrived.
+    /// A `timeout` of zero means "whatever has arrived, without waiting": the buffer first, then
+    /// what the socket holds. That is how a caller drains a batch after its first record.
     ///
     /// Keepalives that demand a reply are answered here rather than surfaced, so the caller
     /// never has to think about `wal_sender_timeout`.
@@ -660,10 +661,9 @@ impl ReplicationStream {
                     // the check on.
                     self.send_status_update_if_due(false).await?;
 
+                    // With nothing remaining this still reads what the socket already holds:
+                    // `timeout` polls the read before it looks at the clock.
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
-                        return Ok(None);
-                    }
                     match tokio::time::timeout(remaining, self.reader.fill(&mut self.socket)).await
                     {
                         Err(_) => return Ok(None),
@@ -675,7 +675,7 @@ impl ReplicationStream {
 
             match message.tag {
                 tag::COPY_DATA => {
-                    if let Some(wal) = self.decode_copy_data(&message.payload).await? {
+                    if let Some(wal) = self.decode_copy_data(message.payload).await? {
                         return Ok(Some(wal));
                     }
                 }
@@ -719,8 +719,8 @@ impl ReplicationStream {
     }
 
     /// Decode a `CopyData` frame, answering keepalives that request a reply.
-    async fn decode_copy_data(&mut self, payload: &[u8]) -> Result<Option<WalMessage>> {
-        let mut body = payload;
+    async fn decode_copy_data(&mut self, mut payload: Bytes) -> Result<Option<WalMessage>> {
+        let mut body = payload.as_ref();
         let kind = take_u8(&mut body)?;
 
         match kind {
@@ -728,10 +728,11 @@ impl ReplicationStream {
                 let wal_start = take_i64(&mut body)? as u64;
                 let wal_end = take_i64(&mut body)? as u64;
                 let _server_time = take_i64(&mut body)?;
+                payload.advance(payload.len() - body.len());
                 Ok(Some(WalMessage::XLogData {
                     wal_start,
                     wal_end,
-                    data: body.to_vec(),
+                    data: payload,
                 }))
             }
             copy_tag::KEEPALIVE => {
@@ -996,41 +997,5 @@ mod tests {
         assert!(validate_identifier("", "slot").is_err());
         assert!(validate_identifier(&"a".repeat(64), "slot").is_err());
         validate_identifier(&"a".repeat(63), "slot").expect("63 is the limit, not over it");
-    }
-
-    #[test]
-    fn the_start_lsn_renders_in_postgres_two_part_hex_form() {
-        // `START_REPLICATION` takes `XXXXXXXX/XXXXXXXX`, not a decimal. Getting the split
-        // wrong resumes at an unrelated position.
-        let render = |lsn: u64| format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF);
-        assert_eq!(render(0), "0/0");
-        assert_eq!(render(0x1234_5678), "0/12345678");
-        assert_eq!(render(0x0000_0001_ABCD_EF01), "1/ABCDEF01");
-    }
-
-    #[test]
-    fn applied_lsn_never_moves_backwards() {
-        // Reporting a position behind one already confirmed is how a slot rewinds.
-        let mut applied = 0u64;
-        for candidate in [500u64, 400, 900, 100] {
-            applied = applied.max(candidate);
-        }
-        assert_eq!(applied, 900);
-    }
-
-    #[test]
-    fn a_standby_status_update_is_shaped_as_the_protocol_requires() {
-        // Layout: 'r', write, flush, apply, clock, reply-requested. A wrong size here is
-        // rejected by the server as a malformed message and the stream dies at startup.
-        let lsn = 0x1234_5678_9ABC_DEF0_i64;
-        let mut payload = Vec::new();
-        payload.push(copy_tag::STANDBY_STATUS_UPDATE);
-        payload.extend_from_slice(&lsn.to_be_bytes());
-        payload.extend_from_slice(&lsn.to_be_bytes());
-        payload.extend_from_slice(&lsn.to_be_bytes());
-        payload.extend_from_slice(&0i64.to_be_bytes());
-        payload.push(0);
-        assert_eq!(payload.len(), 34);
-        assert_eq!(payload[0], b'r');
     }
 }

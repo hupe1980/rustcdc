@@ -1,6 +1,6 @@
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use rustcdc::transform::{Transform, TransformPipeline};
-use rustcdc::{Event, Operation, SnapshotValidator, SourceMetadata, WasmConfig, WasmRuntime};
+use rustcdc::{Event, Operation, SourceMetadata, WasmConfig, WasmRuntime};
 use serde_json::json;
 use std::hint::black_box;
 use std::sync::Arc;
@@ -34,33 +34,6 @@ fn run_pipeline_batch(
             .expect("apply transform pipeline");
         assert!(transformed.is_some(), "event should not be filtered");
     }
-}
-
-fn dedup_by_id(mut events: Vec<Event>) -> Vec<Event> {
-    events.sort_by_key(|event| {
-        event
-            .after
-            .as_ref()
-            .and_then(|value| value.get("id"))
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0)
-    });
-    events.dedup_by(|a, b| {
-        let a_id = a
-            .after
-            .as_ref()
-            .and_then(|value| value.get("id"))
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0);
-        let b_id = b
-            .after
-            .as_ref()
-            .and_then(|value| value.get("id"))
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0);
-        a_id == b_id
-    });
-    events
 }
 
 #[derive(Debug)]
@@ -171,24 +144,6 @@ fn bench_transform_pipeline(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_snapshot_10k_rows(c: &mut Criterion) {
-    let mut group = c.benchmark_group("cdc_perf/snapshot_validator");
-    let size = 10_000_u64;
-    let events: Vec<Event> = (1..=size).map(build_event).collect();
-    group.throughput(Throughput::Elements(size));
-    group.bench_with_input(BenchmarkId::from_parameter(size), &events, |b, input| {
-        b.iter(|| {
-            let mut validator = SnapshotValidator::new();
-            validator.set_expected_count("users", size);
-            for event in input {
-                validator.track_event(event).expect("track snapshot event");
-            }
-            validator.finalize().expect("finalize snapshot validator")
-        })
-    });
-    group.finish();
-}
-
 fn bench_stream_1k_events(c: &mut Criterion) {
     let runtime = Builder::new_current_thread()
         .enable_all()
@@ -202,54 +157,6 @@ fn bench_stream_1k_events(c: &mut Criterion) {
         b.iter(|| run_pipeline_batch(&runtime, &mut pipeline, black_box(1_000)))
     });
     group.finish();
-}
-
-fn bench_full_cycle_snapshot_stream_handoff(c: &mut Criterion) {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build tokio runtime");
-    let mut pipeline = build_transform_pipeline();
-
-    c.bench_function("cdc_perf/full_cycle_snapshot_stream_handoff", |b| {
-        b.iter(|| {
-            let snapshot_events: Vec<Event> = (1..=10_000).map(build_event).collect();
-            let mut validator = SnapshotValidator::new();
-            validator.set_expected_count("users", 10_000);
-            for event in &snapshot_events {
-                validator.track_event(event).expect("track snapshot event");
-            }
-            let _ = validator.finalize().expect("validate snapshot consistency");
-
-            run_pipeline_batch(&runtime, &mut pipeline, 1_000);
-
-            let overlap_prefetch: Vec<Event> = (9_500..=10_500).map(build_event).collect();
-            let _forward = dedup_by_id(overlap_prefetch);
-        })
-    });
-}
-
-fn bench_parallel_snapshot_4x100k(c: &mut Criterion) {
-    c.bench_function("cdc_perf/parallel_snapshot_4_tables_100k", |b| {
-        b.iter(|| {
-            for table_idx in 0..4_u64 {
-                let table_name = format!("users_{table_idx}");
-                let mut validator = SnapshotValidator::new();
-                validator.set_expected_count(&table_name, 100_000);
-                let offset_base = table_idx * 100_000;
-                for row in 1..=100_000_u64 {
-                    let mut event = build_event(offset_base + row);
-                    event.table = table_name.clone();
-                    validator
-                        .track_event(&event)
-                        .expect("track parallel snapshot row");
-                }
-                let _ = validator
-                    .finalize()
-                    .expect("finalize parallel snapshot table");
-            }
-        })
-    });
 }
 
 fn bench_event_buffering(c: &mut Criterion) {
@@ -308,18 +215,6 @@ fn bench_quality_gate_targets(c: &mut Criterion) {
     group.sample_size(10);
     group.measurement_time(std::time::Duration::from_secs(3));
 
-    group.bench_function("snapshot_10k_rows", |b| {
-        let events: Vec<Event> = (1..=10_000).map(build_event).collect();
-        b.iter(|| {
-            let mut validator = SnapshotValidator::new();
-            validator.set_expected_count("users", 10_000);
-            for event in &events {
-                validator.track_event(event).expect("track snapshot event");
-            }
-            validator.finalize().expect("finalize snapshot")
-        })
-    });
-
     let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -333,10 +228,7 @@ fn bench_quality_gate_targets(c: &mut Criterion) {
 }
 
 fn bench_full_quality_suite(c: &mut Criterion) {
-    bench_snapshot_10k_rows(c);
     bench_stream_1k_events(c);
-    bench_full_cycle_snapshot_stream_handoff(c);
-    bench_parallel_snapshot_4x100k(c);
     bench_event_buffering(c);
     bench_partial_redelivery_clone_guardrails(c);
     bench_quality_gate_targets(c);

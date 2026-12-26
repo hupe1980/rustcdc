@@ -17,6 +17,7 @@
 
 use std::io;
 
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::core::{Error, Result};
@@ -40,8 +41,9 @@ const MAX_MESSAGE_LEN: usize = 1 << 30;
 pub(super) struct BackendMessage {
     /// The one-byte message type tag.
     pub(super) tag: u8,
-    /// Payload, with the length prefix already stripped.
-    pub(super) payload: Vec<u8>,
+    /// Payload, with the length prefix already stripped. It shares the read buffer's memory, so
+    /// keeping it keeps that whole block; copy out what is held for long.
+    pub(super) payload: Bytes,
 }
 
 /// An incremental, cancel-safe reader for tagged backend messages.
@@ -56,21 +58,24 @@ pub(super) struct BackendMessage {
 /// nonsensical message length or a decode error with no relation to the real cause.
 ///
 /// Buffering separates the two concerns. Filling the buffer is cancel-safe because
-/// `AsyncReadExt::read` consumes nothing when cancelled, and decoding only ever consumes a
+/// `AsyncReadExt::read_buf` consumes nothing when cancelled, and decoding only ever consumes a
 /// **complete** frame, so a partially-arrived message simply stays in the buffer until the
 /// next attempt.
 pub(super) struct MessageReader {
-    buffer: Vec<u8>,
+    buffer: BytesMut,
 }
 
 impl MessageReader {
     /// Buffer capacity. Sized so a batch of WAL records is typically assembled from one
     /// syscall rather than one per record.
     const READ_CHUNK: usize = 64 * 1024;
+    /// Free space below which the buffer grows. Lower than `READ_CHUNK`: a new block per read
+    /// would have each small record of a slow stream keep a block of its own alive.
+    const MIN_READ: usize = 8 * 1024;
 
     pub(super) fn new() -> Self {
         Self {
-            buffer: Vec::with_capacity(Self::READ_CHUNK),
+            buffer: BytesMut::with_capacity(Self::READ_CHUNK),
         }
     }
 
@@ -115,14 +120,18 @@ impl MessageReader {
             return Ok(None);
         }
 
-        let payload = self.buffer[5..frame_len].to_vec();
-        self.buffer.drain(..frame_len);
-        Ok(Some(BackendMessage { tag, payload }))
+        // Takes the frame out by pointer: neither it nor what follows it in the buffer moves.
+        let mut frame = self.buffer.split_to(frame_len);
+        frame.advance(5);
+        Ok(Some(BackendMessage {
+            tag,
+            payload: frame.freeze(),
+        }))
     }
 
     /// Read more bytes from the socket into the buffer.
     ///
-    /// Cancel-safe: `read` consumes nothing if the caller drops this future, so a timeout
+    /// Cancel-safe: `read_buf` consumes nothing if the caller drops this future, so a timeout
     /// leaves the buffer exactly as it was.
     ///
     /// # Errors
@@ -133,8 +142,10 @@ impl MessageReader {
     where
         S: AsyncRead + Unpin,
     {
-        let mut chunk = [0u8; Self::READ_CHUNK];
-        let read = stream.read(&mut chunk).await.map_err(io_error)?;
+        if self.buffer.capacity() - self.buffer.len() < Self::MIN_READ {
+            self.buffer.reserve(Self::READ_CHUNK);
+        }
+        let read = stream.read_buf(&mut self.buffer).await.map_err(io_error)?;
         if read == 0 {
             return Err(Error::SourceError(format!(
                 "postgres closed the replication connection{}",
@@ -148,7 +159,6 @@ impl MessageReader {
                 }
             )));
         }
-        self.buffer.extend_from_slice(&chunk[..read]);
         Ok(())
     }
 
@@ -380,7 +390,7 @@ mod tests {
             .await
             .expect("reads");
         assert_eq!(message.tag, b'Q');
-        assert_eq!(message.payload, b"START_REPLICATION");
+        assert_eq!(message.payload.as_ref(), b"START_REPLICATION");
     }
 
     #[tokio::test]
@@ -414,7 +424,7 @@ mod tests {
     #[test]
     fn a_message_of_any_size_the_server_can_build_is_awaited() {
         let mut reader = MessageReader::new();
-        reader.buffer.push(b'd');
+        reader.buffer.extend_from_slice(b"d");
         reader
             .buffer
             .extend_from_slice(&900_000_000_i32.to_be_bytes());
@@ -447,7 +457,7 @@ mod tests {
         // Feed the frame one byte at a time; nothing may decode until the last byte.
         let mut reader = MessageReader::new();
         for (index, byte) in framed.iter().enumerate() {
-            reader.buffer.push(*byte);
+            reader.buffer.extend_from_slice(&[*byte]);
             let decoded = reader.try_decode().expect("no error on a partial frame");
             if index + 1 < framed.len() {
                 assert!(
@@ -459,7 +469,7 @@ mod tests {
             } else {
                 let message = decoded.expect("the complete frame decodes");
                 assert_eq!(message.tag, b'd');
-                assert_eq!(message.payload, b"0123456789");
+                assert_eq!(message.payload.as_ref(), b"0123456789");
             }
         }
         assert!(
@@ -474,7 +484,7 @@ mod tests {
         // them without another read, or throughput collapses to one record per syscall.
         let mut reader = MessageReader::new();
         for payload in [b"aaa".as_slice(), b"bb".as_slice(), b"c".as_slice()] {
-            reader.buffer.push(b'd');
+            reader.buffer.extend_from_slice(b"d");
             reader
                 .buffer
                 .extend_from_slice(&(4 + payload.len() as i32).to_be_bytes());
@@ -490,6 +500,31 @@ mod tests {
             vec![b"aaa".to_vec(), b"bb".to_vec(), b"c".to_vec()]
         );
         assert!(reader.buffer.is_empty());
+    }
+
+    /// Reading a frame must not cost more the more is buffered behind it, as moving the rest of
+    /// the buffer forward for each one does. The payloads stay where the socket read put them.
+    #[tokio::test]
+    async fn frames_are_taken_out_of_the_buffer_without_moving_it() {
+        let mut frame = vec![b'd'];
+        frame.extend_from_slice(&(4 + 100_i32).to_be_bytes());
+        frame.extend_from_slice(&[7; 100]);
+        let block = frame.repeat(50);
+        let mut reader = MessageReader::new();
+        reader.fill(&mut block.as_slice()).await.expect("fills");
+
+        let mut starts = Vec::new();
+        let mut kept = Vec::new();
+        while let Some(message) = reader.try_decode().expect("decodes") {
+            starts.push(message.payload.as_ptr() as usize);
+            kept.push(message);
+        }
+        assert_eq!(starts.len(), 50);
+        assert!(
+            starts
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] == frame.len())
+        );
     }
 
     #[tokio::test]

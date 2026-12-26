@@ -50,7 +50,7 @@ docs_rs_url = "https://docs.rs/rustcdc"
 license = "MIT OR Apache-2.0"
 # In the structured data. `crates/rustcdc-server/tests/architecture.rs` holds both versions to
 # the workspace manifest.
-version = "0.29.0"
+version = "0.30.0"
 rust_version = "1.97.0"
 og_image = "/og.png"
 author = "hupe1980"
@@ -78,7 +78,7 @@ a = "Not by default. With at_least_once, events since the last saved position ca
 
 [[extra.faq]]
 q = "Can rustcdc copy existing rows before streaming changes?"
-a = "Yes. A blocking snapshot copies the tables first. An incremental snapshot reads them in chunks while changes keep streaming, resumes after a restart and writes nothing to the source. On MariaDB, and on MySQL without GTID mode, a row changed while its chunk is read can end up with its older value."
+a = "Yes. A blocking snapshot copies the tables first. An incremental snapshot reads them in chunks while changes keep streaming, resumes after a restart and writes nothing to the source. On MySQL without GTID mode, a row changed while its chunk is read can end up with its older value."
 
 [[extra.faq]]
 q = "What happens when a table's schema changes?"
@@ -139,7 +139,7 @@ path = "/docs/schema-evolution/"
 title = "Debezium-compatible JSON"
 path = "/docs/debezium-json/"
 [[extra.nav.pages]]
-title = "Feature flags"
+title = "Feature policy"
 path = "/docs/feature-policy/"
 
 [[extra.nav]]

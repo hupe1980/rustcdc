@@ -5,6 +5,234 @@ All notable changes to this project are documented here.
 The project is pre-1.0. Minor version bumps may contain breaking changes; each one lists
 what breaks and what to do about it.
 
+## 0.30.0
+
+A release about the destination holding what the source holds: after a run, a restart, a replay, a
+snapshot or a changed key. Delivery to Kafka now costs one round trip per batch, and
+23 settings are gone.
+
+### Before you upgrade
+
+1. Check your profile with `rustcdc validate-config -c cdc.toml`. Removed settings are errors, and so
+   is an unknown `RUSTCDC_` variable.
+2. Follow the step for your source:
+   - **MySQL and MariaDB**: take a new snapshot of tables with a composite key whose columns are not
+     in table order, and of tables with a `BINARY` key.
+   - **SQL Server**: grant `SELECT` on the change tables, `cdc.<capture instance>_CT`.
+     `rustcdc doctor pipeline` reports a missing grant as `sqlserver_rows_denied`. Start from a fresh
+     checkpoint.
+   - **PostgreSQL**: a publication column list must include the primary key before a snapshot.
+   - **Snowflake source**: start from a fresh checkpoint.
+3. Follow the step for your sink:
+   - **Iceberg**: set a new `writer_id`. **Snowflake**: set a new `channel`. The stored position has
+     another format.
+   - **Kafka**: `replay` and `dry-run` write as `<name>-replay-<id>` and `<name>-dry-run-<id>`. Under
+     `effectively_once`, allow those prefixes in the ACLs for transactional ids.
+4. Replace the signed token manifest with `read_token` and `write_token`. The write token no longer
+   reads.
+5. Install the shipped alert rules again.
+
+### Breaking changes: configuration
+
+- **Delivery**: a batch is transformed and sent in order, then flushed once. The settings that split it
+  are gone: `runtime.sink_flush_interval_events`, `runtime.sink_delivery_queue_capacity`,
+  `runtime.prepare_parallelism`, `sink.linger_ms` and `sink.max_pipelined_sends` for Kafka,
+  `sink.batch_max_delay_ms` for HTTP and Snowflake, and `sink.flush_interval_ms` for Zerobus.
+  `runtime.max_buffer_size` is the size of a batch. WebAssembly transforms run `instance_pool_size`
+  events at once.
+- **Kafka** `batch_size` is 1,000,000 bytes by default, below the broker's default limit of 1,048,588,
+  and `compression` is `lz4`. Set `compression = "none"` for a consumer that cannot read LZ4.
+- **Admin API**: one rate limit, `admin.rate_limit_rps` and `admin.rate_limit_burst`, replaces one per
+  endpoint. `client_ca_file` alone turns on mutual TLS. The signal file is gone; use `POST /signals`,
+  the Kafka signal topic or the signal table.
+- **SQL Server** `prereq_pool_size` is gone; it limited one connection.
+- **MySQL and MariaDB** `server_flavor` is gone; `type` says which one it is.
+- **Transforms**: `flatten` and `unwrap` stop when a field would overwrite a column that has another
+  value; set `prefix`. Two tables that a `${schema}_${table}` pattern would merge are refused.
+- **Commands** read `./cdc.toml` when no file is given and log to standard error. `init` keeps its state
+  in `./state`. `migrate-state` takes `--config-file`, `--target-dir` and `--overwrite`; the parity mode
+  and its metrics are gone. `replay --sink` is gone: replay writes to the configured sink, or prints
+  with `--stdout`.
+
+### Breaking changes: events
+
+- **SQL Server** offsets are `{lsn}:{command}:{seqval}:{operation}`, the order in which the changes were
+  made. A window without a change sends no heartbeat.
+- **MySQL and MariaDB**: spatial and `VECTOR` values are hexadecimal text, and MariaDB `UUID` and `INET`
+  values their usual text. A `BINARY` value keeps its padding.
+- **Debezium format**: a PostgreSQL `oid` is a number, and vector types are refused.
+- **DDL events** keep the case of names as written.
+- **Snowflake source** keys of a snapshot are `NUMBER` or text.
+
+### Breaking changes: the pipeline stops instead of guessing
+
+- MariaDB: a captured `TIME(n)`, `DATETIME(n)` or `TIMESTAMP(n)` column in the format of MariaDB 5.3. Set
+  `mysql56_temporal_format = ON` and rebuild the table.
+- A changed key whose old or new row lacks a column value, because the source did not send it, is
+  refused by sinks that keep one row per key.
+- MySQL: an unknown binlog event or a partial row image.
+- Iceberg: a table that was rolled back behind the checkpoint.
+- `mask` rules on text that is not the JSON their path expects.
+- `replay` refuses offsets that cannot be compared.
+
+### Breaking changes: metrics and alerts
+
+- Removed: `rustcdc_data_duplicates_total`, `rustcdc_data_duplicate_rate`,
+  `rustcdc_data_reorders_total`, `rustcdc_data_reorder_rate` and the alert
+  `RUSTCDCDataCorrectnessDegradation`. They reported interleaved PostgreSQL transactions as reordered
+  and paid for a second fingerprint of every row. `rustcdc_runtime_events_deduplicated_total` counts
+  what was suppressed.
+- Removed: `rustcdc_sink_dlq_total`, `rustcdc_sink_resume_boundary_mismatches_total` with its alert,
+  `rustcdc_runtime_state_kafka_bootstrap_seeded_total`, the reconciliation metrics and alerts, and 36
+  admin metrics that repeated `/status` or counted configuration.
+- `/status` has no `auth` section, `notification_log` is `notification_channels`, and
+  `snapshot_requests.accepted_total` is gone. `/notifications/cloudevents` is `/notifications/stream`.
+
+### Breaking changes: library
+
+- **Sinks**: `Event::row_writes()` replaces `row_write()`. It yields one or two writes, because a changed
+  key is a delete and an insert, and fails when a row is incomplete. `RowWrite::Replace.row` is a `Cow`.
+  `SinkAdapter::reshapes_events` is new; `flush_tick_interval` is gone.
+- **Sources**: `StreamHandle::confirms_at_once` and `offset_with_snapshot_progress` are new. A handle that
+  runs an incremental snapshot implements the second, or a pause is not durable while the source is idle.
+  `TransactionMetadata` carries a `log_order`, and `SqlServerCaptureStatus::Observed` has `rows_readable`.
+- **Snapshots**: `SnapshotValidator`, `SnapshotProgress`, `SnapshotCheckpointHelper`,
+  `SnapshotProgressTracker` and their types are gone.
+- **DDL**: `parse_ddl_statement` and `parse_ddl_statements` replace the extractor per engine.
+- **Codecs**: `codec::split_key_change` returns `Result<Option<_>>`. `cached_subject_count`,
+  `invalidate_subject`, `ConfluentAvroDecoder::with_reader_schema` and `send_json_bytes` are gone.
+- **Runtime**: `RuntimeControl` answers a request, a pause, a resume or a stop once the checkpoint holds
+  it. `CommitBarrier` and `BarrierState` are gone. `SnowflakeOffset::new` takes the end and the
+  length of its window. `SqlServerSourceConfig` loses `prereq_pool_size`.
+
+### Editor schema
+
+- Removed: `AdminConfig.metrics_rate_limit_burst`, `AdminConfig.metrics_rate_limit_rps`,
+  `AdminConfig.readyz_rate_limit_burst`, `AdminConfig.readyz_rate_limit_rps`,
+  `AdminConfig.signal_ingress_file`, `AdminConfig.status_rate_limit_burst`,
+  `AdminConfig.status_rate_limit_rps`, `AdminConfig.token_manifest_file`,
+  `AdminConfig.token_manifest_max_staleness_ms`, `AdminConfig.token_manifest_refresh_ms`,
+  `AdminConfig.token_manifest_trusted_public_keys_hex`,
+  `AdminConfig.token_manifest_trusted_public_keys_hex[]`, `AdminTlsConfig.require_client_cert`,
+  `FanChildConfig[type=http].batch_max_delay_ms`, `FanChildConfig[type=kafka].linger_ms`,
+  `FanChildConfig[type=kafka].max_pipelined_sends`,
+  `FanChildConfig[type=snowflake].batch_max_delay_ms`,
+  `FanChildConfig[type=zerobus].flush_interval_ms`, `HttpSinkConfig.batch_max_delay_ms`,
+  `KafkaSinkConfig.linger_ms`, `KafkaSinkConfig.max_pipelined_sends`,
+  `MariaDbSourceConfig.server_flavor`, `MysqlSourceConfig.server_flavor`,
+  `NamedSinkConfig[type=http].batch_max_delay_ms`, `NamedSinkConfig[type=kafka].linger_ms`,
+  `NamedSinkConfig[type=kafka].max_pipelined_sends`,
+  `NamedSinkConfig[type=snowflake].batch_max_delay_ms`,
+  `NamedSinkConfig[type=zerobus].flush_interval_ms`,
+  `RuntimeTuningConfig.correctness_dedup_window_size`, `RuntimeTuningConfig.prepare_parallelism`,
+  `RuntimeTuningConfig.sink_delivery_queue_capacity`,
+  `RuntimeTuningConfig.sink_flush_interval_events`, `ServerFlavor`,
+  `SinkConfig[type=http].batch_max_delay_ms`, `SinkConfig[type=kafka].linger_ms`,
+  `SinkConfig[type=kafka].max_pipelined_sends`, `SinkConfig[type=snowflake].batch_max_delay_ms`,
+  `SinkConfig[type=zerobus].flush_interval_ms`, `SourceConfig.mariadb.server_flavor`,
+  `SourceConfig.mssql.prereq_pool_size`, `SourceConfig.mysql.server_flavor`,
+  `SourceConfig.sqlserver.prereq_pool_size`, `SourceConfig[type=mariadb].server_flavor`,
+  `SourceConfig[type=mysql].server_flavor` and `SourceConfig[type=sqlserver].prereq_pool_size`.
+- Another type for the same valid files: `KafkaCompression`.
+
+### Performance
+
+- **Kafka**: a batch costs one round trip, and its bytes are compressed. Medians
+  against 0.29.0, 200,000 rows of 1.2 KB from PostgreSQL to one partition, both with default settings:
+
+  | Broker | Contract | 0.29.0 | 0.30.0 | |
+  |---|---|---:|---:|---:|
+  | 3 ms away | `at_least_once` | 10,169 rows/s | 53,540 | 5.3× |
+  | 3 ms away | `effectively_once` | 8,569 | 28,799 | 3.4× |
+  | Same machine | `at_least_once` | 42,077 | 110,980 | 2.6× |
+  | Same machine | `effectively_once` | 27,767 | 56,384 | 2.0× |
+
+  The broker stores a fifth of the bytes. [Conditions](site/content/docs/performance.md#results)
+- **MySQL**: a lone change arrives after 8 to 17 ms instead of 55 ms (median), because a read returns as
+  soon as the server has nothing more.
+- **PostgreSQL and MySQL**: everything that has arrived is read as one batch, up to 4 MiB.
+
+### Fixed: the destination differed from the source
+
+- **Every source**
+  - An update that changes the primary key left the old row in place, in every sink that keeps one row
+    per key.
+  - An incremental snapshot could overwrite a newer row, deliver two changes in the wrong order, and
+    ignored a schema change while it ran.
+- **PostgreSQL**: snapshots read the columns and rows the publication sends, and no longer the rows of
+  inheritance children. An empty composite value and a large value in a key are kept. A value that could
+  not be read again is absent instead of older. `wal_transport = "sql_peek"` no longer repeats changes.
+- **MySQL and MariaDB**: the order of composite key columns, the digits of decimals inside JSON,
+  negative `TIME`, zero dates, dates after 2038, invisible columns and `FLOAT` keys. A `TIME` in the old
+  format lost its sign and hours above 255.
+- **SQL Server**: changes of one transaction arrived in an order that could end in another table, and
+  floats lost digits.
+- **Snowflake source**: a restart inside a window read it with other bounds.
+- **Fan-out**: when one destination rejected every row of a batch, the rows another one still held were
+  lost at a crash.
+- **Kafka sink on Redpanda**: Redpanda 26.2.6 can acknowledge a batch and not write it, after an earlier
+  request failed. Those rows were lost. The batch is now repeated, for dead letters and notifications too.
+- **Transforms**: numbers inside documents were rounded to a double, a hash turned `NULL` into a value,
+  and a mask path did not reach into JSON text.
+
+### Fixed: restart and recovery
+
+- An Iceberg or Snowflake sink skips exactly the rows it has. It used to count, which lost or repeated
+  rows when the replay differed.
+- State in Kafka: a restart, and a takeover by another instance, lose nothing.
+- A Kafka topic whose `max.message.bytes` is far below `batch_size` no longer stops the pipeline. The
+  batch is split until it fits, inside a transaction too.
+- A Kafka transaction that the broker asks to abort is repeated. It used to stop the pipeline.
+- `execute_snapshot`, `pause_snapshot`, `resume_snapshot` and `stop_snapshot` survive a crash and a
+  reconnect from the moment they are reported as done. Pausing a snapshot on an idle PostgreSQL no longer
+  stops the pipeline.
+- A dead-letter topic that refuses a row for its size receives the record without the row, as SQS does. It
+  used to stop the pipeline at every start. SQS accepts records that hold U+FFFE or U+FFFF.
+- A MySQL server rebuilt under the same `server_id` is another server. Its positions are no longer compared
+  with those a sink stored.
+- SQL Server changes captured before an upgrade added `__$command_id` no longer stop the stream.
+- `wal_transport = "sql_peek"` passes a stretch of the log without captured changes at once. It used to
+  wait 30 seconds per window.
+- A `Retry-After` of any size from an HTTP receiver is handled.
+- A fan-out retries when one destination is down and another one rejects the row.
+- A short outage of the state store no longer ends the pipeline. Redis reconnects, and a failed start
+  releases its lease.
+- A stop interrupts the wait before a retry. An abort that failed is tried again.
+- JSON Lines files and the dead-letter file continue with a whole line after a crash.
+- The Zerobus sink reopens a dropped stream.
+- A FIFO dead-letter queue in SQS dropped records that share a source offset, such as snapshot rows.
+  Rows up to the queue's own limit are kept, no longer 256 KiB at most. Grant
+  `sqs:GetQueueAttributes`.
+- A dead MySQL connection is noticed.
+
+### Fixed: what the operator is told
+
+- A signal from Kafka is settled by its outcome, and `stop_snapshot` ends `STOPPED`.
+- `/readyz` answers 503 until the source is connected.
+- A row that Kafka refuses even alone is named with its table and offset.
+- `/signals` answers 401 before it reads the body, and 503 with `Retry-After` when it is busy.
+- An unreachable dead-letter target fails before the source is touched. The dead letters of a fan-out
+  hold no row.
+
+### Evidence
+
+The gate, the doctests and `cargo deny` pass. The container suites ran on this branch for PostgreSQL,
+MySQL, MariaDB, SQL Server, Redis, Apache Kafka and Redpanda. Snowflake was tested against a fake only.
+Each of these fails without its fix:
+
+- **Changed keys and order**: `a_key_change_removes_the_old_row` and, on SQL Server,
+  `an_update_that_shifts_keys_ends_in_the_table`.
+- **Snapshots**: `a_chunk_never_follows_a_change_it_could_not_see`,
+  `a_snapshot_reads_what_the_publication_publishes` and
+  `a_reselect_never_attaches_a_value_older_than_the_event`.
+- **Restart**: `a_pipeline_with_kafka_state_resumes_after_a_stop_and_after_a_kill`.
+- **Control**: `a_control_operation_is_answered_once_the_checkpoint_holds_it`.
+- **Old formats**: `mariadb_old_temporal_columns_are_read_or_refused` and
+  `changes_from_before_the_command_id_are_read_and_resumed`, on real servers.
+- **Kafka**: `a_topic_with_a_small_message_limit_receives_the_batch_in_parts`, under both contracts, and
+  `an_acknowledgement_at_an_earlier_offset_is_not_a_delivery`.
+- **Batches**: `one_read_of_a_backlog_stops_at_the_message_and_the_byte_limit`.
+
 ## 0.29.0
 
 A release about lost and doubtful data: every path between the source and the destination was

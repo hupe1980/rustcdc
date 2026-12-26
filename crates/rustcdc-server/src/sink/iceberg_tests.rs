@@ -70,6 +70,7 @@ fn writer(id: &str) -> Writer {
     Writer {
         id: id.to_string(),
         durable: crate::state::DurableCheckpoint::default(),
+        pipeline: 1,
     }
 }
 
@@ -83,6 +84,14 @@ fn cfg() -> IcebergSinkConfig {
         retry_backoff_ms: 1,
         retry_backoff_max_ms: 5,
         ..typed_cfg()
+    }
+}
+
+/// Two rows a commit.
+fn small_flushes() -> IcebergSinkConfig {
+    IcebergSinkConfig {
+        max_pending_events: 2,
+        ..cfg()
     }
 }
 
@@ -234,7 +243,6 @@ impl FlakyCatalog {
 async fn deliver(
     router: &mut crate::pipeline::router::TableRouter,
     events: &[Event],
-    flush_interval: usize,
     flush_timeout_ms: u64,
 ) -> Result<(), crate::error::AppError> {
     let transforms =
@@ -242,11 +250,8 @@ async fn deliver(
             .expect("pipeline");
     crate::runtime::batch::process_batch_events(
         router,
-        events.to_vec(),
+        events,
         &transforms,
-        1,
-        flush_interval,
-        16,
         5_000,
         flush_timeout_ms,
         None,
@@ -287,10 +292,10 @@ fn offsets(ids: std::ops::RangeInclusive<i64>) -> Vec<String> {
 }
 
 fn users(ids: std::ops::RangeInclusive<i64>) -> Vec<Event> {
-    ids.map(|id| event(id, "users", 1)).collect()
+    stream(ids)
 }
 
-/// The first flush of the batch committed, the second's outcome is unknown and it did not
+/// `max_pending_events` split the batch. The first flush committed, the second's outcome is unknown and it did not
 /// land; the run loop re-sends the whole batch. Nothing lands twice, and the marker
 /// counts the events the source has, so the replay after a crash loses none.
 #[tokio::test]
@@ -300,20 +305,20 @@ async fn a_retried_batch_of_several_flushes_lands_once_and_a_replay_loses_nothin
     flaky.pass_first = AtomicU32::new(1);
     flaky.lost = AtomicU32::new(1);
     let catalog: Arc<dyn Catalog> = Arc::new(flaky);
-    let mut pipeline = router(&catalog, &cfg()).await;
+    let mut pipeline = router(&catalog, &small_flushes()).await;
 
-    let error = deliver(&mut pipeline, &users(1..=4), 2, 5_000)
+    let error = deliver(&mut pipeline, &users(1..=4), 5_000)
         .await
         .expect_err("the second flush fails");
     assert!(error.is_recoverable(), "{error}");
-    deliver(&mut pipeline, &users(1..=4), 2, 5_000)
+    deliver(&mut pipeline, &users(1..=4), 5_000)
         .await
         .expect("retry");
     assert_eq!(logged(catalog.as_ref()).await, offsets(1..=4));
 
     // Killed before the checkpoint moved.
-    let mut restarted = router(&catalog, &cfg()).await;
-    deliver(&mut restarted, &users(1..=6), 2, 5_000)
+    let mut restarted = router(&catalog, &small_flushes()).await;
+    deliver(&mut restarted, &users(1..=6), 5_000)
         .await
         .expect("replay");
     assert_eq!(logged(catalog.as_ref()).await, offsets(1..=6));
@@ -333,22 +338,22 @@ async fn a_commit_cancelled_by_the_flush_timeout_lands_once() {
             _ => flaky.late = AtomicU32::new(1),
         }
         let catalog: Arc<dyn Catalog> = Arc::new(flaky);
-        let mut pipeline = router(&catalog, &cfg()).await;
+        let mut pipeline = router(&catalog, &small_flushes()).await;
 
-        let error = deliver(&mut pipeline, &users(1..=4), 2, 1_000)
+        let error = deliver(&mut pipeline, &users(1..=4), 1_000)
             .await
             .expect_err("the second flush is cancelled");
         assert!(error.is_recoverable(), "{case}: {error}");
         // A commit that lands during the retry costs another retry, never a row.
         let mut attempts = 0;
-        while let Err(error) = deliver(&mut pipeline, &users(1..=4), 2, 5_000).await {
+        while let Err(error) = deliver(&mut pipeline, &users(1..=4), 5_000).await {
             attempts += 1;
             assert!(error.is_recoverable() && attempts < 3, "{case}: {error}");
         }
         assert_eq!(logged(catalog.as_ref()).await, offsets(1..=4), "{case}");
 
-        let mut restarted = router(&catalog, &cfg()).await;
-        deliver(&mut restarted, &users(1..=6), 2, 5_000)
+        let mut restarted = router(&catalog, &small_flushes()).await;
+        deliver(&mut restarted, &users(1..=6), 5_000)
             .await
             .expect("replay");
         assert_eq!(logged(catalog.as_ref()).await, offsets(1..=6), "{case}");
@@ -364,14 +369,17 @@ async fn a_flush_of_two_tables_cancelled_between_them_lands_each_row_once() {
     flaky.hang = AtomicU32::new(1);
     let catalog: Arc<dyn Catalog> = Arc::new(flaky);
     let mut pipeline = router(&catalog, &typed_cfg()).await;
-    let batch = [order(1, "1.00"), user(1), order(2, "2.00"), user(2)];
+    let batch = [
+        ordered(order(1, "1.00"), 1),
+        ordered(user(1), 2),
+        ordered(order(2, "2.00"), 3),
+        ordered(user(2), 4),
+    ];
 
-    deliver(&mut pipeline, &batch, 100, 1_000)
+    deliver(&mut pipeline, &batch, 1_000)
         .await
         .expect_err("cancelled");
-    deliver(&mut pipeline, &batch, 100, 5_000)
-        .await
-        .expect("retry");
+    deliver(&mut pipeline, &batch, 5_000).await.expect("retry");
     assert_eq!(rows_in(catalog.as_ref(), "public_orders").await, 2);
     assert_eq!(rows_in(catalog.as_ref(), "public_users").await, 2);
 }
@@ -413,10 +421,10 @@ async fn a_batch_retried_for_another_childs_failure_lands_once() {
         metrics: Default::default(),
     };
     let mut pipeline = crate::pipeline::router::single(binding);
-    deliver(&mut pipeline, &users(1..=3), 1, 5_000)
+    deliver(&mut pipeline, &users(1..=3), 5_000)
         .await
         .expect_err("the other child fails");
-    deliver(&mut pipeline, &users(1..=3), 1, 5_000)
+    deliver(&mut pipeline, &users(1..=3), 5_000)
         .await
         .expect("retry");
     assert_eq!(logged(catalog.as_ref()).await, offsets(1..=3));
@@ -426,12 +434,12 @@ async fn a_batch_retried_for_another_childs_failure_lands_once() {
 /// is sent the batch again.
 #[tokio::test]
 async fn a_batch_retried_for_another_routes_failure_lands_once() {
-    for flush_interval in [1, 100] {
+    for cfg in [small_flushes(), cfg()] {
         let dir = tempfile::tempdir().expect("tempdir");
         let catalog = catalog(dir.path()).await;
         let mut pipeline = crate::pipeline::router::TableRouter::builder("test")
             .default(rustcdc::sink::BoxedSink::new(
-                open_typed(&catalog, &cfg()).await,
+                open_typed(&catalog, &cfg).await,
             ))
             .route(
                 "public.audit",
@@ -442,16 +450,15 @@ async fn a_batch_retried_for_another_routes_failure_lands_once() {
         batch.push(event(9, "audit", 1));
         batch.push(event(3, "users", 1));
 
-        deliver(&mut pipeline, &batch, flush_interval, 5_000)
+        deliver(&mut pipeline, &batch, 5_000)
             .await
             .expect_err("the audit route fails");
-        deliver(&mut pipeline, &batch, flush_interval, 5_000)
-            .await
-            .expect("retry");
+        deliver(&mut pipeline, &batch, 5_000).await.expect("retry");
         assert_eq!(
             logged(catalog.as_ref()).await,
             offsets(1..=3),
-            "flush interval {flush_interval}"
+            "{} rows a commit",
+            cfg.max_pending_events
         );
     }
 }
@@ -466,12 +473,12 @@ async fn an_unreachable_catalog_is_retried_and_loses_nothing() {
     flaky.unreachable.store(2, Ordering::SeqCst);
 
     for _ in 0..2 {
-        let error = deliver(&mut pipeline, &users(1..=2), 100, 5_000)
+        let error = deliver(&mut pipeline, &users(1..=2), 5_000)
             .await
             .expect_err("unreachable");
         assert!(error.is_recoverable(), "{error}");
     }
-    deliver(&mut pipeline, &users(1..=2), 100, 5_000)
+    deliver(&mut pipeline, &users(1..=2), 5_000)
         .await
         .expect("reachable again");
     assert_eq!(logged(catalog.as_ref()).await, offsets(1..=2));
@@ -646,10 +653,8 @@ async fn a_definite_refusal_deletes_the_files() {
 async fn a_restart_after_an_unrecorded_checkpoint_appends_nothing_twice() {
     let dir = tempfile::tempdir().expect("tempdir");
     let catalog = catalog(dir.path()).await;
-    let batch: Vec<Event> = (1..=3).map(|id| event(id, "users", 1)).collect();
-    let mut sink = IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
-        .await
-        .expect("open");
+    let batch = stream(1..=3);
+    let mut sink = open_log(&catalog).await;
     write(&mut sink, &batch).await.expect("commit");
     drop(sink);
 
@@ -657,13 +662,130 @@ async fn a_restart_after_an_unrecorded_checkpoint_appends_nothing_twice() {
         .await
         .expect("restart");
     let mut replay = batch.clone();
-    replay.push(event(4, "users", 1));
+    replay.extend(stream(4..=4));
     write(&mut sink, &replay).await.expect("replay");
 
     assert_eq!(scan_rows(catalog.as_ref()).await.expect("scan"), 4);
-    assert_eq!(sink.resume_counts(), (3, 0));
+    assert_eq!(sink.rows_skipped(), 3);
     let metrics = crate::sink::BuiltSink::Iceberg(Box::new(sink)).delivery_metrics();
     assert_eq!(metrics.rows_skipped_on_resume_total, 3);
+}
+
+/// `event` as the `n`th change of its stream.
+fn ordered(mut event: Event, n: i64) -> Event {
+    let mut transaction = rustcdc::core::TransactionMetadata::new(1, 0, None);
+    transaction.log_order = Some(rustcdc::core::LogOrder::new(7, [n as u64, 0, 0, 0]));
+    event.transaction = Some(transaction);
+    event
+}
+
+fn stream(ids: std::ops::RangeInclusive<i64>) -> Vec<Event> {
+    ids.map(|id| ordered(event(id, "users", 1), id)).collect()
+}
+
+async fn open_log(catalog: &Arc<dyn Catalog>) -> IcebergSink {
+    IcebergSink::open_with_catalog(&cfg(), catalog.clone(), writer("sink"))
+        .await
+        .expect("open")
+}
+
+/// The replay does not bring the schema change again: a new session meets the table in its new
+/// shape. Every change the table lacks must still arrive.
+#[tokio::test]
+async fn a_replay_without_the_schema_change_loses_no_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let catalog = catalog(dir.path()).await;
+    let mut ddl = event(0, "users", 1);
+    ddl.op = Operation::SchemaChange;
+    let mut batch = vec![ddl];
+    batch.extend(stream(1..=2));
+    write(&mut open_log(&catalog).await, &batch)
+        .await
+        .expect("commit");
+
+    write(&mut open_log(&catalog).await, &stream(1..=3))
+        .await
+        .expect("replay");
+    let mut expected = vec!["lsn-0".to_string()];
+    expected.extend(offsets(1..=3));
+    assert_eq!(logged(catalog.as_ref()).await, expected);
+}
+
+/// A snapshot read again after a crash finds other rows: one was deleted meanwhile. Rows may
+/// repeat; none may be missing.
+#[tokio::test]
+async fn a_snapshot_read_again_with_other_rows_loses_none() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let catalog = catalog(dir.path()).await;
+    let read = |id: i64| {
+        let mut row = event(id, "users", 1);
+        row.op = Operation::Read;
+        row
+    };
+    write(&mut open_log(&catalog).await, &[read(1), read(2), read(3)])
+        .await
+        .expect("commit");
+
+    write(&mut open_log(&catalog).await, &[read(2), read(3), read(4)])
+        .await
+        .expect("snapshot again");
+    let mut stored = logged(catalog.as_ref()).await;
+    stored.dedup();
+    assert_eq!(stored, offsets(1..=4));
+}
+
+/// Make snapshot `to` the table's current one, as `rollback_to_snapshot` does.
+async fn roll_back(catalog: &dyn Catalog, name: &str, to: i64) {
+    let current = named(catalog, name).await;
+    let location = current.metadata_location().expect("location").to_string();
+    let path = location.trim_start_matches("file://").to_string();
+    let mut metadata: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("metadata")).expect("json");
+    metadata["current-snapshot-id"] = to.into();
+    metadata["refs"]["main"]["snapshot-id"] = to.into();
+    let rolled = path.replace(".metadata.json", "-rolled.metadata.json");
+    std::fs::write(&rolled, metadata.to_string()).expect("write");
+    let ident = current.identifier().clone();
+    catalog.drop_table(&ident).await.expect("drop");
+    catalog
+        .register_table(&ident, format!("file://{rolled}"))
+        .await
+        .expect("register");
+}
+
+/// The table was rolled back below the checkpoint: the rows between are in no replay, so the
+/// sink refuses to go on as if they were there.
+#[tokio::test]
+async fn a_table_rolled_back_behind_the_checkpoint_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let catalog = catalog(dir.path()).await;
+    let pipeline = writer("sink");
+    let cfg = cfg();
+    let open = || IcebergSink::open_with_catalog(&cfg, catalog.clone(), pipeline.clone());
+    let mut sink = open().await.expect("first start");
+    write(&mut sink, &stream(1..=2)).await.expect("commit");
+    pipeline.durable.set(2);
+    let first = table(catalog.as_ref())
+        .await
+        .metadata()
+        .current_snapshot_id()
+        .expect("snapshot");
+    write(&mut sink, &stream(3..=4)).await.expect("commit");
+    // Killed before the checkpoint moved: an ordinary restart.
+    drop(open().await.expect("restart ahead of the checkpoint"));
+    pipeline.durable.set(4);
+    drop(open().await.expect("ordinary restart"));
+
+    roll_back(catalog.as_ref(), "events", first).await;
+    let error = open()
+        .await
+        .err()
+        .expect("rows 3 and 4 are gone and no replay brings them")
+        .to_string();
+    assert!(
+        error.contains(&first.to_string()) && error.contains("checkpoint 4"),
+        "{error}"
+    );
 }
 
 /// Another pipeline's snapshot says nothing about this one's events.
@@ -1871,7 +1993,12 @@ async fn a_crash_between_two_tables_commits_delivers_the_rest() {
         pass_first: AtomicU32::new(1),
         ..FlakyCatalog::over(inner.clone())
     });
-    let batch = [order(1, "1.00"), user(1), order(2, "2.00"), user(2)];
+    let batch = [
+        ordered(order(1, "1.00"), 1),
+        ordered(user(1), 2),
+        ordered(order(2, "2.00"), 3),
+        ordered(user(2), 4),
+    ];
     let mut sink = open_typed(&flaky, &typed_cfg()).await;
     write(&mut sink, &batch)
         .await
@@ -1884,7 +2011,7 @@ async fn a_crash_between_two_tables_commits_delivers_the_rest() {
     write(&mut sink, &batch).await.expect("replay");
     assert_eq!(rows_in(inner.as_ref(), "public_orders").await, 2);
     assert_eq!(rows_in(inner.as_ref(), "public_users").await, 2);
-    assert_eq!(sink.resume_counts(), (2, 0));
+    assert_eq!(sink.rows_skipped(), 2);
 }
 
 #[test]

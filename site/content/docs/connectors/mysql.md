@@ -2,6 +2,9 @@
 title = "MySQL / MariaDB connector"
 description = "Capture MySQL and MariaDB changes with rustcdc from the binary log: server settings, grants, GTID or file position, snapshots, cloud setup and errors."
 weight = 52
+
+[extra]
+seo_title = "MySQL and MariaDB CDC from the binlog"
 +++
 
 rustcdc captures MySQL and MariaDB changes by connecting as a replica and reading the binary log. It
@@ -50,6 +53,10 @@ transaction blocks it; list them with `XA RECOVER`.
 `[incremental_snapshot]` reads tables in chunks while the stream runs; see
 [backfill a table](@/docs/operations.md#6b-backfill-a-table-without-a-restart).
 
+**Limit:** on MySQL without GTID, a row changed in the moment between the binlog write and the engine commit,
+while its chunk is read, can arrive with the older value after the newer one. Set `gtid_mode = ON`, or take the
+snapshot while there are no writes. MariaDB is not affected.
+
 ### Binlog position vs. GTID
 
 | | File and position | GTID |
@@ -88,11 +95,29 @@ Snapshot and stream use the same form:
 | `TIMESTAMP` | `2024-01-02T03:04:05Z`, in UTC |
 | `TIME` | `838:59:59`: a duration, not wrapped at 24 hours |
 | `BIT(n)` | The unsigned number: `BIT(1)` is `0` or `1` |
-| `JSON` | Compact JSON text (`{"a":1}`) |
-| Binary types | The text when it is UTF-8, else lowercase hex |
+| `YEAR` | `2024`; the zero year is `0` |
+| `FLOAT`, `DOUBLE` | The shortest number that reads back as the same value |
+| `JSON` | Compact JSON text (`{"a":1}`) in the key order of the server |
+| `BINARY`, `VARBINARY`, `BLOB`, spatial types, `VECTOR` | Lowercase hex; `BINARY(n)` with its padding |
+| MariaDB `UUID`, `INET4`, `INET6` | The text the server prints |
+
+Invisible columns are captured like any other.
 
 A column in a character set the connector cannot decode stops the stream with an error naming it. Convert
-the column to `utf8mb4` or exclude the table.
+the column to `utf8mb4` or exclude the table: rows of tables that are not captured are not decoded.
+
+MariaDB with `mysql56_temporal_format = OFF` leaves the precision of `TIME(n)`, `DATETIME(n)` and
+`TIMESTAMP(n)` columns out of the binlog. A stream that would capture such a column does not start, or
+stops at the first row of a table created later, and the error names it. Set the variable to `ON` and
+rebuild the table with `ALTER TABLE … FORCE`.
+
+**Limit:** the binlog does not tell a MariaDB `UUID` or `INET` column from a `BINARY` one, so the connector asks
+the catalogue. Rows written before such a column was dropped or renamed arrive as hex.
+
+### Table names
+
+Tables are named as the server stores them. With `lower_case_table_names` set to 1 or 2, names in schema
+events and truncates are lower case, as they are on rows.
 
 ### How transactions end
 
@@ -104,9 +129,13 @@ the column to `utf8mb4` or exclude the table.
 | `XA PREPARE` with changes to a captured table | Nothing: the stream stops with an error |
 | `XA PREPARE` without such changes | Nothing, and the stream continues |
 
-The stream also stops, instead of skipping changes, at a compressed or encrypted MariaDB binlog event and at
-an incident event, which a server writes when its binlog misses changes. Continue with a new snapshot and a
-new checkpoint.
+The stream also stops, instead of skipping changes, at a compressed or encrypted MariaDB binlog event, at an
+incident event, which a server writes when its binlog misses changes, and at an event of a type the connector
+does not know, unless the server marked it as safe to ignore. Continue with a new snapshot and a new
+checkpoint.
+
+**Limit:** a session that sets `binlog_format` to `STATEMENT` or `MIXED` writes its changes as SQL text. They are
+not captured, and a WARN says so.
 
 ### Large transactions
 
@@ -203,9 +232,6 @@ log_bin_compress    = OFF
 - **Failover:** capture resumes by file and position, which belong to one server. After switching servers,
   take a new snapshot.
 - **GTID:** leave `gtid_mode_enabled = false`; startup refuses `true`.
-- **Incremental snapshots:** if a row is changed in the moment between the binlog write and the engine commit,
-  while its chunk is read, the snapshot can deliver the older value after the newer one. The same applies to
-  MySQL without GTID. To rule it out, take the snapshot while there are no writes.
 - **Compressed or encrypted binlogs** cannot be read.
 
 
@@ -333,6 +359,14 @@ The server purged the binlog before the pipeline read it. The changes in between
 2. Clear the checkpoint: for `local_fs` delete `checkpoint/` under `state.dir`; for `kafka_topic` run
    `rustcdc init-state --config-file cdc.toml --force`.
 3. Start with `snapshot_tables` set, and reconcile deletes in the destination.
+
+### The server falls silent
+
+**Symptom:** the stream fails with an error that says nothing arrived for 60 seconds, not even a heartbeat.
+
+An idle server sends a heartbeat every 10 seconds, so the server or the network went away without closing the
+connection. The runtime reconnects and resumes at the checkpoint. A single binlog event that needs more than 60
+seconds to arrive is reported the same way.
 
 ### `server_id` conflict
 

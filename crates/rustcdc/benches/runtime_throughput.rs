@@ -3,7 +3,7 @@
 //! # Why this exists separately from `cdc_perf`
 //!
 //! Every other benchmark in this repository measures a *component* — the transform
-//! pipeline, the JSON round trip, the snapshot validator. Each is useful and none of them
+//! pipeline, the JSON round trip. Each is useful and none of them
 //! answers the question an operator actually asks: **how many events per second does the
 //! runtime sustain?** Adding up component timings does not answer it either, because the
 //! commit path is not a component: it is an `fsync` per acknowledged batch, and its cost

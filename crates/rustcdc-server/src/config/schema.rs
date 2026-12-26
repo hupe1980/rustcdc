@@ -16,8 +16,7 @@ use std::path::PathBuf;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct AppConfig {
-    /// Must be `"v1"`.  Legacy configs with `api_version = "v1alpha1"` are
-    /// automatically accepted by the migration layer in `config/migrations.rs`.
+    /// Must be `"v1"`.
     pub api_version: String,
 
     pub source: SourceConfig,
@@ -296,29 +295,14 @@ pub struct AdminConfig {
     #[serde(default = "default_admin_timeout_ms")]
     pub timeout_ms: u64,
 
-    /// Sustained per-client request rate allowed for `/metrics`.
-    #[serde(default = "default_admin_metrics_rate_limit_rps")]
-    pub metrics_rate_limit_rps: u32,
+    /// Requests per second one client may make, for the probes, for `/metrics` and for the
+    /// rest of the read API separately.
+    #[serde(default = "default_admin_rate_limit_rps")]
+    pub rate_limit_rps: u32,
 
-    /// Per-client burst capacity for `/metrics`.
-    #[serde(default = "default_admin_metrics_rate_limit_burst")]
-    pub metrics_rate_limit_burst: u32,
-
-    /// Sustained per-client request rate allowed for `/readyz`.
-    #[serde(default = "default_admin_readyz_rate_limit_rps")]
-    pub readyz_rate_limit_rps: u32,
-
-    /// Per-client burst capacity for `/readyz`.
-    #[serde(default = "default_admin_readyz_rate_limit_burst")]
-    pub readyz_rate_limit_burst: u32,
-
-    /// Sustained per-client request rate allowed for `/status`.
-    #[serde(default = "default_admin_status_rate_limit_rps")]
-    pub status_rate_limit_rps: u32,
-
-    /// Per-client burst capacity for `/status`.
-    #[serde(default = "default_admin_status_rate_limit_burst")]
-    pub status_rate_limit_burst: u32,
+    /// Requests one client may make at once before `rate_limit_rps` applies.
+    #[serde(default = "default_admin_rate_limit_burst")]
+    pub rate_limit_burst: u32,
 
     /// Bearer token for the read-only admin endpoints, as `{ env = "VAR" }` or
     /// `{ file = "path" }`.
@@ -332,23 +316,6 @@ pub struct AdminConfig {
     /// Readiness probe auth policy.
     #[serde(default)]
     pub probe_auth_mode: AdminProbeAuthMode,
-
-    /// Optional JSON token manifest with rotation/expiry/revocation metadata.
-    #[serde(default)]
-    pub token_manifest_file: Option<PathBuf>,
-
-    /// Trusted Ed25519 public keys (hex-encoded, 32 bytes) accepted for token-manifest signatures.
-    #[serde(default)]
-    pub token_manifest_trusted_public_keys_hex: Vec<String>,
-
-    /// Refresh interval in milliseconds for reloading `token_manifest_file` at runtime.
-    #[serde(default = "default_admin_token_manifest_refresh_ms")]
-    pub token_manifest_refresh_ms: u64,
-
-    /// Optional maximum age in milliseconds of the last successful manifest reload
-    /// before admin auth fails closed.
-    #[serde(default)]
-    pub token_manifest_max_staleness_ms: Option<u64>,
 
     /// Ed25519 private key, 64 hex characters, signing support-bundle audit trail exports.
     /// A secret reference; a value that does not decode fails the load.
@@ -381,10 +348,6 @@ pub struct AdminConfig {
     /// Optional append-only JSONL file receiving CloudEvents notification fan-out records.
     #[serde(default)]
     pub notification_log_file: Option<PathBuf>,
-
-    /// Optional append-only JSONL file providing external control-plane signal ingress.
-    #[serde(default)]
-    pub signal_ingress_file: Option<PathBuf>,
 
     /// Optional Kafka topic providing external control-plane signal ingress.
     #[serde(default)]
@@ -429,25 +392,16 @@ impl Default for AdminConfig {
             enabled: true,
             bind: default_admin_bind(),
             timeout_ms: default_admin_timeout_ms(),
-            metrics_rate_limit_rps: default_admin_metrics_rate_limit_rps(),
-            metrics_rate_limit_burst: default_admin_metrics_rate_limit_burst(),
-            readyz_rate_limit_rps: default_admin_readyz_rate_limit_rps(),
-            readyz_rate_limit_burst: default_admin_readyz_rate_limit_burst(),
-            status_rate_limit_rps: default_admin_status_rate_limit_rps(),
-            status_rate_limit_burst: default_admin_status_rate_limit_burst(),
+            rate_limit_rps: default_admin_rate_limit_rps(),
+            rate_limit_burst: default_admin_rate_limit_burst(),
             read_token: None,
             write_token: None,
             probe_auth_mode: AdminProbeAuthMode::RequireReadToken,
-            token_manifest_file: None,
-            token_manifest_trusted_public_keys_hex: Vec::new(),
-            token_manifest_refresh_ms: default_admin_token_manifest_refresh_ms(),
-            token_manifest_max_staleness_ms: None,
             audit_signing_key: None,
             audit_ip_pseudonymise: true,
             audit_ip_salt: None,
             audit_log_file: None,
             notification_log_file: None,
-            signal_ingress_file: None,
             signal_ingress_kafka: None,
             notification_kafka: None,
             tls: None,
@@ -510,13 +464,10 @@ pub struct AdminTlsConfig {
     /// PEM-encoded server private key file (PKCS#8 or PKCS#1/RSA).
     pub key_file: PathBuf,
 
-    /// Optional PEM-encoded client CA bundle used for mTLS verification.
+    /// PEM-encoded client CA bundle. Set, every client must present a certificate it signed
+    /// (mTLS).
     #[serde(default)]
     pub client_ca_file: Option<PathBuf>,
-
-    /// Require a valid client certificate for admin requests.
-    #[serde(default)]
-    pub require_client_cert: bool,
 }
 
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -536,32 +487,12 @@ fn default_admin_timeout_ms() -> u64 {
     5_000
 }
 
-fn default_admin_metrics_rate_limit_rps() -> u32 {
+fn default_admin_rate_limit_rps() -> u32 {
     20
 }
 
-fn default_admin_metrics_rate_limit_burst() -> u32 {
+fn default_admin_rate_limit_burst() -> u32 {
     40
-}
-
-fn default_admin_readyz_rate_limit_rps() -> u32 {
-    20
-}
-
-fn default_admin_readyz_rate_limit_burst() -> u32 {
-    40
-}
-
-fn default_admin_status_rate_limit_rps() -> u32 {
-    20
-}
-
-fn default_admin_status_rate_limit_burst() -> u32 {
-    40
-}
-
-fn default_admin_token_manifest_refresh_ms() -> u64 {
-    5_000
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -697,15 +628,6 @@ pub struct RuntimeTuningConfig {
     #[serde(default = "default_runtime_max_event_bytes")]
     pub max_event_bytes: usize,
 
-    #[serde(default = "default_runtime_sink_flush_interval_events")]
-    pub sink_flush_interval_events: usize,
-
-    #[serde(default = "default_runtime_sink_delivery_queue_capacity")]
-    pub sink_delivery_queue_capacity: usize,
-
-    #[serde(default = "default_runtime_prepare_parallelism")]
-    pub prepare_parallelism: usize,
-
     #[serde(default = "default_runtime_sink_send_timeout_ms")]
     pub sink_send_timeout_ms: u64,
 
@@ -741,9 +663,6 @@ pub struct RuntimeTuningConfig {
 
     #[serde(default = "default_runtime_recoverable_error_breaker_max_open_cycles")]
     pub recoverable_error_breaker_max_open_cycles: u32,
-
-    #[serde(default = "default_correctness_dedup_window_size")]
-    pub correctness_dedup_window_size: usize,
 
     /// Where a delivered batch is allowed to end.
     #[serde(default)]
@@ -911,9 +830,6 @@ impl Default for RuntimeTuningConfig {
             checkpoint_interval_ms: None,
             checkpoint_max_events: default_runtime_checkpoint_max_events(),
             max_event_bytes: default_runtime_max_event_bytes(),
-            sink_flush_interval_events: default_runtime_sink_flush_interval_events(),
-            sink_delivery_queue_capacity: default_runtime_sink_delivery_queue_capacity(),
-            prepare_parallelism: default_runtime_prepare_parallelism(),
             sink_send_timeout_ms: default_runtime_sink_send_timeout_ms(),
             sink_flush_timeout_ms: default_runtime_sink_flush_timeout_ms(),
             transform_error_policy: RuntimeTransformErrorPolicy::default(),
@@ -932,7 +848,6 @@ impl Default for RuntimeTuningConfig {
                 default_runtime_recoverable_error_breaker_cooldown_ms(),
             recoverable_error_breaker_max_open_cycles:
                 default_runtime_recoverable_error_breaker_max_open_cycles(),
-            correctness_dedup_window_size: default_correctness_dedup_window_size(),
             transaction_boundary: RuntimeTransactionBoundaryPolicy::default(),
             idempotency: RuntimeIdempotencyConfig::default(),
             validate_events: true,
@@ -978,37 +893,6 @@ impl RuntimeTuningConfig {
 
         if self.max_event_bytes == 0 {
             return Err("runtime.max_event_bytes must be > 0".to_string());
-        }
-
-        if self.sink_flush_interval_events == 0 {
-            return Err("runtime.sink_flush_interval_events must be > 0".to_string());
-        }
-
-        if self.sink_flush_interval_events > self.max_buffer_size {
-            return Err(
-                "runtime.sink_flush_interval_events must be <= runtime.max_buffer_size".to_string(),
-            );
-        }
-
-        if self.sink_delivery_queue_capacity == 0 {
-            return Err("runtime.sink_delivery_queue_capacity must be > 0".to_string());
-        }
-
-        if self.sink_delivery_queue_capacity > self.max_buffer_size {
-            return Err(
-                "runtime.sink_delivery_queue_capacity must be <= runtime.max_buffer_size"
-                    .to_string(),
-            );
-        }
-
-        if self.prepare_parallelism == 0 {
-            return Err("runtime.prepare_parallelism must be > 0".to_string());
-        }
-
-        if self.prepare_parallelism > self.max_buffer_size {
-            return Err(
-                "runtime.prepare_parallelism must be <= runtime.max_buffer_size".to_string(),
-            );
         }
 
         if self.sink_send_timeout_ms == 0 {
@@ -1070,10 +954,6 @@ impl RuntimeTuningConfig {
             );
         }
 
-        if self.correctness_dedup_window_size == 0 {
-            return Err("runtime.correctness_dedup_window_size must be > 0".to_string());
-        }
-
         if self.source_connection_retry.enabled {
             if self.source_connection_retry.initial_delay_ms == 0 {
                 return Err(
@@ -1125,18 +1005,6 @@ fn default_runtime_max_event_bytes() -> usize {
     1024 * 1024
 }
 
-fn default_runtime_sink_flush_interval_events() -> usize {
-    100
-}
-
-fn default_runtime_sink_delivery_queue_capacity() -> usize {
-    128
-}
-
-fn default_runtime_prepare_parallelism() -> usize {
-    8
-}
-
 fn default_runtime_sink_send_timeout_ms() -> u64 {
     15_000
 }
@@ -1185,10 +1053,6 @@ fn default_runtime_recoverable_error_breaker_max_open_cycles() -> u32 {
     3
 }
 
-fn default_correctness_dedup_window_size() -> usize {
-    50_000
-}
-
 fn default_runtime_idempotency_capacity() -> usize {
     100_000
 }
@@ -1228,8 +1092,6 @@ mod tests {
             compression: KafkaCompression::None,
             compression_level: None,
             batch_size: 16 * 1024,
-            linger_ms: 0,
-            max_pipelined_sends: 128,
             transport: Default::default(),
             delivery_mode: KafkaDeliveryMode::AtLeastOnceIdempotent,
             transactional_id: None,
@@ -1921,35 +1783,6 @@ topic = "cdc-checkpoint-state"
             .validate()
             .expect_err("expected invalid breaker max open cycles");
         assert!(err.contains("recoverable_error_breaker_max_open_cycles"));
-
-        let cfg = RuntimeTuningConfig {
-            prepare_parallelism: 0,
-            ..RuntimeTuningConfig::default()
-        };
-        let err = cfg
-            .validate()
-            .expect_err("expected invalid prepare parallelism");
-        assert!(err.contains("runtime.prepare_parallelism"));
-
-        let cfg = RuntimeTuningConfig {
-            sink_delivery_queue_capacity: 0,
-            ..RuntimeTuningConfig::default()
-        };
-        let err = cfg
-            .validate()
-            .expect_err("expected invalid sink delivery queue capacity");
-        assert!(err.contains("runtime.sink_delivery_queue_capacity"));
-
-        let cfg = RuntimeTuningConfig {
-            max_buffer_size: 32,
-            sink_flush_interval_events: 16,
-            sink_delivery_queue_capacity: 64,
-            ..RuntimeTuningConfig::default()
-        };
-        let err = cfg
-            .validate()
-            .expect_err("expected sink delivery queue capacity above max buffer");
-        assert!(err.contains("runtime.sink_delivery_queue_capacity"));
 
         let cfg = RuntimeTuningConfig {
             sink_send_timeout_ms: 0,

@@ -32,11 +32,7 @@ async fn sqlserver_connector_latency_evidence_stream_commit_percentiles() -> rus
     }
 
     let container =
-        match sqlserver_testkit::start_sqlserver_container(sqlserver_testkit::full_tag()).await {
-            Ok(c) => c,
-            Err(ref e) if sqlserver_testkit::is_skip_error(e) => return Ok(()),
-            Err(e) => return Err(e),
-        };
+        sqlserver_testkit::start_sqlserver_container(sqlserver_testkit::full_tag()).await?;
     let (host, port) = sqlserver_testkit::host_and_port(&container).await?;
 
     let mut admin =

@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use async_trait::async_trait;
 
 use crate::core::{Error, Result};
@@ -16,7 +14,7 @@ pub struct SqlServerDatabaseStatus {
     /// Current database updateability. This does not establish leadership.
     pub writable: Option<bool>,
     /// Effective object-level SELECT on the three CDC metadata tables.
-    /// Column-level permissions and change-function access remain unverified.
+    /// Column-level permissions remain unverified.
     pub metadata_access: Option<bool>,
 }
 
@@ -73,39 +71,16 @@ pub(super) async fn database_status(
 #[async_trait]
 pub(super) trait SqlServerPrereqProbe: Send + Sync {
     async fn probe(&self, config: &SqlServerSourceConfig) -> Result<SqlServerDatabaseStatus>;
-    async fn heartbeat(&self, config: &SqlServerSourceConfig) -> Result<()>;
 }
 
-pub(super) struct LiveSqlServerPrereqProbe {
-    connection_slots: Arc<tokio::sync::Semaphore>,
-}
-
-impl LiveSqlServerPrereqProbe {
-    pub(super) fn new(pool_size: usize) -> Self {
-        Self {
-            connection_slots: Arc::new(tokio::sync::Semaphore::new(pool_size.max(1))),
-        }
-    }
-}
+pub(super) struct LiveSqlServerPrereqProbe;
 
 #[async_trait]
 impl SqlServerPrereqProbe for LiveSqlServerPrereqProbe {
     async fn probe(&self, config: &SqlServerSourceConfig) -> Result<SqlServerDatabaseStatus> {
-        let _permit = self.connection_slots.acquire().await.map_err(|_| {
-            Error::StateError("sqlserver connection pool semaphore was closed".into())
-        })?;
         let mut client = query::connect_client(config).await?;
 
         database_status(&mut client).await
-    }
-
-    async fn heartbeat(&self, config: &SqlServerSourceConfig) -> Result<()> {
-        let _permit = self.connection_slots.acquire().await.map_err(|_| {
-            Error::StateError("sqlserver connection pool semaphore was closed".into())
-        })?;
-        let mut client = query::connect_client(config).await?;
-        let _ = query::query_u32(&mut client, "heartbeat", "SELECT 1").await?;
-        Ok(())
     }
 }
 
@@ -128,7 +103,7 @@ pub enum SqlServerCaptureStatus {
     Denied,
     /// CDC is enabled but no capture instances exist in the visible catalog.
     Empty,
-    /// A selected capture instance cannot be used in a change function name.
+    /// A selected capture instance has a name this connector does not accept.
     UnsupportedName,
     /// All catalog rows were inspected.
     Observed {
@@ -138,6 +113,8 @@ pub enum SqlServerCaptureStatus {
         unmatched: usize,
         /// Every selected instance returned a nonzero minimum LSN.
         floors_known: bool,
+        /// The login may read the change table of every selected instance.
+        rows_readable: bool,
     },
 }
 
@@ -187,6 +164,7 @@ impl SqlServerSourceConfig {
         let mut any = false;
         let mut selected = 0;
         let mut floors_known = true;
+        let mut rows_readable = true;
         while let Some(item) = rows.try_next().await? {
             let Some(row) = item.into_row() else { continue };
             any = true;
@@ -214,6 +192,8 @@ impl SqlServerSourceConfig {
                 .try_get::<&str, _>(3)?
                 .and_then(|hex| super::parser::lsn_hex_to_bytes(hex).ok())
                 .is_some_and(|lsn| lsn != [0; 10]);
+            // NULL is a change table that the login cannot see at all.
+            rows_readable &= row.try_get::<i32, _>(5)? == Some(1);
             selected += 1;
             observe(schema, table);
         }
@@ -224,6 +204,7 @@ impl SqlServerSourceConfig {
                 selected,
                 unmatched: matched.iter().filter(|v| !**v).count(),
                 floors_known: selected > 0 && floors_known,
+                rows_readable: selected > 0 && rows_readable,
             }
         })
     }

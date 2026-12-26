@@ -5,13 +5,13 @@ use tokio_postgres::Client;
 
 use crate::{
     core::{Error, Offset, Result},
-    source::{SnapshotHandle, Source},
+    source::{SnapshotHandle, Source, schema_catalog::row_shape_from_catalog},
 };
 
 use super::{
     PostgresConnection, PostgresSnapshot, PostgresSnapshotHandle, TableSnapshot,
-    TableSnapshotState, now_millis, parse_table_reference, qualified_table_name,
-    query_primary_key_columns_and_types, query_slot_confirmed_lsn,
+    TableSnapshotState, now_millis, parse_table_reference, query_primary_key_columns_and_types,
+    query_slot_confirmed_lsn,
 };
 
 pub(super) async fn start_postgres_snapshot_internal(
@@ -60,7 +60,13 @@ pub(super) async fn start_postgres_snapshot_internal(
     begin_snapshot_transaction(&client, &mut anchor).await?;
 
     let start_ts = now_millis();
-    let setup_result = build_snapshot_setup(&client, tables, start_ts).await;
+    let setup_result = build_snapshot_setup(
+        &client,
+        &connection.config.publication_name,
+        tables,
+        start_ts,
+    )
+    .await;
 
     let (snapshot, states) = match setup_result {
         Ok(value) => value,
@@ -75,10 +81,9 @@ pub(super) async fn start_postgres_snapshot_internal(
         snapshot,
         states,
         Some(client),
-        true,
+        slot_name,
         watermark,
     )?;
-    handle.slot_name = Some(slot_name);
     handle.anchor = anchor;
 
     {
@@ -133,7 +138,8 @@ pub(super) async fn start_postgres_snapshot_from_checkpoint(
 }
 
 async fn build_snapshot_setup(
-    client: &Arc<Client>,
+    client: &Client,
+    publication_name: &str,
     tables: &[&str],
     start_ts: u64,
 ) -> Result<(PostgresSnapshot, Vec<TableSnapshotState>)> {
@@ -146,51 +152,41 @@ async fn build_snapshot_setup(
 
     for table in tables {
         let (schema, name) = parse_table_reference(table)?;
+        let source = super::query::query_snapshot_source(client, publication_name, &schema, &name)
+            .await?
+            .ok_or_else(|| {
+                Error::ConfigError(format!(
+                    "postgres snapshot: there is no table '{schema}.{name}', or it is not visible \
+                     to this user"
+                ))
+            })?;
         let (pk_columns, pk_types) =
             query_primary_key_columns_and_types(client, &schema, &name).await?;
-        // The same projection the stream uses, so one table is described identically in
-        // both phases. A snapshot has no publication to enumerate — a snapshot-only
-        // deployment need not have one — so this reads per table rather than per
-        // publication.
-        let catalog_columns =
-            super::query::query_table_column_types(client, &schema, &name).await?;
         if pk_columns.is_empty() {
             return Err(Error::ConfigError(format!(
                 "postgres snapshot requires a primary key for resumable table '{schema}.{name}'"
             )));
         }
-        let total_rows_query = format!(
-            "SELECT COUNT(*)::BIGINT FROM {}",
-            qualified_table_name(&schema, &name)
-        );
-        let total_rows = client
-            .query_one(&total_rows_query, &[])
-            .await
-            .map_err(PgError::from)
-            .map_err(|error| {
-                Error::SourceError(format!(
-                    "failed counting rows for table '{schema}.{name}': {error}"
-                ))
-            })?
-            .get::<usize, i64>(0);
+        let table = super::parser::table_reference(&schema, &name);
+        source.require_key(&table, &pk_columns)?;
+        if source.has_children {
+            super::warn_of_children(&table);
+        }
+        // The projection the stream uses, so one table is described identically in both phases.
+        let catalog_columns =
+            source.published(super::query::query_table_column_types(client, &schema, &name).await?);
+        let total_rows = source.count_rows(client, &table).await?;
 
         states.push(TableSnapshotState {
             snapshot: TableSnapshot {
-                table: super::parser::table_reference(&schema, &name),
-                total_rows: u64::try_from(total_rows).map_err(|_| {
-                    Error::SourceError(format!(
-                        "negative row count returned for table '{schema}.{name}'"
-                    ))
-                })?,
+                table,
+                total_rows,
                 rows_processed: 0,
                 cursor_position: None,
                 is_complete: total_rows == 0,
             },
-            rows: Vec::new(),
-            next_row: 0,
-            live_query: true,
-            catalog_columns,
-            shape: None,
+            shape: row_shape_from_catalog(&schema, &name, &catalog_columns, &pk_columns),
+            source,
             primary_key_columns: pk_columns,
             primary_key_types: pk_types,
         });

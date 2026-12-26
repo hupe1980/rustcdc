@@ -157,7 +157,7 @@ impl SinkDeliveryMetrics {
 ///
 /// Override [`delivery_guarantee`], [`idempotent_delivery_capable`],
 /// [`transactional_checkpoint_barrier_capable`], [`queue_depth`],
-/// [`flush_tick_interval`], and [`preflight_check`] to advertise capabilities
+/// and [`preflight_check`] to advertise capabilities
 /// and hints to the runtime.
 ///
 /// # Batches and retries
@@ -208,7 +208,6 @@ impl SinkDeliveryMetrics {
 /// [`idempotent_delivery_capable`]: SinkAdapter::idempotent_delivery_capable
 /// [`transactional_checkpoint_barrier_capable`]: SinkAdapter::transactional_checkpoint_barrier_capable
 /// [`queue_depth`]: SinkAdapter::queue_depth
-/// [`flush_tick_interval`]: SinkAdapter::flush_tick_interval
 /// [`preflight_check`]: SinkAdapter::preflight_check
 /// [`begin_batch`]: SinkAdapter::begin_batch
 /// [`end_batch`]: SinkAdapter::end_batch
@@ -273,18 +272,6 @@ pub trait SinkAdapter: Send {
         None
     }
 
-    /// How often whoever drives this sink should call [`flush`](SinkAdapter::flush), for a
-    /// sink that batches by time.
-    ///
-    /// The rustcdc server honours it; [`CdcRuntime`](crate::CdcRuntime) does not drive sinks,
-    /// so an embedding application calls `flush` itself. `None` leaves flushing to the end of
-    /// each batch.
-    ///
-    /// Default: `None`.
-    fn flush_tick_interval(&self) -> Option<std::time::Duration> {
-        None
-    }
-
     // ── Batches ───────────────────────────────────────────────────────────────
 
     /// An attempt at a batch starts: the next [`send`](SinkAdapter::send) is the first event
@@ -305,6 +292,18 @@ pub trait SinkAdapter: Send {
     ///
     /// Default: no-op.
     fn end_batch(&mut self) {}
+
+    /// Whether this adapter changes events on their way to a destination, as a
+    /// [`FanOutSinkAdapter`] whose children have transforms does.
+    ///
+    /// An event it rejects is then not what the destination was sent. A caller that keeps
+    /// rejected events must keep only where this one came from: a child's transform may be the
+    /// one that masks it.
+    ///
+    /// Default: `false`.
+    fn reshapes_events(&self) -> bool {
+        false
+    }
 
     // ── Checkpoint barrier ────────────────────────────────────────────────────
 
@@ -438,12 +437,12 @@ trait ErasedSink: Send {
     fn erased_idempotent_delivery_capable(&self) -> bool;
     fn erased_transactional_checkpoint_barrier_capable(&self) -> bool;
     fn erased_queue_depth(&self) -> Option<usize>;
-    fn erased_flush_tick_interval(&self) -> Option<std::time::Duration>;
     fn erased_delivery_metrics(&self) -> Option<SinkDeliveryMetrics>;
     fn erased_is_closed(&self) -> bool;
     fn erased_exported_events(&self) -> Option<&[Event]>;
     fn erased_begin_batch<'a>(&'a mut self) -> BoxFut<'a>;
     fn erased_end_batch(&mut self);
+    fn erased_reshapes_events(&self) -> bool;
     fn erased_begin_checkpoint_barrier<'a>(&'a mut self) -> BoxFut<'a>;
     fn erased_commit_checkpoint_barrier<'a>(&'a mut self) -> BoxFut<'a>;
     fn erased_abort_checkpoint_barrier<'a>(&'a mut self) -> BoxFut<'a>;
@@ -475,9 +474,6 @@ impl<T: SinkAdapter> ErasedSink for T {
     fn erased_queue_depth(&self) -> Option<usize> {
         self.queue_depth()
     }
-    fn erased_flush_tick_interval(&self) -> Option<std::time::Duration> {
-        self.flush_tick_interval()
-    }
     fn erased_delivery_metrics(&self) -> Option<SinkDeliveryMetrics> {
         self.delivery_metrics()
     }
@@ -492,6 +488,9 @@ impl<T: SinkAdapter> ErasedSink for T {
     }
     fn erased_end_batch(&mut self) {
         self.end_batch();
+    }
+    fn erased_reshapes_events(&self) -> bool {
+        self.reshapes_events()
     }
     fn erased_begin_checkpoint_barrier<'a>(&'a mut self) -> BoxFut<'a> {
         Box::pin(self.begin_checkpoint_barrier())
@@ -578,10 +577,6 @@ impl SinkAdapter for BoxedSink {
         self.0.erased_queue_depth()
     }
 
-    fn flush_tick_interval(&self) -> Option<std::time::Duration> {
-        self.0.erased_flush_tick_interval()
-    }
-
     fn delivery_metrics(&self) -> Option<SinkDeliveryMetrics> {
         self.0.erased_delivery_metrics()
     }
@@ -600,6 +595,10 @@ impl SinkAdapter for BoxedSink {
 
     fn end_batch(&mut self) {
         self.0.erased_end_batch();
+    }
+
+    fn reshapes_events(&self) -> bool {
+        self.0.erased_reshapes_events()
     }
 
     async fn begin_checkpoint_barrier(&mut self) -> Result<()> {

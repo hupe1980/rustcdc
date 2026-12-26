@@ -132,16 +132,11 @@ pub(super) async fn readyz(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let (allowed, decision_latency) =
-        admin.allow_abuse_scope(AbuseLimitScope::Readyz, &headers, Some(peer_addr));
-    admin
-        .record_rate_limiter_decision(AbuseLimitScope::Readyz, decision_latency)
-        .await;
-    if !allowed {
-        admin
-            .record_rate_limited_request(AbuseLimitScope::Readyz)
-            .await;
-        return rate_limited_response("readyz");
+    if let Some(refusal) = admin
+        .rate_limited(AbuseLimitScope::Readyz, "readyz", &headers, peer_addr)
+        .await
+    {
+        return refusal;
     }
 
     if !admin.authorize_readyz(&headers) {

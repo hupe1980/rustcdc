@@ -29,6 +29,7 @@ impl FileDlq {
                 }
                 Ok(std::fs::OpenOptions::new()
                     .create(true)
+                    .read(true)
                     .append(true)
                     .open(&path)?)
             })?;
@@ -48,7 +49,8 @@ impl FileDlq {
                 )));
             }
 
-            writeln!(file, "{line}")?;
+            rustcdc::core::durability::end_last_line(&mut file)?;
+            file.write_all(format!("{line}\n").as_bytes())?;
             // fsync. This is the record of events that were permanently dropped — the
             // only artefact that makes the loss recoverable by hand. Without it, it is
             // the least durable write in the system, while the checkpoint that skipped
@@ -92,6 +94,20 @@ mod tests {
             let parsed: serde_json::Value = serde_json::from_str(line).expect("valid JSONL");
             assert_eq!(parsed["sink"], "kafka");
         }
+    }
+
+    /// A crash or a full disk can cut a record off. The next one is still a line of its own.
+    #[tokio::test]
+    async fn a_record_after_a_torn_one_is_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dlq.jsonl");
+        std::fs::write(&path, b"{\"torn").expect("torn record");
+        let mut dlq = FileDlq::new(path.clone(), 1 << 20);
+        dlq.write(&record(1)).await.expect("write");
+
+        let written = std::fs::read_to_string(&path).expect("dlq file");
+        let last = written.lines().last().expect("a line");
+        serde_json::from_str::<serde_json::Value>(last).expect("the record is whole");
     }
 
     /// Hitting the cap must fail loudly, not drop the record.

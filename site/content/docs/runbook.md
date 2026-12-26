@@ -2,6 +2,9 @@
 title = "Runbook"
 description = "Incident procedures for a rustcdc pipeline: stalls, slot growth, quarantined events, lease conflicts, failing sinks, disaster recovery and rollback."
 weight = 70
+
+[extra]
+seo_title = "CDC incident runbook"
 +++
 
 When a rustcdc pipeline misbehaves, start with §1: `/status` names the health verdict, the cause
@@ -231,7 +234,7 @@ recorded:
 
 ```bash
 jq -c 'select(.stage == "sink") | .event' /var/lib/rustcdc/dlq.jsonl > replay.jsonl
-rustcdc replay replay.jsonl --config-file /etc/rustcdc/config.toml --sink kafka
+rustcdc replay replay.jsonl --config-file /etc/rustcdc/config.toml
 ```
 
 A transform-stage record holds no row, because the row was not masked yet. Backfill the table with
@@ -265,6 +268,14 @@ particular topic or table.
 
 While the pipeline waits for the sink, it keeps the PostgreSQL replication connection alive with a
 status message every 6 s. A `wal_sender_timeout` below 10 s can still end it.
+
+### `Kafka acknowledged a record … which an earlier record already has`
+
+Redpanda 26.2.6 can acknowledge a batch and not write it, after an earlier request failed. rustcdc sees
+that the offset went back and repeats the batch. No row is lost, and rows written before can repeat.
+
+If the message does not stop, the topic was recreated or lost records. Restart the server; to fill the
+topic again, take a snapshot.
 
 
 ## 7. Why does the circuit breaker keep opening? {#7-circuit-breaker-keeps-opening}
@@ -361,6 +372,6 @@ of the target environment. For transforms and routes, run
 | Credential | How to rotate |
 |---|---|
 | Source password | Update the variable or file, then restart. Capture resumes from the checkpoint |
-| Admin tokens | Restart with the new value, or use a signed [token manifest](@/docs/operations.md#token-rotation), which is reloaded without a restart |
+| Admin tokens | [Restart with the new value](@/docs/operations.md#token-rotation) |
 | `admin.audit_signing_key` | Verify and archive exported audit trails first: the new key does not verify old signatures |
 | `mask_hash` key | Every pseudonym changes, so new values no longer join to old ones. Treat it as a data-model change |

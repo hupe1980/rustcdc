@@ -9,6 +9,7 @@
 //! streams under v2: [`StreamAssembler`] holds it and hands it on at its commit as the v1
 //! bytes it is made of, so the decoder still cannot disagree between the two transports.
 
+use crate::source::POLL_BYTES;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +51,8 @@ pub(super) struct StreamingPgOutputProvider {
     assembler: Option<StreamAssembler>,
     /// What the assembler released, not yet handed on.
     ready: VecDeque<Ready>,
+    /// What a poll has read so far. Kept here, so a poll dropped between two reads loses nothing.
+    read: Vec<PgOutputXLogData>,
 }
 
 impl StreamingPgOutputProvider {
@@ -123,20 +126,16 @@ impl StreamingPgOutputProvider {
             state_client,
             assembler,
             ready: VecDeque::new(),
+            read: Vec::new(),
         })
     }
 
-    fn observe_wal_end(&mut self, wal_end: u64) {
-        // `wal_end` is zero on a mid-transaction record, and must never drag the high-water
-        // mark backwards — that would make lag reporting oscillate and let idle-advance
-        // confirm a position behind one already confirmed.
-        self.server_wal_end = self.server_wal_end.max(wal_end);
-    }
-
-    /// Up to `max` released messages, expanding a committed stream lazily.
+    /// Up to `max` released messages and about [`POLL_BYTES`], expanding a committed stream lazily.
     fn take_ready(&mut self, max: usize) -> Result<Vec<PgOutputXLogData>> {
-        let mut out = Vec::new();
-        while out.len() < max {
+        let mut out: Vec<PgOutputXLogData> = Vec::new();
+        let mut bytes = 0;
+        while out.len() < max && bytes < POLL_BYTES {
+            let taken = out.len();
             match self.ready.front_mut() {
                 None => break,
                 Some(Ready::Message(_)) => {
@@ -152,56 +151,79 @@ impl StreamingPgOutputProvider {
                     }
                 },
             }
+            bytes += out[taken..]
+                .iter()
+                .map(|item| item.data.len())
+                .sum::<usize>();
         }
         Ok(out)
     }
 
-    /// Read what the socket has within the budget: block for the first record, then take
-    /// only what is already buffered.
     async fn read_wal(
         &mut self,
         max_messages: usize,
         deadline: tokio::time::Instant,
     ) -> Result<Vec<PgOutputXLogData>> {
-        let mut messages = Vec::new();
-        while messages.len() < max_messages.max(1) {
-            // Waiting the full budget once data has arrived would make every record wait for
-            // the last one, turning a push transport back into a polling one.
-            let remaining = if messages.is_empty() {
-                deadline.saturating_duration_since(tokio::time::Instant::now())
-            } else {
-                Duration::ZERO
-            };
-            if remaining.is_zero() && messages.is_empty() {
-                break;
-            }
+        let mut stream = self.stream.lock().await;
+        read_arrived(
+            &mut stream,
+            &mut self.read,
+            &mut self.server_wal_end,
+            max_messages,
+            deadline,
+        )
+        .await?;
+        Ok(std::mem::take(&mut self.read))
+    }
+}
 
-            let message = self.stream.lock().await.recv(remaining).await?;
-            match message {
-                // Nothing more without blocking. On an empty batch the budget is simply
-                // spent — unlike a peek timeout this is never backlog pressure, so it cannot
-                // be mistaken for an idle slot.
-                None => break,
-                Some(WalMessage::XLogData {
-                    wal_start,
-                    wal_end,
+/// Wait up to the budget for the first record, then add what has already arrived to `read`, up to
+/// `max_messages` and about [`POLL_BYTES`].
+///
+/// Both limits matter: the message count bounds how long the batch takes to deliver, the
+/// bytes what a batch of large rows holds in memory.
+pub(super) async fn read_arrived(
+    stream: &mut ReplicationStream,
+    read: &mut Vec<PgOutputXLogData>,
+    server_wal_end: &mut u64,
+    max_messages: usize,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let mut bytes: usize = read.iter().map(|item| item.data.len()).sum();
+    while read.len() < max_messages && bytes < POLL_BYTES {
+        // Waiting the full budget once data has arrived would make every record wait for
+        // the last one, turning a push transport back into a polling one.
+        let remaining = if read.is_empty() {
+            deadline.saturating_duration_since(tokio::time::Instant::now())
+        } else {
+            Duration::ZERO
+        };
+        match stream.recv(remaining).await? {
+            // Nothing more without blocking. On an empty batch the budget is simply
+            // spent — unlike a peek timeout this is never backlog pressure, so it cannot
+            // be mistaken for an idle slot.
+            None => break,
+            // `max`, because `wal_end` is zero on a mid-transaction record.
+            Some(WalMessage::XLogData {
+                wal_start,
+                wal_end,
+                data,
+            }) => {
+                *server_wal_end = (*server_wal_end).max(wal_end);
+                bytes += data.len();
+                read.push(PgOutputXLogData {
+                    lsn: wal_start,
                     data,
-                }) => {
-                    self.observe_wal_end(wal_end);
-                    messages.push(PgOutputXLogData {
-                        lsn: wal_start,
-                        data,
-                    });
-                }
-                Some(WalMessage::Keepalive { wal_end }) => {
-                    self.observe_wal_end(wal_end);
-                    // A keepalive is not data: returning on one would make every heartbeat
-                    // look like a completed poll. Keep waiting out the budget.
-                }
+                });
+            }
+            // A keepalive is not data: returning on one would make every heartbeat look
+            // like a completed poll. Keep waiting out the budget.
+            Some(WalMessage::Keepalive { wal_end }) => {
+                *server_wal_end = (*server_wal_end).max(wal_end);
             }
         }
-        Ok(messages)
     }
+    Ok(())
 }
 
 #[async_trait]

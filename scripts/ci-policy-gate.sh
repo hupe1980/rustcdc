@@ -19,6 +19,7 @@ need_cmd jq
 
 CI_WORKFLOW=".github/workflows/ci.yml"
 RELEASE_WORKFLOW=".github/workflows/release.yml"
+PAGES_WORKFLOW=".github/workflows/pages.yml"
 
 run_markdown_link_check() {
   local failed=0
@@ -307,49 +308,6 @@ require_absent() {
   fi
 }
 
-require_job_not_dispatch_gated() {
-  local job_name="$1"
-  local file="$2"
-
-  if ! awk -v job_name="$job_name" '
-    $0 == "  " job_name ":" {
-      in_job = 1
-      saw_job = 1
-      next
-    }
-    in_job && /^  [a-z0-9-]+:/ {
-      in_job = 0
-    }
-    in_job && $0 == "    if: github.event_name == '\''workflow_dispatch'\''" {
-      saw_dispatch_if = 1
-    }
-    END {
-      exit !(saw_job && !saw_dispatch_if)
-    }
-  ' "$file"; then
-    echo "FAIL: job ${job_name} must be part of default CI signal in ${file}" >&2
-    exit 1
-  fi
-}
-
-require_file_absent() {
-  local file="$1"
-
-  if [[ -f "$file" ]]; then
-    echo "FAIL: deprecated workflow file still present: ${file}" >&2
-    exit 1
-  fi
-}
-
-require_file_present() {
-  local file="$1"
-
-  if [[ ! -f "$file" ]]; then
-    echo "FAIL: required workflow file is missing: ${file}" >&2
-    exit 1
-  fi
-}
-
 run_release_evidence_contract_check() {
   # The release gates on an artifact that `ci.yml` uploads; `release.yml` and
   # `cargo xtask release-ready` read its name from `scripts/release-ready.sh`. That name is
@@ -586,11 +544,49 @@ require_release_jobs_publish_on_push_only() {
   echo "Release trigger check passed (publishing jobs run on a pushed tag only)."
 }
 
-run_workflow_drift_check() {
-  require_file_absent ".github/workflows/publish.yml"
-  require_file_absent ".github/workflows/nightly-evidence.yml"
-  require_file_absent ".github/workflows/benchmark-baseline-refresh.yml"
+# Branch protection requires one check, `required-checks-passed`. GitHub leaves a required
+# check pending when its job never runs and passes a *skipped* one, so that job must run always,
+# and a job missing from its `needs` can fail without blocking a merge.
+require_aggregator_covers_every_job() {
+  local missing
+  missing="$(awk '
+    /^jobs:$/ { in_jobs = 1; next }
+    in_jobs && /^  [a-z][a-z0-9-]*:$/ { job = substr($1, 1, length($1) - 1); jobs[job] = 1; in_needs = 0; next }
+    job != "required-checks-passed" { next }
+    /^    if: always\(\)$/ { always = 1 }
+    /^    needs:$/ { in_needs = 1; next }
+    in_needs && /^      - / { needed[$2] = 1; next }
+    in_needs && !/^ *#/ { in_needs = 0 }
+    END {
+      if (!always) print "required-checks-passed has no `if: always()`"
+      for (job in jobs) if (job != "required-checks-passed" && !needed[job]) print job " is not in its needs"
+    }
+  ' "$CI_WORKFLOW" | sort)"
+  if [[ -n "$missing" ]]; then
+    echo "FAIL: a failure in ${CI_WORKFLOW} would not block a merge:" >&2
+    printf '  %s\n' "$missing" >&2
+    exit 1
+  fi
+  echo "Aggregator check passed (every CI job is one it needs)."
+}
 
+# A tag in somebody else's repository can be moved to other code. Every action of a workflow
+# that publishes is named by commit instead, including those of the jobs that only build: what
+# they build is what is published.
+require_publishing_workflows_pin_actions() {
+  local floating
+  floating="$(rg -n --no-heading '^\s*(- )?uses:' "$RELEASE_WORKFLOW" "$PAGES_WORKFLOW" \
+    | rg -v 'uses: \./' | rg -v '@[0-9a-f]{40}( |$)' || true)"
+  if [[ -n "$floating" ]]; then
+    echo "FAIL: a publishing workflow uses an action that is not pinned by commit:" >&2
+    printf '  %s\n' "$floating" >&2
+    echo "Write owner/action@<40-character commit> # <version>." >&2
+    exit 1
+  fi
+  echo "Action pin check passed (publishing workflows name every action by commit)."
+}
+
+run_workflow_drift_check() {
   require_match "^name: ci$" "$CI_WORKFLOW" "single workflow name"
   require_match "^  pull_request:$" "$CI_WORKFLOW" "pull request trigger"
   require_match "^  push:$" "$CI_WORKFLOW" "push trigger"
@@ -608,22 +604,11 @@ run_workflow_drift_check() {
   require_match "bash scripts/ci-benchmark-gate.sh" "$CI_WORKFLOW" "benchmark policy gate"
   require_match "bash scripts/run_full_integration_matrix_evidence.sh" "$CI_WORKFLOW" "full matrix evidence run"
   require_match "BENCHMARK_ENFORCE_RELEASE_POLICY: \"1\"" "$CI_WORKFLOW" "benchmark policy enforcement"
-  require_match "  release-evidence:" "$CI_WORKFLOW" "release evidence job"
-  # The evidence the release gate reads is produced here; the gate that reads it lives in
-  # `release.yml`, and asserting both ends keeps them from drifting apart.
-  require_match "  release-evidence:" "$CI_WORKFLOW" "release evidence job"
-  require_match "  package:" "$CI_WORKFLOW" "packaging job"
+  require_match "^  release-evidence:$" "$CI_WORKFLOW" "release evidence job"
+  require_match "^  package:$" "$CI_WORKFLOW" "packaging job"
   require_match "verify successful release-evidence run exists for this commit" \
     "$RELEASE_WORKFLOW" "the release gate checks CI passed for this exact commit"
   require_match "does not match Cargo.toml version" "$RELEASE_WORKFLOW" "tag/version agreement check"
-  # Every job the `CI` aggregator needs is a gate the release depends on: the release
-  # requires a successful run. These four are the ones whose loss would be least visible.
-  for required_gate in quality policy-gate server-test server-check; do
-    if ! rg -q "^      - ${required_gate}$|^ +- ${required_gate}$" "$CI_WORKFLOW"; then
-      echo "FAIL: ${required_gate} is not required by anything in ${CI_WORKFLOW}" >&2
-      exit 1
-    fi
-  done
   # `cargo package` builds from the collected copy, which is the only thing that catches a
   # crate compiling in the repository but not from the registry. Running it on every pull
   # request is what keeps that discovery off the release tag.
@@ -638,40 +623,20 @@ run_workflow_drift_check() {
   # two sources of truth for one number drift.
   require_match "steps.msrv.outputs.version" "$CI_WORKFLOW" "MSRV derived from the manifest"
 
-  # One workflow for the whole workspace. Two files could not express the only thing
-  # that matters at release time — `needs:` cannot name a job in another workflow — so a
-  # tag published the library with the server's tests unverified, and a third workflow
-  # pushed the container image depending on nothing at all.
-  require_file_absent ".github/workflows/server-ci.yml"
-  require_file_absent ".github/workflows/publish-container.yml"
-  require_match "  server-connector-matrix:" "$CI_WORKFLOW" "server connector feature matrix"
-  require_match "  server-integration:" "$CI_WORKFLOW" "server integration job"
-  require_match "  server-fuzz:" "$CI_WORKFLOW" "server fuzz smoke job"
+  require_match "^  server-connector-matrix:$" "$CI_WORKFLOW" "server connector feature matrix"
+  require_match "^  server-integration:$" "$CI_WORKFLOW" "server integration job"
+  require_match "^  server-fuzz:$" "$CI_WORKFLOW" "server fuzz smoke job"
 
-  # The release chain, in order. Each link is a property, not a style preference:
-  #
-  #   container-smoke   the image builds — checked on every pull request, so the risky
-  #                     part is known good long before the irreversible one
-  #   publish           crates.io. Irreversible: a version can never be reused, not even
-  #                     after a yank, so it goes last among steps that can still fail
-  #   container-build   only after the crate exists, so no image advertises a release
-  #                     crates.io never accepted. A push is idempotent; a re-run fixes it
-  #   github-release    last, because it is the announcement
-  require_match "  container-smoke:" "$CI_WORKFLOW" "container build on pull requests"
+  require_match "^  container-smoke:$" "$CI_WORKFLOW" "container build on pull requests"
   require_match "^ +push: false$" "$CI_WORKFLOW" "the pull-request container build does not push"
 
-  # One required status check, and it must tolerate skipped jobs. GitHub leaves a
-  # required check pending forever when its job never runs, and treats a *skipped*
-  # required check as success — so the aggregator needs `if: always()` or it inverts.
-  require_match "  required-checks-passed:" "$CI_WORKFLOW" "branch-protection aggregator"
-  require_match "^    if: always\(\)$" "$CI_WORKFLOW" "the aggregator runs even when a dependency fails"
+  require_aggregator_covers_every_job
 
   # ── The release, and its ordering ───────────────────────────────────────────
-  #
-  require_file_present ".github/workflows/release.yml"
   require_match "^name: release$" "$RELEASE_WORKFLOW" "release workflow name"
   require_release_job_order
   require_release_jobs_publish_on_push_only
+  require_publishing_workflows_pin_actions
 
   # The tag trigger belongs to release.yml and to nothing else. A tag trigger in ci.yml
   # would re-run the whole matrix on a commit main already tested, and release.yml reads
@@ -679,8 +644,7 @@ run_workflow_drift_check() {
   require_match "^    tags:$" "$RELEASE_WORKFLOW" "release is what a tag triggers"
   require_absent "^      - \"v\\*\"$" "$CI_WORKFLOW" "tag trigger in ci.yml (releases are release.yml's job)"
   require_match "\-\-notes-file release-notes.md" "$RELEASE_WORKFLOW" "release notes come from CHANGELOG.md"
-  # The tap token lives only in the `homebrew` environment, and the job holding it pins
-  # every action by commit.
+  # The tap token lives only in the `homebrew` environment.
   require_match "^    environment: homebrew$" "$RELEASE_WORKFLOW" "Homebrew job runs in the homebrew environment"
   require_absent "HOMEBREW_APP_PRIVATE_KEY" "$CI_WORKFLOW" "Homebrew secret outside release.yml"
   # Trusted publishing pins the workflow *filename*, which is why the release lives in
@@ -698,25 +662,6 @@ mints a short-lived token instead" >&2
   require_match "mariadb_e2e_integration" "$CI_WORKFLOW" "mariadb depth suite"
   require_match "sqlserver_stream_integration" "$CI_WORKFLOW" "sqlserver depth suite"
 
-  core_jobs=(
-    integration-postgres
-    integration-postgres-encryption
-    integration-reliability
-    integration-mysql
-    integration-mysql-encryption
-    integration-mariadb
-    integration-mariadb-encryption
-    integration-sqlserver
-    integration-sqlserver-encryption
-  )
-
-  for job in "${core_jobs[@]}"; do
-    require_job_not_dispatch_gated "$job" "$CI_WORKFLOW"
-  done
-
-  require_absent "docker pull mysql:8.0" "$CI_WORKFLOW" "inline mysql pull"
-  require_absent "docker pull mariadb:10.6" "$CI_WORKFLOW" "inline mariadb pull"
-  require_absent "docker pull mcr.microsoft.com/mssql/server:2019-latest" "$CI_WORKFLOW" "inline sqlserver pull"
   require_absent "if: github.event_name == 'workflow_dispatch'" "$CI_WORKFLOW" "workflow-dispatch-only CI lanes"
 
   run_test_suite_coverage_check
@@ -735,7 +680,7 @@ run_relational_image_drift_check() {
   local matrix="crates/rustcdc/tests/support/matrix.txt"
   local page="site/content/docs/supported-versions.md"
   local hits
-  hits="$(git grep -nE 'GenericImage::new\("(postgres|mysql|mariadb)", *"|"(postgres|mysql|mariadb):[0-9]|mssql/server:20[0-9]{2}|redpanda:v[0-9]|apache/kafka:[0-9]|"[0-9]+-alpine"|ci-pull-relational-images\.sh +[0-9]|--sqlserver-soft +20' \
+  hits="$(git grep -nE 'GenericImage::new\("(postgres|mysql|mariadb)", *"|"(postgres|mysql|mariadb):[0-9]|mssql/server:20[0-9]{2}|redpanda:v[0-9]|apache/kafka:[0-9]|"[0-9]+-alpine"|ci-pull-relational-images\.sh +([a-z]+ +)?[0-9]' \
     -- crates/*/tests scripts .github ':!scripts/ci-policy-gate.sh' || true)"
   if [[ -n "$hits" ]]; then
     echo "FAIL: a database or broker version is named outside ${matrix}:" >&2
@@ -1029,15 +974,13 @@ run_floating_image_tag_check() {
   # only; comments are skipped, and the release workflow's `:latest` is the tag rustcdc
   # *publishes*, not one it pulls.
   # Image references only: `repo/name:…latest`, a quoted `"…latest"` tag passed to a
-  # container helper in test code, and the CI pre-pull argument. A runner label such as
-  # `ubuntu-latest` is none of these.
+  # container helper in test code. A runner label such as `ubuntu-latest` is neither.
   local hits
   hits="$( {
     git grep -nE '[a-z0-9.-]+/[a-z0-9._/-]+:[A-Za-z0-9._-]*latest([^A-Za-z0-9_]|$)' -- \
       'crates/*/tests/*' 'scripts/*' 'docker/*' 'demo/*' '.github/workflows/*' \
       ':!.github/workflows/release.yml' ':!scripts/ci-policy-gate.sh'
     git grep -nE '"[^"]*latest"' -- 'crates/*/tests/*.rs'
-    git grep -nE -- '--sqlserver-soft [^ ]*latest' -- '.github/workflows/*'
   } | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|//)' || true)"
   if [[ -n "$hits" ]]; then
     echo "floating image tag check failed: pin these to a version" >&2

@@ -25,7 +25,7 @@
 
   const lastBatch = $derived(secondsSince(status?.last_batch_at));
   const uptime = $derived(secondsSince(status?.started_at));
-  const lag = $derived(status?.slo.source_lag_seconds ?? status?.slo.checkpoint_age_seconds ?? null);
+  const checkpointAge = $derived(status?.slo.checkpoint_age_seconds ?? null);
   const icon = $derived(reading.tone === "stalled" ? "warning" : reading.tone === "healthy" ? "check" : "info");
   const slot = $derived(status?.source?.slot ? slotFacts(status.source.slot) : null);
   const word = $derived(reading.tone === "stalled" ? "Stalled" : reading.tone === "healthy" ? "Healthy" : "Attention");
@@ -60,7 +60,7 @@
 
   <dl class="facts">
     <div class="card"><dt>Last batch</dt><dd class="num">{lastBatch === null ? "none yet" : ago(lastBatch)}</dd></div>
-    <div class="card"><dt>Source lag</dt><dd class="num">{lag === null ? "—" : duration(lag)}</dd></div>
+    <div class="card"><dt>Last checkpoint</dt><dd class="num">{checkpointAge === null ? "none yet" : ago(checkpointAge)}</dd></div>
     <div class="card"><dt>Events captured</dt><dd class="num">{status ? count(status.events_processed) : "—"}</dd></div>
     <div class="card"><dt>Running for</dt><dd class="num">{uptime === null ? "—" : duration(uptime)}</dd></div>
   </dl>

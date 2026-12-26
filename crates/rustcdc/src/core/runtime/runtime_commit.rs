@@ -2,7 +2,7 @@ use super::*;
 use crate::checkpoint::Checkpoint;
 
 impl CdcRuntime {
-    /// Commit an acknowledged batch, advancing the checkpoint barrier.
+    /// Commit an acknowledged batch, advancing the checkpoint.
     ///
     /// Accepts either an [`AckMode`] (returned by [`EventBatch::ack_mode()`]) or a
     /// raw [`AckToken`] directly.
@@ -69,17 +69,24 @@ impl CdcRuntime {
         }
 
         self.config.checkpoint.ensure_active()?;
-        let pending_remaining = self
+        let Some(pending) = self
             .pending_delivery
             .as_ref()
-            .map_or(0, |pending| pending.events.len() - pending.committed_prefix);
-        if count > self.delivered_not_committed || count > pending_remaining {
+            .filter(|pending| count <= pending.events.len() - pending.committed_prefix)
+        else {
             return Err(Error::CheckpointError(
                 "cannot commit more events than were delivered".into(),
             ));
-        }
+        };
 
-        let snapshot_target = self.snapshot_checkpoint_target(count)?;
+        // Built before anything is written, so an event without a usable position changes
+        // nothing.
+        let start = pending.committed_prefix;
+        let offset = self
+            .prefix_offset(&pending.events[start..start + count])
+            .inspect_err(|error| self.record_runtime_error("runtime.commit.position", error))?;
+        let committed = self.committed_events.saturating_add(count as u64);
+        let writes_snapshot = self.snapshot_checkpoint_due(count)?;
 
         let started = tokio::time::Instant::now();
         let confirmation_lsn = self.committed_confirmation_lsn(count)?;
@@ -100,21 +107,20 @@ impl CdcRuntime {
             defer: !durable_now,
         };
         // The snapshot's own progress goes first, so a mixed prefix ends at the stream
-        // position the barrier writes after it.
-        let snapshot_written = match (snapshot_target, self.snapshot.as_ref()) {
-            (Some(target), Some(snapshot)) => snapshot.checkpoint(&mut cadence, target).await,
-            _ => Ok(()),
+        // position written after it.
+        let snapshot_written = match self.snapshot.as_ref().filter(|_| writes_snapshot) {
+            Some(snapshot) => snapshot.checkpoint(&mut cadence, committed).await,
+            None => Ok(()),
         };
-        // Acceptance and the write are one operation (see `accept_and_commit`), which
-        // restores the pre-call state on failure, so retrying the identical `commit_ack` is
-        // correct.
-        let accepted = match snapshot_written {
-            Ok(()) => self
-                .commit_barrier
-                .accept_and_commit(count as u64, &mut cadence)
+        // Nothing is marked accepted until the write succeeded, so retrying the identical
+        // `commit_ack` after a failure is correct.
+        let accepted = match (snapshot_written, offset) {
+            (Ok(()), Some(offset)) => cadence
+                .save(offset.as_ref(), committed)
                 .await
                 .map_err(|error| ("runtime.commit.checkpoint", error)),
-            Err(error) => Err(("runtime.commit.snapshot_checkpoint", error)),
+            (Ok(()), None) => Ok(()),
+            (Err(error), _) => Err(("runtime.commit.snapshot_checkpoint", error)),
         };
         self.deferred.save = held;
         if let Err((context, error)) = accepted {
@@ -166,7 +172,7 @@ impl CdcRuntime {
             Vec::new()
         };
 
-        self.delivered_not_committed -= count;
+        self.committed_events = committed;
         self.total_events_committed = self.total_events_committed.saturating_add(count as u64);
         let now_ms = now_millis();
         self.last_commit_at_ms = Some(now_ms);
@@ -200,6 +206,10 @@ impl CdcRuntime {
     fn checkpoint_due(&self, accepting: u64) -> bool {
         let options = &self.config.options;
         options.checkpoint_interval.is_zero()
+            || self
+                .stream
+                .as_ref()
+                .is_some_and(|stream| stream.confirms_at_once())
             || self.deferred.last_durable_at.elapsed() >= options.checkpoint_interval
             || self.deferred.events.saturating_add(accepting) >= options.checkpoint_max_events
     }
@@ -270,6 +280,7 @@ impl CdcRuntime {
             return Ok(());
         }
         self.config.checkpoint.external_commit_succeeded().await?;
+        self.control.answer_stored();
         self.last_checkpoint_saved_at_ms = Some(now_millis());
         let lsn = self.awaiting_external_commit.take();
         let failures = self.confirm_durable_position(lsn).await;
@@ -362,11 +373,10 @@ impl CdcRuntime {
             .any(|event| event.snapshot.is_some())
     }
 
-    /// The committed count a bulk snapshot's own checkpoint is written at, if this prefix
-    /// owes one.
-    fn snapshot_checkpoint_target(&self, count: usize) -> Result<Option<u64>> {
+    /// Whether this prefix owes a write of a bulk snapshot's own progress.
+    fn snapshot_checkpoint_due(&self, count: usize) -> Result<bool> {
         if !self.pending_prefix_contains_snapshot_events(count) {
-            return Ok(None);
+            return Ok(false);
         }
 
         // Two kinds of snapshot reach this point, and only one needs a write here.
@@ -380,11 +390,10 @@ impl CdcRuntime {
         // again.
         //
         // An **incremental** snapshot has no handle: the driver *is* the stream. Its chunk cursors
-        // ride inside the stream's own offset (see `buffer_and_deliver`), so the commit barrier
-        // already writes them in the same atomic record as the stream position.
+        // ride inside the stream's own offset (see `prefix_offset`), written in one atomic record.
         if self.snapshot.is_none() {
             if self.config.incremental_snapshot.is_some() {
-                return Ok(None);
+                return Ok(false);
             }
             let error = Error::StateError(
                 "snapshot events are pending commit but snapshot handle is unavailable".into(),
@@ -393,16 +402,10 @@ impl CdcRuntime {
             return Err(error);
         }
 
-        let undelivered = self.pending_source_events.len() + self.buffered_events.len();
-        if undelivered > 0 || count < self.commit_barrier.pending_count() {
-            return Ok(None);
-        }
-
-        Ok(Some(
-            self.commit_barrier
-                .committed_event_count()
-                .saturating_add(count as u64),
-        ))
+        let undelivered = self.pending_delivery.as_ref().map_or(0, |pending| {
+            pending.events.len() - pending.committed_prefix - count
+        });
+        Ok(undelivered == 0 && self.pending_source_events.is_empty())
     }
 
     fn committed_confirmation_lsn(&self, count: usize) -> Result<Option<u64>> {

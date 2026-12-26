@@ -46,14 +46,6 @@ groups:
         annotations:
           summary: CDC restart recovery took too long
 
-      - alert: RUSTCDCAdminManifestReloadFailed
-        expr: rustcdc_admin_auth_manifest_reload_ok == 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: CDC admin manifest reload failed
-
       # The process cannot report its own absence: `up` is Prometheus' own view of the
       # scrape. The join limits it to targets that were rustcdc, whatever the job is called.
       - alert: RUSTCDCAdminControlPlaneDown
@@ -66,39 +58,6 @@ groups:
         annotations:
           summary: "rustcdc at {{ $labels.instance }} no longer answers scrapes"
 
-      - alert: RUSTCDCAdminManifestStaleBlocked
-        expr: rustcdc_admin_auth_manifest_stale_blocked == 1
-        for: 5m
-        labels:
-          severity: critical
-        annotations:
-          summary: CDC admin manifest is stale and blocked
-
-      - alert: RUSTCDCAdminRevokedTokenUseDetected
-        expr: increase(rustcdc_admin_auth_revoked_token_hits_total[5m]) > 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: Revoked token use detected on CDC admin API
-
-      # Recovery happens once, at startup, before the first scrape: `increase()` on its
-      # counter sees no change. The timestamp is -1 when there was none.
-      - alert: RUSTCDCReconciliationRecoveryDetected
-        expr: time() - rustcdc_admin_reconciliation_recovery_last_unix_seconds < 3600
-        labels:
-          severity: warning
-        annotations:
-          summary: CDC reconciliation recovery was triggered at startup in the last hour
-
-      - alert: RUSTCDCReconciliationRecoveryProofFailed
-        expr: rustcdc_admin_reconciliation_recovery_proof_last_ok == 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: CDC reconciliation recovery proof failed
-
       - alert: RUSTCDCAdminRateLimited
         expr: increase(rustcdc_admin_rate_limited_metrics_total[5m])
           + increase(rustcdc_admin_rate_limited_status_total[5m])
@@ -110,19 +69,6 @@ groups:
           summary: >
             The admin API is refusing requests over its rate limit. Look for a scraper
             that polls too often, or a client guessing tokens in the audit log.
-
-      # `stream=""` is the per-sink total; the per-stream series would add one alert each.
-      - alert: RUSTCDCDataCorrectnessDegradation
-        expr: >
-          increase(rustcdc_data_duplicates_total{stream=""}[10m]) > 0
-          or increase(rustcdc_data_reorders_total{stream=""}[10m]) > 0
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: >
-            The source is redelivering or reordering events. A short burst after a restart
-            is the at-least-once replay; one that persists is not.
 
       - alert: RUSTCDCHttpBatchOldestEventAgeHigh
         expr: rustcdc_sink_http_batch_oldest_event_age_ms > 300000
@@ -180,19 +126,6 @@ groups:
           summary: >
             CDC event delivery P99 latency exceeds 30 s — sink back-pressure,
             slow catalog commits, or network congestion suspected.
-
-      - alert: RUSTCDCResumeBoundaryMismatch
-        expr: increase(rustcdc_sink_resume_boundary_mismatches_total[15m]) > 0
-        for: 1m
-        labels:
-          severity: warning
-        annotations:
-          summary: >
-            A restart's replay did not reproduce the event the destination (a
-            Snowflake channel, an Iceberg table) committed last: the source replayed
-            from before the checkpoint, or a transform dropped a different set of
-            events. Rows near the resume point may be duplicated, or skipped if the
-            replay was shorter. Check the source's replay and the transforms.
 
       - alert: RUSTCDCEventsQuarantined
         expr: increase(rustcdc_dlq_events_total[5m]) > 0

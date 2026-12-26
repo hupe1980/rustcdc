@@ -8,7 +8,7 @@ set -euo pipefail
 #   bash scripts/ci-pull-relational-images.sh postgres full     # the full-suite tag
 #   bash scripts/ci-pull-relational-images.sh postgres tested   # every tested tag
 #   bash scripts/ci-pull-relational-images.sh --relational-smoke  # every tested MySQL and MariaDB tag
-#   bash scripts/ci-pull-relational-images.sh --sqlserver-soft [full|tested]
+#   bash scripts/ci-pull-relational-images.sh sqlserver full|tested
 MATRIX="crates/rustcdc/tests/support/matrix.txt"
 
 # matrix_tags <engine> full|tested
@@ -64,7 +64,7 @@ pull_library_image() {
 }
 
 if [[ "$#" -eq 0 ]]; then
-  echo "usage: $0 postgres full|tested | --relational-smoke | --sqlserver-soft [full|tested]" >&2
+  echo "usage: $0 postgres full|tested | --relational-smoke | sqlserver full|tested" >&2
   exit 2
 fi
 
@@ -78,24 +78,15 @@ if [[ "${1:-}" == "--relational-smoke" ]]; then
   exit 0
 fi
 
-# Pull the SQL Server image with a soft failure: if MCR is unavailable
-# (rate-limit, access denial, or retired tag), warn and exit 0 so that
-# pre-pull failures do not block unrelated CI lanes.  The sqlserver tests
-# themselves emit a "SKIP:" sentinel when the image cannot be pulled.
-if [[ "${1:-}" == "--sqlserver-soft" ]]; then
-  for tag in $(matrix_tags sqlserver "${2:-full}"); do
-    image="mcr.microsoft.com/mssql/server:${tag}"
-    if pull_with_retry "$image"; then
-      echo "prepared ${image}"
-    else
-      echo "WARNING: could not pull ${image} — sqlserver tests will be skipped" >&2
-    fi
+if [[ "${1:-}" == "sqlserver" && ( "${2:-}" == "full" || "${2:-}" == "tested" ) ]]; then
+  for tag in $(matrix_tags sqlserver "$2"); do
+    pull_with_retry "mcr.microsoft.com/mssql/server:${tag}"
   done
   exit 0
 fi
 
 if [[ "${1:-}" != "postgres" || ( "${2:-}" != "full" && "${2:-}" != "tested" ) ]]; then
-  echo "usage: $0 postgres full|tested | --relational-smoke | --sqlserver-soft [full|tested]" >&2
+  echo "usage: $0 postgres full|tested | --relational-smoke | sqlserver full|tested" >&2
   exit 2
 fi
 

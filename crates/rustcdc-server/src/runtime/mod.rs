@@ -8,7 +8,6 @@
 //! | `batch` | the prepare/deliver pipeline *within* a batch |
 //! | `metrics` | the accumulator and the Prometheus render |
 //! | `recovery` | backoff and the circuit breaker |
-//! | `reconciliation` | the checkpoint-transaction marker |
 //! | `lifecycle` | terminal outcomes and shutdown finalisation |
 //! | `park` | holding a pipeline whose source position is lost |
 
@@ -23,7 +22,6 @@ pub(crate) mod event_loop;
 pub(crate) mod lifecycle;
 pub(crate) mod metrics;
 pub(crate) mod park;
-pub(crate) mod reconciliation;
 pub(crate) mod recovery;
 pub mod row_shapes;
 

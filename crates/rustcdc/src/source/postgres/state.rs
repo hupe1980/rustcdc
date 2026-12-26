@@ -43,20 +43,10 @@ pub(super) struct ConnectionState {
 #[derive(Debug, Clone)]
 pub(super) struct TableSnapshotState {
     pub(super) snapshot: TableSnapshot,
-    pub(super) rows: Vec<serde_json::Value>,
-    pub(super) next_row: usize,
-    pub(super) live_query: bool,
+    pub(super) source: super::query::SnapshotSource,
     pub(super) primary_key_columns: Vec<String>,
     pub(super) primary_key_types: Vec<String>,
-    /// The table's declared columns, read from the catalog when the snapshot was set up.
-    ///
-    /// Empty only for an offline snapshot, which has no client to read a catalog with.
-    pub(super) catalog_columns: Vec<crate::source::schema_catalog::CatalogColumn>,
-    /// The shape this table's rows carry, derived from `catalog_columns` before its first
-    /// chunk in this run.
-    ///
-    /// `None` until then, and for an offline snapshot, which reads no catalog. See
-    /// [`Event::shape`](crate::Event::shape).
+    /// The shape this table's rows carry. See [`Event::shape`](crate::Event::shape).
     pub(super) shape: Option<std::sync::Arc<crate::RowShape>>,
 }
 

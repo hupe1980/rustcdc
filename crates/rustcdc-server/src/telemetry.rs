@@ -1,9 +1,17 @@
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::WithExportConfig as _;
 use opentelemetry_sdk::{metrics::SdkMeterProvider, trace::SdkTracerProvider};
+use std::io::IsTerminal as _;
 use std::time::Duration;
-use tracing_subscriber::{filter::EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{
+    Layer as _,
+    filter::{EnvFilter, LevelFilter},
+    fmt,
+    layer::SubscriberExt,
+    util::SubscriberInitExt,
+};
 
+use crate::cli::LogFormat;
 use crate::error::AppError;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -129,12 +137,11 @@ impl OtlpProtocol {
 ///
 /// Must be called exactly once, before any `tracing::*` macro is used.
 pub fn init_with_metrics(
-    format: Option<&str>,
+    format: LogFormat,
     level: Option<&str>,
     otlp: &OtlpOptions,
 ) -> Result<TelemetryGuard, AppError> {
-    let filter =
-        EnvFilter::try_new(level.unwrap_or("info")).unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = log_filter(level.unwrap_or("info"))?;
 
     let otlp_endpoint = otlp.endpoint.as_deref();
     let (maybe_tracer_provider, otel_tracer) = build_optional_tracer(otlp_endpoint, otlp)?;
@@ -148,49 +155,25 @@ pub fn init_with_metrics(
         opentelemetry::global::set_meter_provider(mp.clone());
     }
 
-    // Four branches: json×{otel,no-otel}  and  text×{otel,no-otel}.
-    match (format, otel_tracer) {
-        (Some("json"), Some(tracer)) => {
-            tracing_subscriber::registry()
-                .with(filter)
-                .with(
-                    fmt::layer()
-                        .json()
-                        .with_current_span(true)
-                        .with_span_list(true),
-                )
-                .with(tracing_opentelemetry::layer().with_tracer(tracer))
-                .try_init()
-                .map_err(|e| AppError::Other(e.to_string()))?;
-        }
-        (Some("json"), None) => {
-            tracing_subscriber::registry()
-                .with(filter)
-                .with(
-                    fmt::layer()
-                        .json()
-                        .with_current_span(true)
-                        .with_span_list(true),
-                )
-                .try_init()
-                .map_err(|e| AppError::Other(e.to_string()))?;
-        }
-        (_, Some(tracer)) => {
-            tracing_subscriber::registry()
-                .with(filter)
-                .with(fmt::layer().with_target(true))
-                .with(tracing_opentelemetry::layer().with_tracer(tracer))
-                .try_init()
-                .map_err(|e| AppError::Other(e.to_string()))?;
-        }
-        _ => {
-            tracing_subscriber::registry()
-                .with(filter)
-                .with(fmt::layer().with_target(true))
-                .try_init()
-                .map_err(|e| AppError::Other(e.to_string()))?;
-        }
-    }
+    // Standard output belongs to the command: the `stdout` sink writes its events there.
+    let logs = match format {
+        LogFormat::Json => fmt::layer()
+            .with_writer(std::io::stderr)
+            .json()
+            .with_current_span(true)
+            .with_span_list(true)
+            .boxed(),
+        LogFormat::Text => fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_ansi(std::io::stderr().is_terminal())
+            .boxed(),
+    };
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(logs)
+        .with(otel_tracer.map(|tracer| tracing_opentelemetry::layer().with_tracer(tracer)))
+        .try_init()
+        .map_err(|e| AppError::Other(e.to_string()))?;
 
     Ok(TelemetryGuard {
         tracer_provider: maybe_tracer_provider,
@@ -201,6 +184,25 @@ pub fn init_with_metrics(
 // ─────────────────────────────────────────────────────────────────────────────
 // Internals
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// The filter for a level (`debug`) or for levels per module (`info,rustcdc::source=debug`).
+///
+/// `EnvFilter` reads a bare word as the name of a module, so `inof` would silence every log.
+fn log_filter(text: &str) -> Result<EnvFilter, AppError> {
+    let refused = |why: String| {
+        AppError::Other(format!(
+            "--log-level (RUSTCDC_LOG_LEVEL) \"{text}\": {why}. Use trace, debug, info, warn, \
+             error or off, or add levels per module as in \"info,rustcdc::source=debug\""
+        ))
+    };
+    let directives: Vec<&str> = text.split(',').map(str::trim).collect();
+    if let Some(word) = directives.iter().find(|part| {
+        part.is_empty() || (!part.contains('=') && part.parse::<LevelFilter>().is_err())
+    }) {
+        return Err(refused(format!("\"{word}\" is not a level")));
+    }
+    EnvFilter::try_new(directives.join(",")).map_err(|e| refused(e.to_string()))
+}
 
 /// Build a span exporter and return `(provider, tracer)`.
 /// Returns `(None, None)` when no endpoint is configured.
@@ -546,5 +548,21 @@ mod tests {
         config.otlp_allow_insecure = true;
         let options = super::OtlpOptions::from(&config);
         assert!(options.insecure_transport);
+    }
+
+    #[test]
+    fn a_misspelled_log_level_is_refused() {
+        for good in [
+            "info",
+            "OFF",
+            "info,rustcdc::source=debug",
+            "warn, krafka=trace",
+        ] {
+            assert!(super::log_filter(good).is_ok(), "{good}");
+        }
+        for bad in ["inof", "", "info,rustcdc", "rustcdc=loud"] {
+            let error = super::log_filter(bad).expect_err(bad).to_string();
+            assert!(error.contains("RUSTCDC_LOG_LEVEL"), "{error}");
+        }
     }
 }

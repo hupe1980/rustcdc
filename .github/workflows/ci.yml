@@ -428,10 +428,8 @@ jobs:
           - postgres_handoff_integration
           - checkpoint_file_integration
           - runtime_postgres_process_crash_integration
-          - parallel_snapshot_stress_integration
           - otel_metrics_integration
           - otel_tracing_integration
-          - snapshot_resumable_integration
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -496,7 +494,6 @@ jobs:
           - crash_recovery_model
           # A third-party connector through `register_source`, end to end.
           - custom_source_end_to_end
-          - snapshot_validator_integration
           - logging_structured
           - wasm_runtime_integration
           - wasm_conformance_contract
@@ -672,8 +669,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: pre-pull SQL Server image (soft — MCR downtime or retired tag skips tests, not CI)
-        run: bash scripts/ci-pull-relational-images.sh --sqlserver-soft full
+      - name: pre-pull SQL Server image
+        run: bash scripts/ci-pull-relational-images.sh sqlserver full
       - name: cargo test -p rustcdc --test ${{ matrix.suite }}
         if: matrix.suite != 'runtime_sqlserver_process_crash_integration' && matrix.suite != 'sqlserver_to_otel_example_integration'
         run: cargo test -p rustcdc --test ${{ matrix.suite }} --features sqlserver
@@ -698,8 +695,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: pre-pull SQL Server image (soft — MCR downtime or retired tag skips tests, not CI)
-        run: bash scripts/ci-pull-relational-images.sh --sqlserver-soft full
+      - name: pre-pull SQL Server image
+        run: bash scripts/ci-pull-relational-images.sh sqlserver full
       - name: cargo test -p rustcdc --test runtime_sqlserver_process_crash_integration --features sqlserver,encryption --bins
         run: cargo test -p rustcdc --test runtime_sqlserver_process_crash_integration --features sqlserver,encryption --bins
 

@@ -2,6 +2,9 @@
 title = "Troubleshooting"
 description = "Fix rustcdc errors by symptom: refused connections, TLS failures, slot and checkpoint errors, retention loss, lag, missing events and Kafka topics."
 weight = 110
+
+[extra]
+seo_title = "Troubleshoot CDC errors"
 +++
 
 Find the error or symptom, then its cause and fix. For a running server, start with the
@@ -160,13 +163,11 @@ EXEC sys.sp_cdc_help_jobs;   -- retention of the cleanup job, in minutes
 ### Symptom: "buffer is full"
 
 ```text
-commit barrier buffer is full
 runtime buffer is full; poll and acknowledge the buffered events before enqueuing more
 ```
 
-Embedded library only: events were read or enqueued without being acknowledged. Acknowledge each
-batch after its durable write. If the sink is slow, raise `max_buffer_size`; if the checkpoint store
-is slow, `rustcdc_runtime_checkpoint_age_ms` grows.
+Embedded library only: `enqueue_event` was called more than `max_buffer_size` times without a poll.
+Poll, write and acknowledge a batch, then enqueue the rest.
 
 
 ## Performance and Throughput Issues
@@ -201,7 +202,7 @@ If it does not fall, find the slow stage:
 | `rustcdc_runtime_transform_latency_seconds_avg` | Transforms |
 | `rustcdc_runtime_batch_delivery_latency_seconds` | The sink |
 | `rustcdc_runtime_checkpoint_commit_latency_seconds_avg` | The state backend |
-| CPU of the rustcdc process | Encoding or transforms; see [prepare parallelism](@/docs/configuration.md#when-prepare-parallelism-actually-helps) |
+| CPU of the rustcdc process | Encoding or transforms. For a WASM module raise [`instance_pool_size`](@/docs/transforms.md) |
 
 The last three latencies are exported by the server only. [Performance](@/docs/performance.md) shows
 how to measure a setting before changing it.
@@ -288,11 +289,12 @@ Set `[sink.topic_naming] invalid_characters = "replace"`, exclude the table with
 
 ```text
 topic naming collision: public.my_table and public.my table both render to topic
-"cdc.public.my_table" ... because invalid_characters = "replace" rewrote an identifier.
+"cdc.public.my_table" under template "cdc.${schema}.${table}". ...
 ```
 
 Two tables would share one topic, where their keys can clash. Rename or exclude one, route it to its
 own `[[sinks]]` entry with a literal topic, or set `invalid_characters = "reject"` to quarantine it.
+With `${schema}_${table}`, the tables `a_b.c` and `a.b_c` collide too: separate the two with a dot.
 A template that merges tables on purpose, such as `cdc.${schema}`, is not a collision.
 
 ### Symptom: config rejected for `subject_name_strategy`

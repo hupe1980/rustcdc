@@ -20,12 +20,6 @@ mkdir -p target
 : > "$report_path"
 
 failed_labels=()
-# Suites that never ran because their container image could not be pulled. Tracked
-# separately from failures: a suite that did not run is not a suite that passed, and this
-# script's output is release evidence.
-skipped_labels=()
-# A developer on a flaky network can proceed past image-pull skips; a release run cannot.
-allow_image_pull_skips="${ALLOW_IMAGE_PULL_SKIPS:-0}"
 sqlserver_retry_attempts="${SQLSERVER_MATRIX_RETRY_ATTEMPTS:-3}"
 sqlserver_retry_delay_secs="${SQLSERVER_MATRIX_RETRY_DELAY_SECS:-2}"
 mysql_process_crash_retry_attempts="${MYSQL_PROCESS_CRASH_RETRY_ATTEMPTS:-2}"
@@ -52,14 +46,6 @@ is_transient_mysql_process_crash_failure() {
 is_transient_postgres_process_crash_failure() {
   local log_file="$1"
   rg -qi "container is not ready|database system is starting up|could not connect to server|connection refused|timed out waiting for crash worker marker" "$log_file"
-}
-
-# Returns 0 (true) when the log contains a Docker image-pull failure.
-# Covers Docker Hub rate-limits, registry 404s, MCR access-denial, and
-# network-level blocks that are all transient CI infrastructure issues.
-is_image_pull_failure() {
-  local log_file="$1"
-  rg -qi "failed to pull|pull access denied|does not exist or may require|status code 404|request is blocked|toomanyrequests" "$log_file"
 }
 
 require_file() {
@@ -121,7 +107,6 @@ run_case() {
 
   local passed=0
   local transient=0
-  local skipped=0
   local temp_log
   temp_log="$(mktemp)"
   while ((attempts <= max_attempts)); do
@@ -163,27 +148,10 @@ run_case() {
       fi
     fi
 
-    # Image-pull failures (Docker Hub rate-limit, registry 404, MCR block) are CI
-    # infrastructure issues rather than code regressions, so they are recorded as SKIP
-    # rather than FAIL.
-    #
-    # A skip is **not** a pass. Counting it as one would keep the suite out of
-    # `failed_labels` — the only thing the exit check looks at — so a rate-limited release
-    # run would skip every container suite, exit 0, and certify a matrix that never ran.
-    if is_image_pull_failure "$temp_log"; then
-      echo "STATUS: SKIP - $label (image pull failed — registry unavailable; not a code regression)" | tee -a "$report_path"
-      skipped_labels+=("$label")
-      skipped=1
-    fi
-
     break
   done
 
   rm -f "$temp_log"
-
-  if ((skipped == 1)); then
-    return
-  fi
 
   if ((passed == 0)); then
     if ((transient == 1)); then
@@ -239,10 +207,8 @@ postgres_suites=(
   "postgres handoff|postgres_handoff_integration|postgres"
   "postgres checkpoint|checkpoint_file_integration|postgres"
   "postgres process crash|runtime_postgres_process_crash_integration|postgres"
-  "postgres parallel snapshot stress|parallel_snapshot_stress_integration|postgres"
   "postgres otel metrics|otel_metrics_integration|postgres,metrics"
   "postgres otel tracing|otel_tracing_integration|postgres,metrics"
-  "postgres snapshot resumable|snapshot_resumable_integration|postgres"
 )
 
 mysql_suites=(
@@ -318,31 +284,8 @@ if ((${#failed_labels[@]} > 0)); then
   for label in "${failed_labels[@]}"; do
     echo "  - $label" | tee -a "$report_path"
   done
-  if ((${#skipped_labels[@]} > 0)); then
-    echo "Additionally skipped (image pull failed): ${#skipped_labels[@]}" | tee -a "$report_path"
-  fi
   echo "Report written to $report_path"
   exit 1
-fi
-
-# A skipped suite produced no evidence, so the run is not release evidence even though
-# nothing failed. Recorded in the artifact either way, so a reader of the report can see
-# what was and was not covered rather than inferring coverage from the absence of failures.
-if ((${#skipped_labels[@]} > 0)); then
-  echo "Skipped suites (image pull failed — these produced NO evidence):" | tee -a "$report_path"
-  for label in "${skipped_labels[@]}"; do
-    echo "  - $label" | tee -a "$report_path"
-  done
-
-  if [[ "$allow_image_pull_skips" != "1" ]]; then
-    echo "Full integration matrix is INCOMPLETE: ${#skipped_labels[@]} suite(s) never ran." | tee -a "$report_path"
-    echo "This is not release evidence. Re-run once the registry is reachable, or set" | tee -a "$report_path"
-    echo "ALLOW_IMAGE_PULL_SKIPS=1 to accept a partial run for local iteration." | tee -a "$report_path"
-    echo "Report written to $report_path"
-    exit 1
-  fi
-
-  echo "ALLOW_IMAGE_PULL_SKIPS=1: continuing with a partial matrix. NOT release evidence." | tee -a "$report_path"
 fi
 
 validate_release_artifacts

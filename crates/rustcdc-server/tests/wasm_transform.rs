@@ -6,6 +6,7 @@
 //! modules.  The `wat` crate compiles WAT directly to WASM bytes at test time
 //! so no pre-built `.wasm` artifacts are needed.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use rustcdc::core::{Event, Operation, SourceMetadata};
@@ -142,7 +143,7 @@ async fn wasm_passthrough_preserves_all_event_fields() {
 
     let event = sample_event();
     let output = pipeline
-        .apply(event.clone())
+        .apply(&event)
         .await
         .expect("apply")
         .expect("event not dropped");
@@ -165,7 +166,8 @@ async fn wasm_drop_transform_returns_none() {
 
     let pipeline = TransformPipeline::from_config(wasm_cfg(path), vec![]).expect("pipeline");
 
-    let result = pipeline.apply(sample_event()).await.expect("apply");
+    let arrived = sample_event();
+    let result = pipeline.apply(&arrived).await.expect("apply");
     assert!(result.is_none(), "drop transform must return None");
 }
 
@@ -230,8 +232,9 @@ async fn wasm_transform_can_mutate_event_table_name() {
 
     let pipeline = TransformPipeline::from_config(wasm_cfg(path), vec![]).expect("pipeline");
 
+    let arrived = sample_event();
     let output = pipeline
-        .apply(sample_event())
+        .apply(&arrived)
         .await
         .expect("apply")
         .expect("event not dropped");
@@ -287,11 +290,7 @@ async fn wasm_pool_slots_accept_a_data_segment_module() {
     for i in 0..20u64 {
         let mut event = sample_event();
         event.ts += i;
-        let out = pipeline
-            .apply(event.clone())
-            .await
-            .expect("apply")
-            .expect("kept");
+        let out = pipeline.apply(&event).await.expect("apply").expect("kept");
         assert_eq!(out.after, event.after);
     }
 }
@@ -436,7 +435,7 @@ async fn wasm_pool_handles_concurrent_invocations() {
             // every WASM transform, and `ts == 0` violates the event contract.
             let mut event = sample_event();
             event.ts = i + 1;
-            tokio::spawn(async move { p.apply(event).await })
+            tokio::spawn(async move { p.apply(&event).await.map(|kept| kept.map(Cow::into_owned)) })
         })
         .collect();
 
@@ -481,12 +480,13 @@ fn native_pipeline_filter_rule_drops_delete_events() {
     // Delete event must be dropped (not in include_ops).
     let mut delete_event = sample_event();
     delete_event.op = Operation::Delete;
-    let dropped = rt.block_on(pipeline.apply(delete_event)).expect("apply");
+    let dropped = rt.block_on(pipeline.apply(&delete_event)).expect("apply");
     assert!(dropped.is_none(), "filter rule must drop delete event");
 
     // Insert event must pass through.
+    let arrived = sample_event();
     let kept = rt
-        .block_on(pipeline.apply(sample_event()))
+        .block_on(pipeline.apply(&arrived))
         .expect("apply")
         .expect("insert should be kept");
     assert_eq!(kept.table, "orders");
@@ -527,6 +527,8 @@ fn defaults(path: PathBuf) -> TransformRuntimeConfig {
         mode: TransformRuntimeMode::Wasm,
         wasm: WasmTransformConfig {
             module_path: Some(path),
+            // Another test here keeps every core busy, which can outlast the default limit.
+            timeout_ms: 10_000,
             ..WasmTransformConfig::default()
         },
     }
@@ -539,7 +541,8 @@ async fn a_default_built_rust_module_loads_under_the_default_limits() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = compile_wasm(&dir, "m.wasm", &module_wat(17, "", ECHO));
     let pipeline = TransformPipeline::from_config(defaults(path), vec![]).expect("loads");
-    let out = pipeline.apply(sample_event()).await.expect("apply");
+    let arrived = sample_event();
+    let out = pipeline.apply(&arrived).await.expect("apply");
     assert_eq!(out.expect("kept").after, sample_event().after);
 }
 
@@ -553,7 +556,7 @@ async fn an_event_over_max_event_bytes_is_refused_before_the_guest_runs() {
     let pipeline = TransformPipeline::from_config(cfg, vec![]).expect("loads");
     let mut event = sample_event();
     event.after = Some(json!({"id": 1, "blob": "x".repeat(2048)}));
-    let error = pipeline.apply(event).await.expect_err("too large");
+    let error = pipeline.apply(&event).await.expect_err("too large");
     assert!(error.to_string().contains("max_event_bytes"), "{error}");
 }
 
@@ -574,9 +577,9 @@ async fn a_trap_does_not_leave_a_broken_guest_for_the_next_event() {
 
     let mut poison = sample_event();
     poison.after = Some(json!({"id": 1, "blob": "x".repeat(4000)}));
-    pipeline.apply(poison).await.expect_err("the guest traps");
+    pipeline.apply(&poison).await.expect_err("the guest traps");
     pipeline
-        .apply(sample_event())
+        .apply(&sample_event())
         .await
         .expect("a healthy event after a trap")
         .expect("kept");
@@ -593,7 +596,7 @@ async fn a_guest_that_exhausts_its_memory_recovers() {
     event.after = Some(json!({"id": 1, "blob": "x".repeat(300_000)}));
     let mut failures = 0;
     for _ in 0..20 {
-        failures += u32::from(pipeline.apply(event.clone()).await.is_err());
+        failures += u32::from(pipeline.apply(&event).await.is_err());
     }
     // Three such events fit in 17 pages, so every fourth meets a full guest.
     assert!((1..=5).contains(&failures), "{failures} of 20 failed");
@@ -613,7 +616,8 @@ async fn a_guest_cannot_allocate_around_the_memory_limit() {
     );
     let path = compile_wasm(&dir, "table.wasm", &grows_table);
     let pipeline = TransformPipeline::from_config(defaults(path), vec![]).expect("loads");
-    let out = pipeline.apply(sample_event()).await;
+    let arrived = sample_event();
+    let out = pipeline.apply(&arrived).await;
     assert!(out.expect("table.grow is refused, not granted").is_none());
 
     let path = compile_wasm(
@@ -653,8 +657,10 @@ fn an_endless_guest_times_out_on_a_current_thread_runtime() {
             .build()
             .expect("runtime");
         let error = runtime.block_on(async {
-            let pipeline = TransformPipeline::from_config(defaults(path), vec![]).expect("loads");
-            pipeline.apply(sample_event()).await.expect_err("timeout")
+            let mut cfg = defaults(path);
+            cfg.wasm.timeout_ms = 200;
+            let pipeline = TransformPipeline::from_config(cfg, vec![]).expect("loads");
+            pipeline.apply(&sample_event()).await.expect_err("timeout")
         });
         let _ = done.send(error);
     });
@@ -681,7 +687,7 @@ async fn an_output_length_beyond_guest_memory_is_an_error() {
     );
     let pipeline = TransformPipeline::from_config(defaults(path), vec![]).expect("loads");
     pipeline
-        .apply(sample_event())
+        .apply(&sample_event())
         .await
         .expect_err("out of bounds");
 }
@@ -693,15 +699,15 @@ async fn a_fuel_yield_interval_is_usable() {
     let mut cfg = defaults(path);
     cfg.wasm.fuel_yield_interval = Some(10_000);
     let pipeline = TransformPipeline::from_config(cfg, vec![]).expect("loads");
-    let out = pipeline.apply(sample_event()).await.expect("apply");
+    let arrived = sample_event();
+    let out = pipeline.apply(&arrived).await.expect("apply");
     assert_eq!(out.expect("kept").after, sample_event().after);
 }
 
-/// The prepare stage offers events from **one** task (`buffered`), so the pool has to run
-/// guests in parallel for a caller that does not spawn.
+/// The delivery loop is one task, so it has to keep the whole pool busy by itself: a batch
+/// delivered through it runs as many guests at once as there are instances.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_pool_runs_guests_in_parallel_for_a_single_caller() {
-    use futures::StreamExt as _;
+async fn a_batch_keeps_every_instance_of_the_pool_busy() {
     let dir = tempfile::tempdir().expect("tempdir");
     let body = format!(
         "(local $i i32)
@@ -716,15 +722,27 @@ async fn the_pool_runs_guests_in_parallel_for_a_single_caller() {
     cfg.wasm.instance_pool_size = 4;
     cfg.wasm.timeout_ms = 30_000;
     let pipeline = TransformPipeline::from_config(cfg, vec![]).expect("loads");
-    let results: Vec<_> = futures::stream::iter(0..8)
-        .map(|_| pipeline.apply(sample_event()))
-        .buffered(4)
-        .collect()
-        .await;
-    assert!(results.iter().all(Result::is_ok));
+    let binding = rustcdc_server::sink::build_binding(
+        &rustcdc_server::config::schema::SinkConfig::Stdout(Default::default()),
+        &rustcdc_server::sink::SinkBuildContext::new(1 << 20),
+    )
+    .await
+    .expect("stdout binding");
+    let mut router = rustcdc_server::pipeline::router::single(binding);
+    let events = vec![sample_event(); 8];
+    let stats = rustcdc_server::runtime::batch::process_batch_events(
+        &mut router,
+        &events,
+        &pipeline,
+        30_000,
+        30_000,
+        None,
+    )
+    .await;
+    stats.expect("delivered");
     let peak = pipeline
         .wasm_metrics()
         .expect("wasm mode")
         .instance_pool_peak_in_use;
-    assert!(peak > 1, "never more than {peak} guest ran at once");
+    assert_eq!(peak, 4, "guests at once");
 }

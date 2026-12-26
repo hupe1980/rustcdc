@@ -152,7 +152,10 @@ async fn simultaneous_start_and_late_owner_cannot_mutate() {
             .await
             .unwrap();
         for action in [Action::Save(b"stale"), Action::Renew, Action::Release] {
-            assert_eq!(old.store.apply(&old.token, action).await.unwrap_err(), LOST);
+            assert_eq!(
+                old.store.apply(&old.token, action).await,
+                Err(Failure::Refused(LOST))
+            );
         }
         assert!(
             first
@@ -248,6 +251,9 @@ async fn idle_owner_survives_and_detects_outage() {
     initialize(&other).await.unwrap();
     let mut healthy = RemoteCheckpoint::open(&other).await.unwrap();
     pool.close().await;
+    // One missed renewal is no outage; missing them until the lease may be gone is.
+    cp.owner.renew().await.unwrap();
+    *cp.owner.renewed.lock().unwrap() = Instant::now().checked_sub(LEASE_TTL);
     assert!(cp.owner.renew().await.is_err());
     assert!(cp.ensure_active().is_err());
     healthy
@@ -255,4 +261,22 @@ async fn idle_owner_survives_and_detects_outage() {
         .await
         .unwrap();
     healthy.owner.release().await;
+}
+
+/// One missed renewal is not a lost lease: the store granted it for longer than that.
+#[tokio::test]
+async fn an_outage_shorter_than_the_lease_keeps_the_owner() {
+    // Nothing listens on port 1.
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(50))
+        .connect_lazy("postgres://user@127.0.0.1:1/state")
+        .unwrap();
+    let owner = Owner {
+        store: Store::Postgres(pool, "test".into()),
+        token: "token".into(),
+        renewed: Mutex::new(Some(Instant::now())),
+        saved_at: 0.into(),
+    };
+    let _ = owner.renew().await;
+    assert!(owner.check().is_ok());
 }

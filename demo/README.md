@@ -1,6 +1,6 @@
 # rustcdc demo
 
-Stream PostgreSQL changes to your terminal in under two minutes — no Rust toolchain needed.
+Stream PostgreSQL changes to your terminal. It needs Docker, and no Rust toolchain.
 
 The demo reads admin tokens through `{ env = "…" }` references. With a matching local server build, run `rustcdc config-schema > rustcdc.schema.json` and point Taplo at the file to check `cdc.toml` without starting Docker.
 
@@ -17,8 +17,11 @@ The demo reads admin tokens through `{ env = "…" }` references. With a matchin
 
 ```bash
 cd demo
-docker compose up
+docker compose up --build
 ```
+
+The first run compiles the server with every connector inside Docker. That takes several minutes and several
+gigabytes of disk while it runs. About 1 GB stays in use, and later runs reuse the image.
 
 rustcdc performs an **initial snapshot** first — one `"read"` event per existing
 row — then switches to **streaming**. The seeder service generates new events every
@@ -59,7 +62,7 @@ allows with token auth **and** TLS — the demo ships a read token in
 TOKEN="Authorization: Bearer rustcdc-demo-read-token"
 
 # Liveness / readiness probes
-curl -sk -H "$TOKEN" https://localhost:8080/livez
+curl -sk https://localhost:8080/livez
 curl -sk -H "$TOKEN" https://localhost:8080/readyz
 
 # Pipeline status and counters

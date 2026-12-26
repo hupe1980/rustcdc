@@ -1,294 +1,159 @@
+use std::io::Read as _;
 use std::path::Path;
 
-use crate::pipeline::transform;
-use crate::{
-    cli::{ReplayArgs, ReplaySink},
-    config,
-    config::schema::DeliveryContract,
-    error::AppError,
-    sink,
-};
+use rustcdc::core::Event;
 use rustcdc::sink::SinkAdapter as _;
 
+use crate::config::schema::{RuntimeTuningConfig, SinkConfig};
+use crate::pipeline::transform::TransformPipeline;
 use crate::runtime::batch;
+use crate::{cli::ReplayArgs, config, error::AppError, sink};
 
 pub async fn execute(args: ReplayArgs, config_path: Option<&Path>) -> Result<(), AppError> {
-    // Build the sink from config (or fall back to stdout if no config given).
-    // The configuration's transforms are not applied. Every file replay reads — a
-    // `file_jsonl` sink's output, a DLQ's events, a `stdout` capture — holds events that
-    // already went through them, and a second pass hashes a hashed column again.
-    let (sink_config, runtime_tuning, delivery_contract) = if let Some(cfg_path) = config_path {
-        let cfg = config::load(cfg_path)?;
-        (cfg.sink, cfg.runtime, cfg.delivery_contract)
-    } else {
-        (
-            crate::config::schema::SinkConfig::Stdout(Default::default()),
-            crate::config::schema::RuntimeTuningConfig::default(),
-            DeliveryContract::default(),
-        )
+    let configured = config_path.map(config::load).transpose()?;
+    let (mut sink_config, runtime) = match configured {
+        Some(config) if args.stdout => (SinkConfig::Stdout(Default::default()), config.runtime),
+        Some(config) => (config.sink, config.runtime),
+        None if args.stdout => (
+            SinkConfig::Stdout(Default::default()),
+            RuntimeTuningConfig::default(),
+        ),
+        None => {
+            return Err(AppError::Other(
+                "replay delivers to [sink] of a configuration: name it with --config-file, or \
+                 pass --stdout to print the events"
+                    .into(),
+            ));
+        }
     };
+    refuse_own_output(&sink_config, &args.event_file)?;
+    let skip_before = args
+        .skip_before_offset
+        .as_deref()
+        .map(|raw| {
+            postgres_position(raw).ok_or_else(|| {
+                AppError::Other(format!(
+                    "--skip-before-offset '{raw}' is not a PostgreSQL position such as A/1B2C3D4E"
+                ))
+            })
+        })
+        .transpose()?;
 
-    let override_sink = match args.sink {
-        ReplaySink::Stdout => Some(crate::config::schema::SinkConfig::Stdout(Default::default())),
-        ReplaySink::FileJsonl => {
-            ensure_replay_config_sink(
-                config_path,
-                &sink_config,
-                "file_jsonl",
-                matches!(sink_config, crate::config::schema::SinkConfig::FileJsonl(_)),
-            )?;
-            None
-        }
-        ReplaySink::Http => {
-            ensure_replay_config_sink(
-                config_path,
-                &sink_config,
-                "http",
-                matches!(sink_config, crate::config::schema::SinkConfig::Http(_)),
-            )?;
-            None
-        }
-        ReplaySink::Kafka => {
-            ensure_replay_config_sink(
-                config_path,
-                &sink_config,
-                "kafka",
-                matches!(sink_config, crate::config::schema::SinkConfig::Kafka(_)),
-            )?;
-            None
-        }
-        ReplaySink::Iceberg => {
-            ensure_replay_config_sink(
-                config_path,
-                &sink_config,
-                "iceberg",
-                matches!(sink_config, crate::config::schema::SinkConfig::Iceberg(_)),
-            )?;
-            None
-        }
-    };
-    let mut effective_sink_config = override_sink.unwrap_or(sink_config);
-    // Every run numbers its events from the first line of its file. Under one shared name, or
-    // the pipeline's own, those numbers collide: the sink would skip this run's rows as
-    // already committed, and the pipeline would refuse a table another writer moved.
-    if let crate::config::schema::SinkConfig::Iceberg(iceberg) = &mut effective_sink_config {
-        iceberg.writer_id = Some(replay_writer_id(iceberg.writer_id.as_deref()));
-    }
+    // A pipeline may be writing with this very configuration.
+    super::use_own_writer(&mut sink_config, "replay");
     let mut sink = crate::pipeline::router::single(
         sink::build_binding(
-            &effective_sink_config,
-            &sink::SinkBuildContext::new(runtime_tuning.max_event_bytes),
+            &sink_config,
+            &sink::SinkBuildContext::new(runtime.max_event_bytes),
         )
         .await?,
     );
+    // The configuration's transforms are not applied. Every file replay reads — a
+    // `file_jsonl` sink's output, a DLQ's events, a `stdout` capture — holds events that
+    // already went through them, and a second pass hashes a hashed column again.
+    let transforms = TransformPipeline::from_config(Default::default(), Vec::new())?;
 
-    // Fail fast if the parity mode is incompatible with the delivery contract
-    // and this sink's capabilities.
-    batch::validate_parity_contract(args.checkpoint_parity_mode, &sink, delivery_contract)?;
-
-    let checkpoint_parity_plan = batch::checkpoint_parity_plan(args.checkpoint_parity_mode, &sink);
-    let transform_pipeline =
-        transform::TransformPipeline::from_config(Default::default(), Vec::new())?;
-
-    // Parse the idempotency guard offset.
-    let skip_before: Option<u64> = match args.skip_before_offset.as_deref() {
-        Some(raw) => {
-            let parsed = parse_source_offset(raw).ok_or_else(|| {
-                AppError::Other(format!(
-                    "--skip-before-offset '{}' is not a valid source offset \
-                     (expected WAL LSN like 'A/1B2C3D4E' or a hex u64)",
-                    raw
-                ))
-            })?;
-            tracing::info!(
-                skip_before_offset = raw,
-                skip_before_numeric = parsed,
-                "replay: idempotency guard active — events before this offset will be skipped"
-            );
-            Some(parsed)
-        }
-        None => {
-            tracing::warn!(
-                "replay: no --skip-before-offset provided; events may be re-delivered \
-                 to the sink if it was already partially populated in a prior run"
-            );
-            None
-        }
-    };
-
-    let metadata = std::fs::metadata(&args.event_file).map_err(|e| {
+    let unreadable = |error: std::io::Error| {
         AppError::Other(format!(
-            "failed to stat replay file {}: {e}",
+            "could not read the replay file {}: {error}",
             args.event_file.display()
         ))
-    })?;
-
-    if let Some(max_file_bytes) = args.max_file_bytes
-        && metadata.len() > max_file_bytes
+    };
+    let file = std::fs::File::open(&args.event_file).map_err(unreadable)?;
+    let length = file.metadata().map_err(unreadable)?.len();
+    if let Some(limit) = args.max_file_bytes
+        && length > limit
     {
         return Err(AppError::Other(format!(
-            "replay file {} is {} bytes and exceeds --max-file-bytes {}",
+            "replay file {} is {length} bytes and exceeds --max-file-bytes {limit}",
             args.event_file.display(),
-            metadata.len(),
-            max_file_bytes
         )));
     }
-
-    let file = std::fs::File::open(&args.event_file).map_err(|e| {
-        AppError::Other(format!(
-            "failed to open replay file {}: {e}",
-            args.event_file.display()
-        ))
-    })?;
-    let mut reader = std::io::BufReader::new(file);
+    // What is appended while this runs is not part of it: it may be this command's own output.
+    let mut reader = std::io::BufReader::new(file.take(length));
 
     let limit = args.limit.unwrap_or(usize::MAX);
     let mut replayed = 0usize;
     let mut skipped = 0usize;
-    let max_batch_events = runtime_tuning.max_buffer_size.max(1);
-    loop {
-        if replayed >= limit {
-            break;
-        }
-
-        let remaining = limit.saturating_sub(replayed);
-        let batch_limit = if limit == usize::MAX {
-            max_batch_events
-        } else {
-            max_batch_events.min(remaining.max(1))
-        };
-
-        let raw_events = read_replay_event_batch(
+    while replayed < limit {
+        let mut events = read_replay_event_batch(
             &mut reader,
             &args.event_file,
             args.max_line_bytes,
-            batch_limit,
+            runtime.max_buffer_size.max(1).min(limit - replayed),
         )?;
-
-        if raw_events.is_empty() {
+        if events.is_empty() {
             break;
         }
-
-        // Apply the idempotency offset guard: drop events whose source offset
-        // is strictly less than the skip threshold.
-        let events: Vec<_> = if let Some(threshold) = skip_before {
-            raw_events
-                .into_iter()
-                .filter(|e| {
-                    let keep = parse_source_offset(&e.source.offset)
-                        .map(|v| v >= threshold)
-                        .unwrap_or(true); // unknown format → keep to be safe
-                    if !keep {
-                        skipped = skipped.saturating_add(1);
-                    }
-                    keep
-                })
-                .collect()
-        } else {
-            raw_events
-        };
-
-        if events.is_empty() {
-            // All events in this batch were below the skip threshold; keep
-            // reading to look for events that meet the threshold.
-            continue;
+        if let Some(threshold) = skip_before {
+            let read = events.len();
+            events = events_from(events, threshold)?;
+            skipped += read - events.len();
+            if events.is_empty() {
+                continue;
+            }
         }
-
-        let batch_stats = batch::process_batch_events_with_optional_checkpoint_barrier(
-            &mut sink,
-            events,
-            &transform_pipeline,
-            runtime_tuning.prepare_parallelism,
-            runtime_tuning.sink_flush_interval_events,
-            runtime_tuning.sink_delivery_queue_capacity,
-            runtime_tuning.sink_send_timeout_ms,
-            runtime_tuning.sink_flush_timeout_ms,
-            args.checkpoint_parity_mode,
-            // No quarantine for a one-shot command: a failure here should be seen.
-            None,
-        )
-        .await?;
-
-        replayed = replayed.saturating_add(batch_stats.delivery.send.count as usize);
+        let stats =
+            batch::process_batch_without_checkpoint(&mut sink, &events, &transforms, &runtime)
+                .await?;
+        replayed = replayed.saturating_add(stats.delivery.send.count as usize);
     }
 
     sink.close().await?;
-    tracing::info!(
-        replayed,
-        skipped,
-        checkpoint_parity_mode = ?args.checkpoint_parity_mode,
-        checkpoint_parity_requested = checkpoint_parity_plan.requested,
-        checkpoint_parity_effective = checkpoint_parity_plan.effective,
-        runtime_ack_commit_executed = false,
-        "replay complete"
-    );
+    tracing::info!(replayed, skipped, "replay complete");
     Ok(())
 }
 
-fn replay_writer_id(configured: Option<&str>) -> String {
-    let base = configured.unwrap_or("rustcdc");
-    format!("{base}#replay-{}", uuid::Uuid::new_v4())
+/// Refuse a sink that appends to the file being read: it would only double it.
+fn refuse_own_output(sink: &SinkConfig, event_file: &Path) -> Result<(), AppError> {
+    let same = |path: &Path| match (path.canonicalize(), event_file.canonicalize()) {
+        (Ok(sink), Ok(file)) => sink == file,
+        _ => false,
+    };
+    match sink {
+        SinkConfig::FileJsonl(file) if same(&file.path) => Err(AppError::Other(format!(
+            "the sink writes to {}, the file to replay. Name another file, or another \
+             configuration.",
+            event_file.display()
+        ))),
+        SinkConfig::Fan(fan) => fan
+            .sinks
+            .iter()
+            .try_for_each(|child| refuse_own_output(&child.sink, event_file)),
+        _ => Ok(()),
+    }
 }
 
-/// Parse a source offset string into a comparable u64.
-///
-/// Accepts:
-/// - PostgreSQL WAL LSN: `A/B` (hex segments) → `(A << 32) | B`
-/// - Plain hex: `0x1A2B3C4D` or `1A2B3C4D`
-/// - Plain decimal: `1234567890`
-fn parse_source_offset(s: &str) -> Option<u64> {
-    let s = s.trim();
-
-    // WAL LSN format: A/B (both hex)
-    if let Some((hi, lo)) = s.split_once('/') {
-        let hi = u64::from_str_radix(hi.trim(), 16).ok()?;
-        let lo = u64::from_str_radix(lo.trim(), 16).ok()?;
-        return Some((hi << 32) | lo);
+/// The events at or after `threshold`. An event whose offset cannot be compared with it is
+/// refused, not kept: keeping it would deliver a duplicate nobody hears about.
+fn events_from(events: Vec<Event>, threshold: u64) -> Result<Vec<Event>, AppError> {
+    let mut kept = Vec::with_capacity(events.len());
+    for event in events {
+        let position = postgres_position(&event.source.offset).ok_or_else(|| {
+            AppError::Other(format!(
+                "--skip-before-offset compares PostgreSQL positions, and an event of {} has \
+                 the offset '{}'. Cut the file instead.",
+                event.qualified_table_name(),
+                event.source.offset,
+            ))
+        })?;
+        if position >= threshold {
+            kept.push(event);
+        }
     }
-
-    // Hex with 0x prefix
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        return u64::from_str_radix(hex, 16).ok();
-    }
-
-    // Bare hex (all hex digits, at least one non-decimal digit)
-    if s.chars().all(|c| c.is_ascii_hexdigit()) && s.chars().any(|c| c.is_ascii_alphabetic()) {
-        return u64::from_str_radix(s, 16).ok();
-    }
-
-    // Decimal fallback
-    s.parse::<u64>().ok()
+    Ok(kept)
 }
 
-#[cfg(test)]
-mod offset_parser_tests {
-    use super::parse_source_offset;
-
-    #[test]
-    fn parse_wal_lsn() {
-        assert_eq!(parse_source_offset("0/1B2C3D4E"), Some(0x1B2C3D4E));
-        assert_eq!(parse_source_offset("1/0"), Some(1u64 << 32));
-        assert_eq!(parse_source_offset("A/B"), Some((0xA << 32) | 0xB));
-    }
-
-    #[test]
-    fn parse_hex_prefix() {
-        assert_eq!(parse_source_offset("0x1A2B3C4D"), Some(0x1A2B3C4D));
-    }
-
-    #[test]
-    fn parse_decimal() {
-        assert_eq!(parse_source_offset("1000000"), Some(1_000_000));
-    }
-
-    #[test]
-    fn invalid_returns_none() {
-        assert_eq!(parse_source_offset("not_a_number"), None);
-    }
+/// The number behind an LSN, `A/B` in hexadecimal.
+fn postgres_position(lsn: &str) -> Option<u64> {
+    let (high, low) = lsn.trim().split_once('/')?;
+    let high = u32::from_str_radix(high, 16).ok()?;
+    let low = u32::from_str_radix(low, 16).ok()?;
+    Some((u64::from(high) << 32) | u64::from(low))
 }
 
 fn read_replay_event_batch(
-    reader: &mut std::io::BufReader<std::fs::File>,
+    reader: &mut impl std::io::BufRead,
     replay_file: &Path,
     max_line_bytes: usize,
     batch_limit: usize,
@@ -298,7 +163,7 @@ fn read_replay_event_batch(
 
     while events.len() < batch_limit {
         line.clear();
-        let read = std::io::BufRead::read_line(reader, &mut line).map_err(|e| {
+        let read = reader.read_line(&mut line).map_err(|e| {
             AppError::Other(format!(
                 "failed while reading replay file {}: {e}",
                 replay_file.display()
@@ -330,65 +195,24 @@ fn read_replay_event_batch(
     Ok(events)
 }
 
-fn ensure_replay_config_sink(
-    config_path: Option<&Path>,
-    sink_config: &crate::config::schema::SinkConfig,
-    requested_sink: &str,
-    matches_requested_sink: bool,
-) -> Result<(), AppError> {
-    let Some(cfg_path) = config_path else {
-        return Err(AppError::Other(format!(
-            "--sink {requested_sink} requires --config-file with matching sink configuration"
-        )));
-    };
-
-    if !matches_requested_sink {
-        return Err(AppError::Other(format!(
-            "--sink {requested_sink} requested, but config sink in {} does not match",
-            cfg_path.display()
-        )));
-    }
-
-    let _ = sink_config;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::execute;
-    use crate::cli::{CheckpointParityMode, ReplayArgs, ReplaySink};
-    use crate::config::schema::{KafkaSecurityConfig, KafkaSecurityProtocol};
-    use krafka::consumer::{AutoOffsetReset, Consumer};
-    use rustcdc::core::{Event, Operation, SourceMetadata};
+    use super::*;
+    use rustcdc::core::{Operation, SourceMetadata};
     use serde_json::json;
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::io::Write;
-    use std::path::{Path, PathBuf};
+    use std::io::Write as _;
+    use std::path::PathBuf;
     use tempfile::tempdir;
-    use tokio::time::{Duration, sleep};
 
-    /// No two runs, and no run and its pipeline, share a writer id.
-    #[test]
-    fn every_replay_writes_under_its_own_id() {
-        for configured in [None, Some("live")] {
-            let (first, second) = (
-                super::replay_writer_id(configured),
-                super::replay_writer_id(configured),
-            );
-            assert_ne!(first, second);
-            assert_ne!(Some(first.as_str()), configured);
+    fn args(event_file: PathBuf) -> ReplayArgs {
+        ReplayArgs {
+            event_file,
+            stdout: false,
+            limit: None,
+            max_file_bytes: Some(10 * 1024 * 1024),
+            max_line_bytes: 1024 * 1024,
+            skip_before_offset: None,
         }
-    }
-
-    fn test_suffix() -> String {
-        format!(
-            "{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        )
     }
 
     fn sample_event(offset: String, ts: u64) -> Event {
@@ -407,118 +231,6 @@ mod tests {
             let line = serde_json::to_string(event).expect("serialize event");
             writeln!(&mut file, "{line}").expect("write replay line");
         }
-    }
-
-    fn decode_event_offset(record_value: &[u8]) -> String {
-        let event: Event =
-            serde_json::from_slice(record_value).expect("kafka record value must decode as Event");
-        event.source.offset
-    }
-
-    async fn consume_offset_sequence_until_seen(
-        consumer: &Consumer,
-        expected_offsets: &BTreeSet<String>,
-        attempts: usize,
-    ) -> Vec<String> {
-        let mut seen_offsets = BTreeSet::new();
-        let mut sequence = Vec::new();
-
-        for _ in 0..attempts {
-            let records = consumer
-                .poll(Duration::from_millis(250))
-                .await
-                .expect("consumer poll should succeed");
-
-            for record in records {
-                if let Some(value) = &record.value {
-                    let offset = decode_event_offset(value.as_ref());
-                    sequence.push(offset.clone());
-                    seen_offsets.insert(offset);
-                }
-            }
-
-            if expected_offsets.is_subset(&seen_offsets) {
-                break;
-            }
-
-            sleep(Duration::from_millis(100)).await;
-        }
-
-        sequence
-    }
-
-    fn kafka_auth_from_env() -> krafka::auth::AuthConfig {
-        let security = KafkaSecurityConfig {
-            protocol: match std::env::var("CDC_TEST_KAFKA_PROTOCOL") {
-                Ok(protocol) if protocol.eq_ignore_ascii_case("tls") => KafkaSecurityProtocol::Tls,
-                _ => KafkaSecurityProtocol::Plaintext,
-            },
-            ssl_ca_location: std::env::var("CDC_TEST_KAFKA_CA").ok().map(PathBuf::from),
-            ..KafkaSecurityConfig::default()
-        };
-
-        security
-            .to_auth_config()
-            .expect("kafka auth config should be valid")
-    }
-
-    fn write_replay_config(path: &Path, brokers: &str, topic: &str) {
-        let mut config = format!(
-            r#"api_version = "v1"
-
-[source.postgres]
-host = "localhost"
-port = 5432
-user = "cdc"
-password = {{ env = "CDC_TEST_SOURCE_PASSWORD" }}
-database = "cdc"
-replication_slot_name = "rustcdc_slot"
-publication_name = "rustcdc_pub"
-conn_timeout_secs = 10
-stream_poll_interval_ms = 100
-max_events_per_poll = 1000
-table_include_list = []
-table_exclude_list = []
-
-[source.postgres.transport]
-mode = "plaintext"
-
-[sink]
-type = "kafka"
-
-[sink.kafka]
-brokers = "{brokers}"
-topic = "{topic}"
-client_id = "cdc-replay-test"
-ack_timeout_ms = 1000
-retry_backoff_ms = 100
-retry_max_attempts = 3
-
-[state]
-dir = "/tmp/cdc-state"
-
-[admin]
-bind = "127.0.0.1:8080"
-
-[observability]
-service_name = "cdc-server"
-"#
-        );
-
-        match std::env::var("CDC_TEST_KAFKA_PROTOCOL") {
-            Ok(protocol) if protocol.eq_ignore_ascii_case("tls") => {
-                config
-                    .push_str("\n[sink.kafka.security]\nprotocol = \"tls\"\nverify_peer = true\n");
-                if let Ok(ca) = std::env::var("CDC_TEST_KAFKA_CA") {
-                    config.push_str(&format!("ssl_ca_location = \"{ca}\"\n"));
-                }
-            }
-            _ => {
-                config.push_str("\n[sink.kafka.security]\nprotocol = \"plaintext\"\n");
-            }
-        }
-
-        std::fs::write(path, config).expect("write replay config");
     }
 
     fn write_file_jsonl_replay_config(
@@ -599,20 +311,9 @@ strict = true
         let replay_file = dir.path().join("replay.jsonl");
         write_replay_file(&replay_file, std::slice::from_ref(&shaped));
 
-        execute(
-            ReplayArgs {
-                event_file: replay_file,
-                sink: ReplaySink::FileJsonl,
-                limit: None,
-                max_file_bytes: Some(10 * 1024 * 1024),
-                max_line_bytes: 1024 * 1024,
-                checkpoint_parity_mode: CheckpointParityMode::Enabled,
-                skip_before_offset: None,
-            },
-            Some(&config_path),
-        )
-        .await
-        .expect("the recorded event is delivered as recorded");
+        execute(args(replay_file), Some(&config_path))
+            .await
+            .expect("the recorded event is delivered as recorded");
 
         let delivered = std::fs::read_to_string(&output_path).expect("output");
         let delivered: Event =
@@ -635,20 +336,9 @@ strict = true
             &[sample_event("0/TOO-LARGE".to_string(), 101)],
         );
 
-        let err = execute(
-            ReplayArgs {
-                event_file: replay_file,
-                sink: ReplaySink::FileJsonl,
-                limit: None,
-                max_file_bytes: Some(10 * 1024 * 1024),
-                max_line_bytes: 1024 * 1024,
-                checkpoint_parity_mode: CheckpointParityMode::Enabled,
-                skip_before_offset: None,
-            },
-            Some(&config_path),
-        )
-        .await
-        .expect_err("oversized replay event must fail closed");
+        let err = execute(args(replay_file), Some(&config_path))
+            .await
+            .expect_err("oversized replay event must fail closed");
 
         assert!(
             err.to_string().contains("runtime.max_event_bytes"),
@@ -656,182 +346,136 @@ strict = true
         );
     }
 
+    /// The pipeline of this configuration may be running while the command is used.
     #[tokio::test]
-    async fn replay_command_preserves_order_and_no_duplicates_across_restart_when_env_is_set() {
-        let Ok(brokers) = std::env::var("CDC_TEST_KAFKA_BROKERS") else {
-            eprintln!("skipping replay kafka test (CDC_TEST_KAFKA_BROKERS is not set)");
-            return;
-        };
-        let Ok(topic) = std::env::var("CDC_TEST_KAFKA_TOPIC") else {
-            eprintln!("skipping replay kafka test (CDC_TEST_KAFKA_TOPIC is not set)");
-            return;
-        };
+    async fn a_running_pipeline_keeps_its_transactional_id() {
+        use rustcdc::sink::SinkAdapter as _;
 
-        let suffix = test_suffix();
+        let broker = krafka::testing::FakeBroker::start().await.expect("broker");
+        broker.create_topic("data", 1);
         let dir = tempdir().expect("tempdir");
         let config_path = dir.path().join("cdc.toml");
-        write_replay_config(&config_path, &brokers, &topic);
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"api_version = "v1"
+delivery_contract = "effectively_once"
 
-        let first_offsets = [
-            format!("0/REPLAY-{suffix}-1"),
-            format!("0/REPLAY-{suffix}-2"),
-        ];
-        let second_offsets = vec![
-            format!("0/REPLAY-{suffix}-3"),
-            format!("0/REPLAY-{suffix}-4"),
-        ];
+[source.postgres]
+host = "localhost"
+user = "cdc"
+password = {{ env = "CDC_TEST_SOURCE_PASSWORD" }}
+database = "cdc"
+replication_slot_name = "slot"
+publication_name = "pub"
 
-        let first_events = vec![
-            sample_event(first_offsets[0].clone(), 101),
-            sample_event(first_offsets[1].clone(), 102),
-        ];
-        let second_events = vec![
-            sample_event(second_offsets[0].clone(), 201),
-            sample_event(second_offsets[1].clone(), 202),
-        ];
+[source.postgres.transport]
+mode = "plaintext"
 
-        let first_file = dir.path().join("replay-1.jsonl");
-        let second_file = dir.path().join("replay-2.jsonl");
-        write_replay_file(&first_file, &first_events);
-        write_replay_file(&second_file, &second_events);
+[sink]
+type = "kafka"
+brokers = "{brokers}"
+topic = "data"
+delivery_mode = "transactional"
+transactional_id = "cdc-live"
 
+[state.offset]
+dir = "{state}"
+[state.offset.backend.kafka_topic]
+brokers = "{brokers}"
+topic = "state"
+"#,
+                brokers = broker.bootstrap_servers(),
+                state = dir.path().join("state").display(),
+            ),
+        )
+        .expect("config");
+        let config = crate::config::load(&config_path).expect("config loads");
+        let mut live = crate::pipeline::binding::build_router(&config)
+            .await
+            .expect("the live sink")
+            .router;
+
+        let replay_file = dir.path().join("events.jsonl");
+        write_replay_file(&replay_file, &[sample_event("0/1".to_string(), 1)]);
+        execute(args(replay_file), Some(&config_path))
+            .await
+            .expect("replay");
+
+        live.begin_checkpoint_barrier().await.expect("begin");
+        live.send(&sample_event("0/2".to_string(), 2))
+            .await
+            .expect("the live pipeline is not fenced");
+        live.commit_checkpoint_barrier().await.expect("commit");
+        live.close().await.expect("close");
+    }
+
+    /// A file the sink appends to is never read to its end.
+    #[tokio::test]
+    async fn a_file_is_not_replayed_into_itself() {
+        let dir = tempdir().expect("tempdir");
+        let config_path = dir.path().join("cdc.toml");
+        let events = dir.path().join("events.jsonl");
+        write_file_jsonl_replay_config(&config_path, dir.path(), &events, 1024 * 1024);
+        write_replay_file(&events, &[sample_event("0/1".to_string(), 1)]);
+
+        let outcome = execute(
+            ReplayArgs {
+                limit: Some(50),
+                ..args(events.clone())
+            },
+            Some(&config_path),
+        )
+        .await;
+        let lines = std::fs::read_to_string(&events)
+            .expect("events")
+            .lines()
+            .count();
+        assert_eq!(lines, 1, "{outcome:?}");
+        assert!(outcome.is_err());
+    }
+
+    /// An event the threshold cannot be compared with is not silently delivered again.
+    #[tokio::test]
+    async fn an_offset_that_cannot_be_compared_is_refused() {
+        let dir = tempdir().expect("tempdir");
+        let config_path = dir.path().join("cdc.toml");
+        let output = dir.path().join("out.jsonl");
+        write_file_jsonl_replay_config(&config_path, dir.path(), &output, 1024 * 1024);
+        let events = dir.path().join("events.jsonl");
+        let before = sample_event("0/F".to_string(), 1);
+        let after = sample_event("0/11".to_string(), 2);
+        let foreign = sample_event("mysql-bin.000001:4".to_string(), 3);
+
+        write_replay_file(&events, &[before.clone(), after.clone()]);
         execute(
             ReplayArgs {
-                event_file: first_file,
-                sink: ReplaySink::Stdout,
-                limit: None,
-                max_file_bytes: Some(10 * 1024 * 1024),
-                max_line_bytes: 1024 * 1024,
-                checkpoint_parity_mode: CheckpointParityMode::Disabled,
-                skip_before_offset: None,
+                skip_before_offset: Some("0/10".to_string()),
+                ..args(events.clone())
             },
             Some(&config_path),
         )
         .await
-        .expect("first replay execute should succeed");
+        .expect("positions");
+        let delivered = || {
+            std::fs::read_to_string(&output)
+                .expect("output")
+                .lines()
+                .count()
+        };
+        assert_eq!(delivered(), 1);
 
-        let auth = kafka_auth_from_env();
-        let group_id = format!("cdc-replay-e2e-{suffix}");
-        let consumer_a = crate::sink::kafka_builder(
-            brokers.clone(),
-            format!("cdc-replay-e2e-a-{suffix}"),
-            Duration::from_millis(1_000),
-            auth.clone(),
-        )
-        .connect()
-        .await
-        .expect("kafka should connect")
-        .consumer(group_id.clone())
-        .auto_offset_reset(AutoOffsetReset::Earliest)
-        .enable_auto_commit(false)
-        .build()
-        .await
-        .expect("consumer A should build");
-        consumer_a
-            .subscribe([topic.as_str()])
-            .await
-            .expect("consumer A should subscribe");
-
-        let expected_first_set = first_offsets.iter().cloned().collect::<BTreeSet<_>>();
-        let seen_by_a_sequence =
-            consume_offset_sequence_until_seen(&consumer_a, &expected_first_set, 60).await;
-        let seen_by_a = seen_by_a_sequence.iter().cloned().collect::<BTreeSet<_>>();
-        assert!(
-            expected_first_set.is_subset(&seen_by_a),
-            "consumer A did not observe first replay batch"
-        );
-        consumer_a
-            .commit()
-            .await
-            .expect("consumer A commit should succeed");
-        consumer_a
-            .close()
-            .await
-            .expect("consumer A close should succeed");
-
-        execute(
+        write_replay_file(&events, &[after, foreign]);
+        let error = execute(
             ReplayArgs {
-                event_file: second_file,
-                sink: ReplaySink::Stdout,
-                limit: None,
-                max_file_bytes: Some(10 * 1024 * 1024),
-                max_line_bytes: 1024 * 1024,
-                checkpoint_parity_mode: CheckpointParityMode::Disabled,
-                skip_before_offset: None,
+                skip_before_offset: Some("0/10".to_string()),
+                ..args(events.clone())
             },
             Some(&config_path),
         )
         .await
-        .expect("second replay execute should succeed");
-
-        let consumer_b = crate::sink::kafka_builder(
-            brokers,
-            format!("cdc-replay-e2e-b-{suffix}"),
-            Duration::from_millis(1_000),
-            auth,
-        )
-        .connect()
-        .await
-        .expect("kafka should connect")
-        .consumer(group_id)
-        .auto_offset_reset(AutoOffsetReset::Earliest)
-        .enable_auto_commit(false)
-        .build()
-        .await
-        .expect("consumer B should build");
-        consumer_b
-            .subscribe([topic.as_str()])
-            .await
-            .expect("consumer B should subscribe");
-
-        let expected_second_set = second_offsets.iter().cloned().collect::<BTreeSet<_>>();
-        let seen_by_b_sequence =
-            consume_offset_sequence_until_seen(&consumer_b, &expected_second_set, 60).await;
-        let seen_by_b = seen_by_b_sequence.iter().cloned().collect::<BTreeSet<_>>();
-        assert!(
-            expected_second_set.is_subset(&seen_by_b),
-            "consumer B did not observe second replay batch"
-        );
-
-        let replayed_from_first = seen_by_b_sequence
-            .iter()
-            .filter(|offset| expected_first_set.contains(*offset))
-            .cloned()
-            .collect::<Vec<_>>();
-        assert!(
-            replayed_from_first.is_empty(),
-            "consumer B replayed first-batch offsets after restart boundary: {replayed_from_first:?}"
-        );
-
-        let seen_second_in_order = seen_by_b_sequence
-            .iter()
-            .filter(|offset| expected_second_set.contains(*offset))
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(
-            seen_second_in_order, second_offsets,
-            "consumer B violated second replay batch ordering"
-        );
-
-        let mut second_counts = BTreeMap::<String, usize>::new();
-        for offset in &seen_second_in_order {
-            *second_counts.entry(offset.clone()).or_default() += 1;
-        }
-        for expected in &second_offsets {
-            assert_eq!(
-                second_counts.get(expected),
-                Some(&1),
-                "consumer B observed duplicate/missing second-batch offset {expected}"
-            );
-        }
-
-        consumer_b
-            .commit()
-            .await
-            .expect("consumer B commit should succeed");
-        consumer_b
-            .close()
-            .await
-            .expect("consumer B close should succeed");
+        .expect_err("a MySQL position is no PostgreSQL one");
+        assert!(error.to_string().contains("mysql-bin.000001:4"), "{error}");
+        assert_eq!(delivered(), 1);
     }
 }

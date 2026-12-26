@@ -40,9 +40,6 @@ async fn the_metrics_exposition_declares_each_family_once() {
     admin
         .record_rate_limited_request(AbuseLimitScope::Metrics)
         .await;
-    admin
-        .record_rate_limiter_decision(AbuseLimitScope::Metrics, Duration::from_millis(1))
-        .await;
     admin.record_shutdown_request_os_signal().await;
 
     let exposition = admin.metrics_exposition().await;
@@ -168,4 +165,23 @@ async fn an_idle_pipeline_is_not_reported_for_its_checkpoint_age() {
             "{verdict}"
         );
     }
+}
+
+/// A Prometheus bucket counts every request at or below its bound, once.
+#[tokio::test]
+async fn an_admin_request_is_counted_once_in_the_latency_histogram() {
+    let admin = AdminState::new(&sample_config())
+        .await
+        .expect("admin state");
+    admin.record_status_probe(Duration::from_micros(200)).await;
+    let exposition = admin.metrics_exposition().await;
+    let buckets: Vec<&str> = exposition
+        .lines()
+        .filter(|line| line.contains("latency_seconds_histogram_bucket{"))
+        .filter_map(|line| line.rsplit(' ').next())
+        .collect();
+    assert_eq!(
+        buckets,
+        ["0", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1"]
+    );
 }

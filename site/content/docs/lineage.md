@@ -2,6 +2,9 @@
 title = "OpenLineage integration"
 description = "Show rustcdc pipelines in Marquez, DataHub or OpenMetadata: send OpenLineage events with source tables, destinations and, where provable, columns."
 weight = 66
+
+[extra]
+seo_title = "OpenLineage for CDC pipelines"
 +++
 
 With `[lineage]` declared, the rustcdc server reports as [OpenLineage](https://openlineage.io) run events

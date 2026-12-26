@@ -2,6 +2,8 @@
 # Two postmasters in one disposable container. Only the fixture changes replication.
 set -euo pipefail
 bin=${RUSTCDC_BIN:-target/debug/rustcdc}
+# The server reads every exported RUSTCDC_ variable as a setting.
+export -n RUSTCDC_BIN
 tag=${PG_TEST_TAG:-$(awk '$1=="postgres" {print $2}' crates/rustcdc/tests/support/matrix.txt)}
 tmp=$(mktemp -d)
 pg=""

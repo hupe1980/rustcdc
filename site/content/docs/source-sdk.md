@@ -48,13 +48,13 @@ an unacknowledged batch.
 
 ```toml
 [dependencies]
-rustcdc = "0.29"
+rustcdc = "0.30"
 async-trait = "0.1"
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
-rustcdc = { version = "0.29", features = ["test-harnesses"] }
+rustcdc = { version = "0.30", features = ["test-harnesses"] }
 tempfile = "3"
 ```
 

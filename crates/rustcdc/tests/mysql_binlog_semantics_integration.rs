@@ -550,6 +550,18 @@ async fn an_incremental_snapshot_pages_through_every_key_type() -> rustcdc::Resu
             "VARCHAR(20) CHARACTER SET latin1",
             ["'a'", "'B'", "'c'", "'\u{e9}'", "'\u{fc}'"],
         ),
+        ("k_float", "FLOAT", ["-1.1", "0.1", "0.2", "1.1", "3.4e10"]),
+        (
+            "k_double",
+            "DOUBLE",
+            [
+                "-1e300",
+                "0.1",
+                "0.1e0 + 0.2e0",
+                "0.3000000000000001",
+                "1e300",
+            ],
+        ),
     ];
     server.run(&["SET NAMES utf8mb4"]).await?;
     for (table, key_type, values) in keys {
@@ -742,5 +754,418 @@ async fn a_snapshot_without_lock_tables_says_what_is_missing() -> rustcdc::Resul
     connection.close().await;
     connection.connect().await?;
     connection.start_snapshot(&["cdc.t"]).await?;
+    Ok(())
+}
+
+/// One value per line of `cases`, inserted twice: before a snapshot reads it and while the
+/// stream runs. Whatever the server stores, both paths must hand over the same row, under the
+/// same key.
+#[tokio::test]
+async fn every_value_and_key_reads_the_same_from_the_snapshot_and_the_stream() -> rustcdc::Result<()>
+{
+    let shared: &[(&str, &[&str])] = &[
+        ("BINARY(4)", &["x'01020300'", "x'00000000'", "x'FFFFFFFF'"]),
+        ("VARBINARY(4)", &["x'0100'", "x''", "'text'"]),
+        ("BLOB", &["x'DEAD00'", "'text'"]),
+        ("CHAR(4)", &["'ab'", "''"]),
+        ("TINYINT UNSIGNED", &["0", "255"]),
+        ("BIGINT UNSIGNED", &["18446744073709551615"]),
+        (
+            "DECIMAL(30,10)",
+            &["-0.5", "12345678901234567890.0000000001"],
+        ),
+        ("FLOAT", &["0.1", "-3.4e38"]),
+        ("DOUBLE", &["0.1e0 + 0.2e0", "1e300"]),
+        ("BIT(9)", &["b'100000001'", "b'0'"]),
+        ("YEAR", &["2026", "1901", "0"]),
+        ("DATE", &["'2026-01-02'", "'0000-00-00'"]),
+        ("TIME(1)", &["'01:02:03.5'", "'-01:02:03.5'"]),
+        ("TIME(2)", &["'-01:02:03.50'", "'-838:59:58.01'"]),
+        ("TIME(3)", &["'-00:00:00.250'"]),
+        ("TIME(6)", &["'-00:00:00.000001'", "'838:59:59'"]),
+        ("TIME", &["'-10:00:00'"]),
+        (
+            "DATETIME(3)",
+            &["'2026-01-02 03:04:05.678'", "'0000-00-00 00:00:00'"],
+        ),
+        ("TIMESTAMP(6)", &["'2026-01-02 03:04:05.000001'"]),
+        (
+            "TIMESTAMP",
+            &["'2026-01-02 03:04:05'", "'0000-00-00 00:00:00'"],
+        ),
+        ("ENUM('a','b')", &["'b'"]),
+        ("SET('a','b','c')", &["'a,c'", "''"]),
+        (
+            "POINT",
+            &[
+                "ST_GeomFromText('POINT(0 0)')",
+                "ST_GeomFromText('POINT(1 1)')",
+            ],
+        ),
+        ("INT INVISIBLE", &["7"]),
+        ("JSON", &["'{\"b\": [1, null, \"x\"], \"a\": 1.5}'"]),
+    ];
+    let mysql: &[(&str, &[&str])] = &[(
+        "JSON",
+        &[
+            "JSON_OBJECT('p', 1.50, 'n', CAST(2 AS UNSIGNED))",
+            "JSON_OBJECT('d', DATE'2026-01-02')",
+            "JSON_OBJECT('t', TIME'-01:02:03.5')",
+            "JSON_OBJECT('at', TIMESTAMP'2026-01-02 03:04:05.5')",
+            "JSON_ARRAY(1e0, 0.1e0, -5, true)",
+            "JSON_OBJECT('b', x'0102')",
+        ],
+    )];
+    let mariadb: &[(&str, &[&str])] = &[
+        ("UUID", &["'123e4567-e89b-12d3-a456-426655440000'"]),
+        ("INET4", &["'10.0.0.1'"]),
+        ("INET6", &["'2001:db8::ff00:42:8329'"]),
+        ("TIMESTAMP(3)", &["'2050-01-02 03:04:05.678'"]),
+    ];
+
+    let mut problems = Vec::new();
+    for (engine, own) in [(Engine::Mysql, mysql), (Engine::Mariadb, mariadb)] {
+        let Some(server) = Server::start(engine, &["--sql-mode="]).await? else {
+            return Ok(());
+        };
+        server.run(&[MARKER]).await?;
+        for (n, (declared, values)) in shared.iter().chain(own).enumerate() {
+            let table = format!("t{n}");
+            let nullable = if declared.starts_with("TIMESTAMP") {
+                "NULL"
+            } else {
+                ""
+            };
+            let insert = |first: usize| -> String {
+                let rows: Vec<String> = values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, value)| format!("({}, {value})", first + i))
+                    .collect();
+                format!("INSERT INTO {table} (id, v) VALUES {}", rows.join(", "))
+            };
+            server
+                .run(&[
+                    &format!("CREATE TABLE {table} (id INT PRIMARY KEY, v {declared} {nullable})"),
+                    &insert(0),
+                ])
+                .await?;
+            problems.extend(
+                paths_that_differ(&server, engine, &table, &[insert(100)], values.len())
+                    .await
+                    .into_iter()
+                    .map(|problem| format!("{engine:?} {declared}: {problem}")),
+            );
+        }
+        // Key order is not column order, and the last column of the key ends in zero bytes.
+        server
+            .run(&[
+                "CREATE TABLE keyed (id INT, a INT, b BINARY(2), PRIMARY KEY (b, id))",
+                "INSERT INTO keyed VALUES (0, 1, x'0100')",
+            ])
+            .await?;
+        let insert = "INSERT INTO keyed VALUES (100, 1, x'0100')".to_string();
+        problems.extend(
+            paths_that_differ(&server, engine, "keyed", &[insert], 1)
+                .await
+                .into_iter()
+                .map(|problem| format!("{engine:?} composite key: {problem}")),
+        );
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    Ok(())
+}
+
+/// Rows `0..count` are in the table; `writes` insert the same values as `100..`.
+async fn paths_that_differ(
+    server: &Server,
+    engine: Engine,
+    table: &str,
+    writes: &[String],
+    count: usize,
+) -> Vec<String> {
+    let config = server.config.clone();
+    let name = format!("cdc.{table}");
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let watched = table.to_string();
+    // A task of its own, so that a decoder's panic is a finding and not the end of the test.
+    let reader = tokio::spawn(async move {
+        let marker = move |event: &Event| {
+            event.table == watched && id(event) == (100 + count - 1).to_string()
+        };
+        macro_rules! read {
+            ($connection:expr) => {{
+                let mut connection = $connection;
+                connection.connect().await?;
+                let mut handle = connection.start_snapshot(&[&name]).await?;
+                let snapshot = handle.next_chunk(100).await?;
+                let mut stream = connection.start_stream(None).await?;
+                let _ = ready.send(());
+                let streamed = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    read_until(stream.as_mut(), marker),
+                )
+                .await
+                .map_err(|_| source_error("the row never arrived"))??;
+                Ok::<_, rustcdc::Error>((snapshot, streamed))
+            }};
+        }
+        match engine {
+            Engine::Mariadb => read!(MariaDbConnection::new(
+                MariaDbSourceConfig::new(config).into_inner()
+            )),
+            _ => read!(MysqlConnection::new(config)),
+        }
+    });
+    let _ = started.await;
+    for write in writes {
+        if let Err(error) = server.run(&[write]).await {
+            return vec![error.to_string()];
+        }
+    }
+    let (snapshot, streamed) = match reader.await {
+        Ok(Ok(read)) => read,
+        Ok(Err(error)) => return vec![error.to_string()],
+        Err(panic) => return vec![panic.to_string()],
+    };
+    let find = |events: &[Event], wanted: usize| {
+        let event = events
+            .iter()
+            .find(|event| event.table == table && id(event) == wanted.to_string())?;
+        let mut row = event.after.clone()?;
+        row.as_object_mut()?.remove("id");
+        Some((row, event.primary_key.clone()))
+    };
+    (0..count)
+        .filter_map(|n| {
+            let (left, right) = (find(&snapshot, n), find(&streamed, 100 + n));
+            (left.is_none() || left != right)
+                .then(|| format!("row {n}: snapshot {left:?}, stream {right:?}"))
+        })
+        .collect()
+}
+
+/// Writers race the chunk reads. Applying the events in order must end in the table's state:
+/// a chunk row read before a change and delivered after it would undo the change.
+#[tokio::test]
+async fn an_incremental_snapshot_under_writes_ends_in_the_table() -> rustcdc::Result<()> {
+    let mut problems = Vec::new();
+    for (engine, extra) in [
+        (Engine::Mariadb, &[][..]),
+        (Engine::Mysql, &[][..]),
+        (Engine::Mysql, GTID),
+    ] {
+        let Some(server) = Server::start(engine, extra).await? else {
+            return Ok(());
+        };
+        let rows: Vec<String> = (0..2_000).map(|n| format!("({n}, 0)")).collect();
+        let insert = format!("INSERT INTO t VALUES {}", rows.join(","));
+        server
+            .run(&[
+                MARKER,
+                "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+                &insert,
+            ])
+            .await?;
+        let config = IncrementalSnapshotConfig::new(vec!["cdc.t".into()]).with_chunk_size(500);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut writers: tokio::task::JoinSet<_> = (0..4)
+            .map(|writer: i64| {
+                let (pool, stop) = (server.pool.clone(), Arc::clone(&stop));
+                async move {
+                    let mut n = writer * 7_919;
+                    while !stop.load(Ordering::Relaxed) {
+                        n += 104_729;
+                        let row = n % 2_000;
+                        let sql = if n % 5 == 0 {
+                            format!("DELETE FROM t WHERE id = {row}")
+                        } else {
+                            format!("UPDATE t SET v = v + 1 WHERE id = {row}")
+                        };
+                        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await;
+                    }
+                }
+            })
+            .collect();
+
+        let mut table: BTreeMap<String, String> = BTreeMap::new();
+        let mut last_read = Instant::now();
+        macro_rules! drive {
+            ($connection:expr) => {{
+                let mut connection = $connection;
+                let mut handle = connection.start_incremental_snapshot(config, None).await?;
+                let mut marked = false;
+                loop {
+                    let events = handle.next_events(200).await?;
+                    let mut done = false;
+                    for event in &events {
+                        done |= is_marker(event);
+                        if event.table != "t" {
+                            continue;
+                        }
+                        if event.op == Operation::Read {
+                            last_read = Instant::now();
+                        }
+                        match &event.after {
+                            Some(row) => table.insert(id(event), row["v"].to_string()),
+                            None => table.remove(&id(event)),
+                        };
+                    }
+                    if done {
+                        break;
+                    }
+                    if !marked && last_read.elapsed() > Duration::from_secs(3) {
+                        stop.store(true, Ordering::Relaxed);
+                        // The marker is the end, so no write may come after it.
+                        while writers.join_next().await.is_some() {}
+                        server.run(&["INSERT INTO marker VALUES (1)"]).await?;
+                        marked = true;
+                    }
+                }
+            }};
+        }
+        match engine {
+            Engine::Mariadb => drive!(server.mariadb().await?),
+            _ => drive!(server.mysql().await?),
+        }
+        let want: BTreeMap<String, String> = sqlx::query_as::<_, (i32, i32)>("SELECT id, v FROM t")
+            .fetch_all(&server.pool)
+            .await
+            .map_err(source_error)?
+            .into_iter()
+            .map(|(id, v)| (id.to_string(), format!("\"{v}\"")))
+            .collect();
+        let ids: std::collections::BTreeSet<_> = table.keys().chain(want.keys()).collect();
+        let wrong: Vec<_> = ids
+            .into_iter()
+            .map(|id| (id, table.get(id), want.get(id)))
+            .filter(|(_, delivered, stored)| delivered != stored)
+            .collect();
+        if !wrong.is_empty() {
+            problems.push(format!(
+                "{engine:?} {extra:?}: {} rows differ (id, delivered, stored): {:?}",
+                wrong.len(),
+                &wrong[..wrong.len().min(20)]
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+    Ok(())
+}
+
+/// A table nobody captures must not be able to stop the pipeline, whatever is in it.
+#[tokio::test]
+async fn a_row_that_cannot_be_decoded_stops_only_a_pipeline_that_captures_it() -> rustcdc::Result<()>
+{
+    let Some(mut server) = Server::start(Engine::Mysql, &[]).await? else {
+        return Ok(());
+    };
+    server
+        .run(&[
+            MARKER,
+            "CREATE TABLE odd (id INT PRIMARY KEY, v VARCHAR(9) CHARACTER SET utf32)",
+        ])
+        .await?;
+    server.config.table_include_list = vec!["cdc.marker".into()];
+    let mut stream = server.mysql().await?.start_stream(None).await?;
+    server
+        .run(&[
+            "INSERT INTO odd VALUES (1, 'x')",
+            "INSERT INTO marker VALUES (1)",
+        ])
+        .await?;
+    let events = read_until(stream.as_mut(), is_marker).await?;
+    assert_eq!(lines(&events), ["cdc.marker Insert 1"]);
+    Ok(())
+}
+
+/// A peer that goes away without closing the connection sends nothing, and an idle server sends
+/// nothing either: only the heartbeat tells the two apart.
+#[tokio::test]
+async fn a_server_that_falls_silent_ends_the_stream() -> rustcdc::Result<()> {
+    for engine in [Engine::Mysql, Engine::Mariadb] {
+        let Some(server) = Server::start(engine, &[]).await? else {
+            return Ok(());
+        };
+        server.run(&[MARKER]).await?;
+        let mut stream = match engine {
+            Engine::Mariadb => server.mariadb().await?.start_stream(None).await?,
+            _ => server.mysql().await?.start_stream(None).await?,
+        };
+        server.run(&["INSERT INTO marker VALUES (1)"]).await?;
+        read_until(stream.as_mut(), is_marker).await?;
+
+        // Idle for longer than the bound: the heartbeats keep it alive.
+        let idle = Instant::now();
+        while idle.elapsed() < Duration::from_secs(70) {
+            stream.next_events(1_000).await?;
+        }
+        server._container.pause().await.map_err(source_error)?;
+        let silent = Instant::now();
+        let ended = loop {
+            match stream.next_events(1_000).await {
+                Err(error) => break Some(error.to_string()),
+                Ok(_) if silent.elapsed() > Duration::from_secs(90) => break None,
+                Ok(_) => {}
+            }
+        };
+        server._container.unpause().await.map_err(source_error)?;
+        let ended = ended.unwrap_or_else(|| panic!("{engine:?}: 90 s of silence went unnoticed"));
+        assert!(ended.contains("heartbeat"), "{ended}");
+    }
+    Ok(())
+}
+
+/// Each batch costs the pipeline a round trip, so a backlog of small transactions has to fill
+/// it; and a change on its own must not wait for company.
+#[tokio::test]
+async fn a_backlog_arrives_in_large_batches() -> rustcdc::Result<()> {
+    let fast = [
+        "--sync-binlog=0",
+        "--innodb-flush-log-at-trx-commit=0",
+        GTID[0],
+        GTID[1],
+    ];
+    let Some(server) = Server::start(Engine::Mysql, &fast).await? else {
+        return Ok(());
+    };
+    server
+        .run(&[
+            "CREATE TABLE cdc.t (id INT PRIMARY KEY)",
+            "CREATE PROCEDURE fill() BEGIN DECLARE i INT DEFAULT 1; \
+             WHILE i <= 5000 DO INSERT INTO t VALUES (i); SET i = i + 1; END WHILE; END",
+        ])
+        .await?;
+    let mut stream = server.mysql().await?.start_stream(None).await?;
+    server.run(&["CALL fill()"]).await?;
+
+    let started = Instant::now();
+    let mut sizes = Vec::new();
+    let mut filled = 0;
+    while sizes.iter().sum::<usize>() < 5000 {
+        let poll = Instant::now();
+        let rows = stream.next_events(1_000).await?.len();
+        // A batch collects for 10 ms at most, which a slow machine spends on fewer rows.
+        filled += usize::from(rows > 300 || poll.elapsed() >= Duration::from_millis(10));
+        sizes.push(rows);
+    }
+    eprintln!("rows per poll: {sizes:?} in {:?}", started.elapsed());
+    assert!(
+        filled * 2 >= sizes.len(),
+        "{filled} batches were filled, rows per poll: {sizes:?}"
+    );
+
+    let mut waits = Vec::new();
+    for id in 5001..=5020 {
+        server
+            .run(&[&format!("INSERT INTO t VALUES ({id})")])
+            .await?;
+        let committed = Instant::now();
+        assert_eq!(stream.next_events(1_000).await?.len(), 1);
+        waits.push(committed.elapsed());
+    }
+    waits.sort_unstable();
+    eprintln!("a lone change took {waits:?}");
+    assert!(waits[10] < Duration::from_millis(25), "{waits:?}");
     Ok(())
 }

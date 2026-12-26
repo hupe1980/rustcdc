@@ -4,49 +4,15 @@ pub fn load_and_migrate_value(
     mut raw: serde_json::Value,
     target_version: &str,
 ) -> Result<serde_json::Value, ConfigError> {
-    let current_version = config_api_version(&raw)?;
-
-    // Accept v1alpha1 as the legacy name for v1 — bump the tag only.
-    if current_version == "v1alpha1"
-        && let Some(v) = raw.get_mut("api_version")
-    {
-        *v = serde_json::Value::String("v1".to_string());
+    let version = config_api_version(&raw)?;
+    if version != target_version {
+        return Err(ConfigError::InvalidApiVersion(version));
     }
-
-    let current_version = config_api_version(&raw)?;
-    if current_version != target_version {
-        return Err(ConfigError::InvalidApiVersion(current_version));
-    }
-
-    // Apply structural normalization (idempotent; handles legacy sub-table syntax).
-    raw = normalize(raw)?;
-    Ok(raw)
-}
-
-/// Normalize v1 config structure (idempotent):
-///
-/// 1. **Source**: flatten `source.<kind>.*` sub-tables into `source.*` with `type = "<kind>"`.
-/// 2. **Sink**: reject removed sink types (`avro`, `otel`).
-/// 3. **State**: split flat `[state]` (dir/backend) into `[state.offset]` + `[state.schema_history]`.
-fn normalize(mut raw: serde_json::Value) -> Result<serde_json::Value, ConfigError> {
     raw = normalize_source(raw)?;
-    normalize_sink(&raw)?;
-    // Hoisting a root array could overwrite an entire masking policy.
-    for (key, replacement) in [
-        ("transforms", "[[pipeline.transforms]]"),
-        ("transform_runtime", "[pipeline.transform_runtime]"),
-        ("format", "the codec for each sink"),
-    ] {
-        if raw.get(key).is_some() {
-            return Err(ConfigError::Invalid(format!(
-                "top-level {key} was removed. Use {replacement}"
-            )));
-        }
-    }
-    raw = normalize_state(raw)?;
-    Ok(raw)
+    normalize_state(raw)
 }
 
+/// `[source.<kind>]` is written for `[source]` with `type = "<kind>"`.
 fn normalize_source(mut raw: serde_json::Value) -> Result<serde_json::Value, ConfigError> {
     let source = raw
         .get("source")
@@ -77,12 +43,6 @@ fn normalize_source(mut raw: serde_json::Value) -> Result<serde_json::Value, Con
         } else {
             sub_key
         };
-
-        if source.contains_key("kind") {
-            return Err(ConfigError::Invalid(format!(
-                "remove source.kind. The [source.{sub_key}] table already selects the driver"
-            )));
-        }
         // A stray table filter would disappear when flattening, broadening capture.
         if let Some(key) = source
             .keys()
@@ -115,35 +75,7 @@ fn normalize_source(mut raw: serde_json::Value) -> Result<serde_json::Value, Con
     Ok(raw)
 }
 
-fn normalize_sink(raw: &serde_json::Value) -> Result<(), ConfigError> {
-    let sink_type = raw
-        .get("sink")
-        .and_then(|v| v.as_object())
-        .and_then(|o| o.get("type"))
-        .and_then(|t| t.as_str())
-        .map(str::to_string);
-
-    if sink_type.as_deref() == Some("avro") {
-        return Err(ConfigError::Invalid(
-            "sink type='avro' is no longer supported. \
-             Use type='file_jsonl' or type='iceberg' for file output, or \
-             type='kafka' with [sink.kafka.codec] type='avro_confluent' for Confluent Avro."
-                .to_string(),
-        ));
-    }
-
-    if sink_type.as_deref() == Some("otel") {
-        return Err(ConfigError::Invalid(
-            "sink type='otel' is no longer supported. \
-             Configure OpenTelemetry export via [observability.otlp_endpoint]."
-                .to_string(),
-        ));
-    }
-
-    Ok(())
-}
-
-/// Split the legacy flat `[state]` table into `state.offset` / `state.schema_history`.
+/// Expand the short form, one `[state]` table with `dir` and `backend`, into `state.offset` / `state.schema_history`.
 ///
 /// Rejects any other key under the flat shape. This function rebuilds the table from
 /// `dir` and `backend` alone, so anything else would be **discarded in silence** — a

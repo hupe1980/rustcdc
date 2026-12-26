@@ -112,7 +112,7 @@ fn replay(mode: &str, decimal: DecimalHandlingMode) {
     };
     for (index, event) in events.iter().enumerate() {
         let what = format!("{mode} #{index} {} {}", event.op, event.table);
-        let parts = match split_key_change(event) {
+        let parts = match split_key_change(event).expect("a complete row") {
             Some((delete, insert)) => vec![delete, insert],
             None => vec![event.clone()],
         };

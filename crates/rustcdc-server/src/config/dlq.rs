@@ -82,13 +82,6 @@ fn default_sqs_message_group_id() -> String {
     "rustcdc-dlq".to_string()
 }
 
-/// SQS refuses a message body above this size.
-///
-/// A quarantined event can exceed it — "too large for the sink" is one of the commonest
-/// reasons to be quarantined in the first place — so the record's payload is truncated
-/// rather than the write being refused. See `dlq/sqs.rs` for why that is the right trade.
-pub const SQS_MAX_MESSAGE_BYTES: usize = 256 * 1024;
-
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct FileDlqConfig {

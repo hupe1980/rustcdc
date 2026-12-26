@@ -12,10 +12,8 @@ pub(crate) enum RuntimeTerminalReasonCode {
     AdminServerExit,
     RuntimePollError,
     BatchDeliveryError,
-    CheckpointBarrierBeginError,
     CheckpointBarrierCommitError,
     CheckpointCommitError,
-    CheckpointReconciliationError,
     RecoverableBreakerEscalation,
     RuntimeStopError,
     SinkCloseError,
@@ -64,10 +62,8 @@ impl RuntimeTerminalReasonCode {
             Self::AdminServerExit => "admin_server_exit",
             Self::RuntimePollError => "runtime_poll_error",
             Self::BatchDeliveryError => "batch_delivery_error",
-            Self::CheckpointBarrierBeginError => "checkpoint_barrier_begin_error",
             Self::CheckpointBarrierCommitError => "checkpoint_barrier_commit_error",
             Self::CheckpointCommitError => "checkpoint_commit_error",
-            Self::CheckpointReconciliationError => "checkpoint_reconciliation_error",
             Self::RecoverableBreakerEscalation => "recoverable_breaker_escalation",
             Self::RuntimeStopError => "runtime_stop_error",
             Self::SinkCloseError => "sink_close_error",
@@ -197,20 +193,12 @@ mod tests {
                 "batch_delivery_error",
             ),
             (
-                RuntimeTerminalReasonCode::CheckpointBarrierBeginError,
-                "checkpoint_barrier_begin_error",
-            ),
-            (
                 RuntimeTerminalReasonCode::CheckpointBarrierCommitError,
                 "checkpoint_barrier_commit_error",
             ),
             (
                 RuntimeTerminalReasonCode::CheckpointCommitError,
                 "checkpoint_commit_error",
-            ),
-            (
-                RuntimeTerminalReasonCode::CheckpointReconciliationError,
-                "checkpoint_reconciliation_error",
             ),
             (
                 RuntimeTerminalReasonCode::RecoverableBreakerEscalation,

@@ -1,6 +1,6 @@
 -- rustcdc docker-compose example: initial database setup
--- Creates a demo table, enables logical replication for it, and creates the
--- replication slot + publication that the cdc-rs container expects.
+-- Creates a demo table and the publication that the cdc-rs container expects. The example
+-- creates its own replication slot.
 
 CREATE TABLE IF NOT EXISTS public.users (
     id      BIGSERIAL PRIMARY KEY,

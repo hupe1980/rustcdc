@@ -185,6 +185,7 @@ mod tests {
             primary_key: vec!["id".into()],
             captured_columns: vec!["id".into()],
             large_columns: Vec::new(),
+            projection: Vec::new(),
             capture_floor,
             created_at: String::new(),
             shape: None,

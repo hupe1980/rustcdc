@@ -1,8 +1,6 @@
 use mysql_common::{
-    binlog::events::TableMapEvent,
-    binlog::row::BinlogRow,
     collations::{Collation, CollationId},
-    constants::{ColumnFlags, ColumnType},
+    constants::ColumnType,
     row::Row as MysqlRow,
     value::Value as MysqlValue,
 };
@@ -99,6 +97,11 @@ pub(super) fn key_cursor(
                         column.character_set(),
                     )
                 }
+                // Every digit of the double it is compared as: `0.1` is less than the FLOAT
+                // that prints so, and the page would start at its own last row again.
+                Some(MysqlValue::Float(value)) => {
+                    Ok(serde_json::Value::String(f64::from(*value).to_string()))
+                }
                 // Untyped: a rendered `TIMESTAMP` ends in `Z`, which MySQL does not read.
                 Some(value) if *value != MysqlValue::NULL => Ok(mysql_value_to_json(value)),
                 _ => Err(Error::SourceError(format!(
@@ -120,25 +123,6 @@ pub(super) fn cursor_params(cursor: &[serde_json::Value]) -> Result<Vec<MysqlVal
             ))),
         })
         .collect()
-}
-
-pub(super) fn binlog_row_to_mysql_row(row: BinlogRow) -> Result<MysqlRow> {
-    MysqlRow::try_from(row).map_err(|error| {
-        Error::SourceError(format!(
-            "failed converting mysql binlog row to row: {error}"
-        ))
-    })
-}
-
-pub(super) fn primary_key_columns_from_row(row: &MysqlRow) -> Option<Vec<String>> {
-    let keys = row
-        .columns_ref()
-        .iter()
-        .filter(|column| column.flags().contains(ColumnFlags::PRI_KEY_FLAG))
-        .map(|column| column.name_str().to_string())
-        .collect::<Vec<_>>();
-
-    if keys.is_empty() { None } else { Some(keys) }
 }
 
 pub(super) fn mysql_row_to_json(row: &MysqlRow) -> Result<serde_json::Value> {
@@ -168,7 +152,7 @@ pub(super) fn mysql_value_to_json(value: &MysqlValue) -> serde_json::Value {
 /// and `TEXT` share `MYSQL_TYPE_BLOB`, `VARBINARY` and `VARCHAR` share
 /// `MYSQL_TYPE_VAR_STRING`, `BINARY` and `CHAR` share `MYSQL_TYPE_STRING`. Only the charset
 /// separates them.
-const MYSQL_BINARY_CHARSET: u16 = 63;
+pub(super) const MYSQL_BINARY_CHARSET: u16 = 63;
 
 /// Whether a column holds bytes rather than text.
 ///
@@ -211,7 +195,13 @@ pub(super) fn mysql_value_to_json_for_column(
     charset: u16,
 ) -> Result<serde_json::Value> {
     if let MysqlValue::Bytes(bytes) = value {
-        if is_binary_column(column_type, charset) {
+        // A geometry or a vector is bytes too, and carries no charset that says so.
+        if is_binary_column(column_type, charset)
+            || matches!(
+                column_type,
+                ColumnType::MYSQL_TYPE_GEOMETRY | ColumnType::MYSQL_TYPE_VECTOR
+            )
+        {
             return Ok(serde_json::Value::String(hex_encode(bytes)));
         }
         if column_type.is_character_type() {
@@ -230,7 +220,7 @@ pub(super) fn mysql_value_to_json_for_column(
 ///
 /// A character set with no decoder here. Passing its bytes on as text or hex would look like
 /// a value.
-fn decode_text(bytes: &[u8], collation: u16) -> Result<String> {
+pub(super) fn decode_text(bytes: &[u8], collation: u16) -> Result<String> {
     use encoding_rs as enc;
 
     // The ids of nearly every column, without the lookup.
@@ -348,12 +338,6 @@ pub(super) fn mysql_value_to_json_typed(
             "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{}Z",
             fraction(*micros)
         )),
-        // The binlog carries a `TIMESTAMP` as seconds since the epoch, which `mysql_common`
-        // hands over as the text `"1700000000.123000"`.
-        (
-            MysqlValue::Bytes(bytes),
-            Some(ColumnType::MYSQL_TYPE_TIMESTAMP | ColumnType::MYSQL_TYPE_TIMESTAMP2),
-        ) => epoch_timestamp(bytes).map_or_else(|| lossy(bytes), text),
         // A `BIT(n)` is a number up to 64 bits wide, sent big-endian. Rendered as its
         // unsigned value, so `BIT(1)` reads `0` or `1` and no value depends on whether its
         // bytes happen to be valid UTF-8.
@@ -363,14 +347,11 @@ pub(super) fn mysql_value_to_json_typed(
                 .fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
                 .to_string(),
         ),
-        // The result set returns the server's own JSON text (`{"a": 1}`), the binlog a
-        // binary document `mysql_common` writes compactly (`{"a":1}`). Re-serialised so a
-        // row reads the same from either path.
-        (MysqlValue::Bytes(bytes), Some(ColumnType::MYSQL_TYPE_JSON)) => {
-            serde_json::from_slice::<serde_json::Value>(bytes)
-                .map(|json| text(json.to_string()))
-                .unwrap_or_else(|_| lossy(bytes))
-        }
+        (MysqlValue::Bytes(bytes), Some(ColumnType::MYSQL_TYPE_JSON)) => std::str::from_utf8(bytes)
+            .map_or_else(
+                |_| lossy(bytes),
+                |json| text(super::json_text::compact(json)),
+            ),
         // Reached only when the column's charset is unknown or the column is not binary.
         // A binary column is hex-encoded by `mysql_value_to_json_for_column` before it gets
         // here; this fallback exists for paths with no column metadata at all, where
@@ -421,23 +402,25 @@ fn lossy(bytes: &[u8]) -> serde_json::Value {
     serde_json::Value::String(utf8_or_hex(bytes))
 }
 
-/// `"1700000000.123000"` (seconds since the epoch) as `2023-11-14T22:13:20.123Z`.
-fn epoch_timestamp(bytes: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let (seconds, micros) = match text.split_once('.') {
-        Some((seconds, micros)) => (seconds.parse::<i64>().ok()?, micros.parse::<u32>().ok()?),
-        None => (text.parse::<i64>().ok()?, 0),
-    };
+/// A binlog `TIMESTAMP`, seconds since the epoch, as `2023-11-14T22:13:20.123Z`.
+///
+/// Zero is the server's `'0000-00-00 00:00:00'`: the first instant a `TIMESTAMP` holds is one
+/// second later.
+pub(super) fn epoch_timestamp(seconds: u64, micros: u32) -> String {
+    if seconds == 0 && micros == 0 {
+        return "0000-00-00T00:00:00Z".to_string();
+    }
+    let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
     let days = seconds.div_euclid(86_400);
     let of_day = seconds.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
-    Some(format!(
+    format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{}Z",
         of_day / 3_600,
         of_day % 3_600 / 60,
         of_day % 60,
         fraction(micros)
-    ))
+    )
 }
 
 /// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's algorithm).
@@ -541,14 +524,15 @@ mod temporal_tests {
     fn a_binlog_timestamp_reads_as_the_snapshot_does() {
         let column = Some(ColumnType::MYSQL_TYPE_TIMESTAMP2);
         let snapshot = mysql_value_to_json_typed(&date(2026, 7, 20, 12, 34, 56, 789_000), column);
-        let binlog =
-            mysql_value_to_json_typed(&MysqlValue::Bytes(b"1784550896.789000".to_vec()), column);
         assert_eq!(snapshot, serde_json::json!("2026-07-20T12:34:56.789000Z"));
-        assert_eq!(binlog, snapshot);
+        assert_eq!(epoch_timestamp(1_784_550_896, 789_000), snapshot);
+        // Past 2038, where a signed 32-bit count of seconds has started over.
         assert_eq!(
-            mysql_value_to_json_typed(&MysqlValue::Bytes(b"0".to_vec()), column),
-            serde_json::json!("1970-01-01T00:00:00Z")
+            epoch_timestamp(2_524_608_000 + 86_400, 0),
+            "2050-01-02T00:00:00Z"
         );
+        let zero = mysql_value_to_json_typed(&date(0, 0, 0, 0, 0, 0, 0), column);
+        assert_eq!(epoch_timestamp(0, 0), zero);
     }
 
     #[test]
@@ -638,296 +622,6 @@ mod temporal_tests {
             mysql_value_to_json(&MysqlValue::NULL),
             serde_json::Value::Null,
         );
-    }
-}
-
-/// String labels for the ENUM and SET columns of one table, in column order.
-///
-/// # Why this is needed
-///
-/// The binlog stores an ENUM value as its **1-based ordinal** and a SET value as a
-/// **bitmask** — never as text. A connector that forwards the raw value delivers `1`
-/// where the row holds `'happy'`. That is not a decode failure a consumer can notice: it
-/// is a plausible integer, it round-trips, and it silently means something different the
-/// moment the enum's declaration order changes.
-///
-/// MySQL sends the labels in the table-map event's optional metadata, but only when
-/// `binlog_row_metadata=FULL` — which rustcdc already requires and `connect()` already
-/// enforces for unrelated reasons (column names and key flags). This reuses that.
-#[derive(Debug, Default, Clone)]
-pub(super) struct EnumSetLabels {
-    /// Labels for each ENUM column, in the order ENUM columns appear in the table.
-    enums: Vec<Vec<String>>,
-    /// Labels for each SET column, in the order SET columns appear in the table.
-    sets: Vec<Vec<String>>,
-}
-
-impl EnumSetLabels {
-    /// Collect labels from a table-map event.
-    ///
-    /// Returns empty labels rather than an error when the metadata is absent: values are
-    /// then passed through as ordinals, which is what the connector did before. Failing
-    /// the stream over presentation metadata would be a worse trade.
-    pub(super) fn from_table_map(table_map: &TableMapEvent<'_>) -> Result<Self> {
-        use mysql_common::binlog::events::{OptionalMetaExtractor, OptionalMetadataField};
-
-        // Labels are in their column's character set, listed over ENUM and SET columns
-        // together in table order.
-        let count = usize::try_from(table_map.columns_count()).unwrap_or(usize::MAX);
-        let metadata =
-            OptionalMetaExtractor::new(table_map.iter_optional_meta()).map_err(|error| {
-                Error::SourceError(format!("unreadable mysql table map metadata: {error}"))
-            })?;
-        let mut charsets = metadata.iter_enum_and_set_charset();
-        let (mut enum_charsets, mut set_charsets) = (Vec::new(), Vec::new());
-        for index in 0..count {
-            let of_kind = match table_map.get_column_type(index) {
-                Ok(Some(ColumnType::MYSQL_TYPE_ENUM)) => &mut enum_charsets,
-                Ok(Some(ColumnType::MYSQL_TYPE_SET)) => &mut set_charsets,
-                _ => continue,
-            };
-            of_kind.push(
-                charsets
-                    .next()
-                    .and_then(|charset| charset.ok())
-                    .unwrap_or(0),
-            );
-        }
-
-        let mut labels = Self::default();
-        for field in table_map.iter_optional_meta() {
-            let Ok(field) = field else { continue };
-            match field {
-                OptionalMetadataField::EnumStrValue(values) => {
-                    for column in values.iter_values() {
-                        let Ok(column) = column else { continue };
-                        let charset = enum_charsets.get(labels.enums.len()).copied();
-                        labels.enums.push(
-                            column
-                                .values()
-                                .iter()
-                                .map(|value| decode_text(value.value_raw(), charset.unwrap_or(0)))
-                                .collect::<Result<_>>()?,
-                        );
-                    }
-                }
-                OptionalMetadataField::SetStrValue(values) => {
-                    for column in values.iter_values() {
-                        let Ok(column) = column else { continue };
-                        let charset = set_charsets.get(labels.sets.len()).copied();
-                        labels.sets.push(
-                            column
-                                .values()
-                                .iter()
-                                .map(|value| decode_text(value.value_raw(), charset.unwrap_or(0)))
-                                .collect::<Result<_>>()?,
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(labels)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.enums.is_empty() && self.sets.is_empty()
-    }
-
-    /// Resolve an ENUM ordinal to its label.
-    ///
-    /// MySQL numbers ENUM variants from 1; `0` is the "invalid value" slot that a
-    /// non-strict-mode insert can produce, and it maps to the empty string rather than to
-    /// the first variant.
-    fn enum_label(&self, enum_index: usize, ordinal: u64) -> Option<String> {
-        let variants = self.enums.get(enum_index)?;
-        if ordinal == 0 {
-            return Some(String::new());
-        }
-        variants.get(usize::try_from(ordinal).ok()? - 1).cloned()
-    }
-
-    /// Expand a SET bitmask into its comma-joined labels, in declaration order.
-    fn set_labels(&self, set_index: usize, mask: u64) -> Option<String> {
-        let variants = self.sets.get(set_index)?;
-        let selected: Vec<&str> = variants
-            .iter()
-            .enumerate()
-            .filter(|(bit, _)| mask & (1u64 << bit) != 0)
-            .map(|(_, label)| label.as_str())
-            .collect();
-        Some(selected.join(","))
-    }
-}
-
-/// Convert a binlog row to JSON, resolving ENUM ordinals and SET bitmasks to labels.
-pub(super) fn mysql_row_to_json_with_labels(
-    row: &MysqlRow,
-    labels: &EnumSetLabels,
-) -> Result<serde_json::Value> {
-    if labels.is_empty() {
-        return mysql_row_to_json(row);
-    }
-
-    let mut object = serde_json::Map::new();
-    // ENUM and SET labels are positional across *their own kind* of column, not across
-    // all columns, so each needs its own running index.
-    let (mut enum_index, mut set_index) = (0usize, 0usize);
-    for (index, column) in row.columns_ref().iter().enumerate() {
-        let name = column.name_str().to_string();
-        let column_type = column.column_type();
-        let raw = row.as_ref(index);
-
-        let value = match column_type {
-            ColumnType::MYSQL_TYPE_ENUM => {
-                let resolved = raw
-                    .and_then(numeric_value)
-                    .and_then(|ordinal| labels.enum_label(enum_index, ordinal))
-                    .map(serde_json::Value::String);
-                enum_index += 1;
-                resolved.or_else(|| {
-                    raw.map(|value| mysql_value_to_json_typed(value, Some(column_type)))
-                })
-            }
-            ColumnType::MYSQL_TYPE_SET => {
-                let resolved = raw
-                    .and_then(bitmask_value)
-                    .and_then(|mask| labels.set_labels(set_index, mask))
-                    .map(serde_json::Value::String);
-                set_index += 1;
-                resolved.or_else(|| {
-                    raw.map(|value| mysql_value_to_json_typed(value, Some(column_type)))
-                })
-            }
-            _ => raw
-                .map(|value| {
-                    mysql_value_to_json_for_column(value, column_type, column.character_set())
-                })
-                .transpose()?,
-        }
-        .unwrap_or(serde_json::Value::Null);
-
-        object.insert(name, value);
-    }
-    Ok(serde_json::Value::Object(object))
-}
-
-/// Read a value as an unsigned integer, whatever integral shape the binlog used.
-fn numeric_value(value: &MysqlValue) -> Option<u64> {
-    match value {
-        MysqlValue::Int(number) => u64::try_from(*number).ok(),
-        MysqlValue::UInt(number) => Some(*number),
-        // Some server versions send the ordinal as text.
-        MysqlValue::Bytes(bytes) => std::str::from_utf8(bytes).ok()?.trim().parse().ok(),
-        _ => None,
-    }
-}
-
-/// Read a SET value as a bitmask.
-///
-/// A SET arrives as 1-8 **raw little-endian bytes**, not as text. Parsing those bytes as
-/// a string yields control characters that happen to be valid UTF-8, so the failure is
-/// silent: the column is delivered as an unreadable one-character string rather than as
-/// its labels. That is what the first version of this code did.
-fn bitmask_value(value: &MysqlValue) -> Option<u64> {
-    match value {
-        MysqlValue::Int(number) => u64::try_from(*number).ok(),
-        MysqlValue::UInt(number) => Some(*number),
-        MysqlValue::Bytes(bytes) if !bytes.is_empty() && bytes.len() <= 8 => {
-            let mut mask = 0u64;
-            for (index, byte) in bytes.iter().enumerate() {
-                mask |= u64::from(*byte) << (8 * index);
-            }
-            Some(mask)
-        }
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-mod enum_set_tests {
-    use super::*;
-
-    fn labels() -> EnumSetLabels {
-        EnumSetLabels {
-            enums: vec![vec!["happy".into(), "sad".into(), "angry".into()]],
-            sets: vec![vec!["read".into(), "write".into(), "admin".into()]],
-        }
-    }
-
-    #[test]
-    fn an_enum_ordinal_resolves_to_its_declared_label() {
-        // The binlog carries `1`, the row holds `'happy'`. Forwarding the ordinal is a
-        // plausible-looking wrong value, not a visible decode failure.
-        assert_eq!(labels().enum_label(0, 1).as_deref(), Some("happy"));
-        assert_eq!(labels().enum_label(0, 3).as_deref(), Some("angry"));
-    }
-
-    #[test]
-    fn enum_ordinals_are_one_based() {
-        // Off-by-one here would report every value as its neighbour — the worst possible
-        // failure mode, because every value still looks valid.
-        assert_ne!(labels().enum_label(0, 1).as_deref(), Some("sad"));
-    }
-
-    #[test]
-    fn enum_ordinal_zero_is_the_invalid_value_slot_not_the_first_variant() {
-        // A non-strict-mode insert of an unlisted value stores 0, which MySQL displays as
-        // the empty string. Mapping it to the first variant would fabricate a real value.
-        assert_eq!(labels().enum_label(0, 0).as_deref(), Some(""));
-    }
-
-    #[test]
-    fn an_out_of_range_ordinal_does_not_resolve() {
-        assert_eq!(labels().enum_label(0, 99), None);
-    }
-
-    #[test]
-    fn a_set_bitmask_expands_in_declaration_order() {
-        assert_eq!(labels().set_labels(0, 0b011).as_deref(), Some("read,write"));
-        assert_eq!(labels().set_labels(0, 0b101).as_deref(), Some("read,admin"));
-        assert_eq!(
-            labels().set_labels(0, 0b111).as_deref(),
-            Some("read,write,admin")
-        );
-    }
-
-    #[test]
-    fn an_empty_set_expands_to_the_empty_string() {
-        assert_eq!(labels().set_labels(0, 0).as_deref(), Some(""));
-    }
-
-    #[test]
-    fn a_column_with_no_recorded_labels_does_not_resolve() {
-        // Absent metadata must fall through to the raw value rather than guess.
-        assert_eq!(labels().enum_label(5, 1), None);
-        assert_eq!(labels().set_labels(5, 1), None);
-    }
-
-    #[test]
-    fn a_set_bitmask_is_read_from_raw_little_endian_bytes() {
-        // A SET is 1-8 raw bytes, not text. Parsing them as a string produces control
-        // characters that are valid UTF-8, so the wrong reading fails *silently* — the
-        // column arrives as an unreadable one-character string instead of its labels.
-        assert_eq!(
-            bitmask_value(&MysqlValue::Bytes(vec![0b0000_0011])),
-            Some(3)
-        );
-        assert_eq!(
-            bitmask_value(&MysqlValue::Bytes(vec![0x00, 0x01])),
-            Some(256),
-            "byte order must be little-endian"
-        );
-        assert_eq!(bitmask_value(&MysqlValue::Int(5)), Some(5));
-        assert_eq!(bitmask_value(&MysqlValue::Bytes(Vec::new())), None);
-    }
-
-    #[test]
-    fn an_ordinal_sent_as_text_is_still_resolved() {
-        assert_eq!(numeric_value(&MysqlValue::Bytes(b"2".to_vec())), Some(2));
-        assert_eq!(numeric_value(&MysqlValue::Int(2)), Some(2));
-        assert_eq!(numeric_value(&MysqlValue::UInt(2)), Some(2));
-        assert_eq!(numeric_value(&MysqlValue::Bytes(b"happy".to_vec())), None);
     }
 }
 
@@ -1158,6 +852,28 @@ where
             });
     }
     Ok(schemas)
+}
+
+/// Refuse a MariaDB column whose fraction the binlog does not describe.
+///
+/// With `mysql56_temporal_format = OFF` a `TIME(3)` is stored in the format of MariaDB 5.3. The
+/// table map then says `TIME` and leaves the precision out, so the width of the value, and the
+/// start of the next one, is unknown. MariaDB marks such a column in its declared type.
+pub(super) fn refuse_undescribed_fraction(
+    schema: &str,
+    table: &str,
+    column: &str,
+    declared: &str,
+) -> Result<()> {
+    if !(declared.contains("mariadb-5.3") && declared.contains('(')) {
+        return Ok(());
+    }
+    Err(Error::Unrecoverable(format!(
+        "column '{column}' of `{schema}`.`{table}` is a `{declared}`: it is stored in the format of \
+         MariaDB 5.3, whose binlog does not say how long a value is. Set \
+         mysql56_temporal_format = ON and rebuild the table with ALTER TABLE \
+         `{schema}`.`{table}` FORCE, then take a new snapshot; or exclude the table"
+    )))
 }
 
 /// One table's declared columns (ordinal order) and primary key (key order), for a re-read

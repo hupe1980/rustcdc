@@ -7,16 +7,6 @@ pub enum InitProfile {
     Prod,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CheckpointParityMode {
-    /// Enable parity only for sinks that support transactional checkpoint barriers.
-    Auto,
-    /// Force parity mode on (warns and falls back when sink does not support barriers).
-    Enabled,
-    /// Disable checkpoint parity mode.
-    Disabled,
-}
-
 /// Change-data-capture server powered by rustcdc.
 #[derive(Debug, Parser)]
 #[command(name = "rustcdc", author, about, long_about = None, disable_version_flag = true)]
@@ -25,20 +15,61 @@ pub struct Cli {
     #[arg(short = 'V', long)]
     pub version: bool,
 
-    /// Path to the TOML configuration file.
+    /// Path to the TOML configuration file. Default: `cdc.toml` in the current directory.
     #[arg(short = 'c', long, global = true, value_name = "FILE")]
     pub config_file: Option<PathBuf>,
 
-    /// Log level override (trace | debug | info | warn | error).
+    /// Log level: trace, debug, info (default), warn, error or off. Per module as in
+    /// `info,rustcdc::source=debug`. Logs go to standard error.
     #[arg(long, env = "RUSTCDC_LOG_LEVEL", global = true, value_name = "LEVEL")]
     pub log_level: Option<String>,
 
-    /// Log format (text | json).  Defaults to `text`.
-    #[arg(long, env = "RUSTCDC_LOG_FORMAT", global = true, value_name = "FORMAT")]
-    pub log_format: Option<String>,
+    /// Log format.
+    #[arg(
+        long,
+        env = "RUSTCDC_LOG_FORMAT",
+        global = true,
+        value_enum,
+        default_value = "text",
+        value_name = "FORMAT"
+    )]
+    pub log_format: LogFormat,
 
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+impl Cli {
+    /// The configuration file this command reads: the one named, else `cdc.toml` in the
+    /// current directory, which is where `init` writes it.
+    ///
+    /// `replay` and `migrate-state` also run without a configuration, so they use only one
+    /// that was named.
+    pub fn resolve_config_file(&self) -> Option<PathBuf> {
+        if self.config_file.is_some() {
+            return self.config_file.clone();
+        }
+        let needs_config = matches!(
+            self.command,
+            Some(
+                Command::Run(_)
+                    | Command::ValidateConfig(_)
+                    | Command::Test(_)
+                    | Command::Doctor { .. }
+                    | Command::DryRun(_)
+                    | Command::InitState(_)
+                    | Command::InspectCheckpoint(_)
+            )
+        );
+        let default = PathBuf::from("cdc.toml");
+        (needs_config && default.is_file()).then_some(default)
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -83,7 +114,7 @@ pub enum Command {
     /// Replay events from a stored event file against the configured sink.
     Replay(ReplayArgs),
 
-    /// Migrate file-backed checkpoint and schema-history state between directories.
+    /// Copy the checkpoint and schema history from Kafka, PostgreSQL or Redis into local files.
     MigrateState(MigrateStateArgs),
 
     /// Initialize durable state artifacts for a configured backend.
@@ -192,7 +223,7 @@ pub struct InitArgs {
     pub profile: InitProfile,
 
     /// State directory in generated config.
-    #[arg(long, default_value = "/var/lib/cdc/state", value_name = "DIR")]
+    #[arg(long, default_value = "./state", value_name = "DIR")]
     pub state_dir: PathBuf,
 
     /// Admin API bind address in generated config.
@@ -212,15 +243,6 @@ pub struct RunArgs {
     /// Repeat to replace snapshot_tables. Conflicts with [incremental_snapshot].
     #[arg(long = "snapshot-table", value_name = "SCHEMA.TABLE")]
     pub snapshot_tables: Vec<String>,
-
-    /// Checkpoint parity policy for the run loop.
-    ///
-    /// `auto`    — use barrier commits when the sink supports them (default).
-    /// `enabled` — require barrier commits; fail at startup if the sink does
-    ///             not support them AND `delivery_contract = effectively_once`.
-    /// `disabled` — never use barrier commits regardless of sink capability.
-    #[arg(long, default_value = "auto", value_enum, value_name = "MODE")]
-    pub checkpoint_parity_mode: CheckpointParityMode,
 }
 
 #[derive(Debug, Subcommand)]
@@ -323,10 +345,6 @@ pub struct DryRunArgs {
     /// Number of synthetic events to emit (default: 10).
     #[arg(long, default_value_t = 10, value_name = "N")]
     pub event_count: usize,
-
-    /// Checkpoint parity policy for dry-run batch delivery.
-    #[arg(long, default_value = "auto", value_enum, value_name = "MODE")]
-    pub checkpoint_parity_mode: CheckpointParityMode,
 }
 
 // ── InspectCheckpoint ─────────────────────────────────────────────────────────
@@ -351,9 +369,9 @@ pub struct ReplayArgs {
     #[arg(value_name = "FILE")]
     pub event_file: PathBuf,
 
-    /// Sink type to use for replay output.
-    #[arg(long, default_value = "stdout", value_enum, value_name = "SINK")]
-    pub sink: ReplaySink,
+    /// Write to standard output instead of the configuration's `[sink]`.
+    #[arg(long)]
+    pub stdout: bool,
 
     /// Stop after replaying this many events (default: replay all).
     #[arg(long, value_name = "N")]
@@ -367,72 +385,27 @@ pub struct ReplayArgs {
     #[arg(long, default_value_t = 1_048_576, value_name = "BYTES")]
     pub max_line_bytes: usize,
 
-    /// Checkpoint parity policy for replay batch delivery.
-    #[arg(long, default_value = "auto", value_enum, value_name = "MODE")]
-    pub checkpoint_parity_mode: CheckpointParityMode,
-
-    /// Skip events whose source offset is strictly less than this value.
+    /// Skip events before this PostgreSQL position (e.g. `A/1B2C3D4E`).
     ///
-    /// Accepts a PostgreSQL WAL LSN (e.g. `A/1B2C3D4E`) or a plain hex u64.
-    /// Use this when replaying into an already-partially-populated sink to
-    /// avoid reprocessing events that were delivered in a prior run.
+    /// For a sink that already has the events up to it. Refused for a file with an event whose
+    /// offset is not such a position: a snapshot row, or another source's.
     #[arg(long, value_name = "OFFSET")]
     pub skip_before_offset: Option<String>,
 }
 
-#[derive(Debug, Clone, ValueEnum)]
-pub enum ReplaySink {
-    Stdout,
-    FileJsonl,
-    Http,
-    Kafka,
-    Iceberg,
-}
-
 // ── MigrateState ─────────────────────────────────────────────────────────────
 
+/// The source is `[state]` of the configuration file the pipeline runs with. Stop the
+/// pipeline first: a position read while it runs is out of date when the copy is used.
 #[derive(Debug, Parser)]
 pub struct MigrateStateArgs {
-    /// Backend to read state from. One of: `local_fs` (default), `kafka`.
-    #[arg(long, value_name = "BACKEND", default_value = "local_fs")]
-    pub source_backend: String,
-
-    /// Source state directory to copy from (required when source-backend=local_fs).
-    #[arg(long, value_name = "DIR", required = false)]
-    pub source_dir: Option<std::path::PathBuf>,
-
-    /// Destination state directory to write into.
+    /// State directory to write into.
     #[arg(long, value_name = "DIR")]
-    pub target_dir: std::path::PathBuf,
+    pub target_dir: PathBuf,
 
-    /// Replace existing state files at the destination.
+    /// Replace the state the target directory holds.
     #[arg(long)]
     pub overwrite: bool,
-
-    /// Optional path to write the machine-readable migration report.
-    #[arg(long, value_name = "FILE")]
-    pub output: Option<PathBuf>,
-
-    // ── Kafka source options (required when source-backend=kafka) ──────────
-    /// Bootstrap broker list for Kafka source (e.g. `broker:9092`).
-    #[arg(long, value_name = "BROKERS")]
-    pub kafka_brokers: Option<String>,
-
-    /// Kafka state topic to read from.
-    #[arg(long, value_name = "TOPIC")]
-    pub kafka_topic: Option<String>,
-
-    /// Kafka client ID to use when scanning the state topic.
-    #[arg(long, value_name = "ID", default_value = "cdc-migrate-state")]
-    pub kafka_client_id: String,
-
-    /// Request timeout in milliseconds for Kafka source reads.
-    #[arg(long, value_name = "MS", default_value_t = 30000)]
-    pub kafka_request_timeout_ms: u64,
-
-    /// Poll timeout in milliseconds for the compacted-topic scan.
-    #[arg(long, value_name = "MS", default_value_t = 5000)]
-    pub kafka_readback_poll_timeout_ms: u64,
 }
 
 // ── InitState ────────────────────────────────────────────────────────────────

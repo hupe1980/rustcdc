@@ -80,6 +80,8 @@ enum Behaviour {
     SendOneRecord,
     /// Send a keepalive that demands a reply, then one XLogData.
     DemandKeepaliveReply,
+    /// Send ten XLogData messages in one write.
+    SendBacklog,
     /// Write an XLogData in two TCP writes with a pause between them.
     SplitRecordAcrossWrites,
     /// Refuse `START_REPLICATION` with an `ErrorResponse`.
@@ -222,6 +224,11 @@ where
                 .push(i64::from_be_bytes(payload[1..9].try_into().unwrap()) as u64);
 
             write_tagged(stream, b'd', &xlog_data(0x6000, 0x7000, PAYLOAD)).await;
+        }
+        Behaviour::SendBacklog => {
+            for lsn in 1..=10 {
+                write_tagged(stream, b'd', &xlog_data(lsn, lsn, PAYLOAD)).await;
+            }
         }
         Behaviour::SplitRecordAcrossWrites => {
             let body = xlog_data(0x1000, 0x2000, PAYLOAD);
@@ -664,6 +671,50 @@ async fn a_shared_stream_sends_feedback_while_nobody_reads_it() {
         "only the applied LSN is reported: {:?}",
         observed.status_updates
     );
+}
+
+#[tokio::test]
+async fn one_read_of_a_backlog_stops_at_the_message_and_the_byte_limit() {
+    use crate::source::{
+        POLL_BYTES,
+        postgres::{decoder::PgOutputXLogData, streaming::read_arrived},
+    };
+
+    let (port, _, server) = spawn_server(None, Auth::None, Behaviour::SendBacklog).await;
+    let transport = TransportConfig::plaintext();
+    let mut stream = ReplicationStream::connect(params(port, &transport, 0))
+        .await
+        .expect("replication stream starts");
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut end = 0;
+
+    // Four of the ten, although all wait. Repeated, because the last may still be on its way.
+    let mut read = Vec::new();
+    while read.len() < 4 {
+        read_arrived(&mut stream, &mut read, &mut end, 4, deadline())
+            .await
+            .expect("reads");
+    }
+    assert_eq!(
+        read.iter().map(|item| item.lsn).collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+
+    // One byte is left of the limit, so one more message is taken and no other.
+    let mut read = vec![PgOutputXLogData {
+        lsn: 0,
+        data: vec![0; POLL_BYTES - 1].into(),
+    }];
+    for _ in 0..20 {
+        read_arrived(&mut stream, &mut read, &mut end, 1_000, deadline())
+            .await
+            .expect("reads");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(read.iter().map(|item| item.lsn).collect::<Vec<_>>(), [0, 5]);
+
+    drop(stream);
+    server.abort();
 }
 
 #[tokio::test]

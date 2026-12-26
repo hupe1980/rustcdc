@@ -24,8 +24,9 @@ pub use error::{
     render_error_chain,
 };
 pub use event::{
-    BeforeImage, EVENT_ENVELOPE_VERSION, Event, EventBuilder, NoRowWrite, Operation, RowWrite,
-    SnapshotMetadata, SourceMetadata, TransactionMetadata, ValidationError, ValidationErrors,
+    BeforeImage, EVENT_ENVELOPE_VERSION, Event, EventBuilder, LogOrder, NoRowWrite, Operation,
+    RowWrite, SnapshotMetadata, SourceMetadata, TransactionMetadata, ValidationError,
+    ValidationErrors,
 };
 pub(crate) use idempotency::Fingerprints;
 pub use idempotency::{

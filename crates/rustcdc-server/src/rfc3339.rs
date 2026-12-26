@@ -1,7 +1,6 @@
 //! RFC 3339 renderings of a [`Timestamp`] that every admin surface emits.
 //!
-//! These strings are wire format, and two of them are signed: the audit chain hashes
-//! [`millis_z`], and a token manifest's signature covers [`auto_si_offset`]. jiff's own
+//! These strings are wire format, and the audit chain hashes [`millis_z`]. jiff's own
 //! `Display` prints the shortest fraction (`.1Z`), so the digit count is chosen here, in
 //! one place, rather than left to whichever printer a call site reaches for.
 //!
@@ -31,8 +30,8 @@ pub fn auto_si_z(ts: Timestamp) -> String {
     format!("{ts:.precision$}")
 }
 
-/// `2026-11-30T12:24:56.120+00:00`: CloudEvents `time`, the token-manifest signing
-/// payload and the state-migration report.
+/// `2026-11-30T12:24:56.120+00:00`: CloudEvents `time` and the state-migration
+/// report.
 pub fn auto_si_offset(ts: Timestamp) -> String {
     let precision = auto_si_precision(ts);
     format!("{:.precision$}", ts.display_with_offset(Offset::UTC))

@@ -99,14 +99,14 @@ pub use crate::core::{
     DEFAULT_CHECKPOINT_MAX_EVENTS, EVENT_ENVELOPE_VERSION, Error, ErrorChain, ErrorKind,
     ErrorReport, Event, EventBatch, EventBuilder, EventIdempotencyGuard, EventTracer,
     FingerprintError, HEALTH_MIN_CONFIGURABLE_STALL_MS, HealthVerdict, IdempotencyOptions,
-    MetricsCollector, NoOpEventTracer, NoOpMetricsCollector, NoRowWrite, Offset, OpenTransaction,
-    Operation, PostCommitSourceConfirmPolicy, Result, RowWrite, RuntimeAdminSnapshot,
-    RuntimeConfig, RuntimeControl, RuntimeObservability, RuntimeOptions, RuntimeSourceConfig,
-    RuntimeState, SecretProvider, SecretString, SlotDecodingStats, SlotWalStatus, SnapshotMetadata,
-    SourceErrorKind, SourceMetadata, StallCause, StallOwner, StreamedTransactions,
-    StructuredLogger, TransactionBoundaryPolicy, TransactionMetadata, TransformErrorPolicy,
-    TransportConfig, ValidationError, ValidationErrorPolicy, ValidationErrors,
-    fingerprint_event_stable, fingerprint_event_transient, render_error_chain,
+    LogOrder, MetricsCollector, NoOpEventTracer, NoOpMetricsCollector, NoRowWrite, Offset,
+    OpenTransaction, Operation, PostCommitSourceConfirmPolicy, Result, RowWrite,
+    RuntimeAdminSnapshot, RuntimeConfig, RuntimeControl, RuntimeObservability, RuntimeOptions,
+    RuntimeSourceConfig, RuntimeState, SecretProvider, SecretString, SlotDecodingStats,
+    SlotWalStatus, SnapshotMetadata, SourceErrorKind, SourceMetadata, StallCause, StallOwner,
+    StreamedTransactions, StructuredLogger, TransactionBoundaryPolicy, TransactionMetadata,
+    TransformErrorPolicy, TransportConfig, ValidationError, ValidationErrorPolicy,
+    ValidationErrors, fingerprint_event_stable, fingerprint_event_transient, render_error_chain,
     write_runtime_metrics_prometheus,
 };
 #[cfg(feature = "metrics")]
@@ -117,10 +117,7 @@ pub use crate::core::{ROW_SHAPE_DIGEST_VERSION, RowShape, ShapeColumn};
 #[cfg(feature = "tls")]
 pub use crate::core::{RustlsClientConfig, rustls_client_config};
 pub use crate::ddl_capture::{
-    CapturedDdl, DdlDialect, DdlExtractor, DdlOperation, MysqlDdlExtractor, ParsedDdlStatement,
-    PostgresDdlExtractor, SchemaDiff, SchemaDiffOperation, SqlServerDdlExtractor,
-    extract_columns_from_create, extract_primary_keys, extract_qualified_name,
-    extract_qualified_name_with_default, normalize_identifier,
+    CapturedDdl, DdlDialect, DdlOperation, ParsedDdlStatement, SchemaDiff, SchemaDiffOperation,
 };
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver"))]
 pub use crate::source::IncrementalSnapshotConfig;
@@ -138,10 +135,8 @@ pub use crate::source::snowflake::{
 pub use crate::source::{
     BracketPosition, ChunkRow, ConnectorCapabilities, DatabaseAuthMode, HandoffResult,
     IncrementalSnapshotBackend, IncrementalSnapshotDriver, IncrementalSnapshotState,
-    IncrementalSnapshotTableState, SnapshotCheckpointHelper, SnapshotEnd, SnapshotOffsetKey,
-    SnapshotProgress, SnapshotProgressTracker, SnapshotRequest, SnapshotTable,
-    SnapshotTrackerConfig, SnapshotTrackerReport, SnapshotValidationResult, SnapshotValidator,
-    TableProgress, incremental_snapshot_state_from_offset,
+    IncrementalSnapshotTableState, SnapshotEnd, SnapshotOffsetKey, SnapshotRequest, SnapshotTable,
+    incremental_snapshot_state_from_offset,
 };
 #[cfg(feature = "mariadb")]
 pub use crate::source::{

@@ -37,7 +37,6 @@ pub struct DeliveryAccounting {
     pub terminal_status_other: u64,
     pub terminal_error_timeout: u64,
     pub terminal_error_other: u64,
-    pub dlq_written: u64,
 }
 
 pub struct HttpSink {
@@ -45,7 +44,6 @@ pub struct HttpSink {
     url: String,
     timeout: Duration,
     batch_max_events: usize,
-    batch_max_delay: Duration,
     max_pending_bytes: u64,
     max_retries: u32,
     backoff_initial: Duration,
@@ -180,7 +178,6 @@ impl HttpSink {
             url: config.url.clone(),
             timeout: Duration::from_millis(config.timeout_ms),
             batch_max_events: config.batch_max_events,
-            batch_max_delay: Duration::from_millis(config.batch_max_delay_ms),
             max_pending_bytes: config.max_pending_bytes,
             max_retries: config.max_retries,
             backoff_initial: Duration::from_millis(config.backoff_initial_ms),
@@ -473,7 +470,7 @@ impl HttpSink {
             let wait = wait.unwrap_or_default().max(self.next_backoff(attempt));
             // A wait past the budget is left to the runtime, which holds the batch.
             if attempt >= self.max_retries
-                || batch_start.elapsed() + wait > self.batch_retry_time_budget
+                || batch_start.elapsed().saturating_add(wait) > self.batch_retry_time_budget
             {
                 return Err(Failure::Other(error));
             }
@@ -610,11 +607,6 @@ impl HttpSink {
         self.pending_since = None;
     }
 
-    fn should_flush_pending_by_delay(&self) -> bool {
-        self.pending_since
-            .is_some_and(|started| started.elapsed() >= self.batch_max_delay)
-    }
-
     async fn enqueue_and_maybe_flush(&mut self, payload: Vec<u8>) -> rustcdc::core::Result<()> {
         let payload_len = payload.len() as u64;
         if payload_len > self.max_pending_bytes {
@@ -639,10 +631,7 @@ impl HttpSink {
         }
         self.pending.push(payload);
 
-        if self.isolate
-            || self.pending.len() >= self.batch_max_events
-            || self.should_flush_pending_by_delay()
-        {
+        if self.isolate || self.pending.len() >= self.batch_max_events {
             self.flush_pending().await?;
         }
 
@@ -657,13 +646,6 @@ impl HttpSink {
         let payload =
             serde_json::to_vec(event).map_err(|e| RtError::SerializationError(e.to_string()))?;
         self.enqueue_and_maybe_flush(payload).await
-    }
-
-    pub async fn send_json_bytes(&mut self, event_json: &[u8]) -> rustcdc::core::Result<()> {
-        if self.closed {
-            return Err(RtError::StateError("sink is closed".to_string()));
-        }
-        self.enqueue_and_maybe_flush(event_json.to_vec()).await
     }
 
     pub async fn send_json_vec(&mut self, event_json: Vec<u8>) -> rustcdc::core::Result<()> {
@@ -688,10 +670,6 @@ impl HttpSink {
 
     pub fn pending_bytes(&self) -> u64 {
         self.pending_bytes
-    }
-
-    pub fn flush_tick_interval(&self) -> std::time::Duration {
-        self.batch_max_delay
     }
 }
 
@@ -764,10 +742,6 @@ impl SinkAdapter for HttpSink {
     fn end_batch(&mut self) {
         self.in_batch = false;
         self.isolate = false;
-    }
-
-    fn flush_tick_interval(&self) -> Option<std::time::Duration> {
-        Some(self.batch_max_delay)
     }
 
     fn delivery_guarantee(&self) -> rustcdc::sink::SinkDeliveryGuarantee {
@@ -896,7 +870,6 @@ mod tests {
     fn config(url: &str, overrides: serde_json::Value) -> HttpSinkConfig {
         let mut config = json!({
             "url": url,
-            "batch_max_delay_ms": 60_000,
             "backoff_initial_ms": 1,
             "backoff_max_ms": 1,
             "max_retries": 0,
@@ -953,11 +926,8 @@ mod tests {
         loop {
             let result = crate::runtime::batch::process_batch_events(
                 &mut router,
-                events.clone(),
+                &events,
                 &transforms,
-                1,
-                100,
-                16,
                 5_000,
                 5_000,
                 dlq.as_ref(),
@@ -1063,6 +1033,22 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_secs(1));
     }
 
+    /// The value comes from the receiver, and may be any number. A wait nobody can sit out ends
+    /// the attempt, and the runtime, which holds the batch, decides when to try again.
+    #[tokio::test]
+    async fn a_retry_after_beyond_all_time_ends_the_attempt() {
+        let far = "503 Busy\r\nRetry-After: 18446744073709551615";
+        let (url, _) = respond(vec!["503 Busy\r\nRetry-After: 1", far]).await;
+        let (result, retries) = run(
+            &config(&url, json!({ "max_retries": 5 })),
+            vec![numbered(1)],
+            None,
+        )
+        .await;
+        result.expect("delivered by the next attempt");
+        assert_eq!(retries, 1);
+    }
+
     #[tokio::test]
     async fn retries_and_succeeds() {
         let statuses = Arc::new(Mutex::new(vec![500, 502, 200]));
@@ -1073,7 +1059,6 @@ mod tests {
             url,
             timeout_ms: 1000,
             batch_max_events: 64,
-            batch_max_delay_ms: 10,
             max_pending_bytes: 1024 * 1024,
             max_retries: 3,
             batch_retry_time_budget_ms: 30_000,
@@ -1148,7 +1133,6 @@ mod tests {
             url,
             timeout_ms: 1000,
             batch_max_events: 64,
-            batch_max_delay_ms: 10,
             max_pending_bytes: 1024 * 1024,
             max_retries: 3,
             batch_retry_time_budget_ms: 30_000,
@@ -1235,10 +1219,10 @@ mod tests {
         let url = spawn_http_server(statuses, captures.clone()).await;
 
         let mut cfg = signed_cfg(url, crate::webhook::WebhookSignatureScheme::HmacSha256);
-        // Long enough that the two attempts land in different seconds, so the timestamp
-        // genuinely differs rather than passing by accident.
-        cfg.backoff_initial_ms = 1_100;
-        cfg.backoff_max_ms = 1_100;
+        // More than a second even after the jitter takes a fifth, so the two attempts land in
+        // different seconds.
+        cfg.backoff_initial_ms = 1_400;
+        cfg.backoff_max_ms = 1_400;
 
         let mut sink = HttpSink::new(&cfg).expect("sink");
         sink.send(&sample_event()).await.expect("send");
@@ -1325,7 +1309,6 @@ mod tests {
             url,
             timeout_ms: 1000,
             batch_max_events: 2,
-            batch_max_delay_ms: 60_000,
             max_pending_bytes: 1024 * 1024,
             max_retries: 1,
             batch_retry_time_budget_ms: 30_000,
@@ -1375,7 +1358,6 @@ mod tests {
             url,
             timeout_ms: 1000,
             batch_max_events: 64,
-            batch_max_delay_ms: 60_000,
             max_pending_bytes: 1024 * 1024,
             max_retries: 0,
             batch_retry_time_budget_ms: 30_000,
@@ -1436,7 +1418,6 @@ mod tests {
             url,
             timeout_ms: 1000,
             batch_max_events: 64,
-            batch_max_delay_ms: 60_000,
             max_pending_bytes: 1,
             max_retries: 0,
             batch_retry_time_budget_ms: 30_000,
@@ -1478,7 +1459,6 @@ mod tests {
             url,
             timeout_ms: 1000,
             batch_max_events: 64,
-            batch_max_delay_ms: 10,
             max_pending_bytes: 1024 * 1024,
             max_retries: 0,
             batch_retry_time_budget_ms: 30_000,
@@ -1516,7 +1496,6 @@ mod tests {
             url: "http://example.com/events".to_string(),
             timeout_ms: 1000,
             batch_max_events: 64,
-            batch_max_delay_ms: 10,
             max_pending_bytes: 1024 * 1024,
             max_retries: 0,
             batch_retry_time_budget_ms: 30_000,
@@ -1546,7 +1525,6 @@ mod tests {
             url: "https://example.com/events".to_string(),
             timeout_ms: 1000,
             batch_max_events: 64,
-            batch_max_delay_ms: 10,
             max_pending_bytes: 1024 * 1024,
             max_retries: 0,
             batch_retry_time_budget_ms: 30_000,
@@ -1573,7 +1551,6 @@ mod tests {
             url: "https://example.com/events".to_string(),
             timeout_ms: 1000,
             batch_max_events: 64,
-            batch_max_delay_ms: 10,
             max_pending_bytes: 1024 * 1024,
             max_retries: 0,
             batch_retry_time_budget_ms: 30_000,

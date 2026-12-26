@@ -2,6 +2,9 @@
 title = "Reliability testing"
 description = "How rustcdc is tested for data loss and duplicates: recovery tests, fault injection, process-kill crash suites, sink conformance and measured latency."
 weight = 130
+
+[extra]
+seo_title = "How CDC reliability is tested"
 +++
 
 rustcdc is tested for lost and duplicated events by interrupting it, killing it, and resuming it against real
@@ -138,10 +141,10 @@ database or broker. On an Apple M-series machine with an SSD and one Tokio worke
 
 | Checkpoint store | Events per acknowledgement | Throughput |
 |---|---|---|
-| `InMemoryCheckpoint` | 1024 | ~1.33 M events/s |
-| `InMemoryCheckpoint` | 64 | ~1.17 M events/s |
-| `FileCheckpoint` | 1024 | ~90 K events/s |
-| `FileCheckpoint` | 64 | ~6.5 K events/s |
+| `InMemoryCheckpoint` | 1024 | ~1.42 M events/s |
+| `InMemoryCheckpoint` | 64 | ~1.36 M events/s |
+| `FileCheckpoint` | 1024 | ~63 K events/s |
+| `FileCheckpoint` | 64 | ~6 K events/s |
 
 A durable commit costs two `fsync` calls, so with a file checkpoint the number of events per acknowledgement decides the
 throughput. Measure on your own storage.
@@ -149,5 +152,5 @@ throughput. Measure on your own storage.
 ### What does the integration matrix prove?
 
 `bash scripts/run_full_integration_matrix_evidence.sh` runs the container suites for every database, the reliability
-suites and the latency gate, and writes `target/integration-full-matrix-evidence.txt`. A suite whose image could not be
-pulled is listed as skipped and fails the run. `ALLOW_IMAGE_PULL_SKIPS=1` accepts a partial run for local work.
+suites and the latency gate, and writes `target/integration-full-matrix-evidence.txt`. A suite whose image cannot be
+pulled fails, and so does the run.

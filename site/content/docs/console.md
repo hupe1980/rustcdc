@@ -2,6 +2,9 @@
 title = "Operator console"
 description = "The rustcdc operator console at /ui: pipeline health and who owns a stall, replication slot headroom, incremental snapshots, activity, shapes and lineage."
 weight = 65
+
+[extra]
+seo_title = "CDC pipeline console"
 +++
 
 The rustcdc console is a browser UI that `rustcdc run` serves on the admin listener at **`/ui`**
@@ -15,8 +18,8 @@ also runs incremental snapshots.
 
 ## Is the pipeline healthy? {#health}
 
-The Health view shows the verdict in one sentence, then events per second, the last batch, source lag and
-uptime. During a stall the sentence names the owner (source database, destination or rustcdc), what to do and
+The Health view shows the verdict in one sentence, then events per second, the last batch, the age of the last
+checkpoint and uptime. During a stall the sentence names the owner (source database, destination or rustcdc), what to do and
 whether a restart helps, and links the [runbook](@/docs/runbook.md).
 
 <picture>

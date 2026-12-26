@@ -36,7 +36,7 @@ pub(crate) fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<
     candidate.eq_ignore_ascii_case(prefix).then_some(rest)
 }
 
-pub(crate) fn parse_alter_clause(clause: &str) -> Option<SchemaDiffOperation> {
+pub(crate) fn parse_alter_clause(dialect: DdlDialect, clause: &str) -> Option<SchemaDiffOperation> {
     let trimmed = clause.trim();
     if trimmed.is_empty() {
         return None;
@@ -50,7 +50,7 @@ pub(crate) fn parse_alter_clause(clause: &str) -> Option<SchemaDiffOperation> {
                 clause: normalize_clause_for_diff(trimmed),
             });
         }
-        let column = parse_simple_column(raw)?;
+        let column = parse_simple_column(dialect, raw)?;
         return Some(SchemaDiffOperation::AddColumn { column });
     }
 
@@ -66,7 +66,7 @@ pub(crate) fn parse_alter_clause(clause: &str) -> Option<SchemaDiffOperation> {
         let name = raw
             .split_whitespace()
             .next()
-            .map(normalize_identifier)
+            .map(|name| normalize_identifier(dialect, name))
             .unwrap_or_default();
         if !name.is_empty() {
             return Some(SchemaDiffOperation::DropColumn { name });
@@ -77,8 +77,8 @@ pub(crate) fn parse_alter_clause(clause: &str) -> Option<SchemaDiffOperation> {
     if let Some(raw) = strip_prefix_ascii_ci(trimmed, "RENAME COLUMN ") {
         let raw = raw.trim_start();
         if let Some(to_pos) = find_ascii_ci(raw, " TO ") {
-            let from = normalize_identifier(raw[..to_pos].trim());
-            let to = normalize_identifier(raw[to_pos + 4..].trim());
+            let from = normalize_identifier(dialect, raw[..to_pos].trim());
+            let to = normalize_identifier(dialect, raw[to_pos + 4..].trim());
             if !from.is_empty() && !to.is_empty() {
                 return Some(SchemaDiffOperation::RenameColumn { from, to });
             }
@@ -295,36 +295,6 @@ pub(crate) fn strip_optional_keyword<'a>(input: &'a str, keyword: &str) -> &'a s
     }
 }
 
-/// Helper function to extract schema-qualified table name from a DDL statement.
-///
-/// Handles both quoted and unquoted identifiers across different databases.
-pub fn extract_qualified_name(sql: &str) -> Option<(String, String)> {
-    extract_qualified_name_with_default(sql, "public")
-}
-
-/// Extract schema-qualified table name and apply the given default schema.
-pub fn extract_qualified_name_with_default(
-    sql: &str,
-    default_schema: &str,
-) -> Option<(String, String)> {
-    let sql = sql.trim();
-
-    let (parts, _) = split_qualified_name(sql);
-    match parts.as_slice() {
-        [] => None,
-        [table] => Some((default_schema.to_string(), normalize_identifier(table))),
-        _ => {
-            let schema = normalize_identifier(&parts[parts.len() - 2]);
-            let table = normalize_identifier(&parts[parts.len() - 1]);
-            if schema.is_empty() || table.is_empty() {
-                None
-            } else {
-                Some((schema, table))
-            }
-        }
-    }
-}
-
 /// The dotted name at the start of `sql`, quoting kept, and what follows it. No parts when
 /// there is no name or one part of it is empty.
 pub(crate) fn split_qualified_name(sql: &str) -> (Vec<String>, &str) {
@@ -513,7 +483,7 @@ fn eat(input: &mut &str, keyword: &str) -> bool {
 ///
 /// `sql` has no comments ([`strip_comments`]). `None` for every other statement, temporary
 /// tables included: those are never captured.
-pub(crate) fn parse_table_statement(sql: &str) -> Option<TableStatement<'_>> {
+pub(crate) fn parse_table_statement(dialect: DdlDialect, sql: &str) -> Option<TableStatement<'_>> {
     let mut input = sql;
     let verb = if eat(&mut input, "CREATE") {
         if eat(&mut input, "OR") {
@@ -548,11 +518,11 @@ pub(crate) fn parse_table_statement(sql: &str) -> Option<TableStatement<'_>> {
     let mut tables = Vec::new();
     loop {
         let (parts, rest) = split_qualified_name(input);
-        let table = normalize_identifier(parts.last()?);
+        let table = normalize_identifier(dialect, parts.last()?);
         let schema = parts
             .len()
             .checked_sub(2)
-            .map(|index| normalize_identifier(&parts[index]));
+            .map(|index| normalize_identifier(dialect, &parts[index]));
         if table.is_empty() || schema.as_deref() == Some("") {
             return None;
         }
@@ -592,7 +562,7 @@ pub(crate) fn parse_table_statement(sql: &str) -> Option<TableStatement<'_>> {
 }
 
 /// Extract primary keys from a CREATE TABLE statement.
-pub fn extract_primary_keys(sql: &str) -> Vec<String> {
+pub(crate) fn extract_primary_keys(dialect: DdlDialect, sql: &str) -> Vec<String> {
     let Some(definitions) = first_parenthesised(sql) else {
         return Vec::new();
     };
@@ -609,50 +579,46 @@ pub fn extract_primary_keys(sql: &str) -> Vec<String> {
                 .unwrap_or_default()
                 .iter()
                 .filter_map(|column| extract_first_identifier(column))
-                .map(|(name, _)| normalize_identifier(&name))
+                .map(|(name, _)| normalize_identifier(dialect, &name))
                 .collect();
         }
         if let Some((name, _)) = extract_first_identifier(&clause) {
-            inline.push(normalize_identifier(&name));
+            inline.push(normalize_identifier(dialect, &name));
         }
     }
     inline
 }
 
-/// Helper to normalize SQL identifiers (remove quotes, lowercase if unquoted).
-pub fn normalize_identifier(ident: &str) -> String {
-    let trimmed = ident.trim().trim_end_matches([';', ',']);
-
-    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-        return trimmed[1..trimmed.len() - 1]
-            .replace("\"\"", "\"")
-            .to_lowercase();
+/// The name an identifier stands for: without quotes, and in the case the database keeps.
+///
+/// PostgreSQL folds an unquoted name to lower case. MySQL and SQL Server keep every name as it
+/// was written, and so do their change events.
+pub(crate) fn normalize_identifier(dialect: DdlDialect, ident: &str) -> String {
+    let ident = ident.trim().trim_end_matches([';', ',']);
+    for (open, close) in [('"', '"'), ('`', '`'), ('[', ']')] {
+        if let Some(name) = ident
+            .strip_prefix(open)
+            .and_then(|rest| rest.strip_suffix(close))
+        {
+            return name.replace(&format!("{close}{close}"), &close.to_string());
+        }
     }
-
-    if trimmed.starts_with('`') && trimmed.ends_with('`') && trimmed.len() >= 2 {
-        return trimmed[1..trimmed.len() - 1]
-            .replace("``", "`")
-            .to_lowercase();
+    if dialect == DdlDialect::Postgres {
+        ident.to_lowercase()
+    } else {
+        ident.to_string()
     }
-
-    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-        return trimmed[1..trimmed.len() - 1]
-            .replace("]]", "]")
-            .to_lowercase();
-    }
-
-    trimmed.to_lowercase()
 }
 
 /// Helper to extract column definitions from a CREATE TABLE statement.
-pub fn extract_columns_from_create(sql: &str) -> Vec<ColumnDef> {
+pub(crate) fn extract_columns_from_create(dialect: DdlDialect, sql: &str) -> Vec<ColumnDef> {
     let mut columns = Vec::new();
 
     if let Some(content) = first_parenthesised(sql) {
         for clause in split_sql_clauses(content) {
             let trimmed = clause.trim();
             if is_column_clause_candidate(trimmed)
-                && let Some(col) = parse_enhanced_column(trimmed)
+                && let Some(col) = parse_enhanced_column(dialect, trimmed)
             {
                 columns.push(col);
             }
@@ -662,7 +628,7 @@ pub fn extract_columns_from_create(sql: &str) -> Vec<ColumnDef> {
     columns
 }
 
-pub(crate) fn parse_simple_column(def: &str) -> Option<ColumnDef> {
+pub(crate) fn parse_simple_column(dialect: DdlDialect, def: &str) -> Option<ColumnDef> {
     let def = def.trim();
     let tokens: Vec<&str> = def.split_whitespace().collect();
 
@@ -670,7 +636,7 @@ pub(crate) fn parse_simple_column(def: &str) -> Option<ColumnDef> {
         return None;
     }
 
-    let name = normalize_identifier(tokens[0]);
+    let name = normalize_identifier(dialect, tokens[0]);
     let data_type = tokens[1]
         .trim_matches(|c: char| c == ';' || c == ',')
         .to_uppercase();
@@ -684,12 +650,12 @@ pub(crate) fn parse_simple_column(def: &str) -> Option<ColumnDef> {
     })
 }
 
-pub(crate) fn parse_enhanced_column(def: &str) -> Option<ColumnDef> {
+pub(crate) fn parse_enhanced_column(dialect: DdlDialect, def: &str) -> Option<ColumnDef> {
     let def = def.trim();
 
     // Extract column name (first quoted or unquoted token)
     let (name, rest) = extract_first_identifier(def)?;
-    let name = normalize_identifier(&name);
+    let name = normalize_identifier(dialect, &name);
 
     let upper_def = mask_quoted(def).to_ascii_uppercase();
 

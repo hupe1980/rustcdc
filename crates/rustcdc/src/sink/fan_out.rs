@@ -10,20 +10,44 @@ use crate::transform::Transform;
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
-/// Drive every `future` concurrently; return the first `Err` in **input
-/// position order** (not completion-time order), or `Ok(())` when all succeed.
-/// All futures run to completion regardless of individual failures — no future
-/// is cancelled when another returns an error.
-async fn join_first_err<I, F>(futures: I) -> Result<()>
+/// Drive every child's `future` concurrently and combine the failures with [`combine`].
+/// No future is cancelled when another returns an error.
+async fn join_all_children<F>(futures: impl IntoIterator<Item = (String, F)>) -> Result<()>
 where
-    I: IntoIterator<Item = F>,
     F: std::future::Future<Output = Result<()>>,
 {
-    join_all(futures)
-        .await
-        .into_iter()
-        .find(|r| r.is_err())
-        .unwrap_or(Ok(()))
+    let (children, futures): (Vec<_>, Vec<_>) = futures.into_iter().unzip();
+    let results = join_all(futures).await;
+    combine(
+        children
+            .into_iter()
+            .zip(results)
+            .filter_map(|(child, result)| result.err().map(|error| (child, error)))
+            .collect(),
+    )
+}
+
+/// One error for all failing children, each named.
+///
+/// A child that rejects the record does not decide while another failed for a different reason:
+/// the caller would set the record aside and never send it to the other child again. Only when
+/// every failing child rejects the record is the result the record's fault.
+fn combine(mut failures: Vec<(String, Error)>) -> Result<()> {
+    let named: Vec<_> = failures
+        .iter()
+        .map(|(child, error)| format!("{child}: {error}"))
+        .collect();
+    if failures.len() == 1 {
+        return Err(failures.remove(0).1.context(named.join("; ")));
+    }
+    let every_child_rejects = failures
+        .iter()
+        .all(|(_, error)| error.is_record_attributable());
+    if every_child_rejects && !failures.is_empty() {
+        return Err(Error::ValidationError(named));
+    }
+    failures.retain(|(_, error)| !error.is_record_attributable());
+    Error::aggregate(failures).map_err(|error| error.context(named.join("; ")))
 }
 
 // ─── FanOutSinkAdapter ────────────────────────────────────────────────────────
@@ -65,10 +89,12 @@ where
 /// ## Error semantics
 ///
 /// Even when one child returns an error, all remaining children still receive
-/// the call — no child is skipped or cancelled.  The caller receives the
-/// **first error by input position** (i.e., the error from the lowest-index
-/// failing child), not necessarily the one that failed first in wall-clock
-/// time.
+/// the call — no child is skipped or cancelled.  The caller receives one error
+/// naming every failing child, with the most severe [`kind`](Error::kind) among them.
+///
+/// It is [record-attributable](Error::is_record_attributable) only when every failing child
+/// rejects the record.  A child that is down while another rejects the record makes the error
+/// recoverable, so the retry reaches the child that was down.
 ///
 /// ## Delivery guarantee
 ///
@@ -228,10 +254,15 @@ impl SinkAdapter for FanOutSinkAdapter {
     /// is skipped.
     ///
     /// All children receive the event regardless of individual send failures.
-    /// Returns the first error by input position after all children complete.
+    /// Returns one error for all failing children after all complete.
     async fn send(&mut self, event: &Event) -> Result<()> {
         if self.transforms.iter().all(Option::is_none) {
-            return join_first_err(self.sinks.iter_mut().map(|s| s.send(event))).await;
+            return join_all_children(
+                self.sinks
+                    .iter_mut()
+                    .map(|s| (s.name().to_owned(), s.send(event))),
+            )
+            .await;
         }
         let mut copies: Vec<Option<Cow<'_, Event>>> = Vec::with_capacity(self.sinks.len());
         for (index, transform) in self.transforms.iter().enumerate() {
@@ -250,11 +281,14 @@ impl SinkAdapter for FanOutSinkAdapter {
                 }
             });
         }
-        join_first_err(
+        join_all_children(
             self.sinks
                 .iter_mut()
                 .zip(copies.iter())
-                .filter_map(|(sink, copy)| copy.as_deref().map(|event| sink.send(event))),
+                .filter_map(|(sink, copy)| {
+                    copy.as_deref()
+                        .map(|event| (sink.name().to_owned(), sink.send(event)))
+                }),
         )
         .await
     }
@@ -262,9 +296,14 @@ impl SinkAdapter for FanOutSinkAdapter {
     /// Flush every child sink **concurrently**.
     ///
     /// All children are flushed regardless of individual failures.
-    /// Returns the first error by input position after all children complete.
+    /// Returns one error for all failing children after all complete.
     async fn flush(&mut self) -> Result<()> {
-        join_first_err(self.sinks.iter_mut().map(|s| s.flush())).await
+        join_all_children(
+            self.sinks
+                .iter_mut()
+                .map(|s| (s.name().to_owned(), s.flush())),
+        )
+        .await
     }
 
     /// Close every child sink **concurrently**.
@@ -276,9 +315,14 @@ impl SinkAdapter for FanOutSinkAdapter {
     /// [`SinkAdapter::close_with_timeout`] on the `FanOutSinkAdapter` itself
     /// for a bounded shutdown deadline.
     ///
-    /// Returns the first error by input position after all children complete.
+    /// Returns one error for all failing children after all complete.
     async fn close(&mut self) -> Result<()> {
-        join_first_err(self.sinks.iter_mut().map(|s| s.close())).await
+        join_all_children(
+            self.sinks
+                .iter_mut()
+                .map(|s| (s.name().to_owned(), s.close())),
+        )
+        .await
     }
 
     // ── Delivery contract ─────────────────────────────────────────────────────
@@ -324,26 +368,28 @@ impl SinkAdapter for FanOutSinkAdapter {
         if any { Some(total) } else { None }
     }
 
-    /// Minimum flush tick interval across all children.
-    fn flush_tick_interval(&self) -> Option<std::time::Duration> {
-        self.sinks
-            .iter()
-            .filter_map(|s| s.flush_tick_interval())
-            .min()
-    }
-
     // ── Batches ───────────────────────────────────────────────────────────────
 
     /// Tell every child **concurrently**: a retry re-sends to all of them, not only to the
     /// one that failed.
     async fn begin_batch(&mut self) -> Result<()> {
-        join_first_err(self.sinks.iter_mut().map(|s| s.begin_batch())).await
+        join_all_children(
+            self.sinks
+                .iter_mut()
+                .map(|s| (s.name().to_owned(), s.begin_batch())),
+        )
+        .await
     }
 
     fn end_batch(&mut self) {
         for sink in &mut self.sinks {
             sink.end_batch();
         }
+    }
+
+    fn reshapes_events(&self) -> bool {
+        self.transforms.iter().any(Option::is_some)
+            || self.sinks.iter().any(SinkAdapter::reshapes_events)
     }
 
     // ── Checkpoint barriers ────────────────────────────────────────────────────
@@ -371,17 +417,27 @@ impl SinkAdapter for FanOutSinkAdapter {
     /// Commit the checkpoint barrier on every child **concurrently**.
     ///
     /// All children are committed regardless of individual failures.
-    /// Returns the first error encountered.
+    /// Returns one error for all failing children.
     async fn commit_checkpoint_barrier(&mut self) -> Result<()> {
-        join_first_err(self.sinks.iter_mut().map(|s| s.commit_checkpoint_barrier())).await
+        join_all_children(
+            self.sinks
+                .iter_mut()
+                .map(|s| (s.name().to_owned(), s.commit_checkpoint_barrier())),
+        )
+        .await
     }
 
     /// Abort the checkpoint barrier on every child **concurrently**.
     ///
     /// All children are aborted regardless of individual failures.
-    /// Returns the first error encountered.
+    /// Returns one error for all failing children.
     async fn abort_checkpoint_barrier(&mut self) -> Result<()> {
-        join_first_err(self.sinks.iter_mut().map(|s| s.abort_checkpoint_barrier())).await
+        join_all_children(
+            self.sinks
+                .iter_mut()
+                .map(|s| (s.name().to_owned(), s.abort_checkpoint_barrier())),
+        )
+        .await
     }
 
     // ── Connectivity validation ────────────────────────────────────────────────
@@ -390,9 +446,14 @@ impl SinkAdapter for FanOutSinkAdapter {
     ///
     /// All children are checked regardless of individual failures, so all
     /// connectivity problems are surfaced in a single startup pass.
-    /// Returns the first error encountered.
+    /// Returns one error for all failing children.
     async fn preflight_check(&mut self) -> Result<()> {
-        join_first_err(self.sinks.iter_mut().map(|s| s.preflight_check())).await
+        join_all_children(
+            self.sinks
+                .iter_mut()
+                .map(|s| (s.name().to_owned(), s.preflight_check())),
+        )
+        .await
     }
 }
 
@@ -516,6 +577,43 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct Fails(&'static str, fn() -> crate::core::Error);
+    impl SinkAdapter for Fails {
+        async fn send(&mut self, _event: &Event) -> crate::core::Result<()> {
+            Err((self.1)())
+        }
+        async fn flush(&mut self) -> crate::core::Result<()> {
+            Ok(())
+        }
+        async fn close(&mut self) -> crate::core::Result<()> {
+            Ok(())
+        }
+        fn name(&self) -> &str {
+            self.0
+        }
+    }
+
+    /// One child rejects the record and another is down. Reporting the first alone makes the
+    /// caller quarantine an event the second never got.
+    #[tokio::test]
+    async fn a_transient_failure_outranks_a_rejected_record() {
+        let mut fan = FanOutSinkAdapter::new(vec![
+            BoxedSink::new(Fails("strict", || {
+                crate::core::Error::ValidationError(vec!["bad row".into()])
+            })),
+            BoxedSink::new(Fails("down", || {
+                crate::core::Error::TimeoutError("no answer".into())
+            })),
+        ])
+        .expect("children");
+        let error = fan.send(&make_event("t")).await.expect_err("both fail");
+        assert!(error.is_recoverable(), "{error}");
+        assert!(!error.is_record_attributable(), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("strict") && text.contains("down"), "{text}");
+    }
+
     #[test]
     fn an_empty_child_list_is_a_configuration_error_not_a_panic() {
         // A fan-out with no children accepts every event and delivers none, while
@@ -635,6 +733,9 @@ mod tests {
         fn end_batch(&mut self) {
             self.0.lock().expect("lock").push("end_batch");
         }
+        fn reshapes_events(&self) -> bool {
+            true
+        }
         async fn begin_checkpoint_barrier(&mut self) -> crate::core::Result<()> {
             self.log("begin_checkpoint_barrier").await
         }
@@ -658,9 +759,6 @@ mod tests {
         }
         fn queue_depth(&self) -> Option<usize> {
             Some(7)
-        }
-        fn flush_tick_interval(&self) -> Option<std::time::Duration> {
-            Some(std::time::Duration::from_secs(7))
         }
         fn delivery_metrics(&self) -> Option<crate::sink::SinkDeliveryMetrics> {
             Some(crate::sink::SinkDeliveryMetrics {
@@ -701,17 +799,13 @@ mod tests {
                     .boxed(),
             };
             assert_eq!(sink.queue_depth(), Some(7), "{wrapper}");
-            assert_eq!(
-                sink.flush_tick_interval(),
-                Some(std::time::Duration::from_secs(7)),
-                "{wrapper}"
-            );
             assert_eq!(sink.delivery_metrics().expect(wrapper).events_sent, 7);
             assert_eq!(
                 sink.delivery_guarantee(),
                 crate::sink::SinkDeliveryGuarantee::EffectivelyOnce
             );
             assert!(sink.idempotent_delivery_capable(), "{wrapper}");
+            assert!(sink.reshapes_events(), "{wrapper}");
             assert!(sink.transactional_checkpoint_barrier_capable(), "{wrapper}");
 
             sink.preflight_check().await.expect("hook");

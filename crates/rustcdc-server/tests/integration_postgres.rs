@@ -228,7 +228,7 @@ require_primary = false
 host = "127.0.0.1"
 port = {HOST_PORT}
 user = "cdc_user"
-password = {{ env = "RUSTCDC_IT_PG_PASSWORD" }}
+password = {{ env = "IT_PG_PASSWORD" }}
 database = "cdc"
 replication_slot_name = "{slot}"
 publication_name = "cdc_pub"
@@ -252,7 +252,6 @@ dir = "{state}"
 
 [runtime]
 max_poll_wait_ms = 100
-sink_flush_interval_events = 1
 
 {admin}
 {extra}
@@ -265,7 +264,7 @@ sink_flush_interval_events = 1
                     // that an accepted signal always leaves a durable trace.
                     Some(port) => format!(
                         "[admin]\nenabled = true\nbind = \"127.0.0.1:{port}\"\n\
-                         write_token = {{ env = \"RUSTCDC_IT_ADMIN_TOKEN\" }}\n\
+                         write_token = {{ env = \"IT_ADMIN_TOKEN\" }}\n\
                          notification_log_file = \"{notifications}\"\n",
                         notifications = dir.path().join("notifications.jsonl").display(),
                     ),
@@ -289,8 +288,8 @@ sink_flush_interval_events = 1
         Command::new(env!("CARGO_BIN_EXE_rustcdc"))
             .args(["run", "--config-file"])
             .arg(&self.config)
-            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
-            .env("RUSTCDC_IT_ADMIN_TOKEN", ADMIN_TOKEN)
+            .env("IT_PG_PASSWORD", "cdc_pw")
+            .env("IT_ADMIN_TOKEN", ADMIN_TOKEN)
             .stdout(Stdio::null())
             // To a file rather than a pipe: a pipe nobody reads fills its buffer and
             // blocks the pipeline once it has logged 64 KiB, which would turn a
@@ -878,6 +877,95 @@ fn an_on_demand_snapshot_backfills_rows_the_stream_could_never_deliver() {
     stop_postgres();
 }
 
+/// Pause, resume and stop reach the running snapshot, and each ends in the state the API
+/// promised. A stopped snapshot ends `STOPPED` and leaves the rest of the table unread.
+#[test]
+fn snapshot_controls_act_on_the_running_snapshot_and_settle_in_their_own_state() {
+    const ROWS: usize = 200_000;
+    if !setup() {
+        return;
+    }
+    psql(&format!(
+        "INSERT INTO public.orders SELECT i, 'row' FROM generate_series(1000, {}) i;",
+        999 + ROWS
+    ));
+    let fixture = Fixture::with_extras(
+        "streaming_replication",
+        "it_snapshot_controls",
+        Extras {
+            admin_port: Some(18502),
+            toml: "\n[incremental_snapshot]\ntables = []\nchunk_size = 50\n".to_string(),
+        },
+    );
+    let child = fixture.spawn();
+    fixture.wait_for_admin(Duration::from_secs(60));
+    wait_for_slot_ready(
+        &fixture,
+        "it_snapshot_controls",
+        "streaming_replication",
+        Duration::from_secs(60),
+    );
+    let settle = |action: &str, expected: &str| {
+        let (status, body) = fixture.post_signal(serde_json::json!({
+            "signal_id": action,
+            "action_type": action,
+            "tables": (action == "execute_snapshot").then_some(["public.orders"]),
+        }));
+        assert!((200..300).contains(&status), "{action}: {status} {body}");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let log = std::fs::read_to_string(fixture.dir.path().join("notifications.jsonl"))
+                .unwrap_or_default();
+            let states: Vec<String> = log
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .map(|entry| entry["data"].clone())
+                .filter(|data| data["signal_id"] == action)
+                .map(|data| data["state"].as_str().unwrap_or_default().to_string())
+                .collect();
+            if states.iter().any(|state| state == expected) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{action} never reached {expected}: {states:#?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    settle("execute_snapshot", "IN_PROGRESS");
+    fixture.wait_for(1, Duration::from_secs(60));
+    settle("pause_snapshot", "PAUSED");
+    std::thread::sleep(Duration::from_secs(1));
+    let paused_at = fixture.captured().len();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        fixture.captured().len(),
+        paused_at,
+        "a paused snapshot reads nothing"
+    );
+    settle("resume_snapshot", "RESUMED");
+    fixture.wait_for(paused_at + 1, Duration::from_secs(60));
+    settle("stop_snapshot", "STOPPED");
+    std::thread::sleep(Duration::from_secs(1));
+    let stopped_at = fixture.captured().len();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        fixture.captured().len(),
+        stopped_at,
+        "a stopped snapshot reads nothing"
+    );
+    assert!(
+        stopped_at < ROWS,
+        "the snapshot was over before it was stopped"
+    );
+    shutdown(child);
+
+    drop(fixture);
+    stop_postgres();
+}
+
 /// A configured `table_conditions` filter also scopes an **on-demand** backfill.
 ///
 /// This is the property that lets `validate` accept a condition for a table absent from
@@ -1213,7 +1301,7 @@ dir = "{}"
             .args(args)
             .arg("--config-file")
             .arg(&a.config)
-            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+            .env("IT_PG_PASSWORD", "cdc_pw")
             .output()
             .unwrap()
     };
@@ -1230,6 +1318,28 @@ dir = "{}"
     assert!(init.status.success(), "{init:?}");
     assert!(!command(&["init-state", "--force"]).status.success());
     doctor("checkpoint_available", true);
+
+    // A start the source refuses must give the checkpoint back: the next start would otherwise
+    // wait for the lease to run out.
+    let mut refused = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+        .args(["run", "--config-file"])
+        .arg(&a.config)
+        .env("IT_PG_PASSWORD", "wrong")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while refused.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(60) {
+            shutdown(refused);
+            panic!("the start with a wrong password did not end");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!refused.wait().unwrap().success());
+    doctor("checkpoint_available", true);
+
     let first = a.spawn();
     wait_for_slot_ready(
         &a,
@@ -1273,7 +1383,7 @@ fn doctor_reports_independent_catalog_faults_without_provisioning() {
         let out = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
             .args(["doctor", "pipeline", "--json", "-c"])
             .arg(&fixture.config)
-            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+            .env("IT_PG_PASSWORD", "cdc_pw")
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -1331,7 +1441,7 @@ fn doctor_checks_the_slot_binding_and_observes_release() {
         let out = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
             .args(["doctor", "pipeline", "--json", "-c"])
             .arg(&fixture.config)
-            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+            .env("IT_PG_PASSWORD", "cdc_pw")
             .output()
             .unwrap();
         let expected_exit = if status == "pass" { 0 } else { 1 };
@@ -1430,7 +1540,7 @@ fn doctor_checks_publication_coverage_without_disclosing_peer_data() {
         let out = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
             .args(["doctor", "pipeline", "--json", "-c"])
             .arg(&fixture.config)
-            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+            .env("IT_PG_PASSWORD", "cdc_pw")
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -1458,7 +1568,7 @@ fn doctor_checks_publication_coverage_without_disclosing_peer_data() {
     let terminal = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
         .args(["doctor", "pipeline", "-c"])
         .arg(&fixture.config)
-        .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+        .env("IT_PG_PASSWORD", "cdc_pw")
         .output()
         .unwrap();
     let text = String::from_utf8(terminal.stdout).unwrap();
@@ -1545,7 +1655,7 @@ fn doctor_checks_startup_snapshot_coverage_in_configuration_order() {
             let out = cmd
                 .arg("-c")
                 .arg(&fixture.config)
-                .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+                .env("IT_PG_PASSWORD", "cdc_pw")
                 .output()
                 .unwrap();
             let text = String::from_utf8(out.stdout).unwrap();
@@ -1617,7 +1727,7 @@ sink="sentinel"
     let out = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
         .args(["doctor", "pipeline", "--json", "-c"])
         .arg(&fixture.config)
-        .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+        .env("IT_PG_PASSWORD", "cdc_pw")
         .output()
         .unwrap();
     stop_postgres();

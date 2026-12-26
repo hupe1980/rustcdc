@@ -1,5 +1,6 @@
 //! Canonical event envelope definitions and validation helpers.
 
+use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
@@ -241,6 +242,53 @@ pub struct TransactionMetadata {
     pub total_events: Option<u32>,
     /// Zero-based position of this event within the transaction.
     pub event_index: u32,
+    /// Where the change stands in its source's log; see [`LogOrder`].
+    ///
+    /// In-process only: it is not serialized, so a decoded event has none.
+    #[serde(skip)]
+    pub log_order: Option<LogOrder>,
+}
+
+/// Where a change stands in its source's log, reproduced by every replay of that change.
+///
+/// A sink that stores the order of the last change it holds can drop replayed changes at or
+/// before it. [`SourceMetadata::offset`] cannot do that: it is not unique, and not monotone
+/// across transactions.
+///
+/// Two orders compare only within one `scope`: one log of one server, read under one capture
+/// filter. After a failover or a filter change `partial_cmp` answers `None`, and nothing may be
+/// dropped.
+///
+/// A source leaves it out where it cannot promise all of that: on snapshot rows, on
+/// schema changes (a replay need not repeat them) and on messages outside a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LogOrder {
+    scope: u64,
+    key: [u64; 4],
+}
+
+impl LogOrder {
+    /// The change at `key` in the log `scope` names. `key` must grow with every change of the
+    /// scope and be the same whenever the change is read again.
+    pub const fn new(scope: u64, key: [u64; 4]) -> Self {
+        Self { scope, key }
+    }
+
+    /// The log this order counts in.
+    pub const fn scope(&self) -> u64 {
+        self.scope
+    }
+
+    /// The position within the scope.
+    pub const fn key(&self) -> [u64; 4] {
+        self.key
+    }
+}
+
+impl PartialOrd for LogOrder {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        (self.scope == other.scope).then(|| self.key.cmp(&other.key))
+    }
 }
 
 /// Validation error describing a broken contract in an event.
@@ -849,9 +897,9 @@ pub enum NoRowWrite {
     MissingPrimaryKey,
 }
 
-/// The only row write that is correct for a given [`Event`].
+/// A row write that is correct for a given [`Event`].
 ///
-/// Obtain one with [`Event::row_write`]. The point of this type is that the
+/// Obtain them with [`Event::row_writes`]. The point of this type is that the
 /// data-corrupting write is not expressible: when a payload is incomplete you get
 /// [`RowWrite::Merge`], which hands you *only* the columns that are actually present,
 /// so there is nothing to accidentally write `NULL` from.
@@ -869,7 +917,7 @@ pub enum RowWrite<'a> {
         /// Primary-key columns and values, when the event declares a key.
         key: Option<serde_json::Value>,
         /// The complete row.
-        row: &'a serde_json::Value,
+        row: Cow<'a, serde_json::Value>,
     },
     /// The payload is **incomplete**. Write only `columns`, and leave every other column
     /// in the target row untouched.
@@ -898,6 +946,13 @@ pub enum RowWrite<'a> {
         /// Why.
         reason: NoRowWrite,
     },
+}
+
+/// What [`Event::key_change`] found.
+#[derive(Debug)]
+pub(crate) struct KeyChange<'a> {
+    pub(crate) old_key: serde_json::Value,
+    pub(crate) row: Cow<'a, serde_json::Value>,
 }
 
 impl RowWrite<'_> {
@@ -935,25 +990,56 @@ impl Default for Event {
     }
 }
 
+/// The length of `value` as compact JSON, or a little more: every string byte that JSON
+/// escapes counts as the longest escape, and a float as the longest one.
+fn json_len(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+
+    fn string_len(text: &str) -> usize {
+        let escapes = text
+            .bytes()
+            .map(|byte| match byte {
+                b'"' | b'\\' => 1,
+                0..0x20 => 5,
+                _ => 0,
+            })
+            .sum::<usize>();
+        text.len() + 2 + escapes
+    }
+    fn digits(value: u64) -> usize {
+        value.checked_ilog10().map_or(1, |log| log as usize + 1)
+    }
+
+    match value {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(number) => match (number.as_u64(), number.as_i64()) {
+            (Some(value), _) => digits(value),
+            (None, Some(value)) => 1 + digits(value.unsigned_abs()),
+            (None, None) => 25,
+        },
+        Value::String(text) => string_len(text),
+        // Brackets, and a separator behind every member.
+        Value::Array(items) => 2 + items.iter().map(|item| json_len(item) + 1).sum::<usize>(),
+        Value::Object(members) => {
+            2 + members
+                .iter()
+                .map(|(key, value)| string_len(key) + 1 + json_len(value) + 1)
+                .sum::<usize>()
+        }
+    }
+}
+
 impl Event {
     /// Approximate serialized size of the event: the runtime's `max_event_bytes` and a
     /// source's transaction buffer both measure with it, so the two limits agree.
     ///
-    /// Uses the JSON payload sizes plus the fixed-ish envelope overhead rather than
-    /// serializing the whole event: this runs per event on the poll path, and an exact
-    /// figure would mean paying a full `serde_json::to_vec` for a number used only to
-    /// decide where to cut the batch. Overestimating slightly is the safe direction for a
-    /// downstream size limit. It is not the event's size in memory, which is larger.
+    /// Adds up lengths instead of serializing, because it runs for every event on the poll
+    /// path. Rounds up where it is not exact, the safe direction for a downstream size limit.
+    /// It is not the event's size in memory, which is larger.
     pub(crate) fn estimated_serialized_bytes(&self) -> usize {
         fn payload_len(value: Option<&serde_json::Value>) -> usize {
-            value.map_or(0, |value| match value {
-                serde_json::Value::Null => 4,
-                serde_json::Value::Bool(_) => 5,
-                serde_json::Value::Number(n) => n.to_string().len(),
-                serde_json::Value::String(s) => s.len() + 2,
-                // Objects and arrays dominate real payloads; serialize only these.
-                other => serde_json::to_string(other).map_or(0, |s| s.len()),
-            })
+            value.map_or(0, json_len)
         }
 
         payload_len(self.before.row())
@@ -970,7 +1056,7 @@ impl Event {
             + 128
     }
 
-    /// The one row write that is correct for this event.
+    /// The row writes that are correct for this event, in the order to apply them.
     ///
     /// Prefer this over reading [`Event::after`] directly in a sink. It folds
     /// [`Event::unavailable_columns`] and the primary key into a single decision, so the
@@ -978,22 +1064,51 @@ impl Event {
     /// columns, writing `NULL` over values that never changed — cannot be written by
     /// accident.
     ///
+    /// One write, except for an update that changes the primary key: its old row is deleted
+    /// first, then the new one written. Apply both in one transaction where the destination has
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ValidationError`](crate::core::Error::ValidationError) when an update changes the
+    /// key and lacks the value of a column: the old row, which has to go, holds its only copy.
+    ///
     /// ```
     /// use rustcdc::core::{Event, Operation, RowWrite};
     /// use serde_json::json;
     ///
-    /// # fn sink(event: &Event) {
-    /// match event.row_write() {
-    ///     RowWrite::Replace { key, row } => { /* write every column */ }
-    ///     RowWrite::Merge { key, columns, .. } => { /* UPDATE SET only `columns` */ }
-    ///     RowWrite::Delete { key } => { /* delete by key */ }
-    ///     RowWrite::Truncate => { /* clear the table */ }
-    ///     RowWrite::None { reason } => { /* DDL, or no addressable row */ }
-    ///     _ => {}
+    /// # fn sink(event: &Event) -> rustcdc::Result<()> {
+    /// for write in event.row_writes()? {
+    ///     match write {
+    ///         RowWrite::Replace { key, row } => { /* write every column */ }
+    ///         RowWrite::Merge { key, columns, .. } => { /* UPDATE SET only `columns` */ }
+    ///         RowWrite::Delete { key } => { /* delete by key */ }
+    ///         RowWrite::Truncate => { /* clear the table */ }
+    ///         RowWrite::None { reason } => { /* DDL, or no addressable row */ }
+    ///         _ => {}
+    ///     }
     /// }
+    /// # Ok(())
     /// # }
     /// ```
-    pub fn row_write(&self) -> RowWrite<'_> {
+    pub fn row_writes(&self) -> Result<impl Iterator<Item = RowWrite<'_>>> {
+        let (old, new) = match self.key_change()? {
+            Some(change) => (
+                Some(RowWrite::Delete {
+                    key: change.old_key,
+                }),
+                RowWrite::Replace {
+                    key: self.primary_key_values(),
+                    row: change.row,
+                },
+            ),
+            None => (None, self.row_write()),
+        };
+        Ok(old.into_iter().chain(std::iter::once(new)))
+    }
+
+    /// The write under the event's current key alone.
+    fn row_write(&self) -> RowWrite<'_> {
         match self.op {
             Operation::Truncate => RowWrite::Truncate,
             // A logical decoding message names no row, in the same way a DDL event does:
@@ -1020,7 +1135,7 @@ impl Event {
                 if self.unavailable_columns.is_empty() {
                     return RowWrite::Replace {
                         key: self.primary_key_values(),
-                        row,
+                        row: Cow::Borrowed(row),
                     };
                 }
                 match self.primary_key_values() {
@@ -1035,6 +1150,58 @@ impl Event {
                 }
             }
         }
+    }
+
+    /// The old key and the complete new row of an update that changes the primary key.
+    ///
+    /// The key counts as changed only when both images carry every key column and one differs:
+    /// an image that does not carry the key cannot say it moved.
+    ///
+    /// An unavailable column did not change, so a complete old row supplies its value. Without
+    /// one the event is refused: removing the old row would lose it.
+    pub(crate) fn key_change(&self) -> Result<Option<KeyChange<'_>>> {
+        let (Operation::Update, Some(keys)) = (self.op, self.primary_key.as_deref()) else {
+            return Ok(None);
+        };
+        let (Some(before), Some(row)) = (self.before.row(), self.after.as_ref()) else {
+            return Ok(None);
+        };
+        let mut changed = false;
+        for key in keys {
+            let (Some(old), Some(new)) = (before.get(key), row.get(key)) else {
+                return Ok(None);
+            };
+            changed |= old != new;
+        }
+        if !changed {
+            return Ok(None);
+        }
+        let mut row = Cow::Borrowed(row);
+        for column in &self.unavailable_columns {
+            let value = self
+                .before
+                .full_row()
+                .filter(|_| !self.before.unavailable_columns().contains(column))
+                .and_then(|before| before.get(column));
+            let (Some(value), Some(row)) = (value, row.to_mut().as_object_mut()) else {
+                return Err(crate::core::Error::ValidationError(vec![format!(
+                    "an update changes the primary key of table '{}' and the source did not send \
+                     column '{column}': only the row under the old key has its value, and that \
+                     row has to be removed. Set REPLICA IDENTITY FULL on the table, so that \
+                     updates carry it",
+                    self.qualified_table_name()
+                )]));
+            };
+            row.insert(column.clone(), value.clone());
+        }
+        Ok(Some(KeyChange {
+            old_key: serde_json::Value::Object(
+                keys.iter()
+                    .map(|key| (key.clone(), before[key].clone()))
+                    .collect(),
+            ),
+            row,
+        }))
     }
 
     /// `true` when `after` holds every column of the row.
@@ -1474,6 +1641,28 @@ impl Event {
 
 #[cfg(test)]
 mod tests {
+    /// Never below the real length, which a downstream size limit relies on, and close to it.
+    #[test]
+    fn the_estimated_json_length_covers_the_real_one() {
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!([true, false, null, [], {}]),
+            serde_json::json!([0, 9, 10, 99, 100, u64::MAX, -1, -10, i64::MIN]),
+            serde_json::json!([0.1, -1.5e-300, f64::MAX, f64::MIN_POSITIVE, -5e-324]),
+            serde_json::json!({"id": 7, "name": "Zoë \u{1F600}", "nested": {"a": [1, "b"]}}),
+            serde_json::json!("quote \" slash \\ tab \t line \n nul \u{0} esc \u{1b} del \u{7f}"),
+        ] {
+            let real = serde_json::to_string(&value).unwrap().len();
+            let estimate = super::json_len(&value);
+            assert!(estimate >= real, "{estimate} < {real} for {value}");
+            let slack = 32 + real / 2 + if value.is_array() { 25 * 5 } else { 0 };
+            assert!(
+                estimate <= real + slack,
+                "{estimate} for {real} bytes of {value}"
+            );
+        }
+    }
+
     use crate::core::BeforeImage;
     use serde_json::json;
 
@@ -1483,6 +1672,18 @@ mod tests {
         EVENT_ENVELOPE_VERSION, Event, NoRowWrite, Operation, RowWrite, SnapshotMetadata,
         SourceMetadata, TransactionMetadata,
     };
+
+    /// The writes of an event that has them.
+    fn writes(event: &Event) -> Vec<RowWrite<'_>> {
+        event.row_writes().expect("writes").collect()
+    }
+
+    /// The only write of an event.
+    fn write(event: &Event) -> RowWrite<'_> {
+        let mut writes = writes(event);
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        writes.remove(0)
+    }
 
     fn valid_event() -> Event {
         Event {
@@ -1507,6 +1708,7 @@ mod tests {
                 tx_id: 42,
                 total_events: Some(2),
                 event_index: 0,
+                log_order: None,
             }),
             envelope_version: EVENT_ENVELOPE_VERSION,
             shape: None,
@@ -1629,6 +1831,7 @@ mod tests {
             tx_id: 9,
             total_events: Some(0),
             event_index: 0,
+            log_order: None,
         });
         let errors = event.validate().unwrap_err();
         assert!(
@@ -1641,6 +1844,7 @@ mod tests {
             tx_id: 9,
             total_events: Some(2),
             event_index: 2,
+            log_order: None,
         });
         let errors = event.validate().unwrap_err();
         assert!(
@@ -1793,7 +1997,7 @@ mod tests {
             .validate()
             .expect("this is a well-formed partial payload");
 
-        match event.row_write() {
+        match write(&event) {
             RowWrite::Merge {
                 key,
                 columns,
@@ -1809,7 +2013,7 @@ mod tests {
             }
             other => panic!("a partial payload must never produce a full-row write: {other:?}"),
         }
-        assert!(event.row_write().is_partial());
+        assert!(write(&event).is_partial());
         assert!(!event.has_complete_after_image());
     }
 
@@ -1820,14 +2024,14 @@ mod tests {
         event.primary_key = Some(vec!["id".into()]);
         event.after = Some(json!({"id": 1, "title": "t", "body": "b"}));
 
-        match event.row_write() {
+        match write(&event) {
             RowWrite::Replace { key, row } => {
                 assert_eq!(key, Some(json!({"id": 1})));
-                assert_eq!(row, &json!({"id": 1, "title": "t", "body": "b"}));
+                assert_eq!(*row, json!({"id": 1, "title": "t", "body": "b"}));
             }
             other => panic!("expected a full-row write, got {other:?}"),
         }
-        assert!(!event.row_write().is_partial());
+        assert!(!write(&event).is_partial());
         assert!(event.has_complete_after_image());
     }
 
@@ -1841,11 +2045,59 @@ mod tests {
         event.unavailable_columns = vec!["body".into()];
 
         assert_eq!(
-            event.row_write(),
+            write(&event),
             RowWrite::None {
                 reason: NoRowWrite::MissingPrimaryKey
             }
         );
+    }
+
+    #[test]
+    fn a_key_change_removes_the_old_row() {
+        let mut event = valid_event();
+        event.op = Operation::Update;
+        event.primary_key = Some(vec!["id".into()]);
+        event.before = BeforeImage::full(json!({"id": 1, "name": "alice", "doc": "large"}));
+        event.after = Some(json!({"id": 2, "name": "alice"}));
+        event.unavailable_columns = vec!["doc".into()];
+        let row = json!({"id": 2, "name": "alice", "doc": "large"});
+        assert_eq!(
+            writes(&event),
+            [
+                RowWrite::Delete {
+                    key: json!({"id": 1})
+                },
+                RowWrite::Replace {
+                    key: Some(json!({"id": 2})),
+                    row: std::borrow::Cow::Borrowed(&row),
+                },
+            ]
+        );
+    }
+
+    /// Only the old row downstream has the column; deleting it would lose the value.
+    #[test]
+    fn a_key_change_without_a_column_value_is_the_records_error() {
+        let mut event = valid_event();
+        event.op = Operation::Update;
+        event.primary_key = Some(vec!["id".into()]);
+        event.after = Some(json!({"id": 2, "name": "alice"}));
+        event.unavailable_columns = vec!["doc".into()];
+        for before in [
+            BeforeImage::KeyOnly {
+                key: json!({"id": 1}),
+            },
+            BeforeImage::full_with_holes(json!({"id": 1, "name": "alice"}), ["doc"]),
+        ] {
+            event.before = before;
+            let error = event.row_writes().err().expect("must be refused");
+            assert!(error.is_record_attributable(), "{error}");
+            let text = error.to_string();
+            assert!(
+                text.contains("'doc'") && text.contains("REPLICA IDENTITY FULL"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -1856,7 +2108,7 @@ mod tests {
         delete.after = None;
         delete.before = BeforeImage::full(json!({"id": 7}));
         assert_eq!(
-            delete.row_write(),
+            write(&delete),
             RowWrite::Delete {
                 key: json!({"id": 7})
             }
@@ -1865,13 +2117,13 @@ mod tests {
         let mut truncate = valid_event();
         truncate.op = Operation::Truncate;
         truncate.after = None;
-        assert_eq!(truncate.row_write(), RowWrite::Truncate);
+        assert_eq!(write(&truncate), RowWrite::Truncate);
 
         let mut ddl = valid_event();
         ddl.op = Operation::SchemaChange;
         ddl.after = None;
         assert_eq!(
-            ddl.row_write(),
+            write(&ddl),
             RowWrite::None {
                 reason: NoRowWrite::SchemaChange
             }
@@ -1988,7 +2240,7 @@ mod tests {
             ..Event::default()
         };
         assert_eq!(
-            delete.row_write(),
+            write(&delete),
             RowWrite::None {
                 reason: NoRowWrite::MissingPrimaryKey
             },
@@ -2003,7 +2255,7 @@ mod tests {
             primary_key: Some(vec!["tenant_id".into(), "user_id".into()]),
             ..Event::default()
         };
-        match insert.row_write() {
+        match write(&insert) {
             RowWrite::Replace { key, .. } => assert!(
                 key.is_none(),
                 "a truncated composite key must not be offered as a write key"
@@ -2174,6 +2426,7 @@ impl TransactionMetadata {
             tx_id,
             total_events,
             event_index,
+            log_order: None,
         }
     }
 }

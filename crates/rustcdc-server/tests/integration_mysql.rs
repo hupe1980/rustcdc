@@ -197,7 +197,7 @@ require_primary = false
 host = "127.0.0.1"
 port = {HOST_PORT}
 user = "cdc_user"
-password = {{ env = "RUSTCDC_IT_MYSQL_PASSWORD" }}
+password = {{ env = "IT_MYSQL_PASSWORD" }}
 database = "{DATABASE}"
 server_id = {server_id}
 gtid_mode_enabled = {gtid}
@@ -220,7 +220,6 @@ dir = "{state}"
 
 [runtime]
 max_poll_wait_ms = 100
-sink_flush_interval_events = 1
 
 [admin]
 enabled = false
@@ -243,7 +242,7 @@ enabled = false
         Command::new(env!("CARGO_BIN_EXE_rustcdc"))
             .args(["run", "--config-file"])
             .arg(&self.config)
-            .env("RUSTCDC_IT_MYSQL_PASSWORD", CDC_PASSWORD)
+            .env("IT_MYSQL_PASSWORD", CDC_PASSWORD)
             .stdout(Stdio::null())
             // A file, not a pipe: a pipe nobody reads blocks the pipeline once it has
             // logged 64 KiB, turning a diagnostic into a hang.

@@ -1,7 +1,7 @@
 //! What a configured transform rule does to real events, driven from TOML through
 //! `TransformPipeline` as `rustcdc run` drives it.
 
-use rustcdc::core::{BeforeImage, Event, Operation, RowWrite, SourceMetadata};
+use rustcdc::core::{BeforeImage, Event, Operation, SourceMetadata};
 use rustcdc_server::config::schema::{PipelineConfig, TransformRuntimeConfig};
 use rustcdc_server::pipeline::transform::TransformPipeline;
 use serde_json::{Value, json};
@@ -42,10 +42,11 @@ fn customer(op: Operation) -> Event {
 
 async fn kept(pipeline: &TransformPipeline, event: Event) -> Event {
     pipeline
-        .apply(event)
+        .apply(&event)
         .await
         .expect("the rules accept the event")
         .expect("the event is kept")
+        .into_owned()
 }
 
 /// The masking example in the published docs, exactly as a reader copies it.
@@ -94,10 +95,8 @@ async fn when_and_filter_match_tables_by_the_same_glob_as_routes() {
             "[[pipeline.transforms]]\nname = \"f\"\n[[pipeline.transforms.actions]]\n\
              type = \"filter\"\ninclude_tables = [\"{pattern}\"]\n"
         ));
-        let out = filter
-            .apply(customer(Operation::Insert))
-            .await
-            .expect("filter");
+        let arrived = customer(Operation::Insert);
+        let out = filter.apply(&arrived).await.expect("filter");
         assert_eq!(out.is_some(), keeps_customers, "filter {pattern}");
 
         let when = rules_from(&format!(
@@ -203,7 +202,7 @@ async fn a_rule_that_destroys_the_key_is_refused_by_name() {
         ));
         for op in [Operation::Insert, Operation::Read, Operation::Delete] {
             let error = pipeline
-                .apply(customer(op))
+                .apply(&customer(op))
                 .await
                 .expect_err("the key no longer identifies the row");
             let text = error.to_string();
@@ -308,9 +307,9 @@ async fn copying_an_unavailable_column_leaves_the_copy_unavailable() {
 
     assert_eq!(out.unavailable_columns, ["body_v2"]);
     assert!(
-        matches!(out.row_write(), RowWrite::Merge { .. }),
+        out.row_writes().unwrap().any(|write| write.is_partial()),
         "a sink told to replace the row would write NULL over body_v2: {:?}",
-        out.row_write()
+        out.after
     );
 }
 

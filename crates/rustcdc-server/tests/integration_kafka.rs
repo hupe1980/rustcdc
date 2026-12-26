@@ -264,6 +264,10 @@ fn wait_for_broker(broker: Broker) {
 /// One partition, because two of these tests assert global ordering, and Kafka only orders
 /// within a partition. A multi-partition ordering assertion would be wrong, not strict.
 fn create_topic(topic: &str) {
+    create_topic_with(topic, &[]);
+}
+
+fn create_topic_with(topic: &str, configs: &[(&str, &str)]) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -281,7 +285,10 @@ fn create_topic(topic: &str) {
 
         let results = admin
             .create_topics(
-                vec![krafka::admin::NewTopic::new(topic, 1, 1).expect("valid topic spec")],
+                vec![configs.iter().fold(
+                    krafka::admin::NewTopic::new(topic, 1, 1).expect("valid topic spec"),
+                    |topic, (key, value)| topic.with_config(*key, *value),
+                )],
                 krafka::admin::CreateTopicsOptions::default().timeout(Duration::from_secs(20)),
             )
             .await
@@ -345,7 +352,8 @@ fn sample_event(id: u64) -> Event {
         .build()
 }
 
-/// Read committed data in partition order.
+/// Read committed data in partition order: at least `expected` records, then whatever follows
+/// within one more poll, so that a record too many is seen.
 fn read_back(topic: &str, expected: usize) -> Vec<bytes::Bytes> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -357,7 +365,8 @@ fn read_back(topic: &str, expected: usize) -> Vec<bytes::Bytes> {
             .connect()
             .await
             .expect("kafka should connect")
-            .consumer(format!("rustcdc-readback-{topic}"))
+            // A group of its own for every call: a second read starts at the beginning again.
+            .consumer(format!("rustcdc-readback-{topic}-{}", uuid::Uuid::new_v4()))
             .isolation_level(krafka::consumer::IsolationLevel::ReadCommitted)
             .auto_offset_reset(krafka::consumer::AutoOffsetReset::Earliest)
             .build()
@@ -382,7 +391,7 @@ fn read_back(topic: &str, expected: usize) -> Vec<bytes::Bytes> {
 
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut values = Vec::new();
-        while values.len() < expected && Instant::now() < deadline {
+        while Instant::now() < deadline {
             // `subscribe` returns before the group is joined, so the coordinator lookup
             // the comment above describes can surface here instead, as a retriable error.
             let records = match consumer.poll(Duration::from_millis(500)).await {
@@ -393,6 +402,9 @@ fn read_back(topic: &str, expected: usize) -> Vec<bytes::Bytes> {
                 }
                 Err(error) => panic!("poll failed: {error}"),
             };
+            if values.len() >= expected && records.is_empty() {
+                break;
+            }
             for record in records {
                 if let Some(value) = record.value {
                     values.push(value);
@@ -408,11 +420,78 @@ fn kafka_sink_config(topic: &str) -> rustcdc_server::config::schema::SinkConfig 
         "type": "kafka",
         "brokers": bootstrap(),
         "topic": topic,
-        // Flush per event so an assertion failure points at delivery rather than at
-        // buffering, and so the test does not depend on a linger timer.
-        "linger_ms": 0,
     }))
     .expect("kafka sink config")
+}
+
+/// A PostgreSQL server of its own, removed with the test.
+struct Postgres {
+    container: String,
+    port: u16,
+}
+
+impl Drop for Postgres {
+    fn drop(&mut self) {
+        let _ = docker(&["rm", "-f", &self.container]);
+    }
+}
+
+impl Postgres {
+    fn start() -> Self {
+        let image = format!("postgres:{}", matrix::full(matrix::Engine::Postgres));
+        let started = docker(&[
+            "run",
+            "--rm",
+            "-d",
+            "-p",
+            "127.0.0.1::5432",
+            "-e",
+            "POSTGRES_PASSWORD=fixture",
+            &image,
+            "-c",
+            "wal_level=logical",
+        ]);
+        assert!(started.status.success(), "{started:?}");
+        let mut db = Self {
+            container: String::from_utf8(started.stdout).unwrap().trim().to_owned(),
+            port: 0,
+        };
+        let port = docker(&["port", &db.container, "5432/tcp"]).stdout;
+        let port = String::from_utf8(port).unwrap();
+        db.port = port.trim().rsplit(':').next().unwrap().parse().unwrap();
+        let start = Instant::now();
+        while !db.sql("SELECT 1").status.success() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        db
+    }
+
+    fn sql(&self, query: &str) -> std::process::Output {
+        docker(&[
+            "exec",
+            &self.container,
+            "psql",
+            "-h",
+            "127.0.0.1",
+            "-U",
+            "postgres",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-Atc",
+            query,
+        ])
+    }
+
+    fn insert(&self, ids: std::ops::RangeInclusive<u64>) {
+        let query = format!(
+            "INSERT INTO orders SELECT * FROM generate_series({}, {})",
+            ids.start(),
+            ids.end()
+        );
+        let out = self.sql(&query);
+        assert!(out.status.success(), "{out:?}");
+    }
 }
 
 /// One container for the whole suite, started on first use.
@@ -499,7 +578,7 @@ fn the_kafka_sink_delivers_events_in_order_through_the_router() {
     });
 }
 
-/// Force a window wait, abort with outstanding responses, then commit a marker
+/// Abort with outstanding responses, then commit a marker
 /// on the same partition. The marker proves the reader crossed the aborted range.
 #[test]
 fn an_aborted_window_cannot_leak_into_the_next_commit() {
@@ -512,7 +591,8 @@ fn an_aborted_window_cannot_leak_into_the_next_commit() {
             "topic": topic,
             "delivery_mode": "transactional",
             "transactional_id": topic,
-            "max_pipelined_sends": 2
+            // One record a request, so some of the window has reached the log.
+            "batch_size": 1
         }))
         .unwrap();
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -537,6 +617,52 @@ fn an_aborted_window_cannot_leak_into_the_next_commit() {
         assert_eq!(values.len(), 1);
         let marker: serde_json::Value = serde_json::from_slice(&values[0]).unwrap();
         assert_eq!(marker["after"]["id"], 5);
+    });
+}
+
+/// A topic that accepts far less than `batch_size` receives every row once and in order.
+#[test]
+fn a_topic_with_a_small_message_limit_receives_the_batch_in_parts() {
+    with_broker(|broker| {
+        for mode in ["at_least_once_idempotent", "transactional"] {
+            let topic = format!("cdc-small-limit-{mode}-{}", broker.label());
+            create_topic_with(&topic, &[("max.message.bytes", "20000")]);
+            let mut config = serde_json::json!({
+                "type": "kafka",
+                "brokers": bootstrap(),
+                "topic": topic,
+                "delivery_mode": mode,
+                "compression": "none"
+            });
+            if mode == "transactional" {
+                config["transactional_id"] = topic.clone().into();
+            }
+            const COUNT: u64 = 500;
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let binding = rustcdc_server::sink::build_binding(
+                    &serde_json::from_value(config).unwrap(),
+                    &rustcdc_server::sink::SinkBuildContext::new(1 << 20),
+                )
+                .await
+                .unwrap();
+                let mut router = rustcdc_server::pipeline::router::single(binding);
+                router.begin_checkpoint_barrier().await.unwrap();
+                for id in 0..COUNT {
+                    router.send(&sample_event(id)).await.unwrap();
+                }
+                router.flush().await.unwrap();
+                router.commit_checkpoint_barrier().await.unwrap();
+                router.close().await.unwrap();
+            });
+            let ids: Vec<u64> = read_back(&topic, COUNT as usize)
+                .iter()
+                .map(|value| {
+                    let event: serde_json::Value = serde_json::from_slice(value).unwrap();
+                    event["after"]["id"].as_u64().unwrap()
+                })
+                .collect();
+            assert_eq!(ids, (0..COUNT).collect::<Vec<_>>(), "{mode}");
+        }
     });
 }
 
@@ -734,49 +860,9 @@ dir = "state"
 #[test]
 fn doctor_checks_rendered_routes_against_live_catalogs() {
     with_broker(|_| {
-        struct Database(String);
-        impl Drop for Database {
-            fn drop(&mut self) {
-                let _ = docker(&["rm", "-f", &self.0]);
-            }
-        }
-        let image = format!("postgres:{}", matrix::full(matrix::Engine::Postgres));
-        let started = docker(&[
-            "run",
-            "--rm",
-            "-d",
-            "-p",
-            "127.0.0.1::5432",
-            "-e",
-            "POSTGRES_PASSWORD=fixture",
-            &image,
-            "-c",
-            "wal_level=logical",
-        ]);
-        assert!(started.status.success(), "{started:?}");
-        let db = Database(String::from_utf8(started.stdout).unwrap().trim().to_owned());
-        let port = String::from_utf8(docker(&["port", &db.0, "5432/tcp"]).stdout).unwrap();
-        let port = port.trim().rsplit(':').next().unwrap();
-        let sql = |query: &str| {
-            docker(&[
-                "exec",
-                &db.0,
-                "psql",
-                "-h",
-                "127.0.0.1",
-                "-U",
-                "postgres",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-c",
-                query,
-            ])
-        };
-        let start = Instant::now();
-        while !sql("SELECT 1").status.success() {
-            assert!(start.elapsed() < Duration::from_secs(60));
-            std::thread::sleep(Duration::from_millis(300));
-        }
+        let db = Postgres::start();
+        let port = db.port;
+        let sql = |query: &str| db.sql(query);
         assert!(sql("CREATE TABLE sentinel_a(id int primary key); CREATE TABLE sentinel_b(id int primary key); CREATE TABLE excluded(id int primary key); CREATE PUBLICATION cdc_pub FOR ALL TABLES").status.success());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pipeline.toml");
@@ -899,5 +985,193 @@ sink="shadow"
         assert_eq!(row["code"], "kafka_topic_render_failed");
         assert_eq!(row["topics"]["render_errors"], 1);
         assert_eq!(row["topics"]["missing"], 1);
+    });
+}
+
+/// A `rustcdc run` process, killed with the test.
+struct Pipeline(std::process::Child);
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Pipeline {
+    fn start(config: &std::path::Path, log: &std::path::Path) -> Self {
+        let log = std::fs::File::create(log).unwrap();
+        Self(
+            Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+                .args(["run", "-c"])
+                .arg(config)
+                .env("PIPELINE_PASSWORD", "fixture")
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn signal(&mut self, signal: &str) -> std::process::ExitStatus {
+        let pid = self.0.id().to_string();
+        let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
+        assert!(sent.success());
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "still running after {signal}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Stop a pipeline whose state is in Kafka, start it, kill it, start it: every row arrives, and
+/// under `effectively_once` it arrives once.
+#[cfg(unix)]
+#[test]
+fn a_pipeline_with_kafka_state_resumes_after_a_stop_and_after_a_kill() {
+    if matches!(Broker::from_env(), Broker::Redpanda) {
+        // The state backend refuses a broker that does not report `min.insync.replicas`.
+        eprintln!("skipped: Redpanda cannot hold Kafka state; run with RUSTCDC_TEST_BROKER=kafka");
+        return;
+    }
+    with_broker(|broker| {
+        let db = Postgres::start();
+        let setup = "CREATE TABLE orders(id bigint primary key); \
+                     CREATE PUBLICATION cdc_pub FOR TABLE orders";
+        assert!(db.sql(setup).status.success());
+
+        for contract in ["at_least_once", "effectively_once"] {
+            let run = uuid::Uuid::new_v4().simple().to_string();
+            let (topic, state) = (format!("restart.{run}"), format!("restart.state.{run}"));
+            create_topic(&topic);
+            create_topic_with(
+                &state,
+                &[("cleanup.policy", "compact"), ("min.insync.replicas", "1")],
+            );
+            let transactional = if contract == "effectively_once" {
+                format!("delivery_mode = \"transactional\"\ntransactional_id = \"{run}\"")
+            } else {
+                String::new()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("cdc.toml");
+            let brokers = bootstrap();
+            std::fs::write(
+                &config,
+                format!(
+                    r#"api_version = "v1"
+delivery_contract = "{contract}"
+[source.postgres]
+host = "127.0.0.1"
+port = {port}
+user = "postgres"
+password = {{ env = "PIPELINE_PASSWORD" }}
+database = "postgres"
+replication_slot_name = "slot_{run}"
+publication_name = "cdc_pub"
+create_replication_slot_if_missing = true
+table_include_list = ["public.orders"]
+[source.postgres.transport]
+mode = "plaintext"
+[sink]
+type = "kafka"
+brokers = "{brokers}"
+topic = "{topic}"
+{transactional}
+[state]
+dir = "{dir}"
+[state.backend.kafka_topic]
+brokers = "{brokers}"
+topic = "{state}"
+durability_profile = "development"
+min_replication_factor = 1
+min_insync_replicas = 1
+[admin]
+enabled = false
+"#,
+                    port = db.port,
+                    dir = dir.path().join("state").display(),
+                ),
+            )
+            .unwrap();
+            let seeded = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+                .args(["init-state", "-c"])
+                .arg(&config)
+                .env("PIPELINE_PASSWORD", "fixture")
+                .output()
+                .unwrap();
+            assert!(seeded.status.success(), "{seeded:?}");
+            assert!(db.sql("TRUNCATE orders").status.success());
+
+            let log = dir.path().join("run.log");
+            let ids = |expected: usize| -> Vec<u64> {
+                read_back(&topic, expected)
+                    .iter()
+                    .map(|value| {
+                        let event: serde_json::Value = serde_json::from_slice(value).unwrap();
+                        event["after"]["id"].as_str().unwrap().parse().unwrap()
+                    })
+                    .collect()
+            };
+            let context = |step: &str| {
+                let log = std::fs::read_to_string(&log).unwrap_or_default();
+                let tail = log.lines().rev().take(15).collect::<Vec<_>>();
+                let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+                format!("{} {contract}, {step}\n{tail}", broker.label())
+            };
+            let wait_for_capture = |pipeline: &mut Pipeline, step: &str| {
+                let start = Instant::now();
+                let active = format!(
+                    "SELECT active FROM pg_replication_slots WHERE slot_name = 'slot_{run}'"
+                );
+                while db.sql(&active).stdout != b"t\n" {
+                    assert!(
+                        pipeline.0.try_wait().unwrap().is_none(),
+                        "{}",
+                        context(step)
+                    );
+                    assert!(
+                        start.elapsed() < Duration::from_secs(60),
+                        "{}",
+                        context(step)
+                    );
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            };
+
+            let mut pipeline = Pipeline::start(&config, &log);
+            wait_for_capture(&mut pipeline, "first start");
+            db.insert(1..=3);
+            assert_eq!(ids(3), [1, 2, 3], "{}", context("first start"));
+            assert!(pipeline.signal("-TERM").success(), "{}", context("stop"));
+
+            db.insert(4..=5);
+            let mut pipeline = Pipeline::start(&config, &log);
+            wait_for_capture(&mut pipeline, "start after a stop");
+            assert_eq!(ids(5), [1, 2, 3, 4, 5], "{}", context("start after a stop"));
+            pipeline.signal("-KILL");
+
+            db.insert(6..=6);
+            let mut pipeline = Pipeline::start(&config, &log);
+            wait_for_capture(&mut pipeline, "start after a kill");
+            let mut arrived = ids(6);
+            if contract == "at_least_once" {
+                arrived.sort_unstable();
+                arrived.dedup();
+            }
+            assert_eq!(
+                arrived,
+                [1, 2, 3, 4, 5, 6],
+                "{}",
+                context("start after a kill")
+            );
+        }
     });
 }

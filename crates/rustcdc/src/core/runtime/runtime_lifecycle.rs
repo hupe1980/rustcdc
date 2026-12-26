@@ -50,11 +50,7 @@ impl CdcRuntime {
             .inspect_err(|error| {
                 self.record_runtime_error("runtime.start.committed_count", error)
             })?;
-        self.commit_barrier
-            .hydrate_committed_event_count(committed_event_count)
-            .inspect_err(|error| {
-                self.record_runtime_error("runtime.start.barrier_hydrate", error)
-            })?;
+        self.committed_events = committed_event_count;
 
         // What an earlier run of this runtime remembered describes events it may have handed
         // back unacknowledged. Suppressing those as duplicates now would lose them.
@@ -63,6 +59,7 @@ impl CdcRuntime {
         self.recorded_shapes.clear();
         self.pending_confirmation_lsn = None;
         self.awaiting_external_commit = None;
+        self.deferred = DeferredCheckpoint::new();
         self.unconfirmed_stall_polls = 0;
 
         if matches!(self.source, RuntimeSource::Disabled) {
@@ -270,8 +267,9 @@ impl CdcRuntime {
         }
 
         let pending_events = self
-            .commit_barrier
-            .pending_count()
+            .pending_delivery
+            .as_ref()
+            .map_or(0, |pending| pending.events.len() - pending.committed_prefix)
             .saturating_add(self.injected_events.len())
             .saturating_add(self.pending_source_events.len());
         if pending_events > 0 {
@@ -284,16 +282,17 @@ impl CdcRuntime {
 
         // Acknowledged under a checkpoint interval but not yet written: owed before the
         // source is closed. A failure leaves the runtime running, so `stop` can be retried.
-        self.flush_checkpoint().await?;
+        // So is the snapshot's progress: a pause must outlive the process that was told of it.
+        self.store_snapshot_progress().await?;
 
         self.state = RuntimeState::Stopping;
-        self.delivered_not_committed = 0;
         self.pending_delivery = None;
         self.source.close().await;
 
         self.snapshot = None;
         self.stream = None;
         self.awaiting_external_commit = None;
+        self.control.answer_lost("the runtime stopped");
         self.started_at_ms = None;
         self.last_source_event_ts_ms = None;
         self.observability()
@@ -351,8 +350,7 @@ impl CdcRuntime {
         }
         self.state = RuntimeState::Stopping;
         // Drained in **delivery order**, which is the order `poll_event_batch` would have
-        // produced them in: the in-flight delivery first, then what is buffered behind
-        // it, then what has been read from the source but not cut into a batch, and the
+        // produced them in: the in-flight delivery first, then what has been read from the source but not cut into a batch, and the
         // injected queue last — `poll_event_batch` only reaches it once the source queues
         // are empty. Returning them in any other order hands the embedder a stream it
         // cannot apply, which for CDC means the older value of a row landing last.
@@ -361,10 +359,8 @@ impl CdcRuntime {
             // Only re-drain events that were not yet committed.
             drained.extend(pending.events[pending.committed_prefix..].iter().cloned());
         }
-        drained.extend(self.buffered_events.drain(..));
         drained.extend(self.pending_source_events.drain(..));
         drained.extend(std::mem::take(&mut self.injected_events));
-        self.commit_barrier.clear_pending();
         let drained_event_count = drained.len();
         for event in &drained {
             self.observability()
@@ -377,12 +373,12 @@ impl CdcRuntime {
             drained_events = drained_event_count,
             "force_stop called; uncommitted events discarded — embedder must handle replay/deduplication"
         );
-        self.delivered_not_committed = 0;
         self.source.close().await;
 
         self.snapshot = None;
         self.stream = None;
         self.awaiting_external_commit = None;
+        self.control.answer_lost("the runtime stopped");
         self.started_at_ms = None;
         self.last_source_event_ts_ms = None;
         self.observability()

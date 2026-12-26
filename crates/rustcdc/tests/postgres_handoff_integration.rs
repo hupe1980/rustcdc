@@ -10,7 +10,7 @@ use rustcdc::{
     PostgresSourceConfig, RuntimeConfig, RuntimeSourceConfig, WalTransport,
     checkpoint::{Checkpoint as _, FileCheckpoint, InMemoryCheckpoint, PostgresOffset},
     schema_history::InMemorySchemaHistory,
-    source::{SnapshotHandle, Source as _, StreamHandle},
+    source::{SnapshotHandle, SnapshotRequest, Source as _, StreamHandle},
 };
 use testcontainers::{
     ContainerAsync, GenericImage, ImageExt,
@@ -624,5 +624,415 @@ async fn a_publication_that_stops_covering_a_captured_table_fails_the_stream() -
         connection.close().await;
         run(&admin, &[undo]).await?;
     }
+    Ok(())
+}
+
+/// Commits made from now on are in the WAL but in no snapshot, until `release` ends the wait.
+async fn hold_commits(admin: &tokio_postgres::Client) -> rustcdc::Result<()> {
+    run(
+        admin,
+        &[
+            "ALTER SYSTEM SET synchronous_standby_names = 'no_such_standby'",
+            "SELECT pg_reload_conf()",
+        ],
+    )
+    .await
+}
+
+async fn release(admin: &tokio_postgres::Client) -> rustcdc::Result<()> {
+    run(
+        admin,
+        &["SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE wait_event = 'SyncRep'"],
+    )
+    .await
+}
+
+/// Poll until `done` holds for everything read so far, and return it.
+async fn read_while(
+    stream: &mut Box<dyn StreamHandle>,
+    mut done: impl FnMut(&[Event], &dyn StreamHandle) -> bool,
+) -> rustcdc::Result<Vec<Event>> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut events = Vec::new();
+    while !done(&events, stream.as_ref()) {
+        assert!(Instant::now() < deadline, "never happened; got {events:#?}");
+        events.extend(stream.next_events(250).await?);
+    }
+    Ok(events)
+}
+
+fn snapshot_done(_: &[Event], stream: &dyn StreamHandle) -> bool {
+    stream
+        .incremental_snapshot_state()
+        .is_some_and(|state| state.is_complete())
+}
+
+fn value(event: &Event, column: &str) -> Option<String> {
+    let value = event.after.as_ref()?.get(column)?;
+    Some(value.as_str().unwrap_or("NULL").to_string())
+}
+
+/// A change can reach the stream before any snapshot sees its commit. A chunk read then still
+/// holds the old row, and must not follow the change it predates.
+#[tokio::test]
+async fn a_chunk_never_follows_a_change_it_could_not_see() -> rustcdc::Result<()> {
+    if skipped() {
+        return Ok(());
+    }
+    let server = Server::start().await?;
+    let admin = server.client().await?;
+    run(
+        &admin,
+        &[
+            "SET synchronous_commit = local",
+            "CREATE TABLE public.first (id BIGINT PRIMARY KEY, v TEXT)",
+            "CREATE TABLE public.t (id BIGINT PRIMARY KEY, v TEXT)",
+            "INSERT INTO public.first VALUES (1, 'x')",
+            "INSERT INTO public.t VALUES (1, 'old')",
+            "CREATE PUBLICATION handoff_pub FOR TABLE public.first, public.t",
+        ],
+    )
+    .await?;
+    let mut connection = PostgresConnection::new(server.config());
+    connection.connect().await?;
+    let config = IncrementalSnapshotConfig::new(vec!["public.first".into()]);
+    let mut stream = connection.start_incremental_snapshot(config, None).await?;
+    read_while(&mut stream, snapshot_done).await?;
+
+    hold_commits(&admin).await?;
+    let writer = server.client().await?;
+    let commit = tokio::spawn(async move {
+        writer
+            .batch_execute("UPDATE public.t SET v = 'new' WHERE id = 1")
+            .await
+    });
+    read_while(&mut stream, |events, _| {
+        events
+            .iter()
+            .any(|event| value(event, "v").as_deref() == Some("new"))
+    })
+    .await?;
+
+    stream
+        .request_snapshot_tables(SnapshotRequest::new(["public.t"]))
+        .await?;
+    let mut later = Vec::new();
+    for _ in 0..8 {
+        later.extend(stream.next_events(250).await?);
+    }
+    release(&admin).await?;
+    commit.await.map_err(failed)?.map_err(failed)?;
+    later.extend(read_while(&mut stream, snapshot_done).await?);
+
+    let values: Vec<_> = later.iter().filter_map(|event| value(event, "v")).collect();
+    assert_eq!(
+        values,
+        ["new"],
+        "the change was already delivered: {later:#?}"
+    );
+    Ok(())
+}
+
+/// What the publication holds back from the stream, a snapshot holds back too.
+#[tokio::test]
+async fn a_snapshot_reads_what_the_publication_publishes() -> rustcdc::Result<()> {
+    if skipped() {
+        return Ok(());
+    }
+    let server = Server::start().await?;
+    let admin = server.client().await?;
+    run(
+        &admin,
+        &[
+            "CREATE TABLE public.t (id BIGINT PRIMARY KEY, a TEXT, secret TEXT)",
+            "INSERT INTO public.t VALUES (1, 'a', 's'), (2, 'b', 's')",
+            "CREATE TABLE public.g (id BIGINT PRIMARY KEY,
+                                    twice BIGINT GENERATED ALWAYS AS (id * 2) STORED)",
+            "INSERT INTO public.g VALUES (2)",
+            "CREATE PUBLICATION handoff_pub
+                 FOR TABLE public.t (id, a) WHERE (id > 1), TABLE public.g",
+        ],
+    )
+    .await?;
+    let tables = ["public.t", "public.g"];
+    let mut connection = PostgresConnection::new(server.config());
+    connection.connect().await?;
+    let mut snapshot = connection.start_snapshot(&tables).await?;
+    let bulk = read_snapshot(&mut snapshot).await?;
+    snapshot.finish().await?;
+    connection.close().await;
+
+    connect(&connection).await?;
+    let config = IncrementalSnapshotConfig::new(tables.map(String::from).to_vec());
+    let mut stream = connection.start_incremental_snapshot(config, None).await?;
+    let incremental = read_while(&mut stream, snapshot_done).await?;
+
+    for (path, events) in [("bulk", bulk), ("incremental", incremental)] {
+        let rows: Vec<_> = events
+            .iter()
+            .filter_map(|event| Some((event.table.as_str(), event.after.clone()?)))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("t", serde_json::json!({"id": "2", "a": "b"})),
+                ("g", serde_json::json!({"id": "2"})),
+            ],
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_column_added_during_a_snapshot_is_in_the_chunks_after_it() -> rustcdc::Result<()> {
+    if skipped() {
+        return Ok(());
+    }
+    let server = Server::start().await?;
+    let admin = server.client().await?;
+    run(
+        &admin,
+        &[
+            "CREATE TABLE public.t (id BIGINT PRIMARY KEY)",
+            "INSERT INTO public.t VALUES (1), (2), (3)",
+            "CREATE PUBLICATION handoff_pub FOR TABLE public.t",
+        ],
+    )
+    .await?;
+    let mut connection = PostgresConnection::new(server.config());
+    connection.connect().await?;
+    let mut config = IncrementalSnapshotConfig::new(vec!["public.t".into()]);
+    config.chunk_size = 1;
+    let mut stream = connection.start_incremental_snapshot(config, None).await?;
+    let mut events = read_until(&mut stream, "1").await?;
+    run(
+        &admin,
+        &["ALTER TABLE public.t ADD COLUMN c TEXT DEFAULT 'd'"],
+    )
+    .await?;
+    events.extend(read_while(&mut stream, snapshot_done).await?);
+    let last = events
+        .iter()
+        .rfind(|event| value(event, "id").as_deref() == Some("3"))
+        .expect("the last row");
+    assert_eq!(value(last, "c").as_deref(), Some("d"), "{last:#?}");
+    assert!(last.shape.is_some(), "{last:#?}");
+    Ok(())
+}
+
+/// A peek does not consume, so it answers with the same transactions until the position is
+/// confirmed. They are delivered once all the same.
+#[tokio::test]
+async fn an_unconfirmed_peek_is_not_delivered_again() -> rustcdc::Result<()> {
+    if skipped() {
+        return Ok(());
+    }
+    let server = Server::start().await?;
+    let admin = server.client().await?;
+    run(
+        &admin,
+        &[
+            "CREATE TABLE public.t (id BIGINT PRIMARY KEY)",
+            "CREATE PUBLICATION handoff_pub FOR TABLE public.t",
+        ],
+    )
+    .await?;
+    let mut connection = PostgresConnection::new(PostgresSourceConfig {
+        wal_transport: WalTransport::SqlPeek,
+        ..server.config()
+    });
+    connection.connect().await?;
+    let mut stream = connection.start_stream(None).await?;
+    run(
+        &admin,
+        &[
+            "INSERT INTO public.t VALUES (1), (2)",
+            "INSERT INTO public.t VALUES (3)",
+        ],
+    )
+    .await?;
+    let mut events = read_until(&mut stream, "3").await?;
+    for _ in 0..4 {
+        events.extend(stream.next_events(100).await?);
+    }
+    run(&admin, &["INSERT INTO public.t VALUES (4)"]).await?;
+    events.extend(read_until(&mut stream, "4").await?);
+    assert_eq!(ids(&events), ["1", "2", "3", "4"]);
+    Ok(())
+}
+
+/// Row images on the snapshot and on the stream, for the values that need care.
+#[tokio::test]
+async fn an_empty_composite_and_an_out_of_line_key_arrive_as_written() -> rustcdc::Result<()> {
+    if skipped() {
+        return Ok(());
+    }
+    let server = Server::start().await?;
+    let admin = server.client().await?;
+    run(
+        &admin,
+        &[
+            "CREATE TYPE public.pair AS (a INT, b INT)",
+            "CREATE TABLE public.t (id TEXT PRIMARY KEY, c public.pair, n INT)",
+            "ALTER TABLE public.t ALTER COLUMN id SET STORAGE EXTERNAL",
+            "CREATE PUBLICATION handoff_pub FOR TABLE public.t",
+            "INSERT INTO public.t VALUES (repeat('k', 2500), ROW(NULL, NULL), 1)",
+        ],
+    )
+    .await?;
+    let key = "k".repeat(2500);
+    let mut connection = PostgresConnection::new(server.config());
+    connection.connect().await?;
+    let mut snapshot = connection.start_snapshot(&["public.t"]).await?;
+    let rows = read_snapshot(&mut snapshot).await?;
+    snapshot.finish().await?;
+    assert_eq!(value(&rows[0], "c").as_deref(), Some("(,)"));
+
+    let start = snapshot.stream_start().expect("a live snapshot has one");
+    let mut stream = connection.start_stream(Some(start.as_ref())).await?;
+    run(&admin, &["UPDATE public.t SET n = 2"]).await?;
+    let events = read_until(&mut stream, &key).await?;
+    let update = events.last().expect("the update");
+    assert_eq!(update.op, Operation::Update);
+    assert!(update.unavailable_columns.is_empty(), "{update:#?}");
+    assert_eq!(value(update, "c").as_deref(), Some("(,)"));
+    Ok(())
+}
+
+/// A row read back to fill an unavailable column may still be the one before the event.
+#[tokio::test]
+async fn a_reselect_never_attaches_a_value_older_than_the_event() -> rustcdc::Result<()> {
+    if skipped() {
+        return Ok(());
+    }
+    let server = Server::start().await?;
+    let admin = server.client().await?;
+    run(
+        &admin,
+        &[
+            "SET synchronous_commit = local",
+            "CREATE TABLE public.t (id BIGINT PRIMARY KEY, n INT, v TEXT)",
+            "ALTER TABLE public.t ALTER COLUMN v SET STORAGE EXTERNAL",
+            "INSERT INTO public.t VALUES (1, 1, repeat('o', 4000))",
+            "CREATE PUBLICATION handoff_pub FOR TABLE public.t",
+        ],
+    )
+    .await?;
+    let mut connection = PostgresConnection::new(PostgresSourceConfig {
+        reselect_unavailable_columns: true,
+        ..server.config()
+    });
+    connection.connect().await?;
+    let mut stream = connection.start_stream(None).await?;
+    hold_commits(&admin).await?;
+    let mut writer = server.client().await?;
+    let commit = tokio::spawn(async move {
+        let transaction = writer.transaction().await?;
+        transaction
+            .batch_execute(
+                "UPDATE public.t SET v = repeat('n', 4000);
+                 UPDATE public.t SET n = 2",
+            )
+            .await?;
+        transaction.commit().await
+    });
+    let events = read_while(&mut stream, |events, _| {
+        events
+            .iter()
+            .filter(|event| event.op == Operation::Update)
+            .count()
+            == 2
+    })
+    .await?;
+    let second = events.last().expect("the second update");
+    assert_eq!(value(second, "n").as_deref(), Some("2"));
+    assert_eq!(
+        second.unavailable_columns,
+        ["v"],
+        "{:?}",
+        value(second, "v")
+    );
+    release(&admin).await?;
+    commit.await.map_err(failed)?.map_err(failed)?;
+    Ok(())
+}
+
+/// The rows of an inheritance child belong to the child, on both paths.
+#[tokio::test]
+async fn an_inheritance_parent_is_snapshotted_without_its_children() -> rustcdc::Result<()> {
+    if skipped() {
+        return Ok(());
+    }
+    let server = Server::start().await?;
+    let admin = server.client().await?;
+    run(
+        &admin,
+        &[
+            "CREATE TABLE public.parent (id BIGINT PRIMARY KEY)",
+            "CREATE TABLE public.child (PRIMARY KEY (id)) INHERITS (public.parent)",
+            "CREATE PUBLICATION handoff_pub FOR TABLE public.parent",
+            "INSERT INTO public.parent VALUES (1)",
+            "INSERT INTO public.child VALUES (2)",
+        ],
+    )
+    .await?;
+    let mut connection = PostgresConnection::new(server.config());
+    connection.connect().await?;
+    let mut snapshot = connection.start_snapshot(&["public.parent"]).await?;
+    let bulk = read_snapshot(&mut snapshot).await?;
+    snapshot.finish().await?;
+    let start = snapshot.stream_start().expect("a live snapshot has one");
+    drop(snapshot);
+    let mut stream = connection.start_stream(Some(start.as_ref())).await?;
+    run(&admin, &["INSERT INTO public.child VALUES (3)"]).await?;
+    let streamed = read_until(&mut stream, "3").await?;
+    assert_eq!(streamed.last().expect("a row").table, "child");
+    assert_eq!(ids(&bulk), ["1"], "{bulk:#?}");
+    Ok(())
+}
+
+/// A poll takes everything that is waiting, not only what one socket read returned.
+#[tokio::test]
+async fn a_backlog_arrives_in_large_batches() -> rustcdc::Result<()> {
+    if skipped() {
+        return Ok(());
+    }
+    let server = Server::start().await?;
+    let admin = server.client().await?;
+    run(
+        &admin,
+        &[
+            "CREATE TABLE public.t (id BIGINT PRIMARY KEY)",
+            "CREATE PUBLICATION handoff_pub FOR TABLE public.t",
+        ],
+    )
+    .await?;
+    let mut connection = PostgresConnection::new(PostgresSourceConfig {
+        max_events_per_poll: 100_000,
+        ..server.config()
+    });
+    connection.connect().await?;
+    let mut stream = connection.start_stream(None).await?;
+    run(
+        &admin,
+        &["DO $$ BEGIN FOR i IN 1..5000 LOOP INSERT INTO public.t VALUES (i); COMMIT; END LOOP; END $$"],
+    )
+    .await?;
+    // The server sends while nobody reads.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let mut sizes = Vec::new();
+    while sizes.iter().sum::<usize>() < 5000 {
+        sizes.push(stream.next_events(1000).await?.len());
+    }
+    eprintln!("transactions per poll: {sizes:?}");
+    assert!(sizes[0] > 1000, "transactions per poll: {sizes:?}");
+
+    // A change on its own does not wait for company.
+    run(&admin, &["INSERT INTO public.t VALUES (5001)"]).await?;
+    let started = Instant::now();
+    assert_eq!(ids(&stream.next_events(20_000).await?), ["5001"]);
+    assert!(started.elapsed() < Duration::from_secs(5));
     Ok(())
 }

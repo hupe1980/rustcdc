@@ -10,20 +10,8 @@ use serde_json::json;
 use crate::core::{BeforeImage, Event, Operation, SourceMetadata};
 use crate::schema_history::{ColumnDef, DDLEvent, TableSchema};
 
-pub mod mysql;
-pub mod postgres;
-pub mod sqlserver;
-
-pub use mysql::MysqlDdlExtractor;
-pub use postgres::PostgresDdlExtractor;
-pub use sqlserver::SqlServerDdlExtractor;
-
 pub(crate) mod parsing;
 use self::parsing::*;
-pub use self::parsing::{
-    extract_columns_from_create, extract_primary_keys, extract_qualified_name,
-    extract_qualified_name_with_default, normalize_identifier,
-};
 #[cfg(test)]
 mod tests;
 
@@ -227,6 +215,17 @@ impl CapturedDdl {
         })
     }
 
+    /// Write the schema and table in lower case, as a server that folds them logs its rows.
+    #[cfg(feature = "mysql")]
+    pub(crate) fn fold_table_names(&mut self) {
+        self.schema = self.schema.to_lowercase();
+        self.table = self.table.to_lowercase();
+        if let Some(result) = &mut self.result_schema {
+            result.schema.clone_from(&self.schema);
+            result.table.clone_from(&self.table);
+        }
+    }
+
     /// Convert a captured DDL into a SchemaHistory DDLEvent for persistence.
     pub fn to_schema_event(&self) -> Option<DDLEvent> {
         match self.ddl_type.as_str() {
@@ -307,19 +306,6 @@ impl CapturedDdl {
     }
 }
 
-/// Trait for extracting DDL from source-specific message formats.
-pub trait DdlExtractor: Send + Sync {
-    /// Extract DDL from a source message if it contains a DDL statement.
-    /// Returns None if the message is not DDL-related (e.g., DML or control message).
-    fn extract_ddl(&self, message: &str) -> Option<CapturedDdl>;
-
-    /// Parse a DDL statement to extract schema/table names.
-    fn parse_schema_table(&self, statement: &str) -> Option<(String, String)>;
-
-    /// Parse a CREATE TABLE statement to extract schema information.
-    fn parse_create_table_schema(&self, statement: &str) -> Option<TableSchema>;
-}
-
 /// Parse a source statement into a normalized DDL shape for a specific dialect.
 ///
 /// The first table only; [`parse_ddl_statements`] returns one entry per table named.
@@ -340,7 +326,7 @@ pub fn parse_ddl_statements(
     statement: &str,
 ) -> Vec<ParsedDdlStatement> {
     let text = strip_comments(dialect, statement);
-    let Some(head) = parse_table_statement(&text) else {
+    let Some(head) = parse_table_statement(dialect, &text) else {
         return Vec::new();
     };
     let operation = match head.verb {
@@ -351,7 +337,7 @@ pub fn parse_ddl_statements(
         TableVerb::Truncate => return Vec::new(),
     };
     let schema_diff = (operation == DdlOperation::AlterTable)
-        .then(|| alter_table_diff(head.body))
+        .then(|| alter_table_diff(dialect, head.body))
         .flatten();
     head.tables
         .iter()
@@ -365,7 +351,7 @@ pub fn parse_ddl_statements(
                 dialect,
                 operation,
                 result_schema: (operation == DdlOperation::CreateTable)
-                    .then(|| created_table_schema(&schema, table, head.body))
+                    .then(|| created_table_schema(dialect, &schema, table, head.body))
                     .flatten(),
                 schema,
                 table: table.clone(),
@@ -383,61 +369,34 @@ pub(crate) fn parse_truncate_targets(
     statement: &str,
 ) -> Option<Vec<(Option<String>, String)>> {
     let text = strip_comments(dialect, statement);
-    parse_table_statement(&text)
+    parse_table_statement(dialect, &text)
         .filter(|head| head.verb == TableVerb::Truncate)
         .map(|head| head.tables)
 }
 
-/// Extract a captured DDL object from a source statement using a dialect parser.
-pub fn extract_captured_ddl(dialect: DdlDialect, message: &str) -> Option<CapturedDdl> {
-    parse_ddl_statement(dialect, message).map(ParsedDdlStatement::into_captured)
-}
-
-/// Parse schema/table names from CREATE/ALTER/DROP/RENAME TABLE statements for a dialect.
-pub fn parse_schema_table_for_dialect(
+fn created_table_schema(
     dialect: DdlDialect,
-    statement: &str,
-) -> Option<(String, String)> {
-    parse_ddl_statement(dialect, statement).map(|parsed| (parsed.schema, parsed.table))
-}
-
-/// Parse a CREATE statement into a normalized schema model for a dialect.
-///
-/// `None` for every other statement, and for a `CREATE TABLE` that lists no columns
-/// (`LIKE other`, `AS SELECT ...`).
-pub fn parse_create_table_schema_for_dialect(
-    dialect: DdlDialect,
-    statement: &str,
+    schema: &str,
+    table: &str,
+    body: &str,
 ) -> Option<TableSchema> {
-    parse_ddl_statement(dialect, statement)?.result_schema
-}
-
-fn created_table_schema(schema: &str, table: &str, body: &str) -> Option<TableSchema> {
     let columns = body
         .starts_with('(')
-        .then(|| extract_columns_from_create(body))
+        .then(|| extract_columns_from_create(dialect, body))
         .filter(|columns| !columns.is_empty())?;
     Some(TableSchema {
         schema: schema.to_string(),
         table: table.to_string(),
         columns,
-        primary_keys: extract_primary_keys(body),
+        primary_keys: extract_primary_keys(dialect, body),
         version: 0,
     })
 }
 
-/// Parse ALTER TABLE clauses into normalized schema-diff operations.
-pub fn parse_alter_table_diff_for_dialect(
-    dialect: DdlDialect,
-    statement: &str,
-) -> Option<SchemaDiff> {
-    parse_ddl_statement(dialect, statement)?.schema_diff
-}
-
-fn alter_table_diff(clauses: &str) -> Option<SchemaDiff> {
+fn alter_table_diff(dialect: DdlDialect, clauses: &str) -> Option<SchemaDiff> {
     let mut operations = Vec::new();
     for clause in split_sql_clauses(clauses) {
-        if let Some(op) = parse_alter_clause(&clause) {
+        if let Some(op) = parse_alter_clause(dialect, &clause) {
             if let SchemaDiffOperation::Unsupported {
                 clause: ref unsupported_clause,
             } = op

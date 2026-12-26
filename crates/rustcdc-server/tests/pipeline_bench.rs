@@ -191,13 +191,18 @@ fn start_containers() -> Containers {
          CREATE PUBLICATION bench_pub FOR TABLE bench;
          CREATE ROLE cdc WITH REPLICATION LOGIN PASSWORD 'bench';
          GRANT SELECT ON bench TO cdc;
+         -- Two hundred characters that differ in every row, so that compression has the work it
+         -- has with real data.
+         CREATE FUNCTION payload(id BIGINT) RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$
+           SELECT left(md5(id||':0')||md5(id||':1')||md5(id||':2')||md5(id||':3')||md5(id||':4')||md5(id||':5')||md5(id||':6'), 200)
+         $$;
          -- One call writes every row, committing every `per_txn`: the writer is PostgreSQL itself,
          -- so the number is the pipeline's and not docker exec's.
          CREATE PROCEDURE load(first BIGINT, rows BIGINT, per_txn INT) LANGUAGE plpgsql AS $$
          DECLARE i BIGINT := first;
          BEGIN
            WHILE i < first + rows LOOP
-             INSERT INTO bench SELECT g, (extract(epoch FROM clock_timestamp()) * 1e6)::bigint, 0, repeat('x', 200)
+             INSERT INTO bench SELECT g, (extract(epoch FROM clock_timestamp()) * 1e6)::bigint, 0, payload(g)
                FROM generate_series(i, least(i + per_txn, first + rows) - 1) g;
              COMMIT;
              i := i + per_txn;
@@ -327,10 +332,7 @@ struct Setup {
 }
 
 fn kafka_sink(topic: &str) -> String {
-    let tuning = SETTINGS.section(&[
-        ("BATCH_BYTES", "batch_size"),
-        ("WINDOW", "max_pipelined_sends"),
-    ]);
+    let tuning = SETTINGS.section(&[("BATCH_BYTES", "batch_size")]);
     format!(
         "type = \"kafka\"\nbrokers = \"{}\"\ntopic = \"{topic}\"\n{tuning}",
         broker()
@@ -639,7 +641,7 @@ fn cpu_seconds(child: &Child) -> f64 {
 fn measure_snapshot(binary: &str, rows: u64) -> Snapshot {
     psql(&format!(
         "CREATE TABLE snap (id BIGINT PRIMARY KEY, written_us BIGINT NOT NULL, n INT NOT NULL, payload TEXT NOT NULL);
-         INSERT INTO snap SELECT g, 0, 0, repeat('s', 200) FROM generate_series(1, {rows}) g;
+         INSERT INTO snap SELECT g, 0, 0, payload(g) FROM generate_series(1, {rows}) g;
          GRANT SELECT ON snap TO cdc;
          ALTER PUBLICATION bench_pub ADD TABLE snap;
          VACUUM ANALYZE snap;"

@@ -1,6 +1,5 @@
 use super::connections::MysqlConnections;
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinHandle;
 
 use super::gtid::GtidSet;
 use crate::{checkpoint::binlog_sequence, ddl_capture::CapturedDdl};
@@ -8,16 +7,12 @@ use crate::{checkpoint::binlog_sequence, ddl_capture::CapturedDdl};
 #[derive(Default)]
 pub(super) struct ConnectionState {
     pub(super) pool: Option<MysqlConnections>,
-    pub(super) heartbeat_task: Option<JoinHandle<()>>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct TableSnapshotState {
     pub(super) snapshot: super::TableSnapshot,
     pub(super) primary_key_columns: Vec<String>,
-    pub(super) rows: Vec<serde_json::Value>,
-    pub(super) next_row: usize,
-    pub(super) live_query: bool,
     /// Schema (database) the table was resolved under, and the bare table name.
     ///
     /// Carrying both halves lets snapshot and streaming emit one identity. With
@@ -122,11 +117,10 @@ pub(super) struct MysqlStream {
 pub(super) struct MysqlRowChange {
     pub(super) schema: Option<String>,
     pub(super) table: String,
-    pub(super) primary_key: Option<Vec<String>>,
     pub(super) before: Option<serde_json::Value>,
     pub(super) after: Option<serde_json::Value>,
-    /// The table map the row was written under, which a catalogue shape must agree with
-    /// before the row may carry it.
+    /// The table map the row was written under: its key, and what a catalogue shape must
+    /// agree with before the row may carry it.
     pub(super) table_map: std::sync::Arc<super::row_shape::TableMapColumns>,
 }
 
@@ -135,6 +129,10 @@ pub(super) enum MysqlBinlogMessage {
     Begin {
         tx_id: u64,
         timestamp_ms: u64,
+        /// Where its first event begins. A file opens with events of its own, so this is not
+        /// always where the transaction before it ended. It is the server's own
+        /// position, whatever the session started reading at.
+        binlog_pos: u64,
     },
     WriteRows(MysqlRowChange),
     UpdateRows(MysqlRowChange),
@@ -164,6 +162,10 @@ pub(super) enum MysqlBinlogMessage {
     Rotate {
         binlog_file: String,
         binlog_pos: u64,
+        /// Whose binlog the file is: positions in it mean nothing on another server. The
+        /// `server_id` and, on MySQL, the `server_uuid`, which a server rebuilt from a backup
+        /// has anew.
+        server: String,
     },
     Gtid {
         gtid: String,
@@ -178,7 +180,15 @@ pub(super) enum MysqlBinlogMessage {
         schema: Option<String>,
         table: String,
     },
-    Heartbeat,
+}
+
+impl MysqlBinlogMessage {
+    pub(super) fn is_row(&self) -> bool {
+        matches!(
+            self,
+            Self::WriteRows(_) | Self::UpdateRows(_) | Self::DeleteRows(_)
+        )
+    }
 }
 
 #[cfg(test)]

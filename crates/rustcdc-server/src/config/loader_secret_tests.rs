@@ -200,44 +200,6 @@ fn every_secret_field_refuses_a_literal_and_loads_from_a_file() {
 }
 
 #[test]
-fn a_removed_env_name_key_names_its_replacement() {
-    for (removed, block, replacement) in [
-        (
-            "read_token_env = \"RUSTCDC_ADMIN_READ_TOKEN\"",
-            "[admin]",
-            "admin.read_token = { env = \"VAR\" } or { file = \"path\" }",
-        ),
-        (
-            "audit_ip_salt_env = \"SALT\"",
-            "[admin]",
-            "admin.audit_ip_salt = { env = \"VAR\" }",
-        ),
-        (
-            "password_env = \"REGISTRY_PASSWORD\"",
-            "",
-            "sink.codec.registry.password = { env = \"VAR\" }",
-        ),
-        (
-            "username_env = \"REGISTRY_USER\"",
-            "",
-            "sink.codec.registry.username = \"name\", the user name itself",
-        ),
-    ] {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let rest = if block.is_empty() {
-            registry_sink(&format!("{removed}\n"))
-        } else {
-            format!("{HTTP_SINK}\n{block}\n{removed}\n")
-        };
-        let error = load(&fixture(dir.path(), PASSWORD, &rest))
-            .expect_err(removed)
-            .to_string();
-        assert!(error.contains("was removed"), "{removed}: {error}");
-        assert!(error.contains(replacement), "{removed}: {error}");
-    }
-}
-
-#[test]
 fn an_empty_admin_token_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
     let secret = dir.path().join("empty");

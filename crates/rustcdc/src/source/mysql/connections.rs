@@ -21,9 +21,9 @@
 //!
 //! Pooling pays for itself under many small request/response round trips. A CDC connector's
 //! shape is the opposite: one long-lived binlog connection, a handful of metadata queries at
-//! startup, one query per snapshot chunk (ten thousand rows by default), and one heartbeat
-//! per interval. The handshake cost lands on a request rate low enough that it does not
-//! matter — and it only lands at all on the path an operator explicitly opted into.
+//! startup, and one query per snapshot chunk (ten thousand rows by default). The handshake cost
+//! lands on a request rate low enough that it does not matter — and it only lands at all on the
+//! path an operator explicitly opted into.
 
 use std::sync::Arc;
 
@@ -32,6 +32,9 @@ use mysql_async::{Conn, Opts, Pool as MySqlPool};
 use crate::core::{Error, Result};
 
 use super::MysqlSourceConfig;
+
+/// How long closing waits for idle connections to say goodbye to the server.
+const DISCONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A source of MySQL connections: pooled, or freshly authenticated per connection.
 ///
@@ -146,9 +149,16 @@ impl MysqlConnections {
     /// Close pooled connections. A no-op in per-connection mode, which holds none.
     pub(super) async fn disconnect(self) -> Result<()> {
         match Arc::try_unwrap(self.inner) {
-            Ok(Mode::Pooled(pool)) => pool.disconnect().await.map_err(|error| {
-                Error::SourceError(format!("failed to close the mysql pool: {error}"))
-            }),
+            // The driver waits for every connection to come back, and a snapshot handle keeps its
+            // own until it is dropped. That one closes then; closing the source does not wait.
+            Ok(Mode::Pooled(pool)) => {
+                match tokio::time::timeout(DISCONNECT_WAIT, pool.disconnect()).await {
+                    Ok(closed) => closed.map_err(|error| {
+                        Error::SourceError(format!("failed to close the mysql pool: {error}"))
+                    }),
+                    Err(_) => Ok(()),
+                }
+            }
             Ok(Mode::PerConnection(_)) => Ok(()),
             // Another clone is still live — the pool closes when the last one drops, which
             // is `mysql_async`'s own contract for a `Pool`.

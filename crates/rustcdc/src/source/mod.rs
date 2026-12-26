@@ -15,9 +15,6 @@ pub mod incremental_snapshot;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver"))]
 pub(crate) mod schema_catalog;
 mod snapshot_offset;
-pub mod snapshot_progress;
-pub mod snapshot_tracker;
-pub mod snapshot_validator;
 #[cfg(feature = "snowflake")]
 pub mod snowflake;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
@@ -31,9 +28,11 @@ pub use incremental_snapshot::{
     state_from_offset as incremental_snapshot_state_from_offset,
 };
 pub use snapshot_offset::SnapshotOffsetKey;
-pub use snapshot_progress::{SnapshotCheckpointHelper, SnapshotProgress, TableProgress};
-pub use snapshot_tracker::{SnapshotProgressTracker, SnapshotTrackerConfig, SnapshotTrackerReport};
-pub use snapshot_validator::{SnapshotValidationResult, SnapshotValidator};
+
+/// How much of the log one poll takes at most, about. A backlog of small transactions fills a
+/// batch by its rows; this bounds the memory of one whose rows are large.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) const POLL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Authentication mode for database source connectors.
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
@@ -634,11 +633,9 @@ pub trait StreamHandle: Send + Sync {
     /// operator has just asked to stop producing. Held-back **log** events are kept and
     /// drained: they belong to the live stream, and discarding them would lose change data.
     ///
-    /// The persisted state is cleared by the next checkpoint write, so a restart does not
-    /// resume the snapshot. A crash in the window before that write resumes it — abandoning
-    /// is not itself a durable operation, and the alternative (an extra synchronous
-    /// checkpoint write from a control path) would let an operator action rewrite the
-    /// stream position.
+    /// Not durable by itself: the runtime stores it through
+    /// [`offset_with_snapshot_progress`](Self::offset_with_snapshot_progress), and a crash
+    /// before that resumes the snapshot.
     ///
     /// # Errors
     ///
@@ -720,6 +717,18 @@ pub trait StreamHandle: Send + Sync {
         Ok(())
     }
 
+    /// Whether each batch's checkpoint should be saved and confirmed at once rather than grouped
+    /// with later ones.
+    ///
+    /// `true` for a stream that reads on only from the confirmed position, as PostgreSQL's
+    /// `sql_peek` does: until it moves, the server decodes the same changes for every poll, and
+    /// has nothing new to give once they fill one. Snowflake's windows ask for it too, so that a
+    /// changed poll interval never cuts a delivered window differently after a crash. A handle
+    /// that wraps another stream must forward this.
+    fn confirms_at_once(&self) -> bool {
+        false
+    }
+
     /// Return the most recently observed replication slot WAL lag in bytes.
     ///
     /// Populated by the idle-advance path (`pg_current_wal_lsn - confirmed_flush_lsn`)
@@ -772,9 +781,8 @@ pub trait StreamHandle: Send + Sync {
     /// row is identified by a chunk cursor, not a log position — and for those the
     /// runtime asks the handle instead.
     ///
-    /// Returning `None` (the default) means "this event is not persistable"; the
-    /// runtime then records a non-persistent barrier entry, which advances the
-    /// committed count without moving the durable source position.
+    /// Returning `None` (the default) means "this event is not persistable"; accepting it
+    /// then advances the committed count without moving the durable source position.
     ///
     /// It is also written while the stream has nothing to deliver, for the source types whose
     /// positions [`compares_stream_position`](crate::checkpoint::compares_stream_position)
@@ -787,6 +795,18 @@ pub trait StreamHandle: Send + Sync {
     /// table from row zero.
     fn position_offset(&self) -> Option<Box<dyn Offset>> {
         None
+    }
+
+    /// `stored`, the checkpoint that is durable, with this handle's incremental-snapshot
+    /// progress in place of the one it holds. `None` (the default) for a handle that keeps none.
+    ///
+    /// The runtime writes the answer to make a request, a pause or a stop durable. It asks only
+    /// while every delivered event is acknowledged, and the position stays where it was.
+    fn offset_with_snapshot_progress(
+        &self,
+        _stored: &dyn Offset,
+    ) -> Result<Option<Box<dyn Offset>>> {
+        Ok(None)
     }
 
     /// Durable incremental-snapshot progress owned by this handle, if any.
@@ -932,6 +952,28 @@ pub use postgres::incremental_snapshot::IncrementalSnapshotHandle;
 pub use postgres::{PostgresOrigin, PostgresSourceConfig, WalTransport};
 #[cfg(feature = "sqlserver")]
 pub use sqlserver::incremental_snapshot::SqlServerIncrementalSnapshotHandle;
+
+/// FNV-1a 64 over the fields in order; fields separated by U+001F, entries by U+001E. Not
+/// `DefaultHasher`: its output is not promised to stay the same across Rust releases, and these
+/// hashes are stored.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver"))]
+pub(crate) fn stable_hash(fields: &[&[String]]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for field in fields {
+        for entry in *field {
+            feed(entry.as_bytes());
+            feed(&[0x1e]);
+        }
+        feed(&[0x1f]);
+    }
+    hash
+}
 
 #[cfg(test)]
 mod tests {

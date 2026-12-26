@@ -512,7 +512,7 @@ async fn postgres_unchanged_toast_is_completed_from_the_old_tuple_under_replica_
     // The write plan must degrade to a merge, never a full-row replace.
     // Complete, so a sink writes the whole row — and the value it writes for `big_kept` is
     // the one the table holds, not a NULL over a 40 kB value that never changed.
-    match update.row_write() {
+    match update.row_writes()?.next().expect("a write") {
         RowWrite::Replace { row, .. } => {
             assert_eq!(
                 row.get("big_kept").and_then(|v| v.as_str()),
@@ -545,7 +545,7 @@ async fn postgres_unchanged_toast_is_completed_from_the_old_tuple_under_replica_
         "without a FULL old tuple the hole must stay reported: {:?}",
         update.unavailable_columns
     );
-    assert!(matches!(update.row_write(), RowWrite::Merge { .. }));
+    assert!(update.row_writes()?.all(|write| write.is_partial()));
 
     Ok(())
 }

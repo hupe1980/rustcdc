@@ -154,7 +154,7 @@ Write the loop yourself when the sink write belongs to a transaction the runtime
 ## 5. Apply events correctly
 
 Not every event carries a complete row, and writing a partial one as if it were complete
-overwrites untouched columns with `NULL`. Match on `row_write()` rather than reading
+overwrites untouched columns with `NULL`. Use `row_writes()` rather than reading
 `event.after`:
 
 ```rust
@@ -167,20 +167,26 @@ use rustcdc::RowWrite;
 #     fn delete(&self, _key: serde_json::Value) {}
 #     fn truncate(&self) {}
 # }
-# fn example(event: &Event, sink: &Sink) {
-match event.row_write() {
-    // The source supplied the whole row: replace it.
-    RowWrite::Replace { key, row } => sink.replace(key, row),
-    // Partial row: SET only these columns, leave the rest alone.
-    RowWrite::Merge { key, columns, .. } => sink.update_only(key, columns),
-    RowWrite::Delete { key } => sink.delete(key),
-    RowWrite::Truncate => sink.truncate(),
-    // DDL, or an event with no addressable row.
-    RowWrite::None { .. } => {}
-    _ => {}
+# fn example(event: &Event, sink: &Sink) -> rustcdc::Result<()> {
+for write in event.row_writes()? {
+    match write {
+        // The source supplied the whole row: replace it.
+        RowWrite::Replace { key, row } => sink.replace(key, &row),
+        // Partial row: SET only these columns, leave the rest alone.
+        RowWrite::Merge { key, columns, .. } => sink.update_only(key, columns),
+        RowWrite::Delete { key } => sink.delete(key),
+        RowWrite::Truncate => sink.truncate(),
+        // DDL, or an event with no addressable row.
+        RowWrite::None { .. } => {}
+        _ => {}
+    }
 }
+# Ok(())
 # }
 ```
+
+An update that changes the primary key yields two writes: delete the old key, then write the new
+row.
 
 See [Partial payloads](@/docs/api.md#partial-payloads-read-this-before-writing-a-sink).
 

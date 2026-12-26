@@ -2,10 +2,13 @@
 //! effectively once through a writer marker in every snapshot it commits.
 //!
 //! Each event is routed when it is sent — to its typed table, the dead-letter table, or the
-//! event log — and numbered once from the durable checkpoint. Each table keeps its own
-//! resume filter, armed from the newest marker of this writer in that table, so a restart
-//! skips exactly what each table already holds, even when a crash fell between the commits
-//! of two tables of one flush.
+//! event log. Each table keeps its own [`Resume`], armed from the newest marker of this writer
+//! in that table, so a restart skips the changes each table already holds, even when a crash
+//! fell between the commits of two tables of one flush.
+//!
+//! The dead-letter table commits first and skips nothing after a restart. A row refused before
+//! a crash may fit its typed table after it: that table's marker, already past the row, would
+//! skip it, so it has to be in the dead-letter table by then. Its rows can repeat.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -44,7 +47,7 @@ use tokio::time::{Duration, sleep};
 
 use crate::config::schema::IcebergSinkConfig;
 use crate::config::sink::{IcebergCatalogConfig, IcebergLayout};
-use crate::sink::resume::{Counter, Position, ResumeFilter, Skips};
+use crate::sink::resume::{POSITION_FORM, Position, Resume, Sender};
 use crate::topic::TopicTemplate;
 
 mod auth;
@@ -79,11 +82,13 @@ const CHANGE_COLUMNS: [(&str, PrimitiveType); 6] = [
 /// version 1 or 2 table iceberg-rust loads such a table and writes plaintext into it.
 const ENCRYPTION_KEY_ID: &str = "encryption.key-id";
 
-/// Who the sink writes as, and the durable checkpoint its positions count from.
+/// Who the sink writes as, and what its positions are relative to.
 #[derive(Debug, Clone)]
 pub(crate) struct Writer {
     pub(crate) id: String,
     pub(crate) durable: crate::state::DurableCheckpoint,
+    /// See [`SinkBuildContext::pipeline`](crate::sink::SinkBuildContext::pipeline).
+    pub(crate) pipeline: u64,
 }
 
 /// The newest snapshot this writer committed, as its summary records it.
@@ -119,7 +124,7 @@ impl Kind {
     }
 }
 
-/// One table this sink writes: its last loaded state, resume filter and buffered rows.
+/// One table this sink writes: its last loaded state, resume state and buffered rows.
 #[derive(Debug)]
 struct Destination {
     kind: Kind,
@@ -127,8 +132,7 @@ struct Destination {
     /// This writer's newest marker here, as this process last saw it. Any other newest marker
     /// of this writer means a second writer commits under the same id.
     marker: Option<Marker>,
-    /// Armed from `marker`; it disarms itself once the replay is past it.
-    filter: ResumeFilter,
+    resume: Resume,
     rows: Vec<Row>,
     /// The position of the last buffered row: the marker of the next commit.
     end: Option<Position>,
@@ -167,20 +171,22 @@ struct Names {
 }
 
 impl Names {
-    /// The table for `(schema, table)`. Two sources share one table when the template
-    /// says so; two that meet only because characters were rewritten are refused.
+    /// The table for `(schema, table)`. Two sources share one table when the template leaves out
+    /// a part of their names; two that a template naming both parts brings together, or only a
+    /// rewritten character does, are refused.
     fn resolve(&mut self, schema: Option<&str>, table: &str) -> rustcdc::core::Result<String> {
         let (name, rewritten) =
             table_name(&self.template, schema, table).map_err(RtError::ConfigError)?;
         let qualified = crate::topic::qualified(schema, table);
         match self.origins.get(&name) {
             Some((origin, origin_rewritten))
-                if *origin != qualified && (rewritten || *origin_rewritten) =>
+                if *origin != qualified
+                    && (rewritten || *origin_rewritten || self.template.names_every_part()) =>
             {
                 Err(RtError::ConfigError(format!(
                     "Iceberg table name '{name}' is claimed by both '{origin}' and '{qualified}': \
-                     each becomes it only once characters outside [A-Za-z0-9_] are replaced. \
-                     Rename one, or set sink.iceberg.table so their names differ."
+                     their names join alike, or do once characters outside [A-Za-z0-9_] are \
+                     replaced. Rename one, or set sink.iceberg.table so their names differ."
                 )))
             }
             Some(_) => Ok(name),
@@ -225,8 +231,7 @@ pub(crate) fn table_name(
 pub struct IcebergSink {
     cfg: IcebergSinkConfig,
     writer: Writer,
-    counter: Counter,
-    skips: Skips,
+    sender: Sender,
     /// Event schemas by table name, for events without a row shape.
     schemas: HashMap<String, Arc<EventSchema>>,
     /// `table_per_source` only.
@@ -323,9 +328,8 @@ impl IcebergSink {
         };
         let mut sink = Self {
             cfg: cfg.clone(),
+            sender: Sender::new(writer.durable.clone(), writer.pipeline),
             writer,
-            counter: Counter::default(),
-            skips: Skips::default(),
             schemas,
             names,
             fixed: fixed.clone(),
@@ -352,7 +356,7 @@ impl IcebergSink {
         TableIdent::new(self.namespace.clone(), name.to_string())
     }
 
-    /// Load `name`, creating it with `schema()` when absent, check it, and arm its filter
+    /// Load `name`, creating it with `schema()` when absent, check it, and arm its resume state
     /// from this writer's newest marker there.
     async fn load_destination(
         &mut self,
@@ -386,6 +390,7 @@ impl IcebergSink {
         };
         check(&table, kind)?;
         let marker = newest_marker(&table, &self.writer.id)?;
+        self.refuse_rolled_back(&table)?;
         if let Some(marker) = marker.as_ref() {
             tracing::info!(
                 writer = %self.writer.id,
@@ -395,12 +400,17 @@ impl IcebergSink {
                 "iceberg sink resumes after its last committed snapshot"
             );
         }
+        let mut resume = match kind {
+            Kind::DeadLetter => Resume::repeating(),
+            Kind::Typed | Kind::EventLog => Resume::default(),
+        };
+        resume.arm(&self.sender, marker.as_ref().map(|m| m.position.clone()));
         self.destinations.insert(
             name.to_string(),
             Destination {
                 kind,
                 table,
-                filter: ResumeFilter::new(marker.as_ref().map(|m| m.position.clone())),
+                resume,
                 marker,
                 rows: Vec::new(),
                 end: None,
@@ -422,7 +432,7 @@ impl IcebergSink {
     /// An attempt at a batch starts. On a retry, drop what is buffered and learn from each
     /// table the last attempt touched what landed there: its rows are skipped.
     pub(crate) async fn begin_batch(&mut self) -> rustcdc::core::Result<()> {
-        if !self.counter.begin_batch() {
+        if !self.sender.begin_batch() {
             return Ok(());
         }
         self.discard_pending();
@@ -431,17 +441,21 @@ impl IcebergSink {
             if self.destination(&name)?.touched {
                 self.reconcile(&name).await?;
             }
-            let destination = self.destination(&name)?;
-            let landed = destination.marker.as_ref().map(|m| m.position.clone());
-            destination.filter = ResumeFilter::new(landed);
+            let destination = self
+                .destinations
+                .get_mut(&name)
+                .ok_or_else(|| not_loaded(&name))?;
+            let committed = destination.marker.as_ref().map(|m| m.position.clone());
+            destination.resume.arm(&self.sender, committed);
         }
         self.interrupted = false;
         Ok(())
     }
 
     pub(crate) fn end_batch(&mut self) {
-        self.counter.end_batch();
+        self.sender.end_batch();
         for destination in self.destinations.values_mut() {
+            destination.resume.end_batch();
             destination.touched = false;
         }
     }
@@ -470,6 +484,37 @@ impl IcebergSink {
         Ok(())
     }
 
+    /// Check the tables loaded so far once the checkpoint is known; the sink opens before it is.
+    pub(crate) fn preflight(&self) -> rustcdc::core::Result<()> {
+        self.destinations
+            .values()
+            .try_for_each(|destination| self.refuse_rolled_back(&destination.table))
+    }
+
+    /// Refuse a table that lost a snapshot of this writer from before the durable checkpoint: a
+    /// rollback, or a replaced branch. No replay brings those rows again.
+    fn refuse_rolled_back(&self, table: &Table) -> rustcdc::core::Result<()> {
+        let checkpoint = self.writer.durable.get();
+        let Some((snapshot, position)) = lost_snapshot(table, &self.writer.id)
+            .filter(|(_, position)| position.checkpoint < checkpoint)
+        else {
+            return Ok(());
+        };
+        let current = table
+            .metadata()
+            .current_snapshot_id()
+            .map_or_else(|| "no snapshot".to_string(), |id| format!("snapshot {id}"));
+        Err(RtError::StateError(format!(
+            "Iceberg table '{}' is at {current}, which does not contain snapshot {snapshot} that \
+             this pipeline committed at '{}'. The table was rolled back behind this pipeline's \
+             checkpoint {checkpoint}, and no replay from there brings the missing rows. Make \
+             snapshot {snapshot} current again; or set sink.iceberg.writer_id to a new value and \
+             snapshot the source tables again.",
+            table.identifier(),
+            position.encode(),
+        )))
+    }
+
     /// Load a table again and refuse it if it is no longer one this sink can write: another
     /// engine may have changed it since the last load.
     async fn load_checked_table(&self, name: &str, kind: Kind) -> rustcdc::core::Result<Table> {
@@ -484,9 +529,7 @@ impl IcebergSink {
 
     async fn buffer(&mut self, event: &Event) -> rustcdc::core::Result<()> {
         self.ready()?;
-        let checkpoint = self.writer.durable.get();
-        let position = self.counter.next(checkpoint, &event.source.offset);
-        // Numbered, not written: a typed table's schema follows the rows themselves.
+        // A typed table's schema follows the rows themselves.
         if self.names.is_some() && event.op == Operation::SchemaChange {
             return Ok(());
         }
@@ -495,14 +538,9 @@ impl IcebergSink {
             .destinations
             .get_mut(&name)
             .ok_or_else(|| not_loaded(&name))?;
-        let deliver = self
-            .skips
-            .admit(
-                &mut destination.filter,
-                &position,
-                &event.source.offset,
-                "iceberg",
-            )
+        let admitted = destination
+            .resume
+            .admit(&mut self.sender, event)
             .map_err(|committed| {
                 RtError::StateError(format!(
                     "Iceberg table '{}' holds rows of writer '{}' through checkpoint {} \
@@ -515,12 +553,12 @@ impl IcebergSink {
                     self.writer.id,
                     committed.checkpoint,
                     committed.encode(),
-                    checkpoint,
+                    self.writer.durable.get(),
                 ))
             })?;
-        if !deliver {
+        let Some(position) = admitted else {
             return Ok(());
-        }
+        };
 
         let row_bytes = std::mem::size_of::<Row>()
             + row
@@ -774,12 +812,14 @@ impl IcebergSink {
         }
         self.interrupted = true;
         let commit = uuid::Uuid::new_v4().to_string();
-        let names: Vec<String> = self
+        let mut names: Vec<String> = self
             .destinations
             .iter()
             .filter(|(_, d)| !d.rows.is_empty())
             .map(|(name, _)| name.clone())
             .collect();
+        // The dead-letter table first; see the module documentation.
+        names.sort_by_key(|name| *name != self.fixed);
         for name in names {
             self.commit_destination(&name, &commit).await?;
         }
@@ -836,6 +876,11 @@ impl IcebergSink {
                     attempt,
                     started_at,
                 );
+            }
+            if let Err(rolled_back) = self.refuse_rolled_back(&table) {
+                self.discard_data_files(name, &write_table, &data_files)
+                    .await?;
+                return Err(rolled_back);
             }
             // A marker of this writer that is not the last one seen. None proves nothing:
             // other writers' commits can expire this writer's snapshots.
@@ -992,6 +1037,7 @@ impl IcebergSink {
         let kind = self.destination(name)?.kind;
         let table = self.load_checked_table(name, kind).await?;
         let marker = newest_marker(&table, &self.writer.id)?;
+        self.refuse_rolled_back(&table)?;
         let destination = self.destination(name)?;
         let mut orphaned = 0;
         if let Some(unconfirmed) = destination.unconfirmed.take() {
@@ -1137,9 +1183,9 @@ impl IcebergSink {
         self.dead_letter_rows
     }
 
-    /// Rows skipped on resume, and resume boundaries that did not match.
-    pub(crate) fn resume_counts(&self) -> (u64, u64) {
-        (self.skips.rows_skipped, self.skips.boundary_mismatches)
+    /// Events skipped because their table holds them.
+    pub(crate) fn rows_skipped(&self) -> u64 {
+        self.sender.skipped
     }
 }
 
@@ -1620,7 +1666,7 @@ fn newest_marker(table: &Table, writer: &str) -> rustcdc::core::Result<Option<Ma
         let position = raw.and_then(Position::parse).ok_or_else(|| {
             RtError::StateError(format!(
                 "snapshot {} of Iceberg table '{}' names writer '{writer}' with position {:?}, \
-                 which this sink did not write (it writes '<checkpoint>:<index>:<digest>'). \
+                 which this sink did not write (it writes '{POSITION_FORM}'). \
                  Set sink.iceberg.writer_id to a new value.",
                 snapshot.snapshot_id(),
                 table.identifier(),
@@ -1634,6 +1680,46 @@ fn newest_marker(table: &Table, writer: &str) -> rustcdc::core::Result<Option<Ma
         }));
     }
     Ok(None)
+}
+
+/// The newest snapshot `writer` committed that the current one does not descend from, when it is
+/// newer than what `writer` has there. A refused commit never enters the table's metadata, so
+/// such a snapshot was current once.
+fn lost_snapshot(table: &Table, writer: &str) -> Option<(i64, Position)> {
+    let age = |s: &iceberg::spec::SnapshotRef| (s.sequence_number(), s.timestamp_ms());
+    let by_writer = |s: &iceberg::spec::SnapshotRef| {
+        s.summary()
+            .additional_properties
+            .get(SUMMARY_WRITER)
+            .is_some_and(|by| by == writer)
+    };
+    let mut reached = std::collections::HashSet::new();
+    // What a lost snapshot has to be newer than.
+    let mut newer_than = None;
+    for snapshot in ancestry(table) {
+        reached.insert(snapshot.snapshot_id());
+        if by_writer(snapshot) {
+            newer_than = newer_than.max(Some(age(snapshot)));
+        } else if newer_than.is_none()
+            && snapshot
+                .parent_snapshot_id()
+                .is_some_and(|parent| table.metadata().snapshot_by_id(parent).is_none())
+        {
+            // The ancestors before this one expired; an older snapshot may be one of them, kept
+            // by a tag.
+            newer_than = Some(age(snapshot));
+        }
+    }
+    table
+        .metadata()
+        .snapshots()
+        .filter(|s| by_writer(s) && !reached.contains(&s.snapshot_id()))
+        .filter(|s| Some(age(s)) > newer_than)
+        .max_by_key(|s| age(s))
+        .and_then(|s| {
+            let position = s.summary().additional_properties.get(SUMMARY_POSITION)?;
+            Some((s.snapshot_id(), Position::parse(position)?))
+        })
 }
 
 /// Whether a snapshot in the current ancestry carries commit id `commit`.

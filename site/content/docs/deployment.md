@@ -2,6 +2,9 @@
 title = "Deploying an embedded pipeline"
 description = "Deploy an application that embeds the rustcdc library: durable checkpoints, bounded memory, health probes and a container example to start from."
 weight = 90
+
+[extra]
+seo_title = "Deploy an embedded CDC pipeline"
 +++
 
 To deploy an application that embeds the rustcdc library, keep its checkpoint on durable storage, size
@@ -35,11 +38,10 @@ batch again and does not read the source, so a slow sink slows capture instead o
 source keeps its log in the meantime: watch
 [its retention](@/docs/embedded-operations.md#metric-alerting-and-monitoring).
 
-`Error::Backpressure` means the buffer is full, for example after too many `enqueue_event` calls. It is not
-a failure:
+Retry an error that says it is recoverable, and stop on any other:
 
 ```rust
-use rustcdc::{CdcRuntime, ErrorKind};
+use rustcdc::CdcRuntime;
 
 # async fn example(runtime: &mut CdcRuntime) -> rustcdc::Result<()> {
 match runtime.poll_event_batch().await {
@@ -47,8 +49,6 @@ match runtime.poll_event_batch().await {
         // …apply and flush, then acknowledge…
         runtime.commit_ack(batch.ack_mode()).await?;
     }
-    // Acknowledge what is outstanding, then poll again.
-    Err(error) if error.kind() == ErrorKind::Backpressure => {}
     Err(error) if error.is_recoverable() => { /* retry with backoff */ }
     Err(error) => return Err(error),
 }
