@@ -2241,9 +2241,9 @@ pub struct CdcRuntime {
     /// The open handles may have moved past events nobody received, so the next read opens
     /// the source again from the durable checkpoint.
     reopen_source: bool,
-    /// The encoded stream position the durable checkpoint covers, as far as a poll without
-    /// events has looked; see `checkpoint_quiet_position`.
-    quiet_position: Option<Vec<u8>>,
+    /// The stream position the durable checkpoint covers, as far as a poll without events has
+    /// looked; see `checkpoint_quiet_position`.
+    quiet_position: Option<crate::checkpoint::StoredCheckpointRecord>,
     started_at_ms: Option<u64>,
     last_poll_at_ms: Option<u64>,
     /// Local clock at the last poll that handed over at least one event.
@@ -4900,11 +4900,16 @@ mod tests {
         lsn: Arc<AtomicU64>,
         events: Arc<Mutex<TestDeque<Event>>>,
         confirmed: Arc<Mutex<Vec<u64>>>,
+        at_once: bool,
     }
 
     #[cfg(feature = "postgres")]
     #[async_trait::async_trait]
     impl crate::source::StreamHandle for MovingStream {
+        fn confirms_at_once(&self) -> bool {
+            self.at_once
+        }
+
         async fn next_events(&mut self, _timeout_ms: u64) -> crate::core::Result<Vec<Event>> {
             Ok(self
                 .events
@@ -4948,10 +4953,14 @@ mod tests {
             lsn: Arc::clone(&lsn),
             events: Arc::clone(&events),
             confirmed: Arc::clone(&confirmed),
+            at_once: false,
         }));
         runtime.quiet_position = Some(
-            crate::core::Offset::encode(&crate::checkpoint::PostgresOffset::new(100, "slot"))
-                .unwrap(),
+            crate::checkpoint::StoredCheckpointRecord::from_offset(
+                &crate::checkpoint::PostgresOffset::new(100, "slot"),
+                0,
+            )
+            .unwrap(),
         );
         async fn stored(runtime: &CdcRuntime) -> String {
             let offset = runtime.config.checkpoint.load().await.unwrap().unwrap();
@@ -4990,6 +4999,206 @@ mod tests {
         assert!(stored(&runtime).await.contains("500"));
     }
 
+    /// A slot read with `pg_logical_slot_peek_*` returns the same window until it is told, so a
+    /// window in which nothing passes the filter must not cost an interval.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn a_window_without_captured_changes_is_confirmed_at_once() {
+        let (mut runtime, _, _) = cadence_runtime(&[], std::time::Duration::ZERO, 10).await;
+        let lsn = Arc::new(AtomicU64::new(100));
+        let confirmed: Arc<Mutex<Vec<u64>>> = Arc::default();
+        runtime.stream = Some(Box::new(MovingStream {
+            lsn: Arc::clone(&lsn),
+            events: Arc::default(),
+            confirmed: Arc::clone(&confirmed),
+            at_once: true,
+        }));
+        for window in [200, 300, 400] {
+            lsn.store(window, Ordering::SeqCst);
+            assert!(runtime.poll_event_batch().await.unwrap().is_empty());
+        }
+        assert_eq!(*confirmed.lock().unwrap(), vec![200, 300, 400]);
+    }
+
+    /// A stream with an incremental snapshot whose position never moves: an idle database.
+    #[cfg(feature = "postgres")]
+    struct IdleSnapshotStream(Arc<Mutex<crate::source::IncrementalSnapshotState>>);
+
+    #[cfg(feature = "postgres")]
+    #[async_trait::async_trait]
+    impl crate::source::StreamHandle for IdleSnapshotStream {
+        async fn next_events(&mut self, _timeout_ms: u64) -> crate::core::Result<Vec<Event>> {
+            Ok(Vec::new())
+        }
+        async fn save_position(
+            &self,
+            _checkpoint: &mut dyn crate::checkpoint::Checkpoint,
+        ) -> crate::core::Result<()> {
+            Ok(())
+        }
+        async fn confirm_lsn(&mut self, _lsn: u64) -> crate::core::Result<()> {
+            Ok(())
+        }
+        fn position_offset(&self) -> Option<Box<dyn crate::core::Offset>> {
+            Some(Box::new(
+                crate::checkpoint::PostgresOffset::new(100, "slot")
+                    .with_incremental_snapshot(Some(self.0.lock().unwrap().clone())),
+            ))
+        }
+        fn offset_with_snapshot_progress(
+            &self,
+            stored: &dyn crate::core::Offset,
+        ) -> crate::core::Result<Option<Box<dyn crate::core::Offset>>> {
+            let offset = crate::checkpoint::PostgresOffset::from_bytes(&stored.encode()?)?
+                .with_incremental_snapshot(Some(self.0.lock().unwrap().clone()));
+            Ok(Some(Box::new(offset)))
+        }
+        async fn set_snapshot_paused(&mut self, paused: bool) -> crate::core::Result<bool> {
+            Ok(std::mem::replace(
+                &mut self.0.lock().unwrap().paused,
+                paused,
+            ))
+        }
+    }
+
+    /// A runtime over an idle database, whose checkpoint lies inside a transaction.
+    #[cfg(feature = "postgres")]
+    async fn idle_snapshot_runtime(dir: &std::path::Path) -> CdcRuntime {
+        let (mut runtime, _, _) = cadence_runtime(&[], std::time::Duration::ZERO, 10).await;
+        let mut checkpoint = crate::checkpoint::FileCheckpoint::new(dir);
+        let state = crate::source::IncrementalSnapshotState::default();
+        checkpoint
+            .save(
+                &crate::checkpoint::PostgresOffset::new(100, "slot")
+                    .with_incremental_snapshot(Some(state.clone()))
+                    .with_transaction(Some(crate::checkpoint::TransactionResume {
+                        tx_id: Some(7),
+                        delivered: 2,
+                        filter: "f".into(),
+                    })),
+                0,
+            )
+            .await
+            .unwrap();
+        runtime.config.checkpoint = Box::new(checkpoint);
+        let stream = IdleSnapshotStream(Arc::new(Mutex::new(state)));
+        runtime.quiet_position =
+            crate::source::StreamHandle::position_offset(&stream).map(|position| {
+                crate::checkpoint::StoredCheckpointRecord::from_offset(position.as_ref(), 0)
+                    .unwrap()
+            });
+        runtime.stream = Some(Box::new(stream));
+        runtime
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn stored_postgres(runtime: &CdcRuntime) -> crate::checkpoint::PostgresOffset {
+        let offset = runtime.config.checkpoint.load().await.unwrap().unwrap();
+        crate::checkpoint::PostgresOffset::from_bytes(&offset.encode().unwrap()).unwrap()
+    }
+
+    /// Pausing a snapshot changes the checkpoint of a database nobody writes to, at a position
+    /// that cannot move. The store must not take that for a conflict.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_database_stores_a_changed_snapshot_at_the_same_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = idle_snapshot_runtime(dir.path()).await;
+        runtime.pause_incremental_snapshot().await.unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        let _ = runtime.poll_event_batch().await.unwrap();
+        let stored = stored_postgres(&runtime).await;
+        assert!(stored.incremental_snapshot.unwrap().paused);
+        assert_eq!(stored.lsn, 100);
+        assert_eq!(stored.transaction.unwrap().delivered, 2);
+    }
+
+    /// The answer to a control operation is a promise about a restart, not about this process.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn a_control_operation_is_answered_once_the_checkpoint_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = idle_snapshot_runtime(dir.path()).await;
+        let control = runtime.control_handle();
+        let answer = tokio::spawn(async move { control.pause_incremental_snapshot().await });
+        tokio::task::yield_now().await;
+        let _ = runtime.poll_event_batch().await.unwrap();
+        assert!(!answer.await.unwrap().unwrap(), "it was not paused before");
+        let stored = stored_postgres(&runtime).await;
+        assert!(stored.incremental_snapshot.unwrap().paused);
+        assert_eq!(
+            stored.transaction.unwrap().delivered,
+            2,
+            "the position is kept"
+        );
+    }
+
+    /// A store that is down delays the answer. It neither fails the pipeline nor is it hidden.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn a_control_operation_waits_for_a_store_that_is_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = idle_snapshot_runtime(dir.path()).await;
+        let stored = runtime.config.checkpoint.load().await.unwrap().unwrap();
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut store = SwitchableCheckpoint {
+            inner: InMemoryCheckpoint::default(),
+            failing: Arc::clone(&failing),
+            lost: Arc::default(),
+            lose_after_save: false,
+        };
+        store.save(stored.as_ref(), 0).await.unwrap();
+        runtime.config.checkpoint = Box::new(store);
+        failing.store(true, Ordering::SeqCst);
+
+        let control = runtime.control_handle();
+        let answer = tokio::spawn(async move { control.pause_incremental_snapshot().await });
+        tokio::task::yield_now().await;
+        let _ = runtime.poll_event_batch().await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(!answer.is_finished(), "nothing holds the pause yet");
+
+        failing.store(false, Ordering::SeqCst);
+        let _ = runtime.poll_event_batch().await.unwrap();
+        answer.await.unwrap().unwrap();
+        let stored = stored_postgres(&runtime).await;
+        assert!(stored.incremental_snapshot.unwrap().paused);
+    }
+
+    /// A reopened source knows only the checkpoint, so a change that never reached it is gone
+    /// and its caller must hear that.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn a_control_operation_lost_with_the_stream_is_answered_with_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = idle_snapshot_runtime(dir.path()).await;
+        runtime.config.checkpoint = Box::new(SwitchableCheckpoint {
+            inner: InMemoryCheckpoint::default(),
+            failing: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            lost: Arc::default(),
+            lose_after_save: false,
+        });
+        let control = runtime.control_handle();
+        let answer = tokio::spawn(async move { control.pause_incremental_snapshot().await });
+        tokio::task::yield_now().await;
+        let _ = runtime.poll_event_batch().await.unwrap();
+        runtime.reopen_source = true;
+        let _ = runtime.poll_event_batch().await;
+        let error = answer.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("send it again"), "{error}");
+    }
+
+    /// Pausing through `&mut` and stopping in good order must not start the snapshot again.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn stopping_stores_a_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = idle_snapshot_runtime(dir.path()).await;
+        runtime.pause_incremental_snapshot().await.unwrap();
+        runtime.stop().await.unwrap();
+        let stored = stored_postgres(&runtime).await;
+        assert!(stored.incremental_snapshot.unwrap().paused);
+    }
     #[cfg(feature = "postgres")]
     #[tokio::test(start_paused = true)]
     async fn unknown_save_blocks_confirmation() {

@@ -280,6 +280,7 @@ impl CdcRuntime {
             return Ok(());
         }
         self.config.checkpoint.external_commit_succeeded().await?;
+        self.control.answer_stored();
         self.last_checkpoint_saved_at_ms = Some(now_millis());
         let lsn = self.awaiting_external_commit.take();
         let failures = self.confirm_durable_position(lsn).await;

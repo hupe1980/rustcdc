@@ -162,8 +162,10 @@ pub(super) enum MysqlBinlogMessage {
     Rotate {
         binlog_file: String,
         binlog_pos: u64,
-        /// Whose binlog the file is: positions in it mean nothing on another server.
-        server_id: u32,
+        /// Whose binlog the file is: positions in it mean nothing on another server. The
+        /// `server_id` and, on MySQL, the `server_uuid`, which a server rebuilt from a backup
+        /// has anew.
+        server: String,
     },
     Gtid {
         gtid: String,

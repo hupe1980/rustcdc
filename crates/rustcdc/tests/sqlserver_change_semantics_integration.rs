@@ -156,6 +156,50 @@ async fn a_transaction_over_two_tables_resumes_in_its_middle() -> rustcdc::Resul
     Ok(())
 }
 
+/// SQL Server adds `__$command_id` to an existing change table when it is upgraded, and leaves it
+/// empty in the changes captured before.
+#[tokio::test]
+async fn changes_from_before_the_command_id_are_read_and_resumed() -> rustcdc::Result<()> {
+    let Some(mut server) = Server::start(&[("orders", "id INT NOT NULL PRIMARY KEY")]).await?
+    else {
+        return Ok(());
+    };
+    server.config.max_events_per_poll = 1;
+    let mut connection = server.connect().await?;
+    let start = {
+        let stream = connection.start_stream(None).await?;
+        stream.position_offset().expect("a position")
+    };
+    server
+        .run("INSERT INTO dbo.orders VALUES (1), (2), (3)")
+        .await?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while let Err(error) = server
+        .run(
+            "IF (SELECT COUNT(*) FROM cdc.dbo_orders_CT) < 3 THROW 50000, 'not captured yet', 1; \
+             UPDATE cdc.dbo_orders_CT SET [__$command_id] = NULL",
+        )
+        .await
+    {
+        assert!(Instant::now() < deadline, "{error}");
+        let _ = server.run("EXEC sys.sp_cdc_scan").await;
+    }
+
+    let mut stream = connection.start_stream(Some(start.as_ref())).await?;
+    let first = server.changes(stream.as_mut(), 1).await?;
+    assert_eq!(text(&first[0], "id"), "1");
+    let position = stream.resume_offset_for(&first[0]).expect("a position");
+    drop(stream);
+    let mut stream = connection
+        .start_stream(Some(&SqlServerOffset::new(position)))
+        .await?;
+    let rest = server.changes(stream.as_mut(), 2).await?;
+    let ids: Vec<_> = rest.iter().map(|event| text(event, "id")).collect();
+    assert_eq!(ids, ["2", "3"]);
+    connection.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_update_keeps_the_large_value_it_did_not_change() -> rustcdc::Result<()> {
     let Some(mut server) = Server::start(&[(

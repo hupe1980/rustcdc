@@ -128,6 +128,8 @@ pub async fn process_batch_events(
         .map(|arrived| async move { (arrived, prepare(transform_pipeline, arrived).await) })
         .buffered(transform_pipeline.concurrency());
 
+    // Also after a rejection: the child of a fan-out that took the event holds it until then.
+    let mut flush_owed = false;
     while let Some((arrived, prepared)) = prepared.next().await {
         let Prepared {
             event,
@@ -155,6 +157,7 @@ pub async fn process_batch_events(
         };
 
         let send_started = std::time::Instant::now();
+        flush_owed = true;
         match send_event_with_timeout(sink, &event, sink_send_timeout_ms).await {
             Ok(()) => {}
             // A *recoverable* failure is the batch's problem, not the event's — the
@@ -234,7 +237,7 @@ pub async fn process_batch_events(
         stats.delivery.send.record(send_started.elapsed());
     }
 
-    if stats.delivery.send.count > 0 {
+    if flush_owed {
         let flush_started = std::time::Instant::now();
         flush_sink_with_timeout(sink, sink_flush_timeout_ms).await?;
         stats.delivery.flush.record(flush_started.elapsed());
@@ -450,6 +453,83 @@ mod tests {
                 events.len()
             );
         }
+    }
+
+    /// A fan-out child that rejects every event of a batch says nothing about its sibling, which
+    /// holds the rows until it is flushed. The checkpoint that follows must not pass them.
+    #[tokio::test]
+    async fn a_batch_of_dead_letters_still_flushes_what_a_sibling_holds() {
+        use rustcdc::sink::{BoxedSink, FanOutSinkAdapter, SinkAdapter};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct Child {
+            rejects: bool,
+            flushed: Arc<AtomicUsize>,
+        }
+        impl SinkAdapter for Child {
+            fn name(&self) -> &str {
+                "child"
+            }
+            async fn send(&mut self, _: &Event) -> rustcdc::core::Result<()> {
+                if self.rejects {
+                    return Err(rustcdc::core::Error::ValidationError(vec![
+                        "no topic".into(),
+                    ]));
+                }
+                Ok(())
+            }
+            async fn flush(&mut self) -> rustcdc::core::Result<()> {
+                self.flushed.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            async fn close(&mut self) -> rustcdc::core::Result<()> {
+                Ok(())
+            }
+        }
+        let flushed = Arc::new(AtomicUsize::new(0));
+        let children = [true, false].map(|rejects| {
+            BoxedSink::new(Child {
+                rejects,
+                flushed: Arc::clone(&flushed),
+            })
+        });
+        let mut router = crate::pipeline::router::TableRouter::builder("pipeline")
+            .default(BoxedSink::new(
+                FanOutSinkAdapter::new(children.into()).unwrap(),
+            ))
+            .build_unchecked();
+        let dir = tempfile::tempdir().unwrap();
+        let dlq = crate::dlq::DeadLetterQueue::build(&crate::config::dlq::DlqConfig {
+            enabled: true,
+            target: crate::config::dlq::DlqTarget::File(crate::config::dlq::FileDlqConfig {
+                path: dir.path().join("dlq.jsonl").display().to_string(),
+                max_bytes: 1 << 20,
+            }),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let pipeline = TransformPipeline::from_config(TransformRuntimeConfig::default(), vec![])
+            .expect("pipeline");
+        let stats = process_batch_events(
+            &mut router,
+            &[sample_event(1)],
+            &pipeline,
+            1_000,
+            1_000,
+            Some(&tokio::sync::Mutex::new(dlq)),
+        )
+        .await
+        .expect("quarantined");
+        assert_eq!(stats.delivery.dlq_events_total, 1);
+        assert_eq!(
+            flushed.load(Ordering::Relaxed),
+            2,
+            "both children are flushed"
+        );
     }
 
     /// Under `row_shape = "id"` the sink receives only the id, and the delivered shape

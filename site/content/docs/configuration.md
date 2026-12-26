@@ -1490,9 +1490,11 @@ queue_url        = "https://sqs.eu-central-1.amazonaws.com/123456789012/cdc-dlq"
 
 SQS uses the standard AWS credential chain. It needs `sqs:SendMessage`,
 and `sqs:GetQueueAttributes` to read the queue's `MaximumMessageSize` (at most 1 MiB); without the
-second permission the limit is 256 KiB. A larger record is written without its row and marked
-`payload_truncated: true`; use `file` or `kafka` when the row matters. A failed dead-letter write
-stops the pipeline.
+second permission the limit is 256 KiB.
+
+A record above the limit of the queue, or of the topic's `max.message.bytes`, is written without its
+row and marked `payload_truncated: true`. Read the row again from `source_offset`, or use `file`, which
+keeps it. A failed dead-letter write stops the pipeline.
 
 > **Quarantined records contain row data.** A `"stage": "sink"` record is a copy of the event after
 > the transforms, so masking applies, but the target needs the same access control and retention as
@@ -1836,9 +1838,15 @@ after up to `runtime.max_poll_wait_ms`. The states are:
 | `COMPLETED`, `PAUSED`, `RESUMED`, `STOPPED` | Done. Sending the same `signal_id` again does nothing |
 | `ABORTED` | Not done; the detail says why. The same `signal_id` can try again |
 
-A pipeline that is blocked and does not apply the signal within 25 seconds ends it as `ABORTED`;
-it is not applied later. With 128 signals waiting, the `POST` answers `503` with `Retry-After` and
-records nothing.
+`COMPLETED`, `PAUSED`, `RESUMED` and `STOPPED` are written to the checkpoint before they are
+reported, so they hold after a crash. A signal without a final state after a crash was not finished:
+send it again. One from Kafka is read again by itself.
+
+A pipeline that does not store the signal within 25 seconds, because the source, the sink or the state
+backend blocks it, ends it as `ABORTED`. It is not started later, but one already started may still
+take effect: check `/status`.
+
+With 128 signals waiting, the `POST` answers `503` with `Retry-After` and records nothing.
 
 #### On-demand snapshots (`execute_snapshot`)
 
@@ -1854,10 +1862,8 @@ and on a replica.
 
 One unknown table fails the whole request before anything changes.
 
-*Limit:* `COMPLETED` means that the running pipeline took the tables. They are stored with the next
-checkpoint, so a process that crashes before it loses the request, whether it came over HTTP or from
-Kafka. After a crash, look for the tables in `/status` and send the signal again under a new
-`signal_id` if they are missing.
+`COMPLETED` means that the tables are queued and that a restart continues with them. It does not
+mean that they have been read; `/status` shows the progress.
 
 To check beforehand whether requests are possible:
 

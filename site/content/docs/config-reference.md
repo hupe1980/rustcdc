@@ -215,8 +215,7 @@ let enqueued = runtime
 | In progress | Nothing changes, so a retry is safe |
 | Complete | Read again from the start, with the new request's filter. The rows are delivered again |
 
-One unknown table fails the whole call before anything changes. Requested tables are durable from
-the next checkpoint. Snapshots page by primary key, so a table without one is rejected.
+One unknown table fails the whole call before anything changes. Snapshots page by primary key, so a table without one is rejected.
 
 A request can carry a row filter per table, which overrides `table_conditions` for that table:
 
@@ -262,8 +261,8 @@ let abandoned_tables = runtime.stop_incremental_snapshot().await?;
 | `stop_incremental_snapshot` | Abandons the remaining tables, configured ones included. Request them again to start over |
 
 The live stream continues in all three cases. Pause and resume are idempotent and return the
-previous state. A pause or stop survives a restart once the next checkpoint is written; after a
-crash before that, repeat it.
+previous state. A request, a pause or a stop survives a restart once the next checkpoint is written,
+at the latest by `stop()`; after a crash before that, repeat it.
 
 ### How do I control a running pipeline from another task?
 
@@ -284,9 +283,10 @@ runtime.run_to_completion(shutdown).await?;
 # }
 ```
 
-Commands run **between** polls, so a stalled loop leaves them waiting: wrap a call in
-`tokio::time::timeout` when the caller has a deadline. Dropping the runtime resolves waiting
-commands with an error. `RuntimeControl::incremental_snapshot_state()` never waits and is at most
+The handle answers once the checkpoint holds the change, so `Ok` survives a crash. Commands run
+**between** polls: a stalled loop, or a checkpoint store that is down, leaves them waiting. Wrap a call
+in `tokio::time::timeout` when the caller has a deadline; repeating it is safe. Stopping the runtime or
+reopening the source answers waiting commands with an error. `RuntimeControl::incremental_snapshot_state()` never waits and is at most
 one poll old.
 
 ## Transaction boundaries

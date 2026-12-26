@@ -126,7 +126,7 @@ redis = { version = "1", default-features = false, features = ["tokio-rustls-com
 # One crypto backend for the process (aws-lc-rs, matching main.rs), and `zstd` because
 # krafka encodes zstd only behind that feature — without it a documented `compression =
 # "zstd"` fails validation at startup. Gzip, Snappy and LZ4 are always compiled in.
-krafka = { version = "0.41.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "aws-msk"] }
+krafka = { version = "0.42.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "aws-msk"] }
 # OpenLineage events for `[lineage]`: the typed model and the client's bounded, drop-not-block
 # delivery queue. Only the client; no server, console or CLI.
 rustlineage = { version = "0.3.0", default-features = false, features = ["client"] }
@@ -198,6 +198,6 @@ wat = "1"
 tokio-stream = { version = "0.1", features = ["net"] }
 # test-broker: krafka's in-process fake Kafka broker — real protocol round-trips
 # in unit tests without Docker.
-krafka = { version = "0.41.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "aws-msk", "test-broker"] }
+krafka = { version = "0.42.0", default-features = false, features = ["zstd", "rustls-aws-lc-rs", "oauth-oidc", "native-tls-roots", "aws-msk", "test-broker"] }
 # `testing`: a recording client that checks each event against the official OpenLineage schemas.
 rustlineage = { version = "0.3.0", default-features = false, features = ["client", "testing"] }

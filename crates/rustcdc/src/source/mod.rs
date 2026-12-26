@@ -633,11 +633,9 @@ pub trait StreamHandle: Send + Sync {
     /// operator has just asked to stop producing. Held-back **log** events are kept and
     /// drained: they belong to the live stream, and discarding them would lose change data.
     ///
-    /// The persisted state is cleared by the next checkpoint write, so a restart does not
-    /// resume the snapshot. A crash in the window before that write resumes it — abandoning
-    /// is not itself a durable operation, and the alternative (an extra synchronous
-    /// checkpoint write from a control path) would let an operator action rewrite the
-    /// stream position.
+    /// Not durable by itself: the runtime stores it through
+    /// [`offset_with_snapshot_progress`](Self::offset_with_snapshot_progress), and a crash
+    /// before that resumes the snapshot.
     ///
     /// # Errors
     ///
@@ -783,9 +781,8 @@ pub trait StreamHandle: Send + Sync {
     /// row is identified by a chunk cursor, not a log position — and for those the
     /// runtime asks the handle instead.
     ///
-    /// Returning `None` (the default) means "this event is not persistable"; the
-    /// runtime then records a non-persistent barrier entry, which advances the
-    /// committed count without moving the durable source position.
+    /// Returning `None` (the default) means "this event is not persistable"; accepting it
+    /// then advances the committed count without moving the durable source position.
     ///
     /// It is also written while the stream has nothing to deliver, for the source types whose
     /// positions [`compares_stream_position`](crate::checkpoint::compares_stream_position)
@@ -798,6 +795,18 @@ pub trait StreamHandle: Send + Sync {
     /// table from row zero.
     fn position_offset(&self) -> Option<Box<dyn Offset>> {
         None
+    }
+
+    /// `stored`, the checkpoint that is durable, with this handle's incremental-snapshot
+    /// progress in place of the one it holds. `None` (the default) for a handle that keeps none.
+    ///
+    /// The runtime writes the answer to make a request, a pause or a stop durable. It asks only
+    /// while every delivered event is acknowledged, and the position stays where it was.
+    fn offset_with_snapshot_progress(
+        &self,
+        _stored: &dyn Offset,
+    ) -> Result<Option<Box<dyn Offset>>> {
+        Ok(None)
     }
 
     /// Durable incremental-snapshot progress owned by this handle, if any.

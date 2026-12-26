@@ -275,6 +275,8 @@ struct LiveMysqlBinlogProvider {
     group_start: Option<u64>,
     /// The server that wrote the last event read.
     server_id: u32,
+    /// Empty on MariaDB.
+    server_uuid: String,
     tx: transaction_id::TransactionTracker,
     poll_interval_ms: u64,
     /// When the server last sent anything.
@@ -494,6 +496,16 @@ impl LiveMysqlBinlogProvider {
             })?
             .is_some_and(|mode| mode != 0);
 
+        // MariaDB has no such variable, and answers with no row.
+        let server_uuid = connection
+            .query_first::<(String, String), _>("SHOW GLOBAL VARIABLES LIKE 'server_uuid'")
+            .await
+            .map_err(|error| {
+                Error::SourceError(format!("failed to read the mysql server_uuid: {error}"))
+            })?
+            .map(|(_, uuid)| uuid)
+            .unwrap_or_default();
+
         let (dump_file, dump_position) = dump_start(
             &binlog_file,
             next_pos,
@@ -541,6 +553,7 @@ impl LiveMysqlBinlogProvider {
             next_pos,
             group_start: None,
             server_id: 0,
+            server_uuid,
             tx: transaction_id::TransactionTracker::default(),
             poll_interval_ms: poll_interval_ms.max(1),
             last_heard: std::time::Instant::now(),
@@ -818,7 +831,7 @@ impl LiveMysqlBinlogProvider {
                 out.push(MysqlBinlogMessage::Rotate {
                     binlog_file: self.binlog_file.clone(),
                     binlog_pos: self.next_pos,
-                    server_id: self.server_id,
+                    server: format!("{}/{}", self.server_id, self.server_uuid),
                 });
             }
             EventData::GtidEvent(gtid) => {
@@ -976,8 +989,8 @@ impl MysqlBinlogProvider for LiveMysqlBinlogProvider {
     }
 }
 
-/// Transactions remembered for `resume_offset_for`; the commit barrier bounds how many can be
-/// in flight, so the cap only matters if a consumer stops acknowledging.
+/// Transactions remembered for `resume_offset_for`. A poll returns the outstanding batch before
+/// it reads on, so the cap only matters for a batch of that many transactions.
 const MAX_TRACKED_TRANSACTIONS: usize = 100_000;
 
 /// A committed transaction whose events may still be checkpointed.
@@ -1017,7 +1030,7 @@ pub struct MysqlStreamHandle {
     /// [`TransactionResume::filter`](crate::checkpoint::TransactionResume::filter).
     capture_filter: String,
     /// The server whose binlog is read, once it has said so.
-    binlog_server: Option<u32>,
+    binlog_server: Option<String>,
     events_polled: u64,
     max_events_per_poll: usize,
     stream_poll_interval_ms: u64,
@@ -1552,6 +1565,23 @@ impl Source for MysqlConnection {
             })?;
             let columns =
                 query::query_database_column_types(&mut conn, &self.config.database).await?;
+            for ((schema, table), columns) in &columns {
+                if table_is_allowed(
+                    Some(schema),
+                    table,
+                    &self.config.table_include_list,
+                    &self.config.table_exclude_list,
+                ) {
+                    for column in columns {
+                        query::refuse_undescribed_fraction(
+                            schema,
+                            table,
+                            &column.name,
+                            &column.data_type,
+                        )?;
+                    }
+                }
+            }
             let keys = query::query_database_primary_keys(&mut conn, &self.config.database).await?;
             (columns, keys)
         };
@@ -2737,6 +2767,7 @@ mod tests {
                 family: row_shape::TypeFamily::String,
                 nullable: false,
                 binary_length: Some(16),
+                old_temporal: false,
             }],
             primary_key: vec!["id".into()],
         });
@@ -3370,7 +3401,7 @@ mod tests {
                 MysqlBinlogMessage::Rotate {
                     binlog_file: "mysql-bin.000010".into(),
                     binlog_pos: 120,
-                    server_id: 1,
+                    server: "1/".into(),
                 },
                 MysqlBinlogMessage::Gtid {
                     gtid: "uuid:100-120".into(),
@@ -3384,6 +3415,49 @@ mod tests {
         assert_eq!(handle.stream.binlog_pos, 120);
         // What the GTID names has not ended, so a position taken now must not claim it.
         assert!(handle.stream.executed.is_empty());
+    }
+
+    /// A server rebuilt from a backup keeps its `server_id` and starts its binlog again: the
+    /// same position there is another change, and nothing may be skipped as already delivered.
+    #[tokio::test]
+    async fn positions_of_a_rebuilt_server_are_not_compared() {
+        async fn order(server: &str, pos: u64) -> crate::core::LogOrder {
+            let batch = vec![
+                MysqlBinlogMessage::Rotate {
+                    binlog_file: "mysql-bin.000001".into(),
+                    binlog_pos: 4,
+                    server: server.into(),
+                },
+                MysqlBinlogMessage::Begin {
+                    tx_id: 7,
+                    timestamp_ms: 1,
+                    binlog_pos: pos,
+                },
+                MysqlBinlogMessage::WriteRows(row_change_under(
+                    "users",
+                    None,
+                    Some(json!({"id": "1", "amount": "1.0000"})),
+                    users_table_map(),
+                )),
+                MysqlBinlogMessage::Commit {
+                    tx_id: 7,
+                    timestamp_ms: 2,
+                    binlog_file: "mysql-bin.000001".into(),
+                    binlog_pos: pos + 100,
+                },
+            ];
+            let mut handle = make_stream_handle(
+                "mysql-bin.000001",
+                4,
+                "",
+                MockBinlogProvider::new(vec![batch]),
+            );
+            let events = handle.next_events(20).await.unwrap();
+            events[0].transaction.as_ref().unwrap().log_order.unwrap()
+        }
+        let first = order("1/uuid-a", 200).await;
+        assert!(first < order("1/uuid-a", 300).await);
+        assert_eq!(first.partial_cmp(&order("1/uuid-b", 300).await), None);
     }
 
     #[tokio::test]

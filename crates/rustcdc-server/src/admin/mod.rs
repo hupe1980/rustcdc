@@ -750,9 +750,9 @@ impl AdminState {
 
     /// Run a control operation against the runtime, with the shared budget and messaging.
     ///
-    /// The timeout is ours, not rustcdc's: commands are applied between polls, so a loop
-    /// that has stopped turning leaves one waiting, and the crate documents that a caller
-    /// with an SLO should impose one.
+    /// The timeout is ours, not rustcdc's: commands are applied between polls and answered once
+    /// the checkpoint holds them, so a loop that has stopped turning or a state backend that is
+    /// down leaves one waiting.
     async fn with_control<T, F, Fut>(&self, action: &str, call: F) -> Result<T, String>
     where
         F: FnOnce(rustcdc::core::RuntimeControl) -> Fut,
@@ -769,8 +769,9 @@ impl AdminState {
         match tokio::time::timeout(SNAPSHOT_REQUEST_TIMEOUT, call(control.clone())).await {
             Ok(result) => result.map_err(|error| error.to_string()),
             Err(_) => Err(format!(
-                "the pipeline did not answer '{action}' within {}s; control commands are \
-                 applied between polls, so it may be blocked on the source or the sink",
+                "the pipeline did not store '{action}' within {}s; it may be blocked on the \
+                 source, the sink or the state backend. Check /status and send the signal again \
+                 under a new signal_id: repeating it is safe",
                 SNAPSHOT_REQUEST_TIMEOUT.as_secs()
             )),
         }

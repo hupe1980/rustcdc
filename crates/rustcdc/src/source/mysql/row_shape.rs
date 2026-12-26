@@ -121,6 +121,8 @@ pub(super) struct TableMapColumn {
     pub(super) nullable: bool,
     /// `n` of a `BINARY(n)`.
     pub(super) binary_length: Option<usize>,
+    /// Stored in the format before MySQL 5.6. MariaDB then leaves the precision out of the binlog.
+    pub(super) old_temporal: bool,
 }
 
 /// What a row's binlog table map says about its table, shared by the rows of one rows event.
@@ -203,6 +205,14 @@ impl TableMapColumns {
                     .filter(|_| binary)
                     .and_then(|metadata| metadata.get(1))
                     .map(|length| usize::from(*length)),
+                old_temporal: matches!(
+                    column_type,
+                    Some(
+                        ColumnType::MYSQL_TYPE_TIME
+                            | ColumnType::MYSQL_TYPE_DATETIME
+                            | ColumnType::MYSQL_TYPE_TIMESTAMP
+                    )
+                ),
             });
         }
         let primary_key = key_indexes
@@ -215,13 +225,12 @@ impl TableMapColumns {
         })
     }
 
-    /// Columns that may be a MariaDB `uuid`, `inet4` or `inet6`, which its binlog writes as
-    /// `binary(16)` or `binary(4)`.
-    pub(super) fn may_be_mariadb_types(&self) -> impl Iterator<Item = &str> {
+    /// Columns that a MariaDB binlog does not describe in full: `uuid`, `inet4` and `inet6` look
+    /// like `binary(16)` or `binary(4)`, and an old `time(3)` like a `time`.
+    pub(super) fn undescribed_by_mariadb(&self) -> impl Iterator<Item = &TableMapColumn> {
         self.columns
             .iter()
-            .filter(|column| matches!(column.binary_length, Some(4 | 16)))
-            .map(|column| column.name.as_str())
+            .filter(|column| column.old_temporal || matches!(column.binary_length, Some(4 | 16)))
     }
 }
 
@@ -466,6 +475,7 @@ pub(super) mod tests {
                     family: *family,
                     nullable: *nullable,
                     binary_length: None,
+                    old_temporal: false,
                 })
                 .collect(),
             primary_key: primary_key.iter().map(|key| (*key).to_string()).collect(),

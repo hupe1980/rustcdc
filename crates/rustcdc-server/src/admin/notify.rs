@@ -5,10 +5,11 @@
 //! rule that an emitted notification must be acknowledged before it counts as emitted.
 
 use super::*;
+use crate::sink::AcknowledgedOffsets;
 
 pub(super) struct KafkaNotificationPublisher {
     topic: String,
-    producer: Mutex<Producer>,
+    producer: Mutex<(Producer, AcknowledgedOffsets)>,
 }
 
 impl KafkaNotificationPublisher {
@@ -63,7 +64,7 @@ impl KafkaNotificationPublisher {
 
         Ok(Self {
             topic: config.topic.clone(),
-            producer: Mutex::new(producer),
+            producer: Mutex::new((producer, AcknowledgedOffsets::default())),
         })
     }
 
@@ -79,8 +80,9 @@ impl KafkaNotificationPublisher {
             .to_vec();
 
         let record = Record::new(self.topic.clone(), payload).key(key);
-        let producer = self.producer.lock().await;
-        let metadata = producer.send(record).await.map_err(|err| {
+        let mut guard = self.producer.lock().await;
+        let (producer, acknowledged) = &mut *guard;
+        let metadata = acknowledged.send(producer, record).await.map_err(|err| {
             AppError::Other(format!(
                 "failed to emit notification event to admin.notification_kafka topic {}: {err}",
                 self.topic

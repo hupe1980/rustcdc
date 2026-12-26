@@ -25,12 +25,12 @@ impl MysqlStreamHandle {
     /// The place of the transaction that begins at `binlog_pos` of the current file, in this
     /// server's binlog.
     fn tx_order(&self, binlog_pos: u64) -> Option<TxOrder> {
-        let server = self.binlog_server?;
+        let server = self.binlog_server.clone()?;
         let (base, _) = self.stream.binlog_file.rsplit_once('.')?;
         Some(TxOrder {
             scope: stable_hash(&[&[
                 self.source_name.clone(),
-                server.to_string(),
+                server,
                 base.to_string(),
                 self.capture_filter.clone(),
             ]]),
@@ -282,11 +282,11 @@ impl MysqlStreamHandle {
                 MysqlBinlogMessage::Rotate {
                     binlog_file,
                     binlog_pos,
-                    server_id,
+                    server,
                 } => {
                     self.stream.binlog_file = binlog_file;
                     self.stream.binlog_pos = binlog_pos;
-                    self.binlog_server = Some(server_id);
+                    self.binlog_server = Some(server);
                 }
                 MysqlBinlogMessage::Gtid { gtid } => {
                     if let Some(open) = &self.tx_gtid {
@@ -356,19 +356,21 @@ impl MysqlStreamHandle {
         Ok(())
     }
 
-    /// Write `uuid`, `inet4` and `inet6` values as the server does.
+    /// Write `uuid`, `inet4` and `inet6` values as the server does, and refuse a fraction whose
+    /// width was guessed when the row was decoded.
     ///
     /// By column, not by row shape: a catalogue ahead of the row differs in some other column
     /// and still says what this one is.
     fn name_mariadb_values(&self, change: &mut MysqlRowChange) -> Result<()> {
-        let mut candidates = change.table_map.may_be_mariadb_types().peekable();
+        let mut candidates = change.table_map.undescribed_by_mariadb().peekable();
         if candidates.peek().is_none() {
             return Ok(());
         }
         let schema = change.schema.as_deref().unwrap_or_default();
         let declared = self.shapes.declared(schema, &change.table)?;
         let columns = declared.as_deref().and_then(crate::RowShape::columns);
-        for name in candidates {
+        for candidate in candidates {
+            let name = candidate.name.as_str();
             let Some(column) = columns
                 .unwrap_or_default()
                 .iter()
@@ -376,6 +378,15 @@ impl MysqlStreamHandle {
             else {
                 continue;
             };
+            if candidate.old_temporal {
+                super::query::refuse_undescribed_fraction(
+                    schema,
+                    &change.table,
+                    name,
+                    &column.data_type,
+                )?;
+                continue;
+            }
             for row in [&mut change.before, &mut change.after] {
                 if let Some(value) = row.as_mut().and_then(|row| row.get_mut(name))
                     && let Some(hex) = value.as_str()

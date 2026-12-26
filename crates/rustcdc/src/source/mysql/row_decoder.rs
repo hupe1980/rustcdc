@@ -117,13 +117,21 @@ impl RowDecoder {
                     mapped.name
                 )));
             }
+            let metadata = table_map.get_column_metadata(index).unwrap_or_default();
+            // The value parser subtracts one from the other.
+            if column_type == ColumnType::MYSQL_TYPE_NEWDECIMAL
+                && !matches!(metadata, [1..=65, scale] if *scale <= metadata[0].min(30))
+            {
+                return Err(unreadable(format!(
+                    "column '{}' is a DECIMAL of a precision and scale MySQL does not have: \
+                     {metadata:?}",
+                    mapped.name
+                )));
+            }
             columns.push(Column {
                 name: mapped.name.clone(),
                 column_type,
-                metadata: table_map
-                    .get_column_metadata(index)
-                    .unwrap_or_default()
-                    .to_vec(),
+                metadata: metadata.to_vec(),
                 unsigned,
                 charset,
                 labels: labels
@@ -248,6 +256,21 @@ impl Column {
             }
             // `mysql_common` loses a negative value's fraction, or panics on it.
             ColumnType::MYSQL_TYPE_TIME2 => Ok(self.render(&self.time(data)?)?),
+            // `mysql_common` loses the sign, and hours above 255.
+            ColumnType::MYSQL_TYPE_TIME => {
+                let bytes = data.checked_eat(3).ok_or_else(truncated)?;
+                let number = i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 8;
+                let digits = number.unsigned_abs();
+                let hours = digits / 10_000;
+                self.render(&MysqlValue::Time(
+                    number < 0,
+                    hours / 24,
+                    (hours % 24) as u8,
+                    (digits / 100 % 100) as u8,
+                    (digits % 100) as u8,
+                    0,
+                ))
+            }
             ColumnType::MYSQL_TYPE_YEAR => {
                 let year = u16::from(data.checked_eat_u8().ok_or_else(truncated)?);
                 // Zero is the year 0000, not 1900.
@@ -371,7 +394,9 @@ mod tests {
     const LONG: u8 = 3;
     const YEAR: u8 = 13;
     const TIMESTAMP2: u8 = 17;
+    const TIME: u8 = 11;
     const TIME2: u8 = 19;
+    const NEWDECIMAL: u8 = 246;
     const ENUM: u8 = 247;
     const SET: u8 = 248;
     const STRING: u8 = 254;
@@ -489,6 +514,32 @@ mod tests {
             let got = value(field("v", TIME2, &[digits]), stored).unwrap();
             assert_eq!(got, want, "TIME({digits}) {stored:x?}");
         }
+    }
+
+    /// The format before MySQL 5.6, and MariaDB's with `mysql56_temporal_format = OFF`: the
+    /// decimal number `±HHMMSS` in three bytes.
+    #[test]
+    fn a_time_in_the_old_format_keeps_its_hours_and_sign() {
+        for (number, want) in [
+            (8_385_959_i32, "838:59:59"),
+            (-10_000, "-01:00:00"),
+            (-8_385_959, "-838:59:59"),
+            (0, "00:00:00"),
+        ] {
+            let got = value(field("v", TIME, &[]), &number.to_le_bytes()[..3]).unwrap();
+            assert_eq!(got, want);
+        }
+    }
+
+    /// The value parser subtracts the scale from the precision without a check.
+    #[test]
+    fn a_decimal_no_server_can_declare_is_refused() {
+        for metadata in [[2, 3], [66, 0], [40, 31]] {
+            let read = value(field("v", NEWDECIMAL, &metadata), &[0x80; 40]);
+            assert!(read.is_err(), "DECIMAL{metadata:?}");
+        }
+        let read = value(field("v", NEWDECIMAL, &[4, 2]), &[0x81, 0x05]);
+        assert_eq!(read.unwrap(), "1.05");
     }
 
     #[test]

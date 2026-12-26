@@ -297,8 +297,10 @@ The pause survives a restart, so check `admin_snapshot().incremental_snapshot` f
 `stop_incremental_snapshot()` abandons the snapshot, across restarts too, including tables named in the
 configuration. Request the tables again to start over.
 
-*Limit:* a stop becomes durable with the next checkpoint write. After a crash before that, stop it again.
-From another task, use `control_handle()`.
+From another task, use `control_handle()`. It answers once the checkpoint holds the change.
+
+*Limit:* the calls above become durable with the next checkpoint write, at the latest in `stop()`. After a
+crash before that, repeat them.
 
 ## Escalation
 

@@ -266,6 +266,16 @@ particular topic or table.
 While the pipeline waits for the sink, it keeps the PostgreSQL replication connection alive with a
 status message every 6 s. A `wal_sender_timeout` below 10 s can still end it.
 
+### `Kafka acknowledged a record … which an earlier record already has`
+
+Redpanda 26.2.6 can acknowledge a batch and not write it. It happens after the producer changed its
+epoch, for example because a request was refused for its size. rustcdc sees that the offset went back
+and repeats the batch, so no row is lost, and rows written before can repeat.
+
+- Set `sink.batch_size` below the topic's `max.message.bytes`, which avoids the refused request.
+- If the message does not stop, the topic was recreated or lost records. Restart the server; to fill the
+  topic again, take a snapshot.
+
 
 ## 7. Why does the circuit breaker keep opening? {#7-circuit-breaker-keeps-opening}
 

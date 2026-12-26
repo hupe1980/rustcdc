@@ -550,17 +550,25 @@ pub(super) fn build_cdc_poll_sql(
         None => vec![format!("c.__$start_lsn >= {}", binary(start))],
         Some(cursor) => {
             let (lsn, seqval) = (binary(&cursor.lsn), binary(&cursor.seqval));
-            let (command, operation) = (cursor.command, cursor.operation);
+            let operation = cursor.operation;
+            // An upgrade adds the column, and the rows from before have NULL, which sorts first.
+            let command = match cursor.command {
+                0 => "ISNULL(c.__$command_id, 0) = 0".to_string(),
+                command => format!("c.__$command_id = {command}"),
+            };
             vec![
                 format!(
-                    "c.__$start_lsn = {lsn} AND c.__$command_id = {command} \
+                    "c.__$start_lsn = {lsn} AND {command} \
                      AND c.__$seqval = {seqval} AND c.__$operation > {operation}"
                 ),
                 format!(
-                    "c.__$start_lsn = {lsn} AND c.__$command_id = {command} \
+                    "c.__$start_lsn = {lsn} AND {command} \
                      AND c.__$seqval > {seqval}"
                 ),
-                format!("c.__$start_lsn = {lsn} AND c.__$command_id > {command}"),
+                format!(
+                    "c.__$start_lsn = {lsn} AND c.__$command_id > {}",
+                    cursor.command
+                ),
                 format!("c.__$start_lsn > {lsn}"),
             ]
         }
@@ -580,7 +588,7 @@ pub(super) fn build_cdc_poll_sql(
     format!(
         "SELECT TOP ({limit}) \
          sys.fn_varbintohexstr(c.__$start_lsn) AS start_lsn_hex, \
-         c.__$command_id AS command_id, \
+         ISNULL(c.__$command_id, 0) AS command_id, \
          sys.fn_varbintohexstr(c.__$seqval) AS seqval_hex, \
          c.__$operation AS operation, \
          DATEDIFF_BIG(MILLISECOND, '1970-01-01T00:00:00+00:00', \

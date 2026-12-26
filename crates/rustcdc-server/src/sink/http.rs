@@ -470,7 +470,7 @@ impl HttpSink {
             let wait = wait.unwrap_or_default().max(self.next_backoff(attempt));
             // A wait past the budget is left to the runtime, which holds the batch.
             if attempt >= self.max_retries
-                || batch_start.elapsed() + wait > self.batch_retry_time_budget
+                || batch_start.elapsed().saturating_add(wait) > self.batch_retry_time_budget
             {
                 return Err(Failure::Other(error));
             }
@@ -1031,6 +1031,22 @@ mod tests {
         .await;
         result.expect("delivered on the retry");
         assert!(started.elapsed() >= Duration::from_secs(1));
+    }
+
+    /// The value comes from the receiver, and may be any number. A wait nobody can sit out ends
+    /// the attempt, and the runtime, which holds the batch, decides when to try again.
+    #[tokio::test]
+    async fn a_retry_after_beyond_all_time_ends_the_attempt() {
+        let far = "503 Busy\r\nRetry-After: 18446744073709551615";
+        let (url, _) = respond(vec!["503 Busy\r\nRetry-After: 1", far]).await;
+        let (result, retries) = run(
+            &config(&url, json!({ "max_retries": 5 })),
+            vec![numbered(1)],
+            None,
+        )
+        .await;
+        result.expect("delivered by the next attempt");
+        assert_eq!(retries, 1);
     }
 
     #[tokio::test]

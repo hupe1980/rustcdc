@@ -1286,7 +1286,19 @@ async fn a_transaction_refused_as_too_large_is_repeated_in_smaller_requests() {
             break error;
         }
     };
-    assert!(last.to_string().contains("MessageTooLarge"), "{last}");
+    let last = last.to_string();
+    assert!(last.contains("MessageTooLarge"), "{last}");
+    let event = sample_event();
+    for named in [
+        &event.table,
+        &event.source.offset,
+        &"runtime.max_event_bytes".to_string(),
+    ] {
+        assert!(
+            last.contains(named.as_str()),
+            "{named} is what to look for: {last}"
+        );
+    }
 }
 
 // ── Sink error classification ────────────────────────────────────────────
@@ -2862,4 +2874,66 @@ async fn a_cancelled_flush_keeps_the_first_failure() {
     assert!(!err.is_recoverable());
     assert!(sink.inflight.is_empty());
     sink.close().await.unwrap();
+}
+
+/// Redpanda can acknowledge a batch it takes for an earlier one, with that one's offset.
+/// Truncating the topic makes the fake broker give out offsets a second time, which looks the
+/// same. The offsets of an aborted attempt count as well: its records were written.
+#[tokio::test]
+async fn an_acknowledgement_at_an_earlier_offset_is_not_a_delivery() {
+    use krafka::testing::{ApiKey, Control, FakeBroker};
+    for aborted in [false, true] {
+        let broker = FakeBroker::start().await.unwrap();
+        broker.set_idempotence(false);
+        let topic = "cdc.stale.ack";
+        broker.create_topic(topic, 1);
+        let cfg = sample_kafka_config(&broker.bootstrap_servers(), topic);
+        let mut sink = KafkaSink::new(&cfg).await.unwrap();
+        let event = sample_event();
+        for _ in 0..2 {
+            let sent = sink.send_encoded(&event, topic, None, "first".into());
+            sent.await.unwrap();
+        }
+        if aborted {
+            while broker.next_offset(topic, 0) < Some(2) {
+                tokio::task::yield_now().await;
+            }
+            sink.abort_checkpoint_barrier().await.unwrap();
+            sink.begin_checkpoint_barrier().await.unwrap();
+        } else {
+            sink.flush().await.unwrap();
+        }
+        broker.truncate(topic, 0, 0).unwrap();
+
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let sent = sink.send_encoded(&event, topic, None, "second".into());
+            sent.await.unwrap();
+            let Err(error) = sink.flush().await else {
+                break;
+            };
+            assert!(error.is_recoverable(), "{error}");
+            assert!(!error.is_record_attributable(), "{error}");
+            sink.abort_checkpoint_barrier().await.unwrap();
+            if attempts == 1 {
+                // What was not written is a gap in the sequence, which the broker refuses.
+                broker.on_once(ApiKey::Produce, |_| {
+                    Control::Error(krafka::error::ErrorCode::OutOfOrderSequenceNumber)
+                });
+            }
+        }
+        // Offsets 0 and 1 were given before, 2 was not, and one attempt was refused.
+        assert_eq!(attempts, 4, "aborted: {aborted}");
+
+        // Without such an answer before it, a gap means that the broker lost records.
+        broker.on_once(ApiKey::Produce, |_| {
+            Control::Error(krafka::error::ErrorCode::OutOfOrderSequenceNumber)
+        });
+        let sent = sink.send_encoded(&event, topic, None, "third".into());
+        sent.await.unwrap();
+        assert!(!sink.flush().await.unwrap_err().is_recoverable());
+        assert!(sink.inflight.is_empty());
+        sink.close().await.unwrap();
+    }
 }

@@ -2258,6 +2258,28 @@ mod tests {
         assert!(sql.find("fn_cdc_get_min_lsn('dbo_users')").unwrap() > rows);
     }
 
+    /// An upgrade adds `__$command_id` to a change table, and the rows it already holds have none.
+    #[test]
+    fn a_change_from_before_the_command_id_is_read_and_passed() {
+        let cursor = SqlServerCdcCursor {
+            lsn: [2; 10],
+            command: 0,
+            seqval: [3; 10],
+            operation: 3,
+        };
+        let sql = poll_sql(Some(&cursor), None);
+        assert!(
+            sql.contains("ISNULL(c.__$command_id, 0) AS command_id"),
+            "{sql}"
+        );
+        assert_eq!(
+            sql.matches("ISNULL(c.__$command_id, 0) = 0 AND").count(),
+            2,
+            "{sql}"
+        );
+        assert!(sql.contains("c.__$command_id > 0"), "{sql}");
+    }
+
     #[test]
     fn a_poll_goes_on_behind_its_cursor_with_one_seek_per_range() {
         let cursor = SqlServerCdcCursor {

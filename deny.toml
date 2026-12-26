@@ -100,10 +100,9 @@ skip = [
     { name = "reqwest" },
     # redis is on num-bigint 0.5; arrow, parquet, apache-avro, mysql_common and jsonschema on 0.4.
     { name = "num-bigint" },
-    # krafka holds lz4_flex 0.11 (parquet: 0.13) and socket2 0.5 (tokio and the rest: 0.6).
+    # krafka holds lz4_flex 0.11 (parquet: 0.13).
     { name = "lz4_flex" },
-    { name = "socket2" },
-    # thiserror 1 through the Zerobus SDK and krafka's tokio-socks.
+    # thiserror 1 through the Zerobus SDK.
     { name = "thiserror" },
     { name = "thiserror-impl" },
 

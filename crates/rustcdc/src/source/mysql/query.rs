@@ -854,6 +854,28 @@ where
     Ok(schemas)
 }
 
+/// Refuse a MariaDB column whose fraction the binlog does not describe.
+///
+/// With `mysql56_temporal_format = OFF` a `TIME(3)` is stored in the format of MariaDB 5.3. The
+/// table map then says `TIME` and leaves the precision out, so the width of the value, and the
+/// start of the next one, is unknown. MariaDB marks such a column in its declared type.
+pub(super) fn refuse_undescribed_fraction(
+    schema: &str,
+    table: &str,
+    column: &str,
+    declared: &str,
+) -> Result<()> {
+    if !(declared.contains("mariadb-5.3") && declared.contains('(')) {
+        return Ok(());
+    }
+    Err(Error::Unrecoverable(format!(
+        "column '{column}' of `{schema}`.`{table}` is a `{declared}`: it is stored in the format of \
+         MariaDB 5.3, whose binlog does not say how long a value is. Set \
+         mysql56_temporal_format = ON and rebuild the table with ALTER TABLE \
+         `{schema}`.`{table}` FORCE, then take a new snapshot; or exclude the table"
+    )))
+}
+
 /// One table's declared columns (ordinal order) and primary key (key order), for a re-read
 /// of the catalogue while streaming. The same views and orderings as the database-wide reads.
 pub(super) async fn query_table_catalog<C>(

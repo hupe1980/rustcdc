@@ -1101,10 +1101,11 @@ impl FileCheckpoint {
 ///
 /// 1. The committed-event count must not go backwards — that is a checkpoint forgetting progress.
 /// 2. Two records with the same count must carry the same offset, or one of them is wrong about
-///    what that count covers. There are two exceptions, both written by the runtime: a snapshot's
-///    record followed by its stream's, when the handoff completes, and a stream that moved
-///    **forward** without delivering an event. The second needs a position this crate can compare;
-///    see [`compares_stream_position`].
+///    what that count covers. There are three exceptions, all written by the runtime: a snapshot's
+///    record followed by its stream's, when the handoff completes; the same position with other
+///    progress of an incremental snapshot; and a stream that moved **forward** without delivering
+///    an event. The last needs a position this crate can compare; see
+///    [`compares_stream_position`].
 /// 3. The connector-native stream coordinate must not regress while the count advances — see
 ///    [`stream_position_regression`] for why that is checked per source rather than generically.
 ///
@@ -1150,6 +1151,7 @@ pub fn validate_checkpoint_progress(
     if existing.committed_event_count == next.committed_event_count
         && existing.offset != next.offset
         && !handoff
+        && !same_position(existing, next)
         && !moved_on_quietly(existing, next)
     {
         return Err(crate::core::Error::CheckpointError(format!(
@@ -1174,6 +1176,20 @@ pub fn validate_checkpoint_progress(
     }
 
     Ok(())
+}
+
+/// Whether the two differ in nothing but the progress of an incremental snapshot.
+pub(crate) fn same_position(
+    existing: &StoredCheckpointRecord,
+    next: &StoredCheckpointRecord,
+) -> bool {
+    let position = |record: &StoredCheckpointRecord| {
+        let mut offset = record.offset.as_object()?.clone();
+        offset.remove("incremental_snapshot");
+        Some(offset)
+    };
+    existing.source_type == next.source_type
+        && position(existing).is_some_and(|before| position(next) == Some(before))
 }
 
 /// Whether `next` can be the later position of a stream that delivered nothing since
@@ -1376,9 +1392,8 @@ pub fn stream_position_regression(
         }
         "snowflake" => {
             // A window boundary in epoch nanoseconds, and unlike PostgreSQL's per-change
-            // LSN it is genuinely monotonic: it is the *end* of a closed interval, taken
-            // from `CURRENT_TIMESTAMP()` once per poll and advanced only by a commit. Any
-            // decrease means the connector lost its place, so this is compared outright
+            // LSN it is genuinely monotonic: it is the *end* of a closed interval, a fixed
+            // width after its start, and advanced only by a commit. Any decrease means the connector lost its place, so this is compared outright
             // rather than only against zero.
             //
             // A different database or schema is a different stream, not a regression —

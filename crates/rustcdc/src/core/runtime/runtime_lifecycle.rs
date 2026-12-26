@@ -282,7 +282,8 @@ impl CdcRuntime {
 
         // Acknowledged under a checkpoint interval but not yet written: owed before the
         // source is closed. A failure leaves the runtime running, so `stop` can be retried.
-        self.flush_checkpoint().await?;
+        // So is the snapshot's progress: a pause must outlive the process that was told of it.
+        self.store_snapshot_progress().await?;
 
         self.state = RuntimeState::Stopping;
         self.pending_delivery = None;
@@ -291,6 +292,7 @@ impl CdcRuntime {
         self.snapshot = None;
         self.stream = None;
         self.awaiting_external_commit = None;
+        self.control.answer_lost("the runtime stopped");
         self.started_at_ms = None;
         self.last_source_event_ts_ms = None;
         self.observability()
@@ -376,6 +378,7 @@ impl CdcRuntime {
         self.snapshot = None;
         self.stream = None;
         self.awaiting_external_commit = None;
+        self.control.answer_lost("the runtime stopped");
         self.started_at_ms = None;
         self.last_source_event_ts_ms = None;
         self.observability()

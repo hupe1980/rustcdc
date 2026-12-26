@@ -1539,8 +1539,9 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
                     let mut max_batch_position: Option<B::Position> = None;
                     // Index of the first event past the high watermark. Everything from
                     // there on is held back until the chunk has been delivered — see the
-                    // module header.
-                    let mut split_at: Option<usize> = None;
+                    // module header. Once something is held back, so is all that follows: a
+                    // set of transactions need not grow in log order.
+                    let mut split_at = (!self.deferred.is_empty()).then_some(0);
                     // Indices of same-table events the chunk read could not have seen.
                     // Collected here and processed below, because that processing *mutates*
                     // the events (repairing partial payloads) and cannot run inside a loop
@@ -1694,7 +1695,7 @@ impl<B: IncrementalSnapshotBackend + 'static> StreamHandle for IncrementalSnapsh
         // consumer has not been given. The runtime uses this offset to checkpoint
         // snapshot rows — which carry no position of their own — so reporting the
         // inner position here would make the held-back events durable-as-consumed and
-        // lose them. `None` makes those rows non-persistent barrier entries instead:
+        // lose them. `None` makes those rows move no position instead:
         // the committed count advances, the durable source position does not, and the
         // held-back events carry it forward with their own offsets a moment later.
         if !self.deferred.is_empty() {
@@ -1703,6 +1704,23 @@ impl<B: IncrementalSnapshotBackend + 'static> StreamHandle for IncrementalSnapsh
         let inner = self.inner.position_offset()?;
         self.backend
             .offset_with_snapshot_state(inner.as_ref(), self.snapshot_state())
+    }
+
+    /// Sound while events are held back too: they are not delivered, so `stored` lies before
+    /// them, and a chunk's cursor moves only once its rows are handed over.
+    fn offset_with_snapshot_progress(
+        &self,
+        stored: &dyn Offset,
+    ) -> Result<Option<Box<dyn Offset>>> {
+        self.backend
+            .offset_with_snapshot_state(stored, self.snapshot_state())
+            .map(Some)
+            .ok_or_else(|| {
+                Error::StateError(format!(
+                    "the stored '{}' checkpoint cannot hold the progress of an incremental snapshot",
+                    stored.source_type()
+                ))
+            })
     }
 
     fn incremental_snapshot_state(&self) -> Option<IncrementalSnapshotState> {
@@ -1916,6 +1934,8 @@ mod tests {
         pub(super) describe_error: Option<String>,
         /// Whether the last position read was a chunk's, as a view opened for it needs.
         pub(super) chunk_view: bool,
+        /// Positions the high watermark does not hold although they are below it.
+        pub(super) unordered: HashSet<u64>,
     }
 
     pub(super) fn users_table(pk_columns: &[&str]) -> SnapshotTable {
@@ -1944,6 +1964,7 @@ mod tests {
             spec: users_table(&["id"]),
             describe_error: None,
             chunk_view: false,
+            unordered: HashSet::new(),
         }
     }
 
@@ -2009,7 +2030,7 @@ mod tests {
             high: &u64,
         ) -> crate::source::BracketPosition {
             use crate::source::BracketPosition;
-            if position > high {
+            if position > high || self.unordered.contains(position) {
                 return BracketPosition::After;
             }
             let invisible = position > low
@@ -2094,6 +2115,7 @@ mod tests {
                 spec: users_table(&["id"]),
                 describe_error: None,
                 chunk_view: false,
+                unordered: HashSet::new(),
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2130,6 +2152,7 @@ mod tests {
                 spec: users_table(&["id"]),
                 describe_error: None,
                 chunk_view: false,
+                unordered: HashSet::new(),
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2175,6 +2198,7 @@ mod tests {
             spec: users_table(&["id"]),
             describe_error: None,
             chunk_view: false,
+            unordered: HashSet::new(),
         };
         let inner = Box::new(FakeStream {
             batches: batches.into_iter().collect(),
@@ -2209,6 +2233,36 @@ mod tests {
 
     /// Each chunk's rows carry the shape described just before that chunk, and only when the
     /// chunk read exactly the described columns.
+    /// Under `binlog_order_commits = OFF` a transaction past the high watermark's set can stand
+    /// before one inside it. What the stream says next must not overtake what is held back: a
+    /// checkpoint would cover it, and a crash would lose it.
+    #[tokio::test]
+    async fn nothing_overtakes_an_event_that_is_held_back() {
+        let mut backend = bracketing_backend(vec![json!({ "id": 1 })]);
+        backend.unordered = HashSet::from([50]);
+        let mut driver = driver_over(
+            backend,
+            vec![
+                vec![stream_event_at("orders", 7, 50)],
+                vec![stream_event_at("orders", 8, 150)],
+                vec![stream_event_at("orders", 9, 250)],
+            ],
+            IncrementalSnapshotConfig::new(vec!["public.users".to_string()]),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut order = Vec::new();
+        for _ in 0..12 {
+            for event in driver.next_events(10).await.unwrap() {
+                if event.table == "orders" {
+                    order.push(event.after.unwrap()["id"].as_i64().unwrap());
+                }
+            }
+        }
+        assert_eq!(order, [7, 8, 9]);
+    }
+
     #[tokio::test]
     async fn incremental_snapshot_rows_carry_the_described_shape() {
         let shape = |columns: &[&str]| {
@@ -2504,6 +2558,7 @@ mod tests {
                 spec: users_table(&["id"]),
                 describe_error: None,
                 chunk_view: false,
+                unordered: HashSet::new(),
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2698,6 +2753,7 @@ mod tests {
                 spec: users_table(&["id"]),
                 describe_error: None,
                 chunk_view: false,
+                unordered: HashSet::new(),
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2902,6 +2958,7 @@ mod tests {
                 spec: users_table(&["id"]),
                 describe_error: None,
                 chunk_view: false,
+                unordered: HashSet::new(),
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2956,6 +3013,7 @@ mod tests {
                 spec: users_table(&["id"]),
                 describe_error: None,
                 chunk_view: false,
+                unordered: HashSet::new(),
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2988,6 +3046,7 @@ mod tests {
             spec: users_table(&["id"]),
             describe_error: None,
             chunk_view: false,
+            unordered: HashSet::new(),
         };
         let resume = IncrementalSnapshotState {
             paused: false,
@@ -3049,6 +3108,7 @@ mod tests {
             spec: users_table(&["id"]),
             describe_error: None,
             chunk_view: false,
+            unordered: HashSet::new(),
         };
         let resume = IncrementalSnapshotState {
             paused: false,
@@ -3174,6 +3234,7 @@ mod tests {
                 spec: users_table(&["id"]),
                 describe_error: None,
                 chunk_view: false,
+                unordered: HashSet::new(),
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),

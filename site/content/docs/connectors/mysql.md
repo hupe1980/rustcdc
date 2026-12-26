@@ -103,6 +103,11 @@ Invisible columns are captured like any other.
 A column in a character set the connector cannot decode stops the stream with an error naming it. Convert
 the column to `utf8mb4` or exclude the table: rows of tables that are not captured are not decoded.
 
+MariaDB with `mysql56_temporal_format = OFF` leaves the precision of `TIME(n)`, `DATETIME(n)` and
+`TIMESTAMP(n)` columns out of the binlog. A stream that would capture such a column does not start, or
+stops at the first row of a table created later, and the error names it. Set the variable to `ON` and
+rebuild the table with `ALTER TABLE … FORCE`.
+
 **Limit:** the binlog does not tell a MariaDB `UUID` or `INET` column from a `BINARY` one, so the connector asks
 the catalogue. Rows written before such a column was dropped or renamed arrive as hex.
 

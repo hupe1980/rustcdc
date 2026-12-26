@@ -541,8 +541,8 @@ curl -N -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" \
 | `resume_snapshot` | Continues |
 | `stop_snapshot` | Abandons the remaining tables and reports how many |
 
-An enqueued table is stored with the next checkpoint and resumes after a restart. Progress is in
-`/status` under `incremental_snapshot` and in `rustcdc_incremental_snapshot_*`.
+Each effect is in the checkpoint before the signal is reported as done, so it holds after a crash.
+Progress is in `/status` under `incremental_snapshot` and in `rustcdc_incremental_snapshot_*`.
 
 
 ## 7. Dry run

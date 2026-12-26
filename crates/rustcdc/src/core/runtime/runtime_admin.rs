@@ -67,8 +67,10 @@ impl CdcRuntime {
     ///
     /// Every name is resolved against the catalog before anything is mutated, so one bad
     /// reference fails the whole call rather than half-applying it. Enqueued tables reach the
-    /// checkpoint with the next commit and are picked up again after a restart, even though they
-    /// are not in [`RuntimeConfig::with_incremental_snapshot`]'s static list.
+    /// checkpoint with its next write, at the latest in [`stop`](Self::stop), and are picked up
+    /// again after a restart, even though they are not in
+    /// [`RuntimeConfig::with_incremental_snapshot`]'s static list. A crash before that write
+    /// loses the request; [`RuntimeControl`](crate::core::RuntimeControl) answers only after it.
     ///
     /// # Errors
     ///
@@ -215,9 +217,9 @@ impl CdcRuntime {
     ///
     /// The stop is recorded in the snapshot state
     /// ([`IncrementalSnapshotState::stopped`](crate::source::IncrementalSnapshotState::stopped)),
-    /// which becomes durable with the next checkpoint write. A crash before that write resumes the
-    /// snapshot; it can be stopped again. No checkpoint is forced here, because an operator action
-    /// must not rewrite the stream position.
+    /// which becomes durable with the next checkpoint write, at the latest in
+    /// [`stop`](Self::stop). A crash before that write resumes the snapshot.
+    /// [`RuntimeControl`](crate::core::RuntimeControl) answers only after it.
     ///
     /// A stopped snapshot stays stopped until
     /// [`request_incremental_snapshot`](Self::request_incremental_snapshot) asks for tables

@@ -130,14 +130,26 @@ async fn max_message_bytes(client: &Client, queue_url: &str) -> usize {
     FALLBACK_MAX_MESSAGE_BYTES
 }
 
+/// The record as JSON that SQS accepts. It refuses two characters a row may hold, and JSON can
+/// name them instead.
+fn encode(record: &DeadLetterRecord) -> Result<String, AppError> {
+    let line = record.to_line()?;
+    if !line.contains(['\u{fffe}', '\u{ffff}']) {
+        return Ok(line);
+    }
+    Ok(line
+        .replace('\u{fffe}', "\\ufffe")
+        .replace('\u{ffff}', "\\uffff"))
+}
+
 /// The record as JSON, without its row when it would be above `limit`.
 fn encode_within(record: &DeadLetterRecord, limit: usize) -> Result<String, AppError> {
-    let full = record.to_line()?;
+    let full = encode(record)?;
     if full.len() <= limit {
         return Ok(full);
     }
 
-    let line = record.without_payload(full.len()).to_line()?;
+    let line = encode(&record.without_payload(full.len()))?;
     tracing::warn!(
         target: "rustcdc_audit",
         action = "dead_letter_truncated",
@@ -244,6 +256,17 @@ mod tests {
         let line: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(line["payload_truncated"], true);
         assert_eq!(line["source_offset"], "0/100");
+    }
+
+    /// SQS refuses a message with either character, and a refused dead letter stops the pipeline.
+    #[test]
+    fn a_character_sqs_refuses_is_escaped_in_the_record() {
+        let mut hidden = record("0/100", 8);
+        hidden.event["after"]["blob"] = "a\u{fffe}b\u{ffff}c".into();
+        let line = encode_within(&hidden, 1024 * 1024).unwrap();
+        assert!(!line.contains(['\u{fffe}', '\u{ffff}']));
+        let read: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(read["event"], hidden.event);
     }
 
     #[test]
