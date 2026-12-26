@@ -360,6 +360,17 @@ pub struct KafkaSink {
     inflight: VecDeque<DeliveryHandle>,
     /// A timeout can drop a flush while later responses are still outstanding.
     drain_error: Option<RtError>,
+    /// How many bytes to send before waiting for the acknowledgements, once the broker refused a
+    /// request as too large.
+    ///
+    /// krafka splits such a request twice, and inside a transaction not at all. After that this
+    /// shrinks and the pipeline repeats the batch. Zero sends every record alone. The topic's limit
+    /// does not change back, so neither does this.
+    request_bytes: usize,
+    /// Bytes sent since the last flush, counted once `request_bytes` has shrunk.
+    unflushed_bytes: Option<usize>,
+    /// A request of this attempt was refused for its size, so its other failures say nothing new.
+    refused_for_size: bool,
     /// The connection the producer was built from. Preflight's admin client shares its
     /// pool, so preflight exercises the same transport, TLS and SASL settings the producer
     /// uses rather than a second, separately configured connection.
@@ -597,6 +608,9 @@ impl KafkaSink {
             closed: false,
             inflight: VecDeque::new(),
             drain_error: None,
+            request_bytes: config.batch_size,
+            unflushed_bytes: None,
+            refused_for_size: false,
             kafka,
             preflight_brokers: brokers.join(","),
             preflight_timeout: Duration::from_millis(config.ack_timeout_ms.max(5_000)),
@@ -878,6 +892,12 @@ impl KafkaSink {
         self.inflight.pop_front();
         Some(match result {
             Ok(metadata) => enforce_durable_confirmation(&metadata, "sink"),
+            Err(error) if self.repeat_smaller(&error) => Err(RtError::TimeoutError(format!(
+                "Kafka refused a request as too large; the batch is repeated in requests of at \
+                     most {} bytes. Set sink.batch_size below the topic's max.message.bytes to \
+                     avoid this: {error}",
+                self.request_bytes
+            ))),
             Err(error) => {
                 // This surfaces during another row's send, or during the flush.
                 // Quarantining that row would lose the rejected one.
@@ -890,12 +910,37 @@ impl KafkaSink {
         })
     }
 
+    /// Whether a batch that failed with `error` can pass in smaller requests, which the next
+    /// attempt then sends.
+    fn repeat_smaller(&mut self, error: &KrafkaError) -> bool {
+        if self.refused_for_size {
+            return true;
+        }
+        if !refused_as_too_large(error) || self.request_bytes == 0 {
+            return false;
+        }
+        self.refused_for_size = true;
+        // Another partition's failure may have come first; this one says what to do.
+        self.drain_error = None;
+        let smaller = self.request_bytes / 4;
+        self.request_bytes = if smaller < 4_096 { 0 } else { smaller };
+        self.unflushed_bytes = Some(0);
+        tracing::warn!(
+            request_bytes = self.request_bytes,
+            "Kafka refused a request as too large; repeating the batch in smaller ones. Set \
+             sink.batch_size below the topic's max.message.bytes to avoid the refused attempt"
+        );
+        true
+    }
+
     async fn drain_inflight(&mut self) -> rustcdc::core::Result<()> {
         while let Some(result) = self.collect_oldest().await {
             if let Err(error) = result {
                 self.drain_error.get_or_insert(error);
             }
         }
+        self.unflushed_bytes = self.unflushed_bytes.map(|_| 0);
+        self.refused_for_size = false;
         self.drain_error.take().map_or(Ok(()), Err)
     }
 
@@ -997,11 +1042,27 @@ impl KafkaSink {
             }
         }
 
+        if let Some(unflushed) = self.unflushed_bytes {
+            let bytes = record_bytes(&payload, &headers);
+            if unflushed > 0 && unflushed + bytes > self.request_bytes {
+                self.flush().await?;
+                self.unflushed_bytes = Some(bytes);
+            } else {
+                self.unflushed_bytes = Some(unflushed + bytes);
+            }
+        }
+
         // A refusal before admission belongs to this event and can still use the DLQ.
-        let handle = Self::build_send(&self.producer, topic.to_string(), payload, headers)
-            .await
-            .map_err(|error| classify_krafka_error(&error, "sink enqueue failed"))?;
-        self.inflight.push_back(handle);
+        match Self::build_send(&self.producer, topic.to_string(), payload, headers).await {
+            Ok(handle) => self.inflight.push_back(handle),
+            Err(error) => {
+                // An earlier record failed the transaction, and its own response says why.
+                if error.requires_abort() {
+                    self.drain_inflight().await?;
+                }
+                return Err(classify_krafka_error(&error, "sink enqueue failed").into());
+            }
+        }
         Ok(())
     }
 
@@ -1132,6 +1193,8 @@ impl KafkaSink {
         // transaction hides them from read_committed consumers.
         self.inflight.clear();
         self.drain_error = None;
+        self.unflushed_bytes = self.unflushed_bytes.map(|_| 0);
+        self.refused_for_size = false;
 
         let mut barrier = self.barrier.lock().await;
 
@@ -1306,6 +1369,35 @@ pub(crate) fn classify_krafka_error(error: &krafka::error::KrafkaError, context:
         // will skipping the event, because the next one fails the same way.
         _ => AppError::SinkFatal(message),
     }
+}
+
+/// Whether the broker refused a request for its size.
+///
+/// Inside a transaction krafka names the broker's code only in the text of its error. If that text
+/// changes, the refusal halts the pipeline as any other does, and
+/// `a_transaction_refused_as_too_large_is_repeated_in_smaller_requests` fails.
+fn refused_as_too_large(error: &KrafkaError) -> bool {
+    const CODES: [ErrorCode; 2] = [ErrorCode::MessageTooLarge, ErrorCode::RecordListTooLarge];
+    match error {
+        KrafkaError::Broker { code, .. } => CODES.contains(code),
+        KrafkaError::TransactionAbortable { message } => CODES
+            .iter()
+            .any(|code| message.contains(&format!("{code:?}"))),
+        _ => false,
+    }
+}
+
+/// What a record adds to a request, with room for its framing.
+fn record_bytes(payload: &Payload, headers: &[(String, Option<Bytes>)]) -> usize {
+    let body = match payload {
+        Payload::Record { key, value } => key.as_ref().map_or(0, Bytes::len) + value.len(),
+        Payload::Tombstone { key } => key.len(),
+    };
+    let headers: usize = headers
+        .iter()
+        .map(|(name, value)| name.len() + value.as_ref().map_or(0, Bytes::len) + 10)
+        .sum();
+    body + headers + 70
 }
 
 /// Durability tripwire on the send acknowledgement (krafka ≥ 0.13).

@@ -37,8 +37,7 @@ services:
       - "5432:5432"    # exposed for optional local psql inspection
 
   # ── Main CDC pipeline ───────────────────────────────────────────────────────
-  # For local-fs state the `run` command bootstraps its own state directories;
-  # no separate init-state step is needed (init-state is Kafka-topic state only).
+  # Local state needs no `init-state`; Kafka, PostgreSQL and Redis state do.
   rustcdc:
     build:
       context: ..          # workspace root (the server links the library at `.`)

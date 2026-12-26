@@ -157,7 +157,7 @@ impl SinkDeliveryMetrics {
 ///
 /// Override [`delivery_guarantee`], [`idempotent_delivery_capable`],
 /// [`transactional_checkpoint_barrier_capable`], [`queue_depth`],
-/// [`flush_tick_interval`], and [`preflight_check`] to advertise capabilities
+/// and [`preflight_check`] to advertise capabilities
 /// and hints to the runtime.
 ///
 /// # Batches and retries
@@ -208,7 +208,6 @@ impl SinkDeliveryMetrics {
 /// [`idempotent_delivery_capable`]: SinkAdapter::idempotent_delivery_capable
 /// [`transactional_checkpoint_barrier_capable`]: SinkAdapter::transactional_checkpoint_barrier_capable
 /// [`queue_depth`]: SinkAdapter::queue_depth
-/// [`flush_tick_interval`]: SinkAdapter::flush_tick_interval
 /// [`preflight_check`]: SinkAdapter::preflight_check
 /// [`begin_batch`]: SinkAdapter::begin_batch
 /// [`end_batch`]: SinkAdapter::end_batch

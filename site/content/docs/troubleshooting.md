@@ -199,7 +199,7 @@ If it does not fall, find the slow stage:
 | `rustcdc_runtime_transform_latency_seconds_avg` | Transforms |
 | `rustcdc_runtime_batch_delivery_latency_seconds` | The sink |
 | `rustcdc_runtime_checkpoint_commit_latency_seconds_avg` | The state backend |
-| CPU of the rustcdc process | Encoding or transforms; see [prepare parallelism](@/docs/configuration.md#when-prepare-parallelism-actually-helps) |
+| CPU of the rustcdc process | Encoding or transforms. For a WASM module raise [`instance_pool_size`](@/docs/transforms.md) |
 
 The last three latencies are exported by the server only. [Performance](@/docs/performance.md) shows
 how to measure a setting before changing it.

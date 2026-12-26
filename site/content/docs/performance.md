@@ -4,9 +4,9 @@ description = "rustcdc throughput and latency from PostgreSQL to Kafka: measured
 weight = 135
 +++
 
-On one Kafka partition, a burst of inserts from PostgreSQL reached Kafka at **26,077–42,757 rows/s** under
-`at_least_once` and **27,279–27,749 rows/s** under `effectively_once`, with the default 256 KiB batch target. The
-[conditions](#batch-bytes) are below. For continuous writes use the [sustained load test](#sustained-load), and measure
+From PostgreSQL to one Kafka partition, rustcdc delivered a burst of 200,000 inserts at a median of **44,197 rows/s**
+under `at_least_once` and **37,870 rows/s** under `effectively_once`, with the default settings on a laptop.
+The [conditions](#results) are below. For continuous writes use the [sustained load test](#sustained-load), and measure
 on your own machine:
 
 ```bash
@@ -16,22 +16,28 @@ cargo xtask pipeline-bench      # needs Docker; about three minutes after the fi
 It writes 200,000 rows in transactions of 1,000, then one long transaction, then reads an initial snapshot. It **fails
 instead of reporting a rate** if a row does not arrive.
 
-## How much does batching help? {#batch-bytes}
+## How fast is it, and what limits it? {#results}
 
-| Partitions | Target | At least once, rows/s | p99 | Effectively once, rows/s | p99 |
-|---:|---|---:|---:|---:|---:|
-| 1 | 16 KiB | 19,279–20,838 | 9.15–9.90 s | 16,916–18,863 | 10.15–11.36 s |
-| 1 | 256 KiB | 26,077–42,757 | 4.27–6.50 s | 27,279–27,749 | 6.78–6.92 s |
-| 4 | 16 KiB | 31,758–33,318 | 5.58–5.83 s | 21,179–26,392 | 7.14–8.94 s |
-| 4 | 256 KiB | 38,294–39,552 | 4.56–4.63 s | 27,510–28,033 | 6.67–6.82 s |
+Median rows/s, with the slowest and the fastest run:
 
-`pipeline_bench` on 18 December 2026: Apple M4 Pro with Docker Desktop, PostgreSQL 19, one Apache Kafka 4.4.0 broker,
-200,000 inserts with a 200-byte payload. Each range is two trials. There were no duplicates. The p99 is the time from
-the write to the arrival and **includes waiting in the backlog**. The host was shared: a four-partition comparison
-during a CPU-intensive build fell to 10,780 rows/s under `effectively_once` at 256 KiB.
+| Broker | `compression` | At least once | Effectively once |
+|---|---|---:|---:|
+| Same machine | `lz4` (default) | **44,197** (27,448–69,473) | **37,870** (24,905–44,566) |
+| Same machine | `none` | 37,530 (24,349–46,147) | 34,177 (24,397–37,812) |
+| Same machine | `zstd` | 43,290 (15,957–57,140) | 29,259 (10,332–40,777) |
+| 3 ms away | `lz4` (default) | **49,981** (49,280–50,310) | **24,135** (19,791–27,661) |
+| 3 ms away | `none` | 15,186 (8,951–18,197) | 13,050 (12,083–14,076) |
 
-The batch target (`batch_size`) applies per partition, so it costs more memory with more partitions and helps little when
-traffic is sparse.
+`pipeline_bench` on 26 December 2026: rustcdc 0.30.0, Apple M4 Pro with Docker Desktop, PostgreSQL 19, one Apache Kafka
+4.4.0 broker, 200,000 inserts in transactions of 1,000. Each row has 200 random hexadecimal characters and is about
+1.2 KB of JSON. Four runs each, alternating between the variants. Other builds ran on the machine, so **compare the
+columns, not the absolute numbers**. No run had a duplicate.
+
+- **Waiting limits it, not the processor.** rustcdc sends a batch and waits once for the broker's confirmation. The delay
+  to the broker therefore matters more than the number of cores.
+- **Compression costs almost nothing.** LZ4, the default, stored these rows in 49 MB instead of 245 MB, and Zstandard in
+  27 MB. Your rows repeat more than random characters do, so they shrink further. With the broker 3 ms away, LZ4 is the difference between 15,186 and 49,981 rows/s.
+- **A single change is not held back.** Nothing waits for a batch to fill.
 
 ## What does the benchmark measure? {#measured}
 
@@ -58,7 +64,7 @@ scripts/sustained-load.sh matrix   # the profiles below at 2,000 to 60,000 rows/
 |---|---|---|---|
 | `per_batch` | `at_least_once` | Local, every batch | 16 KiB |
 | `one_second` | `at_least_once` | Local, every second | 16 KiB |
-| `large_batch` | `at_least_once` | Local, every second | 256 KiB (the default) |
+| `large_batch` | `at_least_once` | Local, every second | 1,000,000 bytes (the default) |
 | `transactional` | `effectively_once` | In the Kafka transaction | 16 KiB |
 
 Each step runs for 15 seconds, twice, with 1,000-row transactions and one partition. The results mean:
@@ -72,20 +78,8 @@ Each step runs for 15 seconds, twice, with 1,000-row transactions and one partit
 The matrix also takes a snapshot of 50,000 rows and pauses the broker for four seconds. The report is recomputed with
 `python3 scripts/load/report.py <directory>`; `scripts/load/README.md` describes its format.
 
-### Reading a mixed result
-
-The highest rate in rows/s that passed twice, in two `scripts/sustained-load.sh matrix` runs on 18 December 2026:
-
-| Profile | First matrix | Second matrix |
-|---|---:|---:|
-| Per batch | 5,000 | 10,000 |
-| One second | 20,000 | 5,000 |
-| Larger batch | 5,000 | 5,000 |
-| Transactional | Unresolved | 5,000 |
-
-rustcdc 0.27.0 on a shared Apple M4 Pro with Docker Desktop, PostgreSQL 19 and Apache Kafka 4.4.0. **These are not upper
-limits**: above these rates the writer or the observer fell behind first. Every pause trial caught up while writes
-continued, in 0.8 to 1.0 s. Short runs on one partition do not establish production capacity.
+**These rates are not upper limits**: above them the writer or the observer can fall behind before rustcdc does. Short
+runs on one partition do not establish production capacity.
 
 ## How do I measure a setting? {#trying-a-setting}
 
@@ -94,11 +88,14 @@ continued, in 0.8 to 1.0 s. Short runs on one partition do not establish product
 3. Repeat in reverse order on a quiet machine, to see how much the results vary.
 
 ```bash
-PIPELINE_BENCH_PARTITIONS=4 PIPELINE_BENCH_BATCH_BYTES=16384 cargo xtask pipeline-bench
+RUSTCDC_SINK__COMPRESSION=lz4 cargo xtask pipeline-bench
 cp target/pipeline-bench.json target/baseline.json
-PIPELINE_BENCH_PARTITIONS=4 PIPELINE_BENCH_BATCH_BYTES=262144 cargo xtask pipeline-bench
+RUSTCDC_SINK__COMPRESSION=zstd cargo xtask pipeline-bench
 cp target/pipeline-bench.json target/candidate.json
 ```
+
+Any [setting](@/docs/configuration.md) can be tried this way: `RUSTCDC_`, then its path with two underscores between
+the parts. The controls below change the load.
 
 With several partitions check `runs[].partition_rows` first, because one hot partition decides the result. Copy
 `target/pipeline-bench.json` after each run; the next one replaces it.

@@ -1,38 +1,12 @@
-//! Pipeline throughput — the number this project's premise rests on.
+//! What one event costs in the encoder, the transforms and the batch path.
 //!
-//! # Why this exists
-//!
-//! `benches/pipeline.rs` benchmarks encoding, event construction and size checks. It does
-//! not benchmark the pipeline. So the claim that a Rust CDC server beats a JVM one was
-//! unfalsifiable, and the one performance regression this project has actually suffered —
-//! the Kafka sink awaiting each acknowledgement inside `send_encoded`, 35× worse with a
-//! 5 ms linger — was found by reading code rather than by measuring.
-//!
-//! This drives the **real** `process_batch_events` (hence its `pub`), so what is measured
-//! is what runs.
-//!
-//! # What it is designed to answer
-//!
-//! A review hypothesised that the transform stage dominates a no-op pipeline, because
-//! `TransformPipeline::apply` clones several owned `String`s and builds a metadata map per
-//! event *regardless of whether any rule matches*. At a measured JSON encode cost of
-//! 0.56 µs/event, a handful of small allocations per event is plausibly the same order as
-//! the encode itself. The `transform/*` group exists to settle that, and
-//! `pipeline/file_jsonl` puts a real sink in the picture.
-//!
-//! # Reading the numbers
-//!
-//! Every group reports `Throughput::Elements`, so criterion prints events/second directly.
-//! Take a baseline before changing anything:
+//! The batch path is the server's own `process_batch_events`, with a file as its destination.
+//! Results depend on the machine, so compare them with a baseline from the same one:
 //!
 //! ```text
 //! cargo xtask bench -p rustcdc-server --bench throughput -- --save-baseline main
-//! # …make a change…
 //! cargo xtask bench -p rustcdc-server --bench throughput -- --baseline main
 //! ```
-//!
-//! Numbers are hardware-specific; see `benches/BASELINES.md`. The gate that matters is the
-//! *ratio* to a baseline taken on the same machine, not the absolute value.
 
 use std::hint::black_box;
 
@@ -42,9 +16,6 @@ use rustcdc_server::config::schema::{SinkConfig, TransformRuleConfig};
 use rustcdc_server::pipeline::transform::TransformPipeline;
 
 /// A representative `Update`: before + after, five columns, ~520 B encoded.
-///
-/// Deliberately the same shape as `benches/pipeline.rs` uses, so the encode cost measured
-/// there is subtractable from the figures here.
 fn representative_event(id: u64) -> Event {
     Event::builder("orders", Operation::Update)
         .before(serde_json::json!({
@@ -98,12 +69,22 @@ fn mask_rule() -> TransformRuleConfig {
     .expect("bench mask rule")
 }
 
-/// Isolates the transform stage: the hypothesis is that a pipeline with **no rules at all**
-/// is not free, because the per-event work happens before any rule is consulted.
-///
-/// If `no_rules` is close to `one_mask_rule`, the fixed per-event cost dominates and the
-/// allocation work is worth removing. If it is far cheaper, the matcher is doing its job
-/// and optimisation effort belongs elsewhere.
+/// The JSON of one event, which the codec renders once.
+fn bench_encode(c: &mut Criterion) {
+    let events = events(1_000);
+    let mut group = c.benchmark_group("encode");
+    group.throughput(Throughput::Elements(1_000));
+    group.bench_function("json", |b| {
+        b.iter(|| {
+            for event in &events {
+                black_box(serde_json::to_vec(black_box(event)).expect("encode"));
+            }
+        });
+    });
+    group.finish();
+}
+
+/// Without a rule the stage must be close to free; the difference is what one rule costs.
 fn bench_transform_stage(c: &mut Criterion) {
     const EVENTS: u64 = 1_000;
 
@@ -134,14 +115,7 @@ fn bench_transform_stage(c: &mut Criterion) {
     group.finish();
 }
 
-/// The whole batch path: transform → prepare → deliver → flush, through the real
-/// `process_batch_events`.
-///
-/// The sink is `file_jsonl` into a temp directory. That is a real sink with real
-/// serialisation and real writes rather than a null adapter, which is the point: a
-/// benchmark against a no-op sink measures a pipeline nobody deploys. It does mean the
-/// figure includes filesystem cost, so compare it with a baseline from the same
-/// machine, not with some other system.
+/// A whole batch into a JSON Lines file, including the write and the sync to disk.
 fn bench_pipeline_batch(c: &mut Criterion) {
     const EVENTS: u64 = 1_000;
 
@@ -201,5 +175,10 @@ fn bench_pipeline_batch(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_transform_stage, bench_pipeline_batch);
+criterion_group!(
+    benches,
+    bench_encode,
+    bench_transform_stage,
+    bench_pipeline_batch
+);
 criterion_main!(benches);

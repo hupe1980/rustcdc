@@ -170,10 +170,6 @@ databricks-zerobus-ingest-sdk = { version = "2.6", default-features = false, fea
 tonic = { version = "0.14", default-features = false }
 
 [[bench]]
-name = "pipeline"
-harness = false
-
-[[bench]]
 name = "throughput"
 harness = false
 

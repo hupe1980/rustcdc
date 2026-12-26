@@ -131,7 +131,20 @@ snapshot or a changed key. Delivery to Kafka now costs one round trip per batch,
 
 ### Performance
 
-@@PERF@@
+- **Kafka**: a batch costs one round trip, and its bytes are compressed. Median of four alternating runs
+  against 0.29.0, 200,000 rows of 1.2 KB from PostgreSQL to one partition, both with default settings:
+
+  | Broker | Contract | 0.29.0 | 0.30.0 | |
+  |---|---|---:|---:|---:|
+  | 3 ms away | `at_least_once` | 9,435 rows/s | 49,981 | 5.3× |
+  | 3 ms away | `effectively_once` | 7,170 | 24,135 | 3.4× |
+  | Same machine | `at_least_once` | 39,658 | 44,197 | 1.1× |
+  | Same machine | `effectively_once` | 11,720 | 37,870 | 3.2× |
+
+  The broker stores a fifth of the bytes. [Conditions](site/content/docs/performance.md#results)
+- **MySQL**: a lone change arrives after 8 to 17 ms instead of 55 ms (median), because a read returns as
+  soon as the server has nothing more.
+- **PostgreSQL and MySQL**: everything that has arrived is read as one batch, up to 4 MiB.
 
 ### Fixed: the destination differed from the source
 
@@ -155,6 +168,8 @@ snapshot or a changed key. Delivery to Kafka now costs one round trip per batch,
 - An Iceberg or Snowflake sink skips exactly the rows it has. It used to count, which lost or repeated
   rows when the replay differed.
 - State in Kafka: a restart, and a takeover by another instance, lose nothing.
+- A Kafka topic whose `max.message.bytes` is far below `batch_size` no longer stops the pipeline. The
+  batch is repeated in smaller requests.
 - A fan-out retries when one destination is down and another one rejects the row.
 - A short outage of the state store no longer ends the pipeline. Redis reconnects, and a failed start
   releases its lease.

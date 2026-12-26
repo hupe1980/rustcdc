@@ -1199,6 +1199,96 @@ async fn aborting_before_the_window_drains_publishes_nothing() {
     sink.close().await.expect("close");
 }
 
+/// krafka splits a refused batch only outside a transaction. Inside one the sink repeats the
+/// batch in smaller requests, so a topic with a low `max.message.bytes` needs no setting.
+#[tokio::test]
+async fn a_transaction_refused_as_too_large_is_repeated_in_smaller_requests() {
+    use krafka::{
+        error::ErrorCode,
+        testing::{ApiKey, Control},
+    };
+
+    let broker = krafka::testing::FakeBroker::start()
+        .await
+        .expect("fake broker");
+    let topic = "cdc.fake.txn.size";
+    broker.create_topic(topic, 1);
+    let mut cfg = transactional_kafka_config(&broker.bootstrap_servers(), topic, "cdc-txn-size");
+    cfg.batch_size = 1_000_000;
+    let mut sink = KafkaSink::new(&cfg).await.expect("transactional sink");
+    broker.on_times(ApiKey::Produce, 2, |_| {
+        Control::Error(ErrorCode::MessageTooLarge)
+    });
+
+    let values: Vec<String> = (0..40).map(|n| format!("{n:05}").repeat(1_000)).collect();
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        sink.begin_checkpoint_barrier().await.expect("begin");
+        let mut sent = Ok(());
+        for value in &values {
+            sent = sink
+                .send_encoded(
+                    &sample_event(),
+                    topic,
+                    Some(bytes::Bytes::from_static(b"key")),
+                    bytes::Bytes::from(value.clone()),
+                )
+                .await;
+            if sent.is_err() {
+                break;
+            }
+        }
+        if sent.is_ok() {
+            sent = sink.flush().await;
+        }
+        let Err(error) = sent else {
+            sink.commit_checkpoint_barrier().await.expect("commit");
+            break;
+        };
+        assert_eq!(
+            error.kind(),
+            rustcdc::core::ErrorKind::Transient,
+            "the batch can succeed in smaller requests: {error}"
+        );
+        sink.abort_checkpoint_barrier().await.expect("abort");
+    }
+
+    assert_eq!(
+        attempts, 3,
+        "one attempt per refusal, then the one that passed"
+    );
+    let visible = read_committed_values(&broker.bootstrap_servers(), topic).await;
+    assert!(visible == values, "every row once, in order");
+    // 200 KB of rows, at most 62,500 bytes each time.
+    assert!(broker.request_count(ApiKey::Produce) >= 2 + 4);
+
+    // A single row that is refused can never pass, so the pipeline must not retry for ever.
+    broker.on(ApiKey::Produce, |_| {
+        Control::Error(ErrorCode::MessageTooLarge)
+    });
+    let mut attempts = 0;
+    let last = loop {
+        attempts += 1;
+        assert!(attempts < 10, "a refused row must end the retries");
+        sink.begin_checkpoint_barrier().await.expect("begin");
+        sink.send_encoded(
+            &sample_event(),
+            topic,
+            Some(bytes::Bytes::from_static(b"key")),
+            bytes::Bytes::from_static(b"refused"),
+        )
+        .await
+        .expect("accepted");
+        let error = sink.flush().await.expect_err("refused");
+        sink.abort_checkpoint_barrier().await.expect("abort");
+        if error.kind() != rustcdc::core::ErrorKind::Transient {
+            break error;
+        }
+    };
+    assert!(last.to_string().contains("MessageTooLarge"), "{last}");
+}
+
 // ── Sink error classification ────────────────────────────────────────────
 
 /// A record the broker rejects permanently must not classify as Transient: it would be

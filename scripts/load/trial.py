@@ -36,7 +36,8 @@ from report import (
 OUT = Path("/out")
 BINARY = "/usr/local/bin/rustcdc"
 BROKER = "127.0.0.1:9092"
-PAYLOAD = "x" * 200
+# 200 characters that differ in every row, so that compression has the work it has with real data.
+PAYLOAD = "left({},200)".format("||".join(f"md5({{id}}||':{n}')" for n in range(7)))
 WAL = """SELECT pg_wal_lsn_diff(pg_current_wal_lsn(),restart_lsn)::bigint
          FROM pg_replication_slots WHERE slot_name=%s"""
 
@@ -159,7 +160,7 @@ def decode(message, op):
     valid = (
         event["op"] == op
         and event["table"] == "bench"
-        and row["payload"] == PAYLOAD
+        and len(row["payload"]) == 200
         and int(row["n"]) == 0
     )
     return int(row["id"]), int(row["written_us"]), valid
@@ -185,7 +186,7 @@ def replay(topic, events, op):
 
 def insert(db, first, count, stamp):
     db.execute(
-        """INSERT INTO bench SELECT g, %s::bigint, 0, repeat('x',200)
+        f"""INSERT INTO bench SELECT g, %s::bigint, 0, {PAYLOAD.format(id="g")}
                   FROM generate_series(%s::bigint,%s::bigint) g""",
         (stamp, first, first + count - 1),
     )
@@ -325,8 +326,8 @@ def measure(db, monitor, server, consumer, topic, d):
         raise TimeoutError("worker")
     # Primary-key uniqueness plus exact range, payload and dispatch time per transaction.
     for index, count, low, high, good in db.execute(
-        """SELECT (id-1)/1000, count(*),
-        min(written_us),max(written_us),bool_and(payload=repeat('x',200) AND n=0 AND id BETWEEN 1 AND %s)
+        f"""SELECT (id-1)/1000, count(*),
+        min(written_us),max(written_us),bool_and(payload={PAYLOAD.format(id="id")} AND n=0 AND id BETWEEN 1 AND %s)
         FROM bench GROUP BY 1""",
         (rows,),
     ):

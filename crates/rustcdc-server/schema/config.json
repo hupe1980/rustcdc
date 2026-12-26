@@ -1072,7 +1072,7 @@
               "type": "integer"
             },
             "batch_size": {
-              "description": "The most a produce batch holds, in bytes per partition (default 1,000,000).\n\nThe flush at the end of each pipeline batch sends what is there, so this decides how\nmany requests a large pipeline batch takes. Keep it below the topic's\n`max.message.bytes`, whose default is 1,048,588: a batch above it is split and sent\nagain.",
+              "description": "The most a produce batch holds, in bytes per partition (default 1,000,000).\n\nThe flush at the end of each pipeline batch sends what is there, so this decides how\nmany requests a large pipeline batch takes. Keep it below the topic's\n`max.message.bytes`, whose default is 1,048,588: a batch above it is refused and sent\nagain in smaller requests.",
               "format": "uint",
               "maximum": 33554432,
               "minimum": 1,
@@ -2353,7 +2353,7 @@
           "type": "integer"
         },
         "batch_size": {
-          "description": "The most a produce batch holds, in bytes per partition (default 1,000,000).\n\nThe flush at the end of each pipeline batch sends what is there, so this decides how\nmany requests a large pipeline batch takes. Keep it below the topic's\n`max.message.bytes`, whose default is 1,048,588: a batch above it is split and sent\nagain.",
+          "description": "The most a produce batch holds, in bytes per partition (default 1,000,000).\n\nThe flush at the end of each pipeline batch sends what is there, so this decides how\nmany requests a large pipeline batch takes. Keep it below the topic's\n`max.message.bytes`, whose default is 1,048,588: a batch above it is refused and sent\nagain in smaller requests.",
           "format": "uint",
           "maximum": 33554432,
           "minimum": 1,
@@ -3226,7 +3226,7 @@
               "type": "integer"
             },
             "batch_size": {
-              "description": "The most a produce batch holds, in bytes per partition (default 1,000,000).\n\nThe flush at the end of each pipeline batch sends what is there, so this decides how\nmany requests a large pipeline batch takes. Keep it below the topic's\n`max.message.bytes`, whose default is 1,048,588: a batch above it is split and sent\nagain.",
+              "description": "The most a produce batch holds, in bytes per partition (default 1,000,000).\n\nThe flush at the end of each pipeline batch sends what is there, so this decides how\nmany requests a large pipeline batch takes. Keep it below the topic's\n`max.message.bytes`, whose default is 1,048,588: a batch above it is refused and sent\nagain in smaller requests.",
               "format": "uint",
               "maximum": 33554432,
               "minimum": 1,
@@ -4656,7 +4656,7 @@
               "type": "integer"
             },
             "batch_size": {
-              "description": "The most a produce batch holds, in bytes per partition (default 1,000,000).\n\nThe flush at the end of each pipeline batch sends what is there, so this decides how\nmany requests a large pipeline batch takes. Keep it below the topic's\n`max.message.bytes`, whose default is 1,048,588: a batch above it is split and sent\nagain.",
+              "description": "The most a produce batch holds, in bytes per partition (default 1,000,000).\n\nThe flush at the end of each pipeline batch sends what is there, so this decides how\nmany requests a large pipeline batch takes. Keep it below the topic's\n`max.message.bytes`, whose default is 1,048,588: a batch above it is refused and sent\nagain in smaller requests.",
               "format": "uint",
               "maximum": 33554432,
               "minimum": 1,

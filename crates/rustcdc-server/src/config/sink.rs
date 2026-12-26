@@ -1805,8 +1805,8 @@ pub struct KafkaSinkConfig {
     ///
     /// The flush at the end of each pipeline batch sends what is there, so this decides how
     /// many requests a large pipeline batch takes. Keep it below the topic's
-    /// `max.message.bytes`, whose default is 1,048,588: a batch above it is split and sent
-    /// again.
+    /// `max.message.bytes`, whose default is 1,048,588: a batch above it is refused and sent
+    /// again in smaller requests.
     #[serde(default = "default_kafka_batch_size")]
     #[cfg_attr(test, schemars(range(min = 1, max = KAFKA_PRODUCER_BUFFER_BYTES)))]
     pub batch_size: usize,

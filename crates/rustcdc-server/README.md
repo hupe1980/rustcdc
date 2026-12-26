@@ -127,8 +127,8 @@ running server:
 rustcdc snapshot public.invoices   # uses $RUSTCDC_ADMIN_WRITE_TOKEN
 ```
 
-This needs an `[incremental_snapshot]` section, with `tables = []` for none at startup. On MariaDB, and on MySQL without
-GTID mode, a row changed while its chunk is read can arrive with its older value last
+This needs an `[incremental_snapshot]` section, with `tables = []` for none at startup. On MySQL without GTID mode, a
+row changed while its chunk is read can arrive with its older value last
 ([why](https://hupe1980.github.io/rustcdc/docs/architecture/#the-low-watermark-is-not-the-whole-bracket)).
 
 ## Transforms

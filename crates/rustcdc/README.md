@@ -140,7 +140,7 @@ for write in event.row_writes()? {
 
 | | |
 |---|---|
-| **Snapshots** | Blocking, or incremental beside the live stream: resumable, and controlled with pause, resume and stop. The incremental one writes nothing to the source. [Limit on MariaDB, and on MySQL without GTID mode](https://hupe1980.github.io/rustcdc/docs/architecture/#the-low-watermark-is-not-the-whole-bracket) |
+| **Snapshots** | Blocking, or incremental beside the live stream: resumable, and controlled with pause, resume and stop. The incremental one writes nothing to the source. [Limit on MySQL without GTID mode](https://hupe1980.github.io/rustcdc/docs/architecture/#the-low-watermark-is-not-the-whole-bracket) |
 | **Checkpoints** | In memory and in a file (atomic, fsynced, one writer), or your own `Checkpoint` |
 | **Transforms** | Mask, filter, project, map fields, route, unwrap, outbox, WASM, or your own `Transform` |
 | **Codecs** | JSON, Avro, Protobuf, CloudEvents, with Confluent, Apicurio and AWS Glue registries; experimental Debezium-compatible JSON for PostgreSQL rows |
