@@ -2,6 +2,7 @@
 
 {% block head %}
   {% set title = page.title %}
+  {% set seo_title = page.extra.seo_title | default(value="") %}
   {% set description = page.description %}
   {% set current_url = page.permalink %}
   {% set og_type = "article" %}

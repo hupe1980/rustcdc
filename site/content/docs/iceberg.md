@@ -2,6 +2,9 @@
 title = "Iceberg sink"
 description = "Write CDC changes to typed Apache Iceberg tables with rustcdc: table layouts, type mapping, outbox JSON Schema, dead letters and delivery guarantees."
 weight = 55
+
+[extra]
+seo_title = "CDC to Apache Iceberg tables"
 +++
 
 The rustcdc Iceberg sink writes changes to Apache Iceberg tables through a REST catalog or AWS S3 Tables. By

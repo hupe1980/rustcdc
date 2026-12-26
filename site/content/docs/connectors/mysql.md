@@ -2,6 +2,9 @@
 title = "MySQL / MariaDB connector"
 description = "Capture MySQL and MariaDB changes with rustcdc from the binary log: server settings, grants, GTID or file position, snapshots, cloud setup and errors."
 weight = 52
+
+[extra]
+seo_title = "MySQL and MariaDB CDC from the binlog"
 +++
 
 rustcdc captures MySQL and MariaDB changes by connecting as a replica and reading the binary log. It

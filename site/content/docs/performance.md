@@ -2,6 +2,9 @@
 title = "Throughput and latency"
 description = "rustcdc throughput and latency from PostgreSQL to Kafka: measured rows per second under both delivery contracts, and the one command that reproduces it."
 weight = 135
+
+[extra]
+seo_title = "PostgreSQL to Kafka CDC throughput and latency"
 +++
 
 From PostgreSQL to one Kafka partition, rustcdc delivered a burst of 200,000 inserts at a median of **44,197 rows/s**

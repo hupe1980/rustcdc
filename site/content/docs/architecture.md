@@ -2,6 +2,9 @@
 title = "Architecture"
 description = "How rustcdc orders delivery and checkpoints, how snapshots join the live stream without losing or reverting a row, and how it reads each database's log."
 weight = 25
+
+[extra]
+seo_title = "CDC architecture: checkpoints and snapshots"
 +++
 
 rustcdc reads a database's change log, hands events to a sink in batches, and saves its position

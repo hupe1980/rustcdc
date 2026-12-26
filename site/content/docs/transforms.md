@@ -2,6 +2,9 @@
 title = "WASM transforms"
 description = "Write, test and deploy a WebAssembly transform for the rustcdc server in Rust or AssemblyScript, and test your rules and routes with rustcdc test."
 weight = 40
+
+[extra]
+seo_title = "WASM transforms for CDC events"
 +++
 
 A WASM transform is your own code, compiled to WebAssembly, that the rustcdc server runs on every event. It

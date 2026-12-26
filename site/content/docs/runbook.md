@@ -2,6 +2,9 @@
 title = "Runbook"
 description = "Incident procedures for a rustcdc pipeline: stalls, slot growth, quarantined events, lease conflicts, failing sinks, disaster recovery and rollback."
 weight = 70
+
+[extra]
+seo_title = "CDC incident runbook"
 +++
 
 When a rustcdc pipeline misbehaves, start with §1: `/status` names the health verdict, the cause
@@ -268,13 +271,11 @@ status message every 6 s. A `wal_sender_timeout` below 10 s can still end it.
 
 ### `Kafka acknowledged a record … which an earlier record already has`
 
-Redpanda 26.2.6 can acknowledge a batch and not write it. It happens after the producer changed its
-epoch, for example because a request was refused for its size. rustcdc sees that the offset went back
-and repeats the batch, so no row is lost, and rows written before can repeat.
+Redpanda 26.2.6 can acknowledge a batch and not write it, after an earlier request failed. rustcdc sees
+that the offset went back and repeats the batch. No row is lost, and rows written before can repeat.
 
-- Set `sink.batch_size` below the topic's `max.message.bytes`, which avoids the refused request.
-- If the message does not stop, the topic was recreated or lost records. Restart the server; to fill the
-  topic again, take a snapshot.
+If the message does not stop, the topic was recreated or lost records. Restart the server; to fill the
+topic again, take a snapshot.
 
 
 ## 7. Why does the circuit breaker keep opening? {#7-circuit-breaker-keeps-opening}

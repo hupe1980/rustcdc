@@ -2,6 +2,9 @@
 title = "Snowflake source"
 description = "Capture Snowflake table changes in Rust with rustcdc: enable change tracking, supply a query executor, take an initial load, and know what is not reported."
 weight = 160
+
+[extra]
+seo_title = "Snowflake change data capture in Rust"
 +++
 
 rustcdc captures Snowflake changes by polling each table with the read-only **`CHANGES` clause**, through a

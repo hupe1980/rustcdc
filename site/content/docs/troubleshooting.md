@@ -2,6 +2,9 @@
 title = "Troubleshooting"
 description = "Fix rustcdc errors by symptom: refused connections, TLS failures, slot and checkpoint errors, retention loss, lag, missing events and Kafka topics."
 weight = 110
+
+[extra]
+seo_title = "Troubleshoot CDC errors"
 +++
 
 Find the error or symptom, then its cause and fix. For a running server, start with the

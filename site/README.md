@@ -25,6 +25,9 @@ zola --root site check    # also checks external links
 title = "Page title"           # the h1, breadcrumb and <title>
 description = "One sentence."  # 120-160 characters: meta description, lede and search result
 weight = 30                    # previous/next order
+
+[extra]
+seo_title = "Search title"      # optional: the <title>, where the heading alone says too little
 +++
 ```
 

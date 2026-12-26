@@ -2,6 +2,9 @@
 title = "SQL Server connector"
 description = "Capture SQL Server changes with rustcdc from CDC change tables: setup, grants, capture instances, retention cleanup, RDS, Always On and common errors."
 weight = 53
+
+[extra]
+seo_title = "SQL Server CDC in Rust"
 +++
 
 rustcdc captures SQL Server changes by polling the change tables of the built-in CDC feature. It needs CDC

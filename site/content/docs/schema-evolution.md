@@ -2,6 +2,9 @@
 title = "Schema evolution"
 description = "Follow table changes with rustcdc: read the column names and types each row carries, react to schema-change events, and keep a versioned schema history."
 weight = 50
+
+[extra]
+seo_title = "Schema evolution in CDC pipelines"
 +++
 
 When a source table changes, rustcdc keeps delivering rows, and every row event carries its table's

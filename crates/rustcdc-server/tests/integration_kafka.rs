@@ -620,8 +620,7 @@ fn an_aborted_window_cannot_leak_into_the_next_commit() {
     });
 }
 
-/// A topic that accepts far less than `batch_size` receives every row in order, and inside a
-/// transaction once.
+/// A topic that accepts far less than `batch_size` receives every row once and in order.
 #[test]
 fn a_topic_with_a_small_message_limit_receives_the_batch_in_parts() {
     with_broker(|broker| {
@@ -647,39 +646,21 @@ fn a_topic_with_a_small_message_limit_receives_the_batch_in_parts() {
                 .await
                 .unwrap();
                 let mut router = rustcdc_server::pipeline::router::single(binding);
-                let mut refused = 0;
-                loop {
-                    router.begin_checkpoint_barrier().await.unwrap();
-                    let sent = async {
-                        for id in 0..COUNT {
-                            router.send(&sample_event(id)).await?;
-                        }
-                        router.flush().await
-                    }
-                    .await;
-                    let Err(error) = sent else { break };
-                    assert!(error.is_recoverable(), "{mode}: {error}");
-                    refused += 1;
-                    assert!(refused < 6, "{mode}: {error}");
-                    router.abort_checkpoint_barrier().await.unwrap();
+                router.begin_checkpoint_barrier().await.unwrap();
+                for id in 0..COUNT {
+                    router.send(&sample_event(id)).await.unwrap();
                 }
+                router.flush().await.unwrap();
                 router.commit_checkpoint_barrier().await.unwrap();
                 router.close().await.unwrap();
-                // Without a refusal the limit did not bite and the test shows nothing.
-                assert!(refused > 0, "{mode}");
             });
-            let mut ids: Vec<u64> = read_back(&topic, COUNT as usize)
+            let ids: Vec<u64> = read_back(&topic, COUNT as usize)
                 .iter()
                 .map(|value| {
                     let event: serde_json::Value = serde_json::from_slice(value).unwrap();
                     event["after"]["id"].as_u64().unwrap()
                 })
                 .collect();
-            // Outside a transaction the parts of a refused attempt that fitted stay.
-            if mode != "transactional" {
-                let last_attempt = ids.iter().rposition(|id| *id == 0).expect("the first row");
-                ids.drain(..last_attempt);
-            }
             assert_eq!(ids, (0..COUNT).collect::<Vec<_>>(), "{mode}");
         }
     });

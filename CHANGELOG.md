@@ -168,9 +168,8 @@ snapshot or a changed key. Delivery to Kafka now costs one round trip per batch,
 - **Snowflake source**: a restart inside a window read it with other bounds.
 - **Fan-out**: when one destination rejected every row of a batch, the rows another one still held were
   lost at a crash.
-- **Kafka sink on Redpanda**: Redpanda 26.2.6 can acknowledge a batch and not write it, after it refused
-  an earlier request for its size. Those rows were lost. The batch is now repeated, for dead letters and
-  notifications too.
+- **Kafka sink on Redpanda**: Redpanda 26.2.6 can acknowledge a batch and not write it, after an earlier
+  request failed. Those rows were lost. The batch is now repeated, for dead letters and notifications too.
 - **Transforms**: numbers inside documents were rounded to a double, a hash turned `NULL` into a value,
   and a mask path did not reach into JSON text.
 
@@ -180,7 +179,8 @@ snapshot or a changed key. Delivery to Kafka now costs one round trip per batch,
   rows when the replay differed.
 - State in Kafka: a restart, and a takeover by another instance, lose nothing.
 - A Kafka topic whose `max.message.bytes` is far below `batch_size` no longer stops the pipeline. The
-  batch is repeated in smaller requests.
+  batch is split until it fits, inside a transaction too.
+- A Kafka transaction that the broker asks to abort is repeated. It used to stop the pipeline.
 - `execute_snapshot`, `pause_snapshot`, `resume_snapshot` and `stop_snapshot` survive a crash and a
   reconnect from the moment they are reported as done. Pausing a snapshot on an idle PostgreSQL no longer
   stops the pipeline.

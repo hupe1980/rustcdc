@@ -2,6 +2,9 @@
 title = "Running the server in production"
 description = "Run the rustcdc server in production: CLI commands, health probes, metrics to alert on, doctor checks, replay, state migration and Kubernetes manifests."
 weight = 60
+
+[extra]
+seo_title = "Run a CDC server in production"
 +++
 
 To run `rustcdc` in production, probe `/livez` and `/readyz`, alert on

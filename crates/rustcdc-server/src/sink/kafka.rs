@@ -313,6 +313,12 @@ enum Payload {
     Tombstone { key: Bytes },
 }
 
+/// Which event a queued record came from, to name the one that is refused.
+struct RecordSource {
+    table: String,
+    offset: String,
+}
+
 pub struct KafkaSink {
     producer: KafkaProducerClient,
     /// Resolves each event's topic from `sink.kafka.topic` — a constant for a literal
@@ -359,7 +365,7 @@ pub struct KafkaSink {
     /// Enqueue fixes partition order. The producer drives delivery independently,
     /// so only the oldest response needs a waiter. A flush empties it, so it holds at most
     /// one pipeline batch; the producer's buffer bounds the bytes.
-    inflight: VecDeque<DeliveryHandle>,
+    inflight: VecDeque<(DeliveryHandle, RecordSource)>,
     /// How many of the oldest responses belong to an aborted attempt. Only their offsets count.
     aborted: usize,
     acknowledged: AcknowledgedOffsets,
@@ -367,19 +373,6 @@ pub struct KafkaSink {
     gap: bool,
     /// A timeout can drop a flush while later responses are still outstanding.
     drain_error: Option<RtError>,
-    /// How many bytes to send before waiting for the acknowledgements, once the broker refused a
-    /// request as too large.
-    ///
-    /// krafka splits such a request twice, and inside a transaction not at all. After that this
-    /// shrinks and the pipeline repeats the batch. Zero sends every record alone. The topic's limit
-    /// does not change back, so neither does this.
-    request_bytes: usize,
-    /// Bytes sent since the last flush, counted once `request_bytes` has shrunk.
-    unflushed_bytes: Option<usize>,
-    /// A request of this attempt was refused for its size, so its other failures say nothing new.
-    refused_for_size: bool,
-    /// The record that is alone in its request, once `request_bytes` is down to that.
-    alone: Option<String>,
     /// The connection the producer was built from. Preflight's admin client shares its
     /// pool, so preflight exercises the same transport, TLS and SASL settings the producer
     /// uses rather than a second, separately configured connection.
@@ -620,10 +613,6 @@ impl KafkaSink {
             acknowledged: AcknowledgedOffsets::default(),
             gap: false,
             drain_error: None,
-            request_bytes: config.batch_size,
-            unflushed_bytes: None,
-            refused_for_size: false,
-            alone: None,
             kafka,
             preflight_brokers: brokers.join(","),
             preflight_timeout: Duration::from_millis(config.ack_timeout_ms.max(5_000)),
@@ -901,8 +890,8 @@ impl KafkaSink {
     async fn collect_oldest(&mut self) -> Option<rustcdc::core::Result<()>> {
         // Pop only after await. Cancelling a blocked send or flush must leave
         // the acknowledgement in the queue for the next drain.
-        let result = self.inflight.front_mut()?.await;
-        self.inflight.pop_front();
+        let result = (&mut self.inflight.front_mut()?.0).await;
+        let (_, source) = self.inflight.pop_front()?;
         let written = match &result {
             Ok(metadata) => self.acknowledged.advance(metadata),
             Err(_) => true,
@@ -913,20 +902,13 @@ impl KafkaSink {
             return Some(Ok(()));
         }
         Some(match result {
-            Ok(metadata) if !written => {
-                // Requests that krafka need not split keep it in one epoch, where this cannot
-                // happen. Once for all records of the batch.
-                if self.drain_error.is_none() {
-                    self.shrink_requests();
-                }
-                Err(RtError::TimeoutError(format!(
-                    "Kafka acknowledged a record of topic '{}', partition {}, at offset {}, which \
+            Ok(metadata) if !written => Err(RtError::TimeoutError(format!(
+                "Kafka acknowledged a record of topic '{}', partition {}, at offset {}, which \
                      an earlier record already has, so the record was not written; the batch is \
                      repeated. If this does not stop, the topic was recreated or lost records: \
                      restart the server",
-                    metadata.topic, metadata.partition, metadata.offset
-                )))
-            }
+                metadata.topic, metadata.partition, metadata.offset
+            ))),
             Ok(metadata) => enforce_durable_confirmation(&metadata, "sink"),
             Err(error @ KrafkaError::OutOfOrderSequence { .. }) if self.gap => {
                 Err(RtError::TimeoutError(format!(
@@ -934,22 +916,14 @@ impl KafkaSink {
                      {error}"
                 )))
             }
-            Err(error) if self.repeat_smaller(&error) => Err(RtError::TimeoutError(format!(
-                "Kafka refused a request as too large; the batch is repeated in requests of at \
-                     most {} bytes. Set sink.batch_size below the topic's max.message.bytes to \
-                     avoid this: {error}",
-                self.request_bytes
+            // krafka splits what the broker refuses, down to one record.
+            Err(error) if refused_as_too_large(&error) => Err(RtError::Unrecoverable(format!(
+                "Kafka refuses the event of table '{}' at offset '{}' as too large even in a \
+                     request of its own. Raise the topic's max.message.bytes, or set \
+                     runtime.max_event_bytes below it, which sends such rows to [dlq]: {error}",
+                source.table, source.offset
             ))),
             Err(error) => {
-                if refused_as_too_large(&error)
-                    && let Some(alone) = &self.alone
-                {
-                    return Some(Err(RtError::Unrecoverable(format!(
-                        "Kafka refuses {alone} as too large even in a request of its own. Raise the \
-                         topic's max.message.bytes, or set runtime.max_event_bytes below it, which \
-                         sends such rows to [dlq]: {error}"
-                    ))));
-                }
                 // This surfaces during another row's send, or during the flush.
                 // Quarantining that row would lose the rejected one.
                 let failure = classify_krafka_error(&error, "queued delivery failed");
@@ -961,41 +935,12 @@ impl KafkaSink {
         })
     }
 
-    /// Whether a batch that failed with `error` can pass in smaller requests, which the next
-    /// attempt then sends.
-    fn repeat_smaller(&mut self, error: &KrafkaError) -> bool {
-        if self.refused_for_size {
-            return true;
-        }
-        if !refused_as_too_large(error) || self.request_bytes == 0 {
-            return false;
-        }
-        self.refused_for_size = true;
-        // Another partition's failure may have come first; this one says what to do.
-        self.drain_error = None;
-        self.shrink_requests();
-        tracing::warn!(
-            request_bytes = self.request_bytes,
-            "Kafka refused a request as too large; repeating the batch in smaller ones. Set \
-             sink.batch_size below the topic's max.message.bytes to avoid the refused attempt"
-        );
-        true
-    }
-
-    fn shrink_requests(&mut self) {
-        let smaller = self.request_bytes / 4;
-        self.request_bytes = if smaller < 4_096 { 0 } else { smaller };
-        self.unflushed_bytes = Some(0);
-    }
-
     async fn drain_inflight(&mut self) -> rustcdc::core::Result<()> {
         while let Some(result) = self.collect_oldest().await {
             if let Err(error) = result {
                 self.drain_error.get_or_insert(error);
             }
         }
-        self.unflushed_bytes = self.unflushed_bytes.map(|_| 0);
-        self.refused_for_size = false;
         self.drain_error.take().map_or(Ok(()), Err)?;
         self.gap = false;
         Ok(())
@@ -1021,16 +966,8 @@ impl KafkaSink {
         value: Bytes,
     ) -> rustcdc::core::Result<()> {
         let headers = self.headers_for(event);
-        self.enqueue(topic, Payload::Record { key, value }, headers)
-            .await?;
-        // Afterwards: an error above is still about the record before.
-        self.alone = (self.request_bytes == 0).then(|| {
-            format!(
-                "the event of table '{}' at offset '{}'",
-                event.table, event.source.offset
-            )
-        });
-        Ok(())
+        self.enqueue(event, topic, Payload::Record { key, value }, headers)
+            .await
     }
 
     /// The configured headers for one event, or nothing when `headers = "none"`.
@@ -1064,7 +1001,7 @@ impl KafkaSink {
         // On a topic-per-table layout the topic name recovers the table; on a single
         // topic nothing does, and a Debezium tombstone is opaque for exactly this reason.
         let headers = self.headers_for(event);
-        self.enqueue(topic, Payload::Tombstone { key }, headers)
+        self.enqueue(event, topic, Payload::Tombstone { key }, headers)
             .await
     }
 
@@ -1082,6 +1019,7 @@ impl KafkaSink {
     /// returns only once the record is queued, before the next record is submitted.
     async fn enqueue(
         &mut self,
+        event: &rustcdc::Event,
         topic: &str,
         payload: Payload,
         headers: Vec<(String, Option<Bytes>)>,
@@ -1107,19 +1045,15 @@ impl KafkaSink {
             }
         }
 
-        if let Some(unflushed) = self.unflushed_bytes {
-            let bytes = record_bytes(&payload, &headers);
-            if unflushed > 0 && unflushed + bytes > self.request_bytes {
-                self.flush().await?;
-                self.unflushed_bytes = Some(bytes);
-            } else {
-                self.unflushed_bytes = Some(unflushed + bytes);
-            }
-        }
-
         // A refusal before admission belongs to this event and can still use the DLQ.
         match Self::build_send(&self.producer, topic.to_string(), payload, headers).await {
-            Ok(handle) => self.inflight.push_back(handle),
+            Ok(handle) => {
+                let source = RecordSource {
+                    table: event.table.clone(),
+                    offset: event.source.offset.clone(),
+                };
+                self.inflight.push_back((handle, source));
+            }
             Err(error) => {
                 // An earlier record failed the transaction, and its own response says why.
                 if error.requires_abort() {
@@ -1258,8 +1192,6 @@ impl KafkaSink {
         // transaction hides them from read_committed consumers.
         self.aborted = self.inflight.len();
         self.drain_error = None;
-        self.unflushed_bytes = self.unflushed_bytes.map(|_| 0);
-        self.refused_for_size = false;
 
         let mut barrier = self.barrier.lock().await;
 
@@ -1396,7 +1328,7 @@ pub(crate) fn kafka_builder(
 ///
 /// | Class | Example | Response |
 /// |---|---|---|
-/// | Retriable | `LeaderNotAvailable`, `RequestTimedOut`, network | back off, retry the batch |
+/// | Retriable | `LeaderNotAvailable`, `RequestTimedOut`, network, `TransactionAbortable` | back off, retry the batch |
 /// | Poison record | `MessageTooLarge`, `InvalidRecord` | quarantine only if attributable to the current event |
 /// | Fatal | `TopicAuthorizationFailed`, `Auth`, `Config` | halt and page |
 ///
@@ -1408,7 +1340,10 @@ pub(crate) fn classify_krafka_error(error: &krafka::error::KrafkaError, context:
     // krafka reports an exhausted `delivery_timeout` as its own non-retriable kind,
     // because krafka itself will not retry it. The batch loop can — it re-sends the whole
     // batch — and a broker that was slow for one delivery budget is not a reason to halt.
-    if error.is_retriable() || matches!(error, KrafkaError::DeliveryTimeout { .. }) {
+    if error.is_retriable()
+        || matches!(error, KrafkaError::DeliveryTimeout { .. })
+        || repeats_after_abort(error)
+    {
         // `TimeoutError` is rustcdc's Transient variant — the batch loop backs off and
         // retries the same events.
         return AppError::SinkTimeout(message);
@@ -1436,33 +1371,29 @@ pub(crate) fn classify_krafka_error(error: &krafka::error::KrafkaError, context:
     }
 }
 
-/// Whether the broker refused a request for its size.
-///
-/// Inside a transaction krafka names the broker's code only in the text of its error. If that text
-/// changes, the refusal halts the pipeline as any other does, and
-/// `a_transaction_refused_as_too_large_is_repeated_in_smaller_requests` fails.
+/// Whether the broker refused a record for its size.
 pub(crate) fn refused_as_too_large(error: &KrafkaError) -> bool {
-    const CODES: [ErrorCode; 2] = [ErrorCode::MessageTooLarge, ErrorCode::RecordListTooLarge];
-    match error {
-        KrafkaError::Broker { code, .. } => CODES.contains(code),
-        KrafkaError::TransactionAbortable { message } => CODES
-            .iter()
-            .any(|code| message.contains(&format!("{code:?}"))),
-        _ => false,
-    }
+    matches!(
+        error.broker_code(),
+        Some(ErrorCode::MessageTooLarge | ErrorCode::RecordListTooLarge)
+    )
 }
 
-/// What a record adds to a request, with room for its framing.
-fn record_bytes(payload: &Payload, headers: &[(String, Option<Bytes>)]) -> usize {
-    let body = match payload {
-        Payload::Record { key, value } => key.as_ref().map_or(0, Bytes::len) + value.len(),
-        Payload::Tombstone { key } => key.len(),
-    };
-    let headers: usize = headers
-        .iter()
-        .map(|(name, value)| name.len() + value.as_ref().map_or(0, Bytes::len) + 10)
-        .sum();
-    body + headers + 70
+/// Whether aborting the transaction and repeating it is what the broker asks for.
+///
+/// Not after `OutOfOrderSequenceNumber`: the broker lost records it had acknowledged, and an
+/// operator has to know.
+fn repeats_after_abort(error: &KrafkaError) -> bool {
+    match error {
+        KrafkaError::TransactionAbortable {
+            code: Some(code), ..
+        } => match code {
+            ErrorCode::OutOfOrderSequenceNumber => false,
+            ErrorCode::TransactionAbortable | ErrorCode::UnknownProducerId => true,
+            code => code.is_retriable(),
+        },
+        _ => false,
+    }
 }
 
 /// The last offset each partition gave one producer.

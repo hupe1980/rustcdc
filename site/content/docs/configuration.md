@@ -2,6 +2,9 @@
 title = "Server configuration reference"
 description = "Look up every cdc.toml key of the rustcdc server: sources, sinks, codecs, state backends, dead-letter queue, runtime and admin API, with defaults."
 weight = 30
+
+[extra]
+seo_title = "CDC server configuration: every cdc.toml key"
 +++
 
 The rustcdc server reads one TOML file, `cdc.toml` by default. It needs `api_version = "v1"`
@@ -368,7 +371,7 @@ password  = { env = "CONFLUENT_API_SECRET" }
 | `transaction_timeout_ms` | `60000` | Transaction timeout in `transactional` mode |
 | `compression` | `"lz4"` | `none` \| `gzip` \| `snappy` \| `lz4` \| `zstd` |
 | `compression_level` | codec default | Gzip `0`-`9`, Zstd `1`-`22`. Rejected for a codec without levels |
-| `batch_size` | `1000000` | The most a produce batch holds per partition, 1-33,554,432 bytes. Every pipeline batch ends with a flush, so nothing waits for a batch to fill. Keep it below the topic's `max.message.bytes`: a larger batch is refused and sent again in smaller requests |
+| `batch_size` | `1000000` | The most a produce batch holds per partition, 1-33,554,432 bytes. Every pipeline batch ends with a flush, so nothing waits for a batch to fill. Keep it below the topic's `max.message.bytes`: the broker refuses a larger batch, which is then sent in smaller requests |
 | `tombstones_on_delete` | `true` | See [Delete tombstones](#delete-tombstones) |
 | `record_headers` | `"cdc"` | `cdc` \| `none`. See [Record headers](#record-headers) |
 | `ack_timeout_ms` | `1000` | Producer request timeout. The connect timeout follows it, capped at 10 s |

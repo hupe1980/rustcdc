@@ -2,6 +2,9 @@
 title = "Operator console"
 description = "The rustcdc operator console at /ui: pipeline health and who owns a stall, replication slot headroom, incremental snapshots, activity, shapes and lineage."
 weight = 65
+
+[extra]
+seo_title = "CDC pipeline console"
 +++
 
 The rustcdc console is a browser UI that `rustcdc run` serves on the admin listener at **`/ui`**

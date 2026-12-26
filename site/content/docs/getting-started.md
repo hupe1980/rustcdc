@@ -2,6 +2,9 @@
 title = "Getting started"
 description = "Install the rustcdc server with Homebrew, Docker or Cargo, prepare PostgreSQL logical replication, write cdc.toml and stream your first row change."
 weight = 5
+
+[extra]
+seo_title = "Get started with PostgreSQL CDC in Rust"
 +++
 
 Four steps: install the `rustcdc` binary, prepare the database, write a `cdc.toml`, and run

@@ -2,6 +2,9 @@
 title = "API guide"
 description = "The rustcdc Rust API by task: run CdcRuntime, read events and partial rows, acknowledge batches, snapshot tables, transform events and use schema registries."
 weight = 30
+
+[extra]
+seo_title = "Rust CDC API guide"
 +++
 
 The rustcdc library API centres on four types: `RuntimeConfig` builds a runtime, `CdcRuntime`

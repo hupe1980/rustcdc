@@ -2,6 +2,9 @@
 title = "Deploying an embedded pipeline"
 description = "Deploy an application that embeds the rustcdc library: durable checkpoints, bounded memory, health probes and a container example to start from."
 weight = 90
+
+[extra]
+seo_title = "Deploy an embedded CDC pipeline"
 +++
 
 To deploy an application that embeds the rustcdc library, keep its checkpoint on durable storage, size

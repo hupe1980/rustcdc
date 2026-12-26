@@ -1199,105 +1199,102 @@ async fn aborting_before_the_window_drains_publishes_nothing() {
     sink.close().await.expect("close");
 }
 
-/// krafka splits a refused batch only outside a transaction. Inside one the sink repeats the
-/// batch in smaller requests, so a topic with a low `max.message.bytes` needs no setting.
+/// krafka splits a refused batch until it fits, also inside a transaction, so a topic with a low
+/// `max.message.bytes` needs no setting. A row that is too large alone is named.
 #[tokio::test]
-async fn a_transaction_refused_as_too_large_is_repeated_in_smaller_requests() {
+async fn a_batch_above_the_topics_limit_is_split_and_a_row_above_it_is_named() {
+    use krafka::testing::{ApiKey, FakeBroker};
+    let event = sample_event();
+    for transactional in [false, true] {
+        let broker = FakeBroker::start().await.unwrap();
+        let topic = "cdc.fake.size";
+        let bootstrap = broker.bootstrap_servers();
+        let limited = krafka::admin::NewTopic::new(topic, 1, 1)
+            .unwrap()
+            .with_config("max.message.bytes", "20000");
+        let admin = broker.kafka().connect().await.unwrap().admin();
+        let created = admin.create_topics(vec![limited], Default::default());
+        created.await.unwrap();
+        let mut cfg = if transactional {
+            transactional_kafka_config(&bootstrap, topic, "cdc-size")
+        } else {
+            sample_kafka_config(&bootstrap, topic)
+        };
+        cfg.batch_size = 1_000_000;
+        let mut sink = KafkaSink::new(&cfg).await.unwrap();
+
+        let values: Vec<String> = (0..40).map(|n| format!("{n:05}").repeat(1_000)).collect();
+        sink.begin_checkpoint_barrier().await.unwrap();
+        for value in &values {
+            let sent = sink.send_encoded(&event, topic, None, value.clone().into());
+            sent.await.unwrap();
+        }
+        sink.flush().await.unwrap();
+        sink.commit_checkpoint_barrier().await.unwrap();
+        // 200 KB of rows, at most 20,000 bytes each time.
+        assert!(broker.request_count(ApiKey::Produce) > 10);
+        let visible = read_committed_values(&bootstrap, topic).await;
+        assert!(visible == values, "every row once, in order");
+
+        let mut large = sample_event();
+        large.table = "large_table".into();
+        large.source.offset = "0/BEEF".into();
+        sink.begin_checkpoint_barrier().await.unwrap();
+        for (event, bytes) in [
+            (&sample_event(), 10),
+            (&large, 30_000),
+            (&sample_event(), 10),
+        ] {
+            let sent = sink.send_encoded(event, topic, None, "x".repeat(bytes).into());
+            sent.await.unwrap();
+        }
+        let error = sink.flush().await.unwrap_err();
+        assert!(!error.is_recoverable(), "it can never pass: {error}");
+        assert!(!error.is_record_attributable(), "{error}");
+        let error = error.to_string();
+        for named in ["large_table", "0/BEEF", "runtime.max_event_bytes"] {
+            assert!(
+                error.contains(named),
+                "{named} is what to look for: {error}"
+            );
+        }
+        sink.abort_checkpoint_barrier().await.unwrap();
+    }
+}
+
+/// The broker's code decides: the transaction is repeated only when that can help.
+#[tokio::test]
+async fn a_transaction_the_broker_wants_aborted_is_repeated() {
     use krafka::{
         error::ErrorCode,
-        testing::{ApiKey, Control},
+        testing::{ApiKey, Control, FakeBroker},
     };
-
-    let broker = krafka::testing::FakeBroker::start()
-        .await
-        .expect("fake broker");
-    let topic = "cdc.fake.txn.size";
-    broker.create_topic(topic, 1);
-    let mut cfg = transactional_kafka_config(&broker.bootstrap_servers(), topic, "cdc-txn-size");
-    cfg.batch_size = 1_000_000;
-    let mut sink = KafkaSink::new(&cfg).await.expect("transactional sink");
-    broker.on_times(ApiKey::Produce, 2, |_| {
-        Control::Error(ErrorCode::MessageTooLarge)
-    });
-
-    let values: Vec<String> = (0..40).map(|n| format!("{n:05}").repeat(1_000)).collect();
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        sink.begin_checkpoint_barrier().await.expect("begin");
-        let mut sent = Ok(());
-        for value in &values {
-            sent = sink
-                .send_encoded(
-                    &sample_event(),
-                    topic,
-                    Some(bytes::Bytes::from_static(b"key")),
-                    bytes::Bytes::from(value.clone()),
-                )
-                .await;
-            if sent.is_err() {
-                break;
-            }
-        }
-        if sent.is_ok() {
-            sent = sink.flush().await;
-        }
-        let Err(error) = sent else {
-            sink.commit_checkpoint_barrier().await.expect("commit");
-            break;
-        };
-        assert_eq!(
-            error.kind(),
-            rustcdc::core::ErrorKind::Transient,
-            "the batch can succeed in smaller requests: {error}"
-        );
-        sink.abort_checkpoint_barrier().await.expect("abort");
-    }
-
-    assert_eq!(
-        attempts, 3,
-        "one attempt per refusal, then the one that passed"
-    );
-    let visible = read_committed_values(&broker.bootstrap_servers(), topic).await;
-    assert!(visible == values, "every row once, in order");
-    // 200 KB of rows, at most 62,500 bytes each time.
-    assert!(broker.request_count(ApiKey::Produce) >= 2 + 4);
-
-    // A single row that is refused can never pass, so the pipeline must not retry for ever.
-    broker.on(ApiKey::Produce, |_| {
-        Control::Error(ErrorCode::MessageTooLarge)
-    });
-    let mut attempts = 0;
-    let last = loop {
-        attempts += 1;
-        assert!(attempts < 10, "a refused row must end the retries");
-        sink.begin_checkpoint_barrier().await.expect("begin");
-        sink.send_encoded(
-            &sample_event(),
-            topic,
-            Some(bytes::Bytes::from_static(b"key")),
-            bytes::Bytes::from_static(b"refused"),
-        )
-        .await
-        .expect("accepted");
-        let error = sink.flush().await.expect_err("refused");
-        sink.abort_checkpoint_barrier().await.expect("abort");
-        if error.kind() != rustcdc::core::ErrorKind::Transient {
-            break error;
-        }
-    };
-    let last = last.to_string();
-    assert!(last.contains("MessageTooLarge"), "{last}");
     let event = sample_event();
-    for named in [
-        &event.table,
-        &event.source.offset,
-        &"runtime.max_event_bytes".to_string(),
+    for (code, recoverable) in [
+        (ErrorCode::TransactionAbortable, true),
+        (ErrorCode::TopicAuthorizationFailed, false),
+        (ErrorCode::OutOfOrderSequenceNumber, false),
     ] {
-        assert!(
-            last.contains(named.as_str()),
-            "{named} is what to look for: {last}"
-        );
+        let broker = FakeBroker::start().await.unwrap();
+        let topic = "cdc.fake.abortable";
+        broker.create_topic(topic, 1);
+        let cfg = transactional_kafka_config(&broker.bootstrap_servers(), topic, "cdc-abortable");
+        let mut sink = KafkaSink::new(&cfg).await.unwrap();
+        broker.on_once(ApiKey::Produce, move |_| Control::Error(code));
+        sink.begin_checkpoint_barrier().await.unwrap();
+        let sent = sink.send_encoded(&event, topic, None, "row".into());
+        sent.await.unwrap();
+        let error = sink.flush().await.unwrap_err();
+        assert_eq!(error.is_recoverable(), recoverable, "{code:?}: {error}");
+        sink.abort_checkpoint_barrier().await.unwrap();
+
+        sink.begin_checkpoint_barrier().await.unwrap();
+        let sent = sink.send_encoded(&event, topic, None, "row".into());
+        sent.await.unwrap();
+        sink.flush().await.unwrap();
+        sink.commit_checkpoint_barrier().await.unwrap();
+        let visible = read_committed_values(&broker.bootstrap_servers(), topic).await;
+        assert_eq!(visible, ["row"], "{code:?}");
     }
 }
 

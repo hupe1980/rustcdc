@@ -210,8 +210,8 @@
         <h3>Backfill while changes stream</h3>
         <p>
           Incremental snapshots read tables in chunks beside the live stream and write nothing to the
-          source. A restart repeats at most one chunk. MariaDB, and MySQL without GTID mode, need a
-          table that is not being written.
+          source. A restart repeats at most one chunk. MySQL without GTID mode needs a table
+          that is not being written.
         </p>
         <a href="{{ get_url(path='/docs/architecture/', trailing_slash=true) }}#snapshot-and-stream-handoff">Snapshots →</a>
       </article>

@@ -2,6 +2,9 @@
 title = "Core concepts"
 description = "The ideas behind rustcdc: the change event, at-least-once and effectively-once delivery, transforms, checkpoints, state backends and retry behaviour."
 weight = 20
+
+[extra]
+seo_title = "CDC concepts: events and delivery guarantees"
 +++
 
 A rustcdc pipeline reads **events** from a database, optionally **transforms** them, delivers them

@@ -2,6 +2,9 @@
 title = "Reliability testing"
 description = "How rustcdc is tested for data loss and duplicates: recovery tests, fault injection, process-kill crash suites, sink conformance and measured latency."
 weight = 130
+
+[extra]
+seo_title = "How CDC reliability is tested"
 +++
 
 rustcdc is tested for lost and duplicated events by interrupting it, killing it, and resuming it against real

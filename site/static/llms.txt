@@ -32,7 +32,7 @@
 - [Library options](https://hupe1980.github.io/rustcdc/docs/config-reference/): Every option for embedding rustcdc in Rust: runtime options, PostgreSQL, MySQL, MariaDB, SQL Server and Snowflake sources, checkpoints and metrics.
 - [Schema evolution](https://hupe1980.github.io/rustcdc/docs/schema-evolution/): Follow table changes with rustcdc: read the column names and types each row carries, react to schema-change events, and keep a versioned schema history.
 - [Debezium-compatible JSON](https://hupe1980.github.io/rustcdc/docs/debezium-json/): Feed existing Debezium consumers from rustcdc: configure the debezium_json codec, see how PostgreSQL values and keys are written, and what differs.
-- [Feature flags](https://hupe1980.github.io/rustcdc/docs/feature-policy/): What rustcdc supports and what it leaves out, how a proposed change is judged, and the bar a new connector must clear, with the exception for Snowflake.
+- [Feature policy](https://hupe1980.github.io/rustcdc/docs/feature-policy/): What rustcdc supports and what it leaves out, how a proposed change is judged, and the bar a new connector must clear, with the exception for Snowflake.
 
 ## Build on it
 

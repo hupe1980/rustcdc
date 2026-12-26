@@ -2,6 +2,9 @@
 title = "Library configuration reference"
 description = "Every option for embedding rustcdc in Rust: runtime options, PostgreSQL, MySQL, MariaDB, SQL Server and Snowflake sources, checkpoints and metrics."
 weight = 40
+
+[extra]
+seo_title = "Rust CDC library configuration"
 +++
 
 This page lists every option for embedding rustcdc as a Rust library. The server's TOML file is

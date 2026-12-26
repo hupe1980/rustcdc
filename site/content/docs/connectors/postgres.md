@@ -2,6 +2,9 @@
 title = "PostgreSQL connector"
 description = "Capture PostgreSQL changes with rustcdc over logical replication: slot, publication, REPLICA IDENTITY, TOAST, failover, cloud setup, WAL and errors."
 weight = 51
+
+[extra]
+seo_title = "PostgreSQL CDC with logical replication"
 +++
 
 rustcdc captures PostgreSQL changes through logical replication: it reads every committed row change
