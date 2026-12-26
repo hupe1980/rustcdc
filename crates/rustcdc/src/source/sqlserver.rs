@@ -419,7 +419,9 @@ fn capture_instance_is_selected(config: &SqlServerSourceConfig, schema: &str, ta
 // so missing source permissions cannot make a partial catalog look complete.
 const CAPTURE_CATALOG: &str = "SELECT ct.capture_instance, sc.name AS source_schema, tb.name AS source_name, \
              sys.fn_varbintohexstr(sys.fn_cdc_get_min_lsn(ct.capture_instance)) AS min_lsn_hex, \
-             CONVERT(varchar(33), ct.create_date, 126) AS created_at \
+             CONVERT(varchar(33), ct.create_date, 126) AS created_at, \
+             HAS_PERMS_BY_NAME('cdc.' + QUOTENAME(ct.capture_instance + '_CT'), 'OBJECT', 'SELECT') \
+             AS rows_readable \
              FROM cdc.change_tables ct \
              LEFT JOIN sys.tables tb ON ct.source_object_id = tb.object_id \
              LEFT JOIN sys.schemas sc ON tb.schema_id = sc.schema_id \

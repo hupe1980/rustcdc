@@ -2,6 +2,8 @@
 # Only fixture SQL may change server configuration or grants.
 set -euo pipefail
 bin=${RUSTCDC_BIN:-target/debug/rustcdc}
+# The server reads every exported RUSTCDC_ variable as a setting.
+export -n RUSTCDC_BIN
 doctor_bin=$(realpath "$bin")
 tmp=$(mktemp -d)
 container=""

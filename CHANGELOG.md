@@ -18,8 +18,9 @@ snapshot or a changed key. Delivery to Kafka now costs one round trip per batch,
 2. Follow the step for your source:
    - **MySQL and MariaDB**: take a new snapshot of tables with a composite key whose columns are not
      in table order, and of tables with a `BINARY` key.
-   - **SQL Server**: grant `SELECT` on the change tables, `cdc.<capture instance>_CT`. Start from a
-     fresh checkpoint.
+   - **SQL Server**: grant `SELECT` on the change tables, `cdc.<capture instance>_CT`.
+     `rustcdc doctor pipeline` reports a missing grant as `sqlserver_rows_denied`. Start from a fresh
+     checkpoint.
    - **PostgreSQL**: a publication column list must include the primary key before a snapshot.
    - **Snowflake source**: start from a fresh checkpoint.
 3. Follow the step for your sink:
@@ -93,7 +94,8 @@ snapshot or a changed key. Delivery to Kafka now costs one round trip per batch,
   key is a delete and an insert, and fails when a row is incomplete. `RowWrite::Replace.row` is a `Cow`.
   `SinkAdapter::reshapes_events` is new; `flush_tick_interval` is gone.
 - **Sources**: `StreamHandle::confirms_at_once` and `offset_with_snapshot_progress` are new. A handle that
-  runs an incremental snapshot implements the second, or a pause is not durable while the source is idle. `TransactionMetadata` carries a `log_order`.
+  runs an incremental snapshot implements the second, or a pause is not durable while the source is idle.
+  `TransactionMetadata` carries a `log_order`, and `SqlServerCaptureStatus::Observed` has `rows_readable`.
 - **Snapshots**: `SnapshotValidator`, `SnapshotProgress`, `SnapshotCheckpointHelper`,
   `SnapshotProgressTracker` and their types are gone.
 - **DDL**: `parse_ddl_statement` and `parse_ddl_statements` replace the extractor per engine.

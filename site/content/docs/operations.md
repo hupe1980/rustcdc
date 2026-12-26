@@ -297,7 +297,8 @@ Use the login and database of the stream.
 
 | Finding | What to do |
 |---|---|
-| `sqlserver_metadata_denied`, `sqlserver_catalog_denied` | Check the [reader grants](@/docs/connectors/sqlserver.md): `SELECT` on the three CDC metadata tables, then each table, its change table and gating role |
+| `sqlserver_metadata_denied`, `sqlserver_catalog_denied` | Check the [reader grants](@/docs/connectors/sqlserver.md): `SELECT` on the three CDC metadata tables, then each table and its gating role |
+| `sqlserver_rows_denied` | Grant `SELECT` on `cdc.<capture instance>_CT` for every captured table |
 | `sqlserver_instances_empty`, `sqlserver_catalog_unknown` | Check that CDC is enabled on the tables and visible to this login |
 | `sqlserver_include_unmatched`, `sqlserver_tables_excluded` | Compare the patterns with the active capture instances |
 | `sqlserver_instance_invalid` | Name capture instances with ASCII letters, digits and underscores only |

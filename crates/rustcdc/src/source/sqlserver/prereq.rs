@@ -14,7 +14,7 @@ pub struct SqlServerDatabaseStatus {
     /// Current database updateability. This does not establish leadership.
     pub writable: Option<bool>,
     /// Effective object-level SELECT on the three CDC metadata tables.
-    /// Column-level permissions and change-function access remain unverified.
+    /// Column-level permissions remain unverified.
     pub metadata_access: Option<bool>,
 }
 
@@ -113,6 +113,8 @@ pub enum SqlServerCaptureStatus {
         unmatched: usize,
         /// Every selected instance returned a nonzero minimum LSN.
         floors_known: bool,
+        /// The login may read the change table of every selected instance.
+        rows_readable: bool,
     },
 }
 
@@ -162,6 +164,7 @@ impl SqlServerSourceConfig {
         let mut any = false;
         let mut selected = 0;
         let mut floors_known = true;
+        let mut rows_readable = true;
         while let Some(item) = rows.try_next().await? {
             let Some(row) = item.into_row() else { continue };
             any = true;
@@ -189,6 +192,8 @@ impl SqlServerSourceConfig {
                 .try_get::<&str, _>(3)?
                 .and_then(|hex| super::parser::lsn_hex_to_bytes(hex).ok())
                 .is_some_and(|lsn| lsn != [0; 10]);
+            // NULL is a change table that the login cannot see at all.
+            rows_readable &= row.try_get::<i32, _>(5)? == Some(1);
             selected += 1;
             observe(schema, table);
         }
@@ -199,6 +204,7 @@ impl SqlServerSourceConfig {
                 selected,
                 unmatched: matched.iter().filter(|v| !**v).count(),
                 floors_known: selected > 0 && floors_known,
+                rows_readable: selected > 0 && rows_readable,
             }
         })
     }

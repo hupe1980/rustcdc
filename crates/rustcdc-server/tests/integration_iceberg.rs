@@ -131,8 +131,11 @@ fn start() -> String {
         "public.ecr.aws/aws-cli/aws-cli:{}",
         matrix::full(matrix::Engine::AwsCli)
     );
+    // Pulled first, so that a refused pull is not reported as a store that never starts.
+    docker_ok(&["pull", "--quiet", &cli]);
+    let mut refused = String::new();
     wait_until("the object store", STORE, || {
-        docker(&[
+        let probe = docker(&[
             "run",
             "--rm",
             "--network",
@@ -149,9 +152,13 @@ fn start() -> String {
             "s3",
             "mb",
             "s3://warehouse",
-        ])
-        .status
-        .success()
+        ]);
+        let stderr = String::from_utf8_lossy(&probe.stderr).into_owned();
+        if !probe.status.success() && stderr != refused {
+            eprintln!("the object store is not ready: {stderr}");
+            refused = stderr;
+        }
+        probe.status.success()
     });
 
     // Created, given its configuration, then started: no bind mount, so the suite does not
@@ -741,6 +748,8 @@ replication_slot_name = "iceberg_outbox"
 publication_name = "cdc_pub"
 create_replication_slot_if_missing = true
 stream_poll_interval_ms = 100
+# An idle advance could move the slot between the noted position and the first order.
+slot_idle_advance_interval_ms = 0
 wal_transport = "streaming_replication"
 table_include_list = ["public.outbox"]
 

@@ -2,6 +2,8 @@
 # The fixture alone provisions CDC. The CLI must never create its truncate objects.
 set -euo pipefail
 bin=${RUSTCDC_BIN:-target/debug/rustcdc}
+# The server reads every exported RUSTCDC_ variable as a setting.
+export -n RUSTCDC_BIN
 tag=$(awk '$1=="sqlserver" {print $2}' crates/rustcdc/tests/support/matrix.txt)
 tmp=$(mktemp -d)
 db=""
@@ -75,10 +77,11 @@ probe sqlserver_metadata_denied
 # reach the sink without granting setup rights or a schema-wide SELECT.
 sql "ALTER ROLE db_ddladmin DROP MEMBER sentinel_reader;
 GRANT SELECT ON cdc.captured_columns TO sentinel_reader;
-GRANT SELECT ON cdc.index_columns TO sentinel_reader;
-GRANT SELECT ON cdc.fn_cdc_get_all_changes_dbo_sentinel_orders TO sentinel_reader"
+GRANT SELECT ON cdc.index_columns TO sentinel_reader"
 configure '"dbo.sentinel_orders"' sentinel_reader
-probe sqlserver_metadata_ready sqlserver_tables_covered sqlserver_floor_ready
+probe sqlserver_metadata_ready sqlserver_tables_covered sqlserver_rows_denied
+sql "GRANT SELECT ON cdc.dbo_sentinel_orders_CT TO sentinel_reader"
+probe sqlserver_metadata_ready sqlserver_tables_covered sqlserver_floor_ready sqlserver_rows_readable
 sed '/^\[sink\]/,$d' "$tmp/cdc.toml" >"$tmp/run.toml"
 cat >>"$tmp/run.toml" <<TOML
 [sink]
@@ -98,6 +101,7 @@ for _ in {1..30}; do
 done
 if [[ ! -s "$tmp/events.jsonl" ]]; then
   echo 'restricted reader failed to deliver a row' >&2
+  cat "$tmp/run" >&2
   exit 1
 fi
 kill "$reader"

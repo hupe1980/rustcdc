@@ -527,6 +527,8 @@ fn defaults(path: PathBuf) -> TransformRuntimeConfig {
         mode: TransformRuntimeMode::Wasm,
         wasm: WasmTransformConfig {
             module_path: Some(path),
+            // Another test here keeps every core busy, which can outlast the default limit.
+            timeout_ms: 10_000,
             ..WasmTransformConfig::default()
         },
     }
@@ -655,7 +657,9 @@ fn an_endless_guest_times_out_on_a_current_thread_runtime() {
             .build()
             .expect("runtime");
         let error = runtime.block_on(async {
-            let pipeline = TransformPipeline::from_config(defaults(path), vec![]).expect("loads");
+            let mut cfg = defaults(path);
+            cfg.wasm.timeout_ms = 200;
+            let pipeline = TransformPipeline::from_config(cfg, vec![]).expect("loads");
             pipeline.apply(&sample_event()).await.expect_err("timeout")
         });
         let _ = done.send(error);
