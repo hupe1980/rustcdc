@@ -4,10 +4,7 @@ use crate::{
         BeforeImage, EVENT_ENVELOPE_VERSION, Error, Event, Operation, Result, SourceMetadata,
         TransactionMetadata,
     },
-    source::{
-        table_is_allowed,
-        transaction::{TxOrder, stable_hash},
-    },
+    source::{stable_hash, table_is_allowed, transaction::TxOrder},
 };
 
 use super::{

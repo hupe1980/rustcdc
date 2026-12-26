@@ -187,7 +187,8 @@ const GATE: &[GateStep] = &[
         ],
     ),
     // A connector alone: code shared by two connectors and used by only one of them is dead
-    // here and nowhere else. MySQL, because it shares the transaction buffer with PostgreSQL.
+    // here and nowhere else, and code gated on the other one is missing. MySQL shares the
+    // transaction buffer with PostgreSQL, SQL Server only the parts all three use.
     (
         "lib-mysql",
         &[],
@@ -200,6 +201,23 @@ const GATE: &[GateStep] = &[
             "--no-default-features",
             "--features",
             "mysql",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    ),
+    (
+        "lib-sqlserver",
+        &[],
+        &[
+            "cargo",
+            "clippy",
+            "-p",
+            "rustcdc",
+            "--lib",
+            "--no-default-features",
+            "--features",
+            "sqlserver",
             "--",
             "-D",
             "warnings",

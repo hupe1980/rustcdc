@@ -208,31 +208,8 @@ pub(crate) fn resume_within(
 
 /// A stable fingerprint of what a source captures: an in-transaction position counts events
 /// under one filter, and means nothing under another.
-///
-/// FNV-1a 64 over the fields in order; fields separated by U+001F, entries by U+001E. Not
-/// `DefaultHasher`: its output is not promised to stay the same across Rust releases, and this
-/// one is stored.
 pub(crate) fn capture_filter_fingerprint(fields: &[&[String]]) -> String {
-    format!("{:016x}", stable_hash(fields))
-}
-
-/// See [`capture_filter_fingerprint`].
-pub(crate) fn stable_hash(fields: &[&[String]]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut feed = |bytes: &[u8]| {
-        for &byte in bytes {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    for field in fields {
-        for entry in *field {
-            feed(entry.as_bytes());
-            feed(&[0x1e]);
-        }
-        feed(&[0x1f]);
-    }
-    hash
+    format!("{:016x}", super::stable_hash(fields))
 }
 
 /// What a source does with a recorded in-transaction position at the first transaction it

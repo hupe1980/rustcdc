@@ -944,6 +944,28 @@ pub use postgres::{PostgresOrigin, PostgresSourceConfig, WalTransport};
 #[cfg(feature = "sqlserver")]
 pub use sqlserver::incremental_snapshot::SqlServerIncrementalSnapshotHandle;
 
+/// FNV-1a 64 over the fields in order; fields separated by U+001F, entries by U+001E. Not
+/// `DefaultHasher`: its output is not promised to stay the same across Rust releases, and these
+/// hashes are stored.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver"))]
+pub(crate) fn stable_hash(fields: &[&[String]]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for field in fields {
+        for entry in *field {
+            feed(entry.as_bytes());
+            feed(&[0x1e]);
+        }
+        feed(&[0x1f]);
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use crate::core::BeforeImage;

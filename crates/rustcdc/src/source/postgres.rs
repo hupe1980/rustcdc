@@ -367,7 +367,7 @@ impl PostgresStreamHandle {
     /// [`with_resume_within`](Self::with_resume_within), whose filter is part of the scope.
     fn with_wal_identity(mut self, identity: Option<String>) -> Self {
         self.log_scope = identity.map(|identity| {
-            crate::source::transaction::stable_hash(&[&[identity, self.capture_filter.clone()]])
+            crate::source::stable_hash(&[&[identity, self.capture_filter.clone()]])
         });
         self
     }

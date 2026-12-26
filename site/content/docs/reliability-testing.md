@@ -138,10 +138,10 @@ database or broker. On an Apple M-series machine with an SSD and one Tokio worke
 
 | Checkpoint store | Events per acknowledgement | Throughput |
 |---|---|---|
-| `InMemoryCheckpoint` | 1024 | ~1.33 M events/s |
-| `InMemoryCheckpoint` | 64 | ~1.17 M events/s |
-| `FileCheckpoint` | 1024 | ~90 K events/s |
-| `FileCheckpoint` | 64 | ~6.5 K events/s |
+| `InMemoryCheckpoint` | 1024 | ~1.42 M events/s |
+| `InMemoryCheckpoint` | 64 | ~1.36 M events/s |
+| `FileCheckpoint` | 1024 | ~63 K events/s |
+| `FileCheckpoint` | 64 | ~6 K events/s |
 
 A durable commit costs two `fsync` calls, so with a file checkpoint the number of events per acknowledgement decides the
 throughput. Measure on your own storage.

@@ -329,10 +329,7 @@ impl SqlServerStreamHandle {
             .map(|meta| meta.capture_instance.clone())
             .collect();
         instances.sort_unstable();
-        Some(crate::source::transaction::stable_hash(&[
-            &[database],
-            &instances,
-        ]))
+        Some(crate::source::stable_hash(&[&[database], &instances]))
     }
 
     /// Turn a page of changes into events, numbered within their transaction.

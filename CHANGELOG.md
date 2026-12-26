@@ -191,7 +191,18 @@ snapshot or a changed key. Delivery to Kafka now costs one round trip per batch,
 
 ### Evidence
 
-@@EVIDENCE@@
+The gate, the doctests and `cargo deny` pass. The container suites ran on this branch for PostgreSQL,
+MySQL, MariaDB, SQL Server, Redis, Apache Kafka and Redpanda. Snowflake was tested against a fake only.
+Each of these fails without its fix:
+
+- **Changed keys and order**: `a_key_change_removes_the_old_row` and, on SQL Server,
+  `an_update_that_shifts_keys_ends_in_the_table`.
+- **Snapshots**: `a_chunk_never_follows_a_change_it_could_not_see`,
+  `a_snapshot_reads_what_the_publication_publishes` and
+  `a_reselect_never_attaches_a_value_older_than_the_event`.
+- **Restart**: `a_pipeline_with_kafka_state_resumes_after_a_stop_and_after_a_kill`.
+- **Kafka**: `a_topic_with_a_small_message_limit_receives_the_batch_in_parts`, under both contracts.
+- **Batches**: `one_read_of_a_backlog_stops_at_the_message_and_the_byte_limit`.
 
 ## 0.29.0
 

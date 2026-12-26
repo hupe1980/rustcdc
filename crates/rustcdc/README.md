@@ -193,8 +193,8 @@ source. On an Apple M-series laptop:
 
 | Checkpoint | 64 events per acknowledgement | 1,024 events |
 |---|---|---|
-| `InMemoryCheckpoint` | ~1.17 M events/s | ~1.33 M events/s |
-| `FileCheckpoint` | ~6.5 K events/s | ~90 K events/s |
+| `InMemoryCheckpoint` | ~1.36 M events/s | ~1.42 M events/s |
+| `FileCheckpoint` | ~6 K events/s | ~63 K events/s |
 
 There is no database in this number. Each file checkpoint waits for the disk, so the batch size decides the
 rate. [Method](https://hupe1980.github.io/rustcdc/docs/reliability-testing/#end-to-end-runtime-throughput)
