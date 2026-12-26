@@ -203,9 +203,9 @@ pub trait IncrementalSnapshotBackend: Send + Sync {
 
     /// The table's shape as the catalogue declares it now, in one catalogue query.
     ///
-    /// Called before each chunk, with what `describe_table` just returned. The driver stamps it on the chunk's rows only when the
-    /// chunk's column names match it; a type change between this read and the chunk's is
-    /// not detected. The default describes nothing, and the rows carry no shape.
+    /// Called before each chunk, with what `describe_table` just returned. The driver stamps it on
+    /// the chunk's rows only when the chunk's column names match it; a type change between this
+    /// read and the chunk's is not detected. The default describes nothing, and the rows carry no shape.
     async fn describe_shape(
         &mut self,
         table: &SnapshotTable,
@@ -216,9 +216,18 @@ pub trait IncrementalSnapshotBackend: Send + Sync {
 
     /// Read the source's current stream position.
     ///
-    /// Called twice per chunk for the watermarks, and again when the stream is quiet,
+    /// Called after each chunk for its high watermark, and again when the stream is quiet,
     /// so it must be cheap.
     async fn current_position(&mut self) -> Result<Self::Position>;
+
+    /// Read the low watermark of the chunk that [`fetch_chunk`](Self::fetch_chunk) reads next.
+    ///
+    /// A backend that can read a chunk in a read view of known position opens the view here. No
+    /// `current_position` call comes between the two; `describe_table` and `describe_shape` do.
+    /// A second call replaces the first, and a chunk need not follow.
+    async fn chunk_position(&mut self) -> Result<Self::Position> {
+        self.current_position().await
+    }
 
     /// Read up to `limit` rows of `table` beyond `cursor`, ordered by primary key.
     ///
@@ -1174,7 +1183,7 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(timeout_ms.min(VISIBILITY_WAIT_MS));
         loop {
-            let watermark = self.backend.current_position().await?;
+            let watermark = self.backend.chunk_position().await?;
             self.forget_visible(&watermark);
             if self.unconfirmed.is_empty() {
                 return Ok(Some(watermark));
@@ -1905,6 +1914,8 @@ mod tests {
         pub(super) spec: SnapshotTable,
         /// Makes `describe_table` fail, as a dropped connection or a timeout does.
         pub(super) describe_error: Option<String>,
+        /// Whether the last position read was a chunk's, as a view opened for it needs.
+        pub(super) chunk_view: bool,
     }
 
     pub(super) fn users_table(pk_columns: &[&str]) -> SnapshotTable {
@@ -1932,6 +1943,7 @@ mod tests {
             described: Arc::default(),
             spec: users_table(&["id"]),
             describe_error: None,
+            chunk_view: false,
         }
     }
 
@@ -1977,7 +1989,14 @@ mod tests {
         }
 
         async fn current_position(&mut self) -> Result<u64> {
+            self.chunk_view = false;
             Ok(*self.clock.lock().expect("clock lock"))
+        }
+
+        async fn chunk_position(&mut self) -> Result<u64> {
+            let position = self.current_position().await;
+            self.chunk_view = true;
+            position
         }
 
         /// Mirrors what a real backend does: a transaction the chunk read could not see is
@@ -2011,6 +2030,10 @@ mod tests {
             cursor: Option<&[serde_json::Value]>,
             limit: usize,
         ) -> Result<Vec<ChunkRow>> {
+            assert!(
+                std::mem::take(&mut self.chunk_view),
+                "a chunk belongs to the view its low watermark opened"
+            );
             self.reads
                 .lock()
                 .expect("reads lock")
@@ -2070,6 +2093,7 @@ mod tests {
                 described: Arc::default(),
                 spec: users_table(&["id"]),
                 describe_error: None,
+                chunk_view: false,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2105,6 +2129,7 @@ mod tests {
                 described: Arc::default(),
                 spec: users_table(&["id"]),
                 describe_error: None,
+                chunk_view: false,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2149,6 +2174,7 @@ mod tests {
             described: Arc::default(),
             spec: users_table(&["id"]),
             describe_error: None,
+            chunk_view: false,
         };
         let inner = Box::new(FakeStream {
             batches: batches.into_iter().collect(),
@@ -2477,6 +2503,7 @@ mod tests {
                 described: Arc::default(),
                 spec: users_table(&["id"]),
                 describe_error: None,
+                chunk_view: false,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2670,6 +2697,7 @@ mod tests {
                 described: Arc::default(),
                 spec: users_table(&["id"]),
                 describe_error: None,
+                chunk_view: false,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2873,6 +2901,7 @@ mod tests {
                 described: Arc::default(),
                 spec: users_table(&["id"]),
                 describe_error: None,
+                chunk_view: false,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2926,6 +2955,7 @@ mod tests {
                 described: Arc::default(),
                 spec: users_table(&["id"]),
                 describe_error: None,
+                chunk_view: false,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),
@@ -2957,6 +2987,7 @@ mod tests {
             described: Arc::default(),
             spec: users_table(&["id"]),
             describe_error: None,
+            chunk_view: false,
         };
         let resume = IncrementalSnapshotState {
             paused: false,
@@ -3017,6 +3048,7 @@ mod tests {
             described: Arc::default(),
             spec: users_table(&["id"]),
             describe_error: None,
+            chunk_view: false,
         };
         let resume = IncrementalSnapshotState {
             paused: false,
@@ -3141,6 +3173,7 @@ mod tests {
                 described: Arc::default(),
                 spec: users_table(&["id"]),
                 describe_error: None,
+                chunk_view: false,
             },
             Box::new(FakeStream {
                 batches: VecDeque::new(),

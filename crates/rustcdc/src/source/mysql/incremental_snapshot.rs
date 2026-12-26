@@ -52,7 +52,6 @@ pub(super) async fn start(
             } else {
                 ServerFlavor::Mysql
             },
-            chunk_follows: false,
             view: None,
         },
         inner,
@@ -143,9 +142,6 @@ pub struct MysqlSnapshotBackend {
     /// Schema applied to an unqualified table reference.
     default_database: String,
     flavor: ServerFlavor,
-    /// Whether the next position is the low watermark of a chunk: the driver describes the
-    /// table right before it asks for one.
-    chunk_follows: bool,
     /// The MariaDB session whose read view the low watermark belongs to. The chunk is read in
     /// it, so the watermark says exactly which transactions the chunk saw.
     view: Option<mysql_async::Conn>,
@@ -235,6 +231,8 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
             .unzip();
 
         if pk_columns.is_empty() {
+            // No chunk follows, and an open view keeps the server from purging old row versions.
+            self.view = None;
             let exists: Option<u8> = conn
                 .exec_first(
                     "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
@@ -279,7 +277,6 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
         &mut self,
         table: &SnapshotTable,
     ) -> Result<Option<std::sync::Arc<crate::RowShape>>> {
-        self.chunk_follows = true;
         let mut conn = self.pool.get_conn().await.map_err(|error| {
             error.context("incremental snapshot: failed to acquire mysql connection")
         })?;
@@ -306,23 +303,13 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
     /// snapshot from a quiesced replica or restrict the snapshot with
     /// [`IncrementalSnapshotConfig::table_conditions`](crate::source::IncrementalSnapshotConfig::table_conditions).
     ///
-    /// # On MariaDB
-    ///
-    /// The low watermark is the position a consistent read view was opened at, which the server
-    /// records under the lock that orders commits. The chunk is read in that view, so there is
-    /// no such window.
+    /// MariaDB has no such window, see [`chunk_position`](Self::chunk_position).
     async fn current_position(&mut self) -> Result<BinlogPos> {
         let mut conn = self
             .pool
             .get_conn()
             .await
             .map_err(|error| error.context("incremental snapshot: failed to get mysql conn"))?;
-        // Only for a chunk: a view left open would keep the server from purging old row versions.
-        if std::mem::take(&mut self.chunk_follows) && self.flavor == ServerFlavor::MariaDb {
-            let position = open_view(&mut conn).await?;
-            self.view = Some(conn);
-            return Ok(position);
-        }
         let super::stream_start::BinlogStatus {
             file,
             position,
@@ -344,6 +331,24 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
             position,
             executed_gtids,
         })
+    }
+
+    /// On MariaDB, the position a consistent read view was opened at, which the server records under
+    /// the lock that orders commits. The chunk is read in that view, so the watermark says exactly
+    /// which transactions it saw.
+    async fn chunk_position(&mut self) -> Result<BinlogPos> {
+        if self.flavor != ServerFlavor::MariaDb {
+            return self.current_position().await;
+        }
+        self.view = None;
+        let mut conn = self
+            .pool
+            .get_conn()
+            .await
+            .map_err(|error| error.context("incremental snapshot: failed to get mysql conn"))?;
+        let position = open_view(&mut conn).await?;
+        self.view = Some(conn);
+        Ok(position)
     }
 
     /// Classify a live event using **executed-GTID set membership** when the server provides it:
@@ -558,7 +563,6 @@ mod gtid_bracket_tests {
             )),
             default_database: "app".to_string(),
             flavor: crate::source::mysql::ServerFlavor::Mysql,
-            chunk_follows: false,
             view: None,
         }
     }

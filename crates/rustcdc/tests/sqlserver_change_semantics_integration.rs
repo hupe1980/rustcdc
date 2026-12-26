@@ -460,6 +460,15 @@ async fn an_update_that_shifts_keys_ends_in_the_table() -> rustcdc::Result<()> {
     let Some(mut server) = Server::start(&TABLES).await? else {
         return Ok(());
     };
+    for (name, _) in TABLES {
+        for statement in [
+            format!("INSERT INTO dbo.{name} VALUES (1, 1), (2, 2), (3, 3)"),
+            format!("UPDATE dbo.{name} SET id = id + 1, n = n + 1"),
+            format!("INSERT INTO dbo.{name} VALUES (9, 9)"),
+        ] {
+            server.run(&statement).await?;
+        }
+    }
     let runs = TABLES.iter().flat_map(|(name, _)| {
         [(1_000, false), (1, false), (1, true), (3, true)]
             .map(|(page, restart)| (*name, page, restart))
@@ -468,21 +477,9 @@ async fn an_update_that_shifts_keys_ends_in_the_table() -> rustcdc::Result<()> {
     for (name, page, restart) in runs {
         server.config.max_events_per_poll = page;
         server.config.table_include_list = vec![format!("dbo.{name}")];
-        server.run(&format!("DELETE FROM dbo.{name}")).await?;
+        // Without a position a stream starts at the oldest change, so every run reads them all.
         let mut connection = server.connect().await?;
         let mut stream = connection.start_stream(None).await?;
-        server
-            .run(&format!(
-                "INSERT INTO dbo.{name} VALUES (1, 1), (2, 2), (3, 3)"
-            ))
-            .await?;
-        server
-            .run(&format!("UPDATE dbo.{name} SET id = id + 1, n = n + 1"))
-            .await?;
-        server
-            .run(&format!("INSERT INTO dbo.{name} VALUES (9, 9)"))
-            .await?;
-
         let mut events: Vec<Event> = Vec::new();
         while !events
             .iter()

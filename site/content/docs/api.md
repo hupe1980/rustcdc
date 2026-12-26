@@ -510,7 +510,7 @@ impl IncrementalSnapshotBackend for MyBackend {
 
     async fn current_position(&mut self) -> Result<u64> {
         # unimplemented!()
-        // The log's current head. Called twice per chunk.
+        // The log's current head. Called at least twice per chunk.
     }
 
     async fn fetch_chunk(
@@ -520,7 +520,7 @@ impl IncrementalSnapshotBackend for MyBackend {
         limit: usize,
     ) -> Result<Vec<ChunkRow>> {
         # unimplemented!()
-        // Rows after `cursor`, ordered by primary key, outside any transaction.
+        // Rows after `cursor`, ordered by primary key.
     }
 
     fn position_of_event(&self, event: &Event) -> Option<u64> {
@@ -542,6 +542,7 @@ impl IncrementalSnapshotBackend for MyBackend {
 | Optional method | Default |
 |---|---|
 | `describe_shape` | Chunk rows carry no `shape` |
+| `chunk_position` | `current_position`. Override it to open a read view and return its log position; `fetch_chunk` then reads in that view |
 | `render_position` | How a position appears in a chunk row's offset |
 | `event_in_bracket` | Compares positions; see below |
 
@@ -555,7 +556,8 @@ rows do: the chunk then misses the change, and its old row overwrites the new on
 |---|---|
 | PostgreSQL | The snapshot's `xmin`, `xmax` and in-progress transactions |
 | MySQL with `gtid_mode = ON` | Difference of the executed GTID sets |
-| MySQL without GTIDs, MariaDB | Default. *Limit:* a commit in flight during the chunk's read can be classified wrongly |
+| MySQL without GTIDs | Default. *Limit:* a commit in flight during the chunk's read can be classified wrongly |
+| MariaDB | Default. The chunk is read in a view whose log position is the low watermark, see `chunk_position` |
 | SQL Server | Default. Changes reach the change tables after they are visible |
 
 Take both bounds from the same kind of position.

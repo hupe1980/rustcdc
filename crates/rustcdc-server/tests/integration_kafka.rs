@@ -1068,9 +1068,9 @@ enabled = false
             let ids = |expected: usize| -> Vec<u64> {
                 read_back(&topic, expected)
                     .iter()
-                    .filter_map(|value| {
-                        serde_json::from_slice::<serde_json::Value>(value).unwrap()["after"]["id"]
-                            .as_u64()
+                    .map(|value| {
+                        let event: serde_json::Value = serde_json::from_slice(value).unwrap();
+                        event["after"]["id"].as_str().unwrap().parse().unwrap()
                     })
                     .collect()
             };

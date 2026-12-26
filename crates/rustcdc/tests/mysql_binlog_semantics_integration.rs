@@ -969,10 +969,10 @@ async fn an_incremental_snapshot_under_writes_ends_in_the_table() -> rustcdc::Re
             .await?;
         let config = IncrementalSnapshotConfig::new(vec!["cdc.t".into()]).with_chunk_size(500);
         let stop = Arc::new(AtomicBool::new(false));
-        let writers: Vec<_> = (0..4)
+        let mut writers: tokio::task::JoinSet<_> = (0..4)
             .map(|writer: i64| {
                 let (pool, stop) = (server.pool.clone(), Arc::clone(&stop));
-                tokio::spawn(async move {
+                async move {
                     let mut n = writer * 7_919;
                     while !stop.load(Ordering::Relaxed) {
                         n += 104_729;
@@ -984,7 +984,7 @@ async fn an_incremental_snapshot_under_writes_ends_in_the_table() -> rustcdc::Re
                         };
                         let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await;
                     }
-                })
+                }
             })
             .collect();
 
@@ -1016,7 +1016,8 @@ async fn an_incremental_snapshot_under_writes_ends_in_the_table() -> rustcdc::Re
                     }
                     if !marked && last_read.elapsed() > Duration::from_secs(3) {
                         stop.store(true, Ordering::Relaxed);
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        // The marker is the end, so no write may come after it.
+                        while writers.join_next().await.is_some() {}
                         server.run(&["INSERT INTO marker VALUES (1)"]).await?;
                         marked = true;
                     }
@@ -1027,9 +1028,6 @@ async fn an_incremental_snapshot_under_writes_ends_in_the_table() -> rustcdc::Re
             Engine::Mariadb => drive!(server.mariadb().await?),
             _ => drive!(server.mysql().await?),
         }
-        for writer in writers {
-            let _ = writer.await;
-        }
         let want: BTreeMap<String, String> = sqlx::query_as::<_, (i32, i32)>("SELECT id, v FROM t")
             .fetch_all(&server.pool)
             .await
@@ -1037,14 +1035,17 @@ async fn an_incremental_snapshot_under_writes_ends_in_the_table() -> rustcdc::Re
             .into_iter()
             .map(|(id, v)| (id.to_string(), format!("\"{v}\"")))
             .collect();
-        let wrong = table
-            .iter()
-            .filter(|(id, v)| want.get(*id) != Some(v))
-            .count()
-            + want.keys().filter(|id| !table.contains_key(*id)).count();
-        if wrong > 0 {
+        let ids: std::collections::BTreeSet<_> = table.keys().chain(want.keys()).collect();
+        let wrong: Vec<_> = ids
+            .into_iter()
+            .map(|id| (id, table.get(id), want.get(id)))
+            .filter(|(_, delivered, stored)| delivered != stored)
+            .collect();
+        if !wrong.is_empty() {
             problems.push(format!(
-                "{engine:?} {extra:?}: {wrong} rows differ from the table"
+                "{engine:?} {extra:?}: {} rows differ (id, delivered, stored): {:?}",
+                wrong.len(),
+                &wrong[..wrong.len().min(20)]
             ));
         }
     }

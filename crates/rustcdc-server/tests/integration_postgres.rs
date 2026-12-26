@@ -228,7 +228,7 @@ require_primary = false
 host = "127.0.0.1"
 port = {HOST_PORT}
 user = "cdc_user"
-password = {{ env = "RUSTCDC_IT_PG_PASSWORD" }}
+password = {{ env = "IT_PG_PASSWORD" }}
 database = "cdc"
 replication_slot_name = "{slot}"
 publication_name = "cdc_pub"
@@ -264,7 +264,7 @@ max_poll_wait_ms = 100
                     // that an accepted signal always leaves a durable trace.
                     Some(port) => format!(
                         "[admin]\nenabled = true\nbind = \"127.0.0.1:{port}\"\n\
-                         write_token = {{ env = \"RUSTCDC_IT_ADMIN_TOKEN\" }}\n\
+                         write_token = {{ env = \"IT_ADMIN_TOKEN\" }}\n\
                          notification_log_file = \"{notifications}\"\n",
                         notifications = dir.path().join("notifications.jsonl").display(),
                     ),
@@ -288,8 +288,8 @@ max_poll_wait_ms = 100
         Command::new(env!("CARGO_BIN_EXE_rustcdc"))
             .args(["run", "--config-file"])
             .arg(&self.config)
-            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
-            .env("RUSTCDC_IT_ADMIN_TOKEN", ADMIN_TOKEN)
+            .env("IT_PG_PASSWORD", "cdc_pw")
+            .env("IT_ADMIN_TOKEN", ADMIN_TOKEN)
             .stdout(Stdio::null())
             // To a file rather than a pipe: a pipe nobody reads fills its buffer and
             // blocks the pipeline once it has logged 64 KiB, which would turn a
@@ -919,8 +919,9 @@ fn snapshot_controls_act_on_the_running_snapshot_and_settle_in_their_own_state()
             let states: Vec<String> = log
                 .lines()
                 .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                .filter(|entry| entry["signal_id"] == action)
-                .map(|entry| entry["state"].as_str().unwrap_or_default().to_string())
+                .map(|entry| entry["data"].clone())
+                .filter(|data| data["signal_id"] == action)
+                .map(|data| data["state"].as_str().unwrap_or_default().to_string())
                 .collect();
             if states.iter().any(|state| state == expected) {
                 return;
@@ -1300,7 +1301,7 @@ dir = "{}"
             .args(args)
             .arg("--config-file")
             .arg(&a.config)
-            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+            .env("IT_PG_PASSWORD", "cdc_pw")
             .output()
             .unwrap()
     };
@@ -1323,7 +1324,7 @@ dir = "{}"
     let mut refused = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
         .args(["run", "--config-file"])
         .arg(&a.config)
-        .env("RUSTCDC_IT_PG_PASSWORD", "wrong")
+        .env("IT_PG_PASSWORD", "wrong")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1382,7 +1383,7 @@ fn doctor_reports_independent_catalog_faults_without_provisioning() {
         let out = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
             .args(["doctor", "pipeline", "--json", "-c"])
             .arg(&fixture.config)
-            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+            .env("IT_PG_PASSWORD", "cdc_pw")
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -1440,7 +1441,7 @@ fn doctor_checks_the_slot_binding_and_observes_release() {
         let out = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
             .args(["doctor", "pipeline", "--json", "-c"])
             .arg(&fixture.config)
-            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+            .env("IT_PG_PASSWORD", "cdc_pw")
             .output()
             .unwrap();
         let expected_exit = if status == "pass" { 0 } else { 1 };
@@ -1539,7 +1540,7 @@ fn doctor_checks_publication_coverage_without_disclosing_peer_data() {
         let out = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
             .args(["doctor", "pipeline", "--json", "-c"])
             .arg(&fixture.config)
-            .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+            .env("IT_PG_PASSWORD", "cdc_pw")
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -1567,7 +1568,7 @@ fn doctor_checks_publication_coverage_without_disclosing_peer_data() {
     let terminal = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
         .args(["doctor", "pipeline", "-c"])
         .arg(&fixture.config)
-        .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+        .env("IT_PG_PASSWORD", "cdc_pw")
         .output()
         .unwrap();
     let text = String::from_utf8(terminal.stdout).unwrap();
@@ -1654,7 +1655,7 @@ fn doctor_checks_startup_snapshot_coverage_in_configuration_order() {
             let out = cmd
                 .arg("-c")
                 .arg(&fixture.config)
-                .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+                .env("IT_PG_PASSWORD", "cdc_pw")
                 .output()
                 .unwrap();
             let text = String::from_utf8(out.stdout).unwrap();
@@ -1726,7 +1727,7 @@ sink="sentinel"
     let out = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
         .args(["doctor", "pipeline", "--json", "-c"])
         .arg(&fixture.config)
-        .env("RUSTCDC_IT_PG_PASSWORD", "cdc_pw")
+        .env("IT_PG_PASSWORD", "cdc_pw")
         .output()
         .unwrap();
     stop_postgres();

@@ -91,7 +91,7 @@ alone would deliver the old value last. Each connector closes the gap differentl
 | PostgreSQL | Closed. `pg_current_snapshot()` between the watermark and the read says which transactions the read cannot see: `xid >= xmax`, or `xid` in `xip` |
 | MySQL with `gtid_mode = ON` | Closed, by [comparing GTID sets](#closing-the-mysql-window-with-gtid-sets) |
 | MySQL without GTID mode | **Open** |
-| MariaDB | **Open** on every release: it has no GTID set that is updated after the engine commit ([MariaDB notes](@/docs/connectors/mysql.md#mariadb-specific-notes)) |
+| MariaDB | Closed. The chunk is read in a consistent read view, and the low watermark is the binlog position the server opened that view at |
 | SQL Server | Not affected: its watermark is what the capture job has already harvested, which lags behind visibility |
 
 Where the gap is open, snapshot from a replica that receives no writes, or limit the snapshot with
