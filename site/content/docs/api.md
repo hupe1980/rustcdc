@@ -614,7 +614,7 @@ Match on `source_kind()`, not on the text. PostgreSQL errors are classified by S
 | `ErrorKind` | What to do |
 |---|---|
 | `Transient` | Retry with backoff |
-| `Backpressure` | Acknowledge the outstanding batch, then poll again. Not a failure |
+| `Backpressure` | `enqueue_event` found the buffer full: poll and acknowledge a batch, then enqueue again. Not a failure |
 | `Configuration` | Fix the configuration |
 | `Terminal` | Stop; a retry gives the same result |
 

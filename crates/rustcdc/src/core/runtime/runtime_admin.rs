@@ -311,9 +311,7 @@ impl CdcRuntime {
                 && self.source_position_lost.is_none(),
             liveness: self.state != RuntimeState::Stopped,
             capabilities: self.source_capabilities(),
-            buffer_depth: self.buffered_events.len()
-                + self.injected_events.len()
-                + self.pending_source_events.len(),
+            buffer_depth: self.injected_events.len() + self.pending_source_events.len(),
             in_flight_events: self.pending_delivery.as_ref().map_or(0, |pending| {
                 pending
                     .events

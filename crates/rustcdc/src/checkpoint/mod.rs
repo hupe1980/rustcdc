@@ -1,6 +1,5 @@
 //! Checkpoint abstractions and in-memory implementations.
 
-mod barrier;
 pub(crate) mod owner_lease;
 
 use std::{
@@ -14,8 +13,6 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Offset, Result};
-
-pub use barrier::{BarrierState, CommitBarrier};
 
 const FILE_CHECKPOINT_FORMAT_VERSION: u16 = 1;
 #[cfg(unix)]

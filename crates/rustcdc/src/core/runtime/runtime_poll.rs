@@ -40,8 +40,6 @@ impl CdcRuntime {
     ///
     /// # Errors
     ///
-    /// - [`Error::Backpressure`] when the commit barrier is full. This is flow control,
-    ///   not a failure: acknowledge the outstanding batch and call again.
     /// - [`Error::StateError`] if the runtime is not running.
     /// - Source, transform and checkpoint errors, classified by
     ///   [`Error::kind`].
@@ -64,7 +62,7 @@ impl CdcRuntime {
         // source failing fast in a retry loop is not a *blocked* loop. Recording it only
         // where events are delivered would make a quiet database read as stalled.
         //
-        // `last_delivery_at_ms`, written in `deliver_buffered_batch`, is the separate
+        // `last_delivery_at_ms`, written in `deliver`, is the separate
         // "when did events last arrive" signal that separates `Healthy` from `Idle`.
         self.last_poll_at_ms = Some(now_millis());
 
@@ -97,10 +95,6 @@ impl CdcRuntime {
         // empty batch and a silent no-progress loop. Confirming first stops the replay
         // at the source, so there is nothing to suppress.
         self.retry_pending_confirmation().await?;
-
-        if !self.buffered_events.is_empty() {
-            return Ok(self.deliver_buffered_batch());
-        }
 
         if !self.pending_source_events.is_empty() {
             let batch = self.flush_pending_source_events()?;
@@ -363,26 +357,7 @@ impl CdcRuntime {
             return Ok(EventBatch::empty());
         }
 
-        let available = self
-            .config
-            .options
-            .max_buffer_size
-            .saturating_sub(self.commit_barrier.pending_count());
-
-        if available == 0 {
-            // Backpressure is flow control, not a failure. Classifying it as
-            // `StateError` made it `ErrorKind::Terminal` — documented as "a permanent
-            // problem that retrying will not resolve" — so an embedder following the
-            // crate's own retry guidance would shut down on routine buffer pressure.
-            let error = Error::Backpressure(
-                "runtime commit barrier is full; acknowledge the outstanding batch with \
-                 commit_ack() before polling again. This is normal flow control: the same \
-                 poll succeeds once in-flight events are committed."
-                    .into(),
-            );
-            self.record_runtime_error("runtime.poll.buffer_full", &error);
-            return Err(error);
-        }
+        let available = self.config.options.max_buffer_size;
 
         // Cut the batch on the byte budget as well as the event count: `max_event_bytes`
         // is how an operator protects a downstream with a hard message-size limit.
@@ -412,7 +387,7 @@ impl CdcRuntime {
         }
 
         self.trim_to_transaction_boundary(&mut chunk);
-        let batch = self.buffer_and_deliver(chunk)?;
+        let batch = self.validate_and_deliver(chunk)?;
         self.record_delivered_fingerprints();
         Ok(batch)
     }
@@ -528,32 +503,33 @@ impl CdcRuntime {
         }
     }
 
-    /// Register `events` with the commit barrier and deliver them.
+    /// Validate `events` and deliver them.
     ///
     /// An event that cannot be accepted ends the batch in front of it: it and everything
     /// behind it return to the queue, so the error is reported at that event for as long as
     /// it stays, and nothing around it is lost.
-    pub(super) fn buffer_and_deliver(&mut self, events: Vec<Event>) -> Result<EventBatch> {
+    pub(super) fn validate_and_deliver(&mut self, events: Vec<Event>) -> Result<EventBatch> {
+        let mut accepted = Vec::with_capacity(events.len());
         let mut events = events.into_iter();
         while let Some(event) = events.next() {
             match self.accept_event(&event) {
-                Ok(true) => self.buffered_events.push_back(event),
+                Ok(true) => accepted.push(event),
                 Ok(false) => {}
                 Err(error) => {
                     for event in std::iter::once(event).chain(events).rev() {
                         self.pending_source_events.push_front(event);
                     }
-                    if self.buffered_events.is_empty() {
+                    if accepted.is_empty() {
                         return Err(error);
                     }
                     break;
                 }
             }
         }
-        Ok(self.deliver_buffered_batch())
+        Ok(self.deliver(accepted))
     }
 
-    /// Register one event with the commit barrier. `false` means it was quarantined.
+    /// Validate one event. `false` means it was quarantined.
     fn accept_event(&mut self, event: &Event) -> Result<bool> {
         if self.config.options.validate_events
             && let Err(error) = event.validate_or_error()
@@ -582,27 +558,34 @@ impl CdcRuntime {
             }
             return Ok(false);
         }
-        if event.snapshot.is_some() {
-            // A snapshot row carries a chunk cursor, not a log position, so it has no offset of
-            // its own. Ask the stream handle for one: during an incremental snapshot that
-            // offset carries the chunk cursors, and without it a restart re-reads every table
-            // from row zero. Rows of a bulk snapshot stay non-persistent — their progress is
-            // persisted by `SnapshotHandle::checkpoint`, and a per-event offset here would
-            // clobber it.
-            match self
-                .stream
-                .as_ref()
-                .filter(|_| self.snapshot.is_none())
-                .and_then(|stream| stream.position_offset())
-            {
-                Some(offset) => self.commit_barrier.add_boxed_event(offset)?,
-                None => self.commit_barrier.add_non_persistent_event()?,
-            }
-        } else {
-            let offset = self.build_checkpoint_offset(event)?;
-            self.commit_barrier.add_event(offset)?;
-        }
         Ok(true)
+    }
+
+    /// The position to checkpoint once `events`, a prefix of the delivered batch, is
+    /// acknowledged: that of its last event which has one.
+    ///
+    /// Asked at the commit, not per event at delivery: only this one is ever written, and the
+    /// source is not read between the two, so it still answers for the delivered batch.
+    pub(super) fn prefix_offset(&self, events: &[Event]) -> Result<Option<Box<dyn Offset>>> {
+        for event in events.iter().rev() {
+            if event.snapshot.is_none() {
+                return Ok(Some(Box::new(self.build_checkpoint_offset(event)?)));
+            }
+            // A snapshot row carries a chunk cursor, not a log position. During an incremental
+            // snapshot the stream's own position carries the chunk cursors, and without it a
+            // restart re-reads every table from row zero. The rows of a bulk snapshot have no
+            // position here: `SnapshotHandle::checkpoint` writes their progress, and one from
+            // the stream would clobber it.
+            if self.snapshot.is_none()
+                && let Some(offset) = self
+                    .stream
+                    .as_ref()
+                    .and_then(|stream| stream.position_offset())
+            {
+                return Ok(Some(offset));
+            }
+        }
+        Ok(None)
     }
 
     /// The offset string this event must be checkpointed at.
@@ -740,15 +723,7 @@ impl CdcRuntime {
         })
     }
 
-    fn deliver_buffered_batch(&mut self) -> EventBatch {
-        let mut events = Vec::new();
-        while events.len() < self.config.options.max_buffer_size {
-            let Some(event) = self.buffered_events.pop_front() else {
-                break;
-            };
-            events.push(event);
-        }
-
+    fn deliver(&mut self, events: Vec<Event>) -> EventBatch {
         if events.is_empty() {
             return EventBatch::empty();
         }
@@ -801,7 +776,6 @@ impl CdcRuntime {
 
         let delivery_id = self.next_delivery_id;
         self.next_delivery_id = self.next_delivery_id.saturating_add(1);
-        self.delivered_not_committed = self.delivered_not_committed.saturating_add(events.len());
         let event_count = events.len();
         let events = Arc::new(events);
         self.pending_delivery = Some(PendingDelivery {
@@ -825,10 +799,8 @@ impl CdcRuntime {
 
     /// Inject a test event directly into the runtime buffer.
     pub fn enqueue_event(&mut self, event: Event) -> Result<()> {
-        let queued_events = self.buffered_events.len() + self.injected_events.len();
-        if queued_events >= self.config.options.max_buffer_size {
-            // Flow control, not a failure — same reasoning as the commit-barrier
-            // guard in `flush_pending_source_events`.
+        if self.injected_events.len() >= self.config.options.max_buffer_size {
+            // Flow control, not a failure: a terminal error would tell the caller to stop.
             return Err(Error::Backpressure(
                 "runtime buffer is full; poll and acknowledge the buffered events before \
                  enqueuing more"

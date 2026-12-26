@@ -6,7 +6,7 @@ use futures_util::{StreamExt, stream, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    checkpoint::{CommitBarrier, GenericOffset},
+    checkpoint::GenericOffset,
     ddl_capture::{DdlDialect, parse_ddl_statement},
     schema_history::{SchemaHistory, SchemaHistoryRetention},
     sink::{BoxedSink, SinkAdapter},
@@ -2230,11 +2230,10 @@ pub struct CdcRuntime {
     state: RuntimeState,
     injected_events: VecDeque<Event>,
     pending_source_events: VecDeque<Event>,
-    buffered_events: VecDeque<Event>,
-    delivered_not_committed: usize,
     next_delivery_id: u64,
     pending_delivery: Option<PendingDelivery>,
-    commit_barrier: CommitBarrier,
+    /// Events covered by the durable (or deferred) checkpoint, over every run.
+    committed_events: u64,
     source: RuntimeSource,
     snapshot: Option<Box<dyn SnapshotHandle>>,
     stream: Option<Box<dyn StreamHandle>>,
@@ -2399,15 +2398,11 @@ impl CdcRuntime {
 
     fn record_replication_lag_metric(&self) {
         if let Some(lag_ms) = self.estimate_replication_lag_ms() {
-            let lag_events = self
-                .buffered_events
-                .len()
-                .saturating_add(self.injected_events.len())
-                .saturating_add(
-                    self.pending_delivery
-                        .as_ref()
-                        .map_or(0, |pending| pending.events.len()),
-                ) as u64;
+            let lag_events = self.injected_events.len().saturating_add(
+                self.pending_delivery
+                    .as_ref()
+                    .map_or(0, |pending| pending.events.len()),
+            ) as u64;
             self.observability()
                 .metrics
                 .record_replication_lag_ms(lag_ms, lag_events);
@@ -2533,13 +2528,11 @@ impl CdcRuntime {
         let source = Self::build_source(&config)?;
         let idempotency_guard = Self::build_idempotency_guard(&config.options)?;
         Ok(Self {
-            commit_barrier: CommitBarrier::new(config.options.max_buffer_size),
+            committed_events: 0,
             config,
             state: RuntimeState::Idle,
             injected_events: VecDeque::new(),
             pending_source_events: VecDeque::new(),
-            buffered_events: VecDeque::new(),
-            delivered_not_committed: 0,
             next_delivery_id: 1,
             pending_delivery: None,
             source,
@@ -3547,7 +3540,9 @@ mod tests {
         invalid.op = Operation::Insert;
         invalid.before = BeforeImage::full(json!({"id": 1}));
 
-        let batch = runtime.buffer_and_deliver(vec![invalid, event()]).unwrap();
+        let batch = runtime
+            .validate_and_deliver(vec![invalid, event()])
+            .unwrap();
 
         assert_eq!(
             captured.load(Ordering::Relaxed),
@@ -3576,7 +3571,7 @@ mod tests {
         invalid.before = BeforeImage::full(json!({"id": 1}));
 
         let error = runtime
-            .buffer_and_deliver(vec![invalid])
+            .validate_and_deliver(vec![invalid])
             .expect_err("an invalid envelope must halt under the default policy");
         assert!(matches!(
             error.root_cause(),
@@ -5529,6 +5524,95 @@ mod tests {
         );
     }
 
+    /// A store whose every second write fails.
+    struct EverySecondWriteFails {
+        inner: InMemoryCheckpoint,
+        written: Arc<std::sync::Mutex<Vec<(Vec<u8>, u64)>>>,
+        attempts: usize,
+    }
+
+    #[async_trait]
+    impl crate::checkpoint::Checkpoint for EverySecondWriteFails {
+        async fn save(
+            &mut self,
+            offset: &dyn crate::core::Offset,
+            count: u64,
+        ) -> crate::core::Result<()> {
+            self.attempts += 1;
+            if self.attempts % 2 == 1 {
+                return Err(Error::CheckpointError("store unavailable".into()));
+            }
+            self.written.lock().unwrap().push((offset.encode()?, count));
+            self.inner.save(offset, count).await
+        }
+
+        async fn load(&self) -> crate::core::Result<Option<Box<dyn crate::core::Offset>>> {
+            self.inner.load().await
+        }
+
+        async fn get_committed_count(&self) -> crate::core::Result<u64> {
+            self.inner.get_committed_count().await
+        }
+    }
+
+    /// However a batch is acknowledged, each write holds the position of the last event
+    /// acknowledged so far, and a failed write changes nothing.
+    #[tokio::test]
+    async fn every_acknowledged_prefix_writes_the_position_of_its_last_event() {
+        const EVENTS: usize = 6;
+        // Each bit says whether the batch is cut behind that event.
+        for cuts in 0_u32..1 << (EVENTS - 1) {
+            let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let checkpoint = EverySecondWriteFails {
+                inner: InMemoryCheckpoint::default(),
+                written: Arc::clone(&written),
+                attempts: 0,
+            };
+            let mut runtime = CdcRuntime::new(RuntimeConfig::new(
+                RuntimeSourceConfig::Disabled,
+                checkpoint,
+                InMemorySchemaHistory::default(),
+            ))
+            .unwrap();
+            runtime.start().await.unwrap();
+            for index in 0..EVENTS {
+                let mut event = event();
+                event.source.offset = format!("position-{index}");
+                runtime.enqueue_event(event).unwrap();
+            }
+
+            let mut expected = Vec::new();
+            let mut start = 0;
+            for end in 1..=EVENTS {
+                if end < EVENTS && cuts & (1 << (end - 1)) == 0 {
+                    continue;
+                }
+                let prefix = |batch: EventBatch| match batch.ack_mode() {
+                    AckMode::Required(token) => token.accept_prefix(end - start),
+                    AckMode::NotRequired => panic!("an empty batch"),
+                };
+                let batch = runtime.poll_event_batch().await.unwrap();
+                assert_eq!(batch.len(), EVENTS - start);
+                runtime
+                    .commit_ack(prefix(batch).unwrap())
+                    .await
+                    .unwrap_err();
+                assert_eq!(*written.lock().unwrap(), expected);
+                let batch = runtime.poll_event_batch().await.unwrap();
+                assert_eq!(
+                    batch.len(),
+                    EVENTS - start,
+                    "a failed write accepts nothing"
+                );
+                runtime.commit_ack(prefix(batch).unwrap()).await.unwrap();
+                expected.push((format!("position-{}", end - 1).into_bytes(), end as u64));
+                assert_eq!(*written.lock().unwrap(), expected);
+                start = end;
+            }
+            runtime.stop().await.unwrap();
+        }
+    }
+
     /// Backpressure must be its own `ErrorKind`, not `Terminal`.
     ///
     /// `Terminal` is documented as "a permanent problem that retrying will not resolve",
@@ -5545,9 +5629,7 @@ mod tests {
         let mut runtime = CdcRuntime::new(config).unwrap();
         runtime.start().await.unwrap();
 
-        // Fill the commit barrier without acknowledging, then keep enqueuing until the
-        // runtime pushes back. Both the enqueue guard and the commit-barrier guard are
-        // flow control and must report the same kind.
+        // Enqueue without acknowledging until the runtime pushes back.
         let error = loop {
             if let Err(error) = runtime.enqueue_event(event()) {
                 break error;

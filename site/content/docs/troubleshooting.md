@@ -160,13 +160,11 @@ EXEC sys.sp_cdc_help_jobs;   -- retention of the cleanup job, in minutes
 ### Symptom: "buffer is full"
 
 ```text
-commit barrier buffer is full
 runtime buffer is full; poll and acknowledge the buffered events before enqueuing more
 ```
 
-Embedded library only: events were read or enqueued without being acknowledged. Acknowledge each
-batch after its durable write. If the sink is slow, raise `max_buffer_size`; if the checkpoint store
-is slow, `rustcdc_runtime_checkpoint_age_ms` grows.
+Embedded library only: `enqueue_event` was called more than `max_buffer_size` times without a poll.
+Poll, write and acknowledge a batch, then enqueue the rest.
 
 
 ## Performance and Throughput Issues

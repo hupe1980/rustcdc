@@ -163,8 +163,7 @@ impl CdcRuntime {
         // then does its position cover nothing that is still owed.
         let owed = !self.handoff_complete
             || !self.pending_source_events.is_empty()
-            || self.pending_delivery.is_some()
-            || self.commit_barrier.pending_count() > 0;
+            || self.pending_delivery.is_some();
         let interval = QUIET_POSITION_INTERVAL.max(self.config.options.checkpoint_interval);
         if owed || self.deferred.last_durable_at.elapsed() < interval {
             return Ok(());
@@ -203,10 +202,9 @@ impl CdcRuntime {
     }
 
     async fn save_stream_start(&mut self, position: &dyn Offset) -> Result<()> {
-        let committed = self.commit_barrier.committed_event_count();
         self.config
             .checkpoint
-            .save(position, committed)
+            .save(position, self.committed_events)
             .await
             .inspect_err(|error| self.record_runtime_error("runtime.stream_start", error))
     }

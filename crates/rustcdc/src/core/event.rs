@@ -935,25 +935,56 @@ impl Default for Event {
     }
 }
 
+/// The length of `value` as compact JSON, or a little more: every string byte that JSON
+/// escapes counts as the longest escape, and a float as the longest one.
+fn json_len(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+
+    fn string_len(text: &str) -> usize {
+        let escapes = text
+            .bytes()
+            .map(|byte| match byte {
+                b'"' | b'\\' => 1,
+                0..0x20 => 5,
+                _ => 0,
+            })
+            .sum::<usize>();
+        text.len() + 2 + escapes
+    }
+    fn digits(value: u64) -> usize {
+        value.checked_ilog10().map_or(1, |log| log as usize + 1)
+    }
+
+    match value {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(number) => match (number.as_u64(), number.as_i64()) {
+            (Some(value), _) => digits(value),
+            (None, Some(value)) => 1 + digits(value.unsigned_abs()),
+            (None, None) => 25,
+        },
+        Value::String(text) => string_len(text),
+        // Brackets, and a separator behind every member.
+        Value::Array(items) => 2 + items.iter().map(|item| json_len(item) + 1).sum::<usize>(),
+        Value::Object(members) => {
+            2 + members
+                .iter()
+                .map(|(key, value)| string_len(key) + 1 + json_len(value) + 1)
+                .sum::<usize>()
+        }
+    }
+}
+
 impl Event {
     /// Approximate serialized size of the event: the runtime's `max_event_bytes` and a
     /// source's transaction buffer both measure with it, so the two limits agree.
     ///
-    /// Uses the JSON payload sizes plus the fixed-ish envelope overhead rather than
-    /// serializing the whole event: this runs per event on the poll path, and an exact
-    /// figure would mean paying a full `serde_json::to_vec` for a number used only to
-    /// decide where to cut the batch. Overestimating slightly is the safe direction for a
-    /// downstream size limit. It is not the event's size in memory, which is larger.
+    /// Adds up lengths instead of serializing, because it runs for every event on the poll
+    /// path. Rounds up where it is not exact, the safe direction for a downstream size limit.
+    /// It is not the event's size in memory, which is larger.
     pub(crate) fn estimated_serialized_bytes(&self) -> usize {
         fn payload_len(value: Option<&serde_json::Value>) -> usize {
-            value.map_or(0, |value| match value {
-                serde_json::Value::Null => 4,
-                serde_json::Value::Bool(_) => 5,
-                serde_json::Value::Number(n) => n.to_string().len(),
-                serde_json::Value::String(s) => s.len() + 2,
-                // Objects and arrays dominate real payloads; serialize only these.
-                other => serde_json::to_string(other).map_or(0, |s| s.len()),
-            })
+            value.map_or(0, json_len)
         }
 
         payload_len(self.before.row())
@@ -1474,6 +1505,28 @@ impl Event {
 
 #[cfg(test)]
 mod tests {
+    /// Never below the real length, which a downstream size limit relies on, and close to it.
+    #[test]
+    fn the_estimated_json_length_covers_the_real_one() {
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!([true, false, null, [], {}]),
+            serde_json::json!([0, 9, 10, 99, 100, u64::MAX, -1, -10, i64::MIN]),
+            serde_json::json!([0.1, -1.5e-300, f64::MAX, f64::MIN_POSITIVE, -5e-324]),
+            serde_json::json!({"id": 7, "name": "Zoë \u{1F600}", "nested": {"a": [1, "b"]}}),
+            serde_json::json!("quote \" slash \\ tab \t line \n nul \u{0} esc \u{1b} del \u{7f}"),
+        ] {
+            let real = serde_json::to_string(&value).unwrap().len();
+            let estimate = super::json_len(&value);
+            assert!(estimate >= real, "{estimate} < {real} for {value}");
+            let slack = 32 + real / 2 + if value.is_array() { 25 * 5 } else { 0 };
+            assert!(
+                estimate <= real + slack,
+                "{estimate} for {real} bytes of {value}"
+            );
+        }
+    }
+
     use crate::core::BeforeImage;
     use serde_json::json;
 
