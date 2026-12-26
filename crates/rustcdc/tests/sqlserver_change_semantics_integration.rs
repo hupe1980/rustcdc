@@ -519,7 +519,9 @@ async fn an_update_that_shifts_keys_ends_in_the_table() -> rustcdc::Result<()> {
         let mut offsets: Vec<_> = events.iter().map(|event| &event.source.offset).collect();
         offsets.sort();
         offsets.dedup();
-        if table != BTreeMap::from(want) || offsets.len() != events.len() {
+        // Every change once: three inserts, three deletes with their inserts, one insert. A lost
+        // delete whose key is inserted again would not show in the table.
+        if table != BTreeMap::from(want) || events.len() != 10 || offsets.len() != 10 {
             problems.push(format!(
                 "{name}, page {page}, restart {restart}: {table:?} from {changes:?}"
             ));
