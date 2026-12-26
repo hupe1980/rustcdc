@@ -165,21 +165,6 @@ pub(crate) fn slo_prometheus(data: &AdminStateData, signal_worker_alive: bool) -
             "# HELP rustcdc_admin_rate_limiter_metrics_decision_latency_seconds_max Max `/metrics` limiter decision latency in seconds\n",
             "# TYPE rustcdc_admin_rate_limiter_metrics_decision_latency_seconds_max gauge\n",
             "rustcdc_admin_rate_limiter_metrics_decision_latency_seconds_max {}\n",
-            "# HELP rustcdc_admin_reconciliation_recoveries_total Total startup reconciliation markers auto-recovered\n",
-            "# TYPE rustcdc_admin_reconciliation_recoveries_total counter\n",
-            "rustcdc_admin_reconciliation_recoveries_total {}\n",
-            "# HELP rustcdc_admin_reconciliation_recovery_last_unix_seconds Last startup reconciliation recovery timestamp in unix seconds (-1 when unavailable)\n",
-            "# TYPE rustcdc_admin_reconciliation_recovery_last_unix_seconds gauge\n",
-            "rustcdc_admin_reconciliation_recovery_last_unix_seconds {}\n",
-            "# HELP rustcdc_admin_reconciliation_recovery_last_parse_ok Whether the last recovered marker parsed successfully (1=true, 0=false, -1=unavailable)\n",
-            "# TYPE rustcdc_admin_reconciliation_recovery_last_parse_ok gauge\n",
-            "rustcdc_admin_reconciliation_recovery_last_parse_ok {}\n",
-            "# HELP rustcdc_admin_reconciliation_recovery_proof_last_unix_seconds Last reconciliation recovery proof timestamp in unix seconds (-1 when unavailable)\n",
-            "# TYPE rustcdc_admin_reconciliation_recovery_proof_last_unix_seconds gauge\n",
-            "rustcdc_admin_reconciliation_recovery_proof_last_unix_seconds {}\n",
-            "# HELP rustcdc_admin_reconciliation_recovery_proof_last_ok Whether the last reconciliation recovery proof succeeded (1=true, 0=false, -1=unavailable)\n",
-            "# TYPE rustcdc_admin_reconciliation_recovery_proof_last_ok gauge\n",
-            "rustcdc_admin_reconciliation_recovery_proof_last_ok {}\n",
             "# HELP rustcdc_admin_last_terminal_reason_code Last runtime terminal reason code (label value)\n",
             "# TYPE rustcdc_admin_last_terminal_reason_code gauge\n",
             "rustcdc_admin_last_terminal_reason_code{{reason=\"{}\"}} 1\n"
@@ -239,17 +224,6 @@ pub(crate) fn slo_prometheus(data: &AdminStateData, signal_worker_alive: bool) -
             data.admin_rate_limiter_metrics_decision_latency_seconds_sum,
         ),
         data.admin_rate_limiter_metrics_decision_latency_seconds_max,
-        data.reconciliation_recoveries_total,
-        data.reconciliation_recovery_last_unix_seconds
-            .unwrap_or(-1.0),
-        data.reconciliation_recovery_last_parse_ok
-            .map(|ok| if ok { 1 } else { 0 })
-            .unwrap_or(-1),
-        data.reconciliation_recovery_proof_last_unix_seconds
-            .unwrap_or(-1.0),
-        data.reconciliation_recovery_proof_last_ok
-            .map(|ok| if ok { 1 } else { 0 })
-            .unwrap_or(-1),
         terminal_reason_code,
     );
 

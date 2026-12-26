@@ -239,10 +239,8 @@ postgres_suites=(
   "postgres handoff|postgres_handoff_integration|postgres"
   "postgres checkpoint|checkpoint_file_integration|postgres"
   "postgres process crash|runtime_postgres_process_crash_integration|postgres"
-  "postgres parallel snapshot stress|parallel_snapshot_stress_integration|postgres"
   "postgres otel metrics|otel_metrics_integration|postgres,metrics"
   "postgres otel tracing|otel_tracing_integration|postgres,metrics"
-  "postgres snapshot resumable|snapshot_resumable_integration|postgres"
 )
 
 mysql_suites=(

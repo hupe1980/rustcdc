@@ -154,13 +154,6 @@ pub struct AdminStateData {
     pub admin_rate_limiter_metrics_decision_latency_seconds_sum: f64,
     pub admin_rate_limiter_metrics_decision_latency_seconds_max: f64,
     pub last_terminal_reason_code: Option<String>,
-    pub reconciliation_recoveries_total: u64,
-    pub reconciliation_recovery_last_unix_seconds: Option<f64>,
-    pub reconciliation_recovery_last_parse_ok: Option<bool>,
-    pub reconciliation_recovery_last_detail: Option<String>,
-    pub reconciliation_recovery_proof_last_unix_seconds: Option<f64>,
-    pub reconciliation_recovery_proof_last_ok: Option<bool>,
-    pub reconciliation_recovery_proof_last_detail: Option<String>,
     pub signal_action_queue_rejections_total: u64,
     pub signal_action_started_notification_rejections_total: u64,
     pub signal_ingress_parse_rejections_total: u64,
@@ -734,13 +727,6 @@ impl AdminState {
                 admin_rate_limiter_metrics_decision_latency_seconds_sum: 0.0,
                 admin_rate_limiter_metrics_decision_latency_seconds_max: 0.0,
                 last_terminal_reason_code: None,
-                reconciliation_recoveries_total: 0,
-                reconciliation_recovery_last_unix_seconds: None,
-                reconciliation_recovery_last_parse_ok: None,
-                reconciliation_recovery_last_detail: None,
-                reconciliation_recovery_proof_last_unix_seconds: None,
-                reconciliation_recovery_proof_last_ok: None,
-                reconciliation_recovery_proof_last_detail: None,
                 signal_action_queue_rejections_total: 0,
                 signal_action_started_notification_rejections_total: 0,
                 signal_ingress_parse_rejections_total: 0,
@@ -2393,31 +2379,6 @@ impl AdminState {
         self.data.write().await.last_terminal_reason_code = Some(reason_code.to_string());
     }
 
-    pub async fn record_reconciliation_recovery(&self, parse_ok: bool, detail: &str) {
-        let mut d = self.data.write().await;
-        d.reconciliation_recoveries_total = d.reconciliation_recoveries_total.saturating_add(1);
-        d.reconciliation_recovery_last_unix_seconds = Some(
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|dur| dur.as_secs_f64())
-                .unwrap_or(0.0),
-        );
-        d.reconciliation_recovery_last_parse_ok = Some(parse_ok);
-        d.reconciliation_recovery_last_detail = Some(detail.to_string());
-    }
-
-    pub async fn record_reconciliation_recovery_proof(&self, ok: bool, detail: &str) {
-        let mut d = self.data.write().await;
-        d.reconciliation_recovery_proof_last_unix_seconds = Some(
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|dur| dur.as_secs_f64())
-                .unwrap_or(0.0),
-        );
-        d.reconciliation_recovery_proof_last_ok = Some(ok);
-        d.reconciliation_recovery_proof_last_detail = Some(detail.to_string());
-    }
-
     fn persist_notification_event(&self, event: &serde_json::Value) -> Result<(), AppError> {
         let Some(notification_log) = &self.notification_log else {
             return Ok(());
@@ -3153,15 +3114,6 @@ pub(crate) fn slo_json(data: &AdminStateData) -> serde_json::Value {
                 data.admin_rate_limiter_metrics_decision_latency_seconds_sum,
             ),
             "rate_limiter_metrics_decision_latency_seconds_max": data.admin_rate_limiter_metrics_decision_latency_seconds_max,
-        },
-        "reconciliation": {
-            "recoveries_total": data.reconciliation_recoveries_total,
-            "last_recovery_unix_seconds": data.reconciliation_recovery_last_unix_seconds,
-            "last_recovery_parse_ok": data.reconciliation_recovery_last_parse_ok,
-            "last_recovery_detail": data.reconciliation_recovery_last_detail,
-            "last_proof_unix_seconds": data.reconciliation_recovery_proof_last_unix_seconds,
-            "last_proof_ok": data.reconciliation_recovery_proof_last_ok,
-            "last_proof_detail": data.reconciliation_recovery_proof_last_detail,
         },
         "last_terminal_reason_code": data.last_terminal_reason_code,
         "reasons": slo_reasons(data),

@@ -10,23 +10,23 @@ use connections::MysqlConnections;
 use mysql_async::{BinlogStream, BinlogStreamRequest, Conn as MySqlBinlogConn};
 use mysql_common::{
     binlog::{
-        events::{EventData, RowsEventData, TableMapEvent},
-        row::BinlogRow,
+        consts::EventFlags,
+        events::{EventData, RowsEventData},
     },
     value::Value as MysqlValue,
 };
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::sync::Mutex;
 
 use crate::{
     checkpoint::{GenericOffset, MysqlOffset},
     core::{Error, Event, Offset, Result, SecretString, StructuredLogger, TransportConfig},
     ddl_capture::{
         DdlDialect, ParsedDdlStatement, parse_ddl_statements, parse_truncate_targets,
-        parsing::strip_prefix_ascii_ci,
+        parsing::{strip_comments, strip_prefix_ascii_ci},
     },
     source::{
         ConnectorCapabilities, DatabaseAuthMode, HandoffResult, IncrementalSnapshotConfig,
-        SnapshotEnd, SnapshotHandle, SnapshotOffsetKey, Source, StreamHandle,
+        SnapshotEnd, SnapshotHandle, SnapshotOffsetKey, Source, StreamHandle, table_is_allowed,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -42,8 +42,11 @@ mod connections;
 mod gtid;
 mod handoff;
 pub mod incremental_snapshot;
+mod json_text;
+mod mariadb_types;
 mod parser;
 mod query;
+mod row_decoder;
 mod row_shape;
 mod snapshot_chunk;
 mod snapshot_start;
@@ -55,10 +58,7 @@ mod transaction_id;
 use self::{
     gtid::{GtidSet, format_gtid},
     parser::mysql_qualified_table_name,
-    query::{
-        EnumSetLabels, KeyColumn, binlog_row_to_mysql_row, cursor_params, key_cursor,
-        mysql_row_to_json, mysql_row_to_json_with_labels, primary_key_columns_from_row,
-    },
+    query::{KeyColumn, cursor_params, key_cursor, mysql_row_to_json},
     state::{
         ConnectionState, MysqlBinlogMessage, MysqlRowChange, MysqlStream, SnapshotCheckpointState,
         StreamState, TableSnapshotState,
@@ -70,7 +70,11 @@ use snapshot_chunk::next_snapshot_chunk;
 use snapshot_start::begin_snapshot_and_collect_table_states;
 use stream_start::resolve_stream_start_position;
 
-const HEARTBEAT_SECS: u64 = 60;
+/// How often an idle server is asked to send a heartbeat on the replication connection.
+const HEARTBEAT_PERIOD: Duration = Duration::from_secs(10);
+/// How long the replication connection may stay silent. Several heartbeats, because one event
+/// of up to 1 GiB arrives as a whole and nothing is heard while it does.
+const SILENCE_LIMIT: Duration = Duration::from_secs(60);
 const DEFAULT_SNAPSHOT_CHUNK_SIZE: usize = 5_000;
 const STREAM_POLL_INTERVAL_MS: u64 = 50;
 const MAX_EVENTS_PER_POLL: usize = 1_000;
@@ -269,11 +273,33 @@ struct LiveMysqlBinlogProvider {
     stream: BinlogStream,
     binlog_file: String,
     next_pos: u64,
+    /// Where the event group being read starts: at the GTID event that precedes it.
+    group_start: Option<u64>,
     tx: transaction_id::TransactionTracker,
     poll_interval_ms: u64,
-    /// Binlog event types already warned about, so an unrecognised type produces one
-    /// log line rather than one per event.
-    warned_event_types: std::collections::HashSet<u8>,
+    /// When the server last sent anything.
+    last_heard: std::time::Instant,
+    table_include_list: Vec<String>,
+    table_exclude_list: Vec<String>,
+    /// `lower_case_table_names` is on: the server keeps and logs table names in lower case,
+    /// however a statement spells them.
+    folds_table_names: bool,
+}
+
+/// Judge an event this connector has no decoder for.
+///
+/// The server marks an event that a replica may skip without diverging. Any other may carry
+/// changes, so passing it by could lose them.
+fn check_unknown_event(event_type: u8, flags: EventFlags, at: &str) -> Result<()> {
+    if flags.contains(EventFlags::LOG_EVENT_IGNORABLE_F) {
+        return Ok(());
+    }
+    Err(Error::Unrecoverable(format!(
+        "the binlog holds an event of type {event_type} at {at}, which this connector does not \
+         know and the server does not mark as ignorable, so skipping it could lose changes. Turn \
+         off the server feature that writes it, then take a new snapshot and start from its \
+         position"
+    )))
 }
 
 /// Fold one binlog event's `log_pos` into the tracked resume coordinate.
@@ -410,6 +436,8 @@ enum QueryKind {
 
 impl QueryKind {
     fn of(statement: &str) -> Self {
+        // A client may put its name or a trace id in front of what it runs.
+        let statement = strip_comments(DdlDialect::Mysql, statement);
         let statement = statement.trim();
         let starts = |keyword: &str| {
             strip_prefix_ascii_ci(statement, keyword)
@@ -425,7 +453,7 @@ impl QueryKind {
             Self::RollbackToSavepoint
         } else if starts("SAVEPOINT") || starts("XA END") {
             Self::Inert
-        } else if ["INSERT", "UPDATE", "DELETE", "REPLACE", "LOAD"]
+        } else if ["INSERT", "UPDATE", "DELETE", "REPLACE", "LOAD", "WITH"]
             .into_iter()
             .any(starts)
         {
@@ -445,13 +473,35 @@ impl LiveMysqlBinlogProvider {
         resume_gtids: &GtidSet,
         poll_interval_ms: u64,
     ) -> Result<Self> {
-        let connection = MySqlBinlogConn::new(config.build_pool_opts()?)
+        let mut connection = MySqlBinlogConn::new(config.build_pool_opts()?)
             .await
             .map_err(|error| {
                 Error::SourceError(format!(
                     "failed to establish mysql replication connection: {error}"
                 ))
             })?;
+
+        // An idle server sends nothing on its own. MySQL and MariaDB read the period, in
+        // nanoseconds, from a session variable of either name.
+        let period = HEARTBEAT_PERIOD.as_nanos();
+        connection
+            .query_drop(format!(
+                "SET @master_heartbeat_period = {period}, @source_heartbeat_period = {period}"
+            ))
+            .await
+            .map_err(|error| {
+                Error::SourceError(format!("failed to ask mysql for heartbeats: {error}"))
+            })?;
+
+        let folds_table_names = connection
+            .query_first::<u8, _>("SELECT @@lower_case_table_names")
+            .await
+            .map_err(|error| {
+                Error::SourceError(format!(
+                    "failed to read how mysql spells table names: {error}"
+                ))
+            })?
+            .is_some_and(|mode| mode != 0);
 
         let (dump_file, dump_position) = dump_start(
             &binlog_file,
@@ -498,43 +548,13 @@ impl LiveMysqlBinlogProvider {
             stream,
             binlog_file,
             next_pos,
+            group_start: None,
             tx: transaction_id::TransactionTracker::default(),
             poll_interval_ms: poll_interval_ms.max(1),
-            warned_event_types: std::collections::HashSet::new(),
-        })
-    }
-
-    fn decode_row_change(
-        &self,
-        table_map: &TableMapEvent<'_>,
-        table_map_columns: &Arc<row_shape::TableMapColumns>,
-        before: Option<BinlogRow>,
-        after: Option<BinlogRow>,
-    ) -> Result<MysqlRowChange> {
-        let before = before.map(binlog_row_to_mysql_row).transpose()?;
-        let after = after.map(binlog_row_to_mysql_row).transpose()?;
-        let primary_key = before
-            .as_ref()
-            .and_then(primary_key_columns_from_row)
-            .or_else(|| after.as_ref().and_then(primary_key_columns_from_row));
-
-        // ENUM and SET arrive as an ordinal and a bitmask; the labels live in the
-        // table-map's optional metadata, which `binlog_row_metadata=FULL` supplies.
-        let labels = EnumSetLabels::from_table_map(table_map)?;
-
-        Ok(MysqlRowChange {
-            schema: Some(table_map.database_name().into_owned()),
-            table: table_map.table_name().into_owned(),
-            primary_key,
-            before: before
-                .as_ref()
-                .map(|row| mysql_row_to_json_with_labels(row, &labels))
-                .transpose()?,
-            after: after
-                .as_ref()
-                .map(|row| mysql_row_to_json_with_labels(row, &labels))
-                .transpose()?,
-            table_map: Arc::clone(table_map_columns),
+            last_heard: std::time::Instant::now(),
+            table_include_list: config.table_include_list.clone(),
+            table_exclude_list: config.table_exclude_list.clone(),
+            folds_table_names,
         })
     }
 
@@ -555,11 +575,12 @@ impl LiveMysqlBinlogProvider {
     /// | 163 | `GTID_LIST_EVENT` | Skip — the state at the start of a binlog file |
     /// | 164 | `START_ENCRYPTION_EVENT` | **Hard error** — every following event is ciphertext |
     /// | 165–171 | `QUERY_COMPRESSED_EVENT` … `DELETE_ROWS_COMPRESSED_EVENT` | **Hard error** — statements and rows under `log_bin_compress` |
+    /// | others | | **Hard error**, unless the server marks the event as ignorable |
     fn decode_mariadb_event(
         &mut self,
         raw_event_type: u8,
-        server_id: u32,
-        data: &[u8],
+        event: &mysql_common::binlog::events::Event,
+        start: u64,
         timestamp_ms: u64,
     ) -> Result<Vec<MysqlBinlogMessage>> {
         const MARIA_ANNOTATE_ROWS_EVENT: u8 = 160;
@@ -570,9 +591,11 @@ impl LiveMysqlBinlogProvider {
         const MARIA_QUERY_COMPRESSED_EVENT: u8 = 165;
         const MARIA_DELETE_ROWS_COMPRESSED_EVENT: u8 = 171;
 
+        let data = event.data();
         match raw_event_type {
             MARIA_GTID_EVENT => {
-                let Some((gtid, opens_transaction)) = parse_mariadb_gtid_event(server_id, data)
+                let Some((gtid, opens_transaction)) =
+                    parse_mariadb_gtid_event(event.header().server_id(), data)
                 else {
                     return Err(Error::SourceError(format!(
                         "mariadb GTID event payload is {} bytes, which is shorter than the \
@@ -583,10 +606,11 @@ impl LiveMysqlBinlogProvider {
                         data.len()
                     )));
                 };
+                self.group_start = Some(start);
                 self.tx.announce(gtid.clone());
                 let mut out = vec![MysqlBinlogMessage::Gtid { gtid }];
                 if opens_transaction {
-                    out.push(self.begin(timestamp_ms));
+                    out.push(self.begin(start, timestamp_ms));
                 }
                 Ok(out)
             }
@@ -609,27 +633,20 @@ impl LiveMysqlBinlogProvider {
                 Ok(Vec::new())
             }
             other => {
-                // Warn once per type rather than per event: an unrecognised type is
-                // usually informational, but a silent skip is how the GTID gap above
-                // went unnoticed, so it must at least be visible.
-                if self.warned_event_types.insert(other) {
-                    tracing::warn!(
-                        target: "rustcdc::source::mysql",
-                        event_type = other,
-                        "skipping binlog event of an unrecognised type; if this server \
-                         produces change data in this event type, those changes are not \
-                         being captured",
-                    );
-                }
+                let at = format!("{}:{}", self.binlog_file, self.next_pos);
+                check_unknown_event(other, event.header().flags(), &at)?;
                 Ok(Vec::new())
             }
         }
     }
 
-    fn begin(&mut self, timestamp_ms: u64) -> MysqlBinlogMessage {
+    /// `start` is where the event that opens the transaction begins; a GTID event before it
+    /// begins earlier.
+    fn begin(&mut self, start: u64, timestamp_ms: u64) -> MysqlBinlogMessage {
         MysqlBinlogMessage::Begin {
             tx_id: self.tx.begin(&self.binlog_file, self.next_pos),
             timestamp_ms,
+            binlog_pos: self.group_start.take().unwrap_or(start),
         }
     }
 
@@ -646,11 +663,12 @@ impl LiveMysqlBinlogProvider {
         &mut self,
         statement: &str,
         session_schema: &str,
+        start: u64,
         timestamp_ms: u64,
         out: &mut Vec<MysqlBinlogMessage>,
     ) -> Result<()> {
         match QueryKind::of(statement) {
-            QueryKind::Begin => out.push(self.begin(timestamp_ms)),
+            QueryKind::Begin => out.push(self.begin(start, timestamp_ms)),
             QueryKind::Commit => out.push(self.commit(timestamp_ms)),
             QueryKind::Rollback => out.push(MysqlBinlogMessage::Rollback {
                 tx_id: self.tx.end(&self.binlog_file, self.next_pos),
@@ -684,11 +702,16 @@ impl LiveMysqlBinlogProvider {
                 // its events one identity, one resume position and its GTID like any other's.
                 let standalone = self.tx.current().is_none();
                 if standalone {
-                    out.push(self.begin(timestamp_ms));
+                    out.push(self.begin(start, timestamp_ms));
                 }
                 let session_schema = (!session_schema.is_empty()).then_some(session_schema);
                 if let Some(targets) = parse_truncate_targets(DdlDialect::Mysql, statement) {
-                    out.extend(targets.into_iter().map(|(schema, table)| {
+                    let folds = self.folds_table_names;
+                    out.extend(targets.into_iter().map(|(mut schema, mut table)| {
+                        if folds {
+                            schema = schema.map(|schema| schema.to_lowercase());
+                            table = table.to_lowercase();
+                        }
                         MysqlBinlogMessage::Truncate {
                             schema: schema.or_else(|| session_schema.map(str::to_string)),
                             table,
@@ -701,6 +724,9 @@ impl LiveMysqlBinlogProvider {
                             .map(ParsedDdlStatement::into_captured)
                             .map(|mut captured| {
                                 captured.ts = timestamp_ms;
+                                if self.folds_table_names {
+                                    captured.fold_table_names();
+                                }
                                 MysqlBinlogMessage::Ddl { captured }
                             }),
                     );
@@ -716,17 +742,18 @@ impl LiveMysqlBinlogProvider {
     fn decode_event_data(
         &mut self,
         data: EventData<'_>,
+        start: u64,
         timestamp_ms: u64,
     ) -> Result<Vec<MysqlBinlogMessage>> {
         let mut out = Vec::new();
         match data {
             EventData::QueryEvent(query) => {
                 let schema = query.schema();
-                self.decode_query(&query.query(), &schema, timestamp_ms, &mut out)?;
+                self.decode_query(&query.query(), &schema, start, timestamp_ms, &mut out)?;
             }
             EventData::RowsEvent(rows) => {
                 if self.tx.current().is_none() {
-                    out.push(self.begin(timestamp_ms));
+                    out.push(self.begin(start, timestamp_ms));
                 }
 
                 let table_map = self.stream.get_tme(rows.table_id()).ok_or_else(|| {
@@ -735,31 +762,38 @@ impl LiveMysqlBinlogProvider {
                         rows.table_id()
                     ))
                 })?;
+                let (schema, table) = (table_map.database_name(), table_map.table_name());
+                // Before anything of it is decoded: a table nobody captures may hold what this
+                // connector cannot read.
+                if !table_is_allowed(
+                    Some(&schema),
+                    &table,
+                    &self.table_include_list,
+                    &self.table_exclude_list,
+                ) {
+                    return Ok(out);
+                }
 
-                // Once per rows event: every row in it was written under this one table map.
-                let table_map_columns =
-                    Arc::new(row_shape::TableMapColumns::from_table_map(table_map));
-                for row in rows.rows(table_map) {
-                    let (before, after) = row.map_err(|error| {
-                        Error::SourceError(format!(
-                            "failed decoding mysql rows event row pair: {error}"
-                        ))
-                    })?;
-                    let change =
-                        self.decode_row_change(table_map, &table_map_columns, before, after)?;
-                    match &rows {
-                        RowsEventData::WriteRowsEventV1(_) | RowsEventData::WriteRowsEvent(_) => {
-                            out.push(MysqlBinlogMessage::WriteRows(change));
-                        }
-                        RowsEventData::UpdateRowsEventV1(_)
-                        | RowsEventData::UpdateRowsEvent(_)
-                        | RowsEventData::PartialUpdateRowsEvent(_) => {
-                            out.push(MysqlBinlogMessage::UpdateRows(change));
-                        }
-                        RowsEventData::DeleteRowsEventV1(_) | RowsEventData::DeleteRowsEvent(_) => {
-                            out.push(MysqlBinlogMessage::DeleteRows(change));
-                        }
+                let decoder = row_decoder::RowDecoder::from_table_map(table_map)?;
+                let message = match &rows {
+                    RowsEventData::WriteRowsEventV1(_) | RowsEventData::WriteRowsEvent(_) => {
+                        MysqlBinlogMessage::WriteRows
                     }
+                    RowsEventData::UpdateRowsEventV1(_)
+                    | RowsEventData::UpdateRowsEvent(_)
+                    | RowsEventData::PartialUpdateRowsEvent(_) => MysqlBinlogMessage::UpdateRows,
+                    RowsEventData::DeleteRowsEventV1(_) | RowsEventData::DeleteRowsEvent(_) => {
+                        MysqlBinlogMessage::DeleteRows
+                    }
+                };
+                for (before, after) in decoder.rows(&rows)? {
+                    out.push(message(MysqlRowChange {
+                        schema: Some(schema.to_string()),
+                        table: table.to_string(),
+                        before,
+                        after,
+                        table_map: Arc::clone(&decoder.table),
+                    }));
                 }
             }
             EventData::XidEvent(_) => out.push(self.commit(timestamp_ms)),
@@ -796,11 +830,46 @@ impl LiveMysqlBinlogProvider {
             }
             EventData::GtidEvent(gtid) => {
                 let value = format_gtid(gtid.sid(), gtid.tag().map(|tag| &**tag), gtid.gno());
+                self.group_start = Some(start);
                 self.tx.announce(value.clone());
                 out.push(MysqlBinlogMessage::Gtid { gtid: value });
             }
-            EventData::HeartbeatEvent => out.push(MysqlBinlogMessage::Heartbeat),
-            _ => {}
+            // Without GTID mode this still precedes every transaction.
+            EventData::AnonymousGtidEvent(_) => self.group_start = Some(start),
+            // Rows of servers older than any this connector connects to.
+            EventData::PreGaWriteRowsEvent(_)
+            | EventData::PreGaUpdateRowsEvent(_)
+            | EventData::PreGaDeleteRowsEvent(_) => {
+                return Err(Error::Unrecoverable(
+                    "the binlog holds rows in a format older than MySQL 5.1.16".into(),
+                ));
+            }
+            // Describe the file, the connection or the statement around the changes. A table map
+            // is kept by the stream, and a compressed payload is unpacked there.
+            EventData::UnknownEvent
+            | EventData::StartEventV3(_)
+            | EventData::StopEvent
+            | EventData::IntvarEvent(_)
+            | EventData::LoadEvent(_)
+            | EventData::SlaveEvent
+            | EventData::CreateFileEvent(_)
+            | EventData::AppendBlockEvent(_)
+            | EventData::ExecLoadEvent(_)
+            | EventData::DeleteFileEvent(_)
+            | EventData::NewLoadEvent(_)
+            | EventData::RandEvent(_)
+            | EventData::UserVarEvent(_)
+            | EventData::FormatDescriptionEvent(_)
+            | EventData::BeginLoadQueryEvent(_)
+            | EventData::ExecuteLoadQueryEvent(_)
+            | EventData::TableMapEvent(_)
+            | EventData::HeartbeatEvent
+            | EventData::IgnorableEvent(_)
+            | EventData::RowsQueryEvent(_)
+            | EventData::PreviousGtidsEvent(_)
+            | EventData::TransactionContextEvent(_)
+            | EventData::ViewChangeEvent(_)
+            | EventData::TransactionPayloadEvent(_) => {}
         }
 
         Ok(out)
@@ -833,6 +902,14 @@ impl MysqlBinlogProvider for LiveMysqlBinlogProvider {
 
             let Some(event) = (match next_event {
                 Ok(value) => value,
+                Err(_) if self.last_heard.elapsed() > SILENCE_LIMIT => {
+                    return Err(Error::SourceError(format!(
+                        "the mysql replication connection has been silent for {} s, not even a \
+                         heartbeat came. The server or the network went away without closing it; \
+                         reconnect and resume from the checkpoint",
+                        self.last_heard.elapsed().as_secs()
+                    )));
+                }
                 Err(_) => break,
             }) else {
                 return Err(Error::SourceError(
@@ -844,8 +921,19 @@ impl MysqlBinlogProvider for LiveMysqlBinlogProvider {
                 Error::SourceError(format!("mysql replication stream yielded error: {error}"))
             })?;
 
+            self.last_heard = std::time::Instant::now();
             let header = event.header();
+            let before = self.next_pos;
             self.next_pos = advance_binlog_pos(self.next_pos, header.log_pos());
+            // Where this event begins. Not the end of the one before it, which the server may
+            // have left out; an event that was not written on its own has no better answer.
+            let start = if header.log_pos() == 0 {
+                before
+            } else {
+                self.next_pos
+                    .saturating_sub(u64::from(header.event_size()))
+                    .max(before)
+            };
             // The binlog common header stores the timestamp in **whole seconds**, so this
             // is truncated down to the second — an event committed at T+0.999s reports
             // T+0.000s. Any lag figure derived from it is therefore over-reported by up
@@ -863,8 +951,8 @@ impl MysqlBinlogProvider for LiveMysqlBinlogProvider {
             if let Some(raw_event_type) = raw_event_type {
                 out.extend(self.decode_mariadb_event(
                     raw_event_type,
-                    event.header().server_id(),
-                    event.data(),
+                    &event,
+                    start,
                     timestamp_ms,
                 )?);
                 continue;
@@ -875,7 +963,7 @@ impl MysqlBinlogProvider for LiveMysqlBinlogProvider {
                     "failed decoding mysql binlog event payload: {error}"
                 ))
             })? {
-                out.extend(self.decode_event_data(data, timestamp_ms)?);
+                out.extend(self.decode_event_data(data, start, timestamp_ms)?);
             }
         }
 
@@ -1026,22 +1114,6 @@ impl MysqlSnapshotHandle {
                 )));
             }
             table_state.snapshot = saved.clone();
-            if table_state.live_query {
-                table_state.next_row = 0;
-            } else {
-                table_state.next_row = usize::try_from(saved.rows_processed).map_err(|_| {
-                    Error::CheckpointError(format!(
-                        "rows_processed does not fit into usize for table {}",
-                        saved.table
-                    ))
-                })?;
-                if table_state.next_row > table_state.rows.len() {
-                    return Err(Error::CheckpointError(format!(
-                        "rows_processed exceeds available rows for table {}",
-                        saved.table
-                    )));
-                }
-            }
             self.emitted_rows += saved.rows_processed;
         }
 
@@ -1107,6 +1179,7 @@ impl MysqlSnapshotHandle {
             })
             .collect();
         let (key_order, placeholders) = KeyColumn::lists(&keys);
+        let columns = parser::column_list(table.catalog_columns.iter().map(|c| c.name.as_str()));
 
         let mut query_params = Vec::with_capacity(keys.len() + 1);
         let mut where_clause = String::new();
@@ -1129,8 +1202,7 @@ impl MysqlSnapshotHandle {
         }
 
         let query = format!(
-            "SELECT * FROM {} {where_clause} ORDER BY {key_order} LIMIT ?",
-            table_ref
+            "SELECT {columns} FROM {table_ref} {where_clause} ORDER BY {key_order} LIMIT ?"
         );
 
         query_params.push(MysqlValue::UInt(limit as u64));
@@ -1283,11 +1355,8 @@ impl MysqlConnection {
             observed.validate(&self.config)?;
             drop(conn);
 
-            let heartbeat_task = self.start_heartbeat(connections.clone());
-
             let mut state = self.state.lock().await;
             state.pool = Some(connections);
-            state.heartbeat_task = Some(heartbeat_task);
             self.logger.source_connected();
             Ok(())
         }
@@ -1296,9 +1365,6 @@ impl MysqlConnection {
     /// Close the connection. Safe to call when already closed.
     pub async fn close(&self) {
         let mut state = self.state.lock().await;
-        if let Some(handle) = state.heartbeat_task.take() {
-            handle.abort();
-        }
         if let Some(pool) = state.pool.take() {
             let _ = pool.disconnect().await;
         }
@@ -1386,40 +1452,6 @@ impl MysqlConnection {
         resume_from: Option<&dyn Offset>,
     ) -> Result<Box<dyn SnapshotHandle>> {
         self.start_snapshot_internal(tables, resume_from).await
-    }
-
-    fn start_heartbeat(&self, pool: MysqlConnections) -> JoinHandle<()> {
-        let logger = self.logger.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
-            loop {
-                interval.tick().await;
-                match pool.get_conn().await {
-                    Ok(mut conn) => {
-                        if let Err(error) = conn.query_drop("SELECT 1").await {
-                            logger.connection_error(&format!("heartbeat query failed: {error}"));
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        logger.connection_error(&format!(
-                            "heartbeat failed to acquire connection: {error}"
-                        ));
-                        break;
-                    }
-                }
-            }
-        })
-    }
-}
-
-impl Drop for MysqlConnection {
-    fn drop(&mut self) {
-        if let Ok(mut state) = self.state.try_lock()
-            && let Some(handle) = state.heartbeat_task.take()
-        {
-            handle.abort();
-        }
     }
 }
 
@@ -2309,7 +2341,6 @@ mod tests {
         MysqlRowChange {
             schema: Some("app".into()),
             table: table.into(),
-            primary_key: Some(vec!["id".into()]),
             before,
             after,
             table_map,
@@ -2374,6 +2405,7 @@ mod tests {
                 MysqlBinlogMessage::Begin {
                     tx_id: 7,
                     timestamp_ms: 1,
+                    binlog_pos: 4,
                 },
                 MysqlBinlogMessage::WriteRows(row_change_under(
                     "users",
@@ -2451,6 +2483,7 @@ mod tests {
                 MysqlBinlogMessage::Begin {
                     tx_id: 7,
                     timestamp_ms: 1,
+                    binlog_pos: 4,
                 },
                 MysqlBinlogMessage::WriteRows(row_change_under(
                     "users",
@@ -2573,6 +2606,7 @@ mod tests {
             MysqlBinlogMessage::Begin {
                 tx_id,
                 timestamp_ms: 1,
+                binlog_pos: 4,
             },
             MysqlBinlogMessage::WriteRows(change),
             MysqlBinlogMessage::Commit {
@@ -2589,6 +2623,7 @@ mod tests {
         let mut messages = vec![MysqlBinlogMessage::Begin {
             tx_id,
             timestamp_ms: 2500,
+            binlog_pos: 4,
         }];
         messages.extend(
             crate::ddl_capture::parse_ddl_statements(DdlDialect::Mysql, Some("app"), statement)
@@ -2682,6 +2717,51 @@ mod tests {
             "a row from before the ALTER must not carry the catalogue's newer shape"
         );
         assert_eq!(rows[1].shape.as_deref(), Some(&id_and_note()));
+    }
+
+    /// A column's type is looked up by its name, so a catalogue ahead of the row still tells a
+    /// `uuid` from a `binary(16)`; without an answer the row must not go out as either.
+    #[tokio::test]
+    async fn a_mariadb_uuid_reads_as_text_whatever_else_changed() {
+        let table_map = Arc::new(row_shape::TableMapColumns {
+            columns: vec![row_shape::TableMapColumn {
+                name: "id".into(),
+                family: row_shape::TypeFamily::String,
+                nullable: false,
+                binary_length: Some(16),
+            }],
+            primary_key: vec!["id".into()],
+        });
+        let row = json!({"id": "123e4567e89b12d3a456426655440000"});
+        let messages = || {
+            let change = row_change_under("users", None, Some(row.clone()), table_map.clone());
+            MockBinlogProvider::new(vec![insert_tx(1, 100, change)])
+        };
+        let newer = crate::RowShape::new(
+            "app",
+            "users",
+            vec![
+                crate::ShapeColumn::new("id", "uuid", false),
+                crate::ShapeColumn::new("added_since", "int(11)", true),
+            ],
+            vec!["id".into()],
+        )
+        .unwrap();
+
+        let mut handle = make_stream_handle("mysql-bin.000001", 4, "", messages());
+        handle.source_name = "mariadb".into();
+        handle.shapes.set_reader(catalogue_of(&[newer]));
+        let events = handle.next_events(50).await.unwrap();
+        assert!(events[0].shape.is_none());
+        assert_eq!(
+            events[0].after,
+            Some(json!({"id": "123e4567-e89b-12d3-a456-426655440000"}))
+        );
+
+        let mut handle = make_stream_handle("mysql-bin.000001", 4, "", messages());
+        handle.source_name = "mariadb".into();
+        let error = handle.next_events(50).await.unwrap_err();
+        assert!(error.to_string().contains("app"), "{error}");
     }
 
     /// An `ALTER … ADD COLUMN` in the binlog: the rows before it carry the old shape, the
@@ -2896,6 +2976,7 @@ mod tests {
         let mut messages = vec![MysqlBinlogMessage::Begin {
             tx_id,
             timestamp_ms: 1,
+            binlog_pos: 4,
         }];
         messages.extend(ids.map(|id| {
             MysqlBinlogMessage::WriteRows(row_change("users", None, Some(json!({ "id": id }))))
@@ -3014,6 +3095,7 @@ mod tests {
                 MysqlBinlogMessage::Begin {
                     tx_id: 77,
                     timestamp_ms: 1,
+                    binlog_pos: 4,
                 },
                 MysqlBinlogMessage::WriteRows(row_change(
                     "users",
@@ -3070,6 +3152,7 @@ mod tests {
         MysqlBinlogMessage::Begin {
             tx_id,
             timestamp_ms: 1,
+            binlog_pos: 4,
         }
     }
 
@@ -3183,6 +3266,28 @@ mod tests {
         assert!(matches!(error, crate::Error::Unrecoverable(_)), "{error:?}");
     }
 
+    /// A GTID nothing used names a transaction this connector did not see.
+    #[tokio::test]
+    async fn a_gtid_that_opened_nothing_is_an_error_not_a_loss() {
+        let mut handle = make_stream_handle(
+            "mysql-bin.000001",
+            4,
+            "uuid:1-7",
+            MockBinlogProvider::new(vec![vec![gtid("uuid:8"), gtid("uuid:9")]]),
+        );
+        let error = handle.next_events(0).await.unwrap_err();
+        assert!(matches!(error, crate::Error::Unrecoverable(_)), "{error:?}");
+    }
+
+    /// Type 172 is MariaDB's partial row data event, and stands for whatever comes next.
+    #[test]
+    fn an_unknown_event_stops_the_stream_unless_the_server_says_it_may_be_skipped() {
+        use mysql_common::binlog::consts::EventFlags;
+        let error = super::check_unknown_event(172, EventFlags::empty(), "bin.000001:4");
+        assert!(matches!(error, Err(crate::Error::Unrecoverable(_))));
+        super::check_unknown_event(172, EventFlags::LOG_EVENT_IGNORABLE_F, "bin.000001:4").unwrap();
+    }
+
     /// `CREATE TABLE ... SELECT` is one transaction holding a statement and rows, and `DROP
     /// TABLE a, b` one statement about two tables. Each resumes as a whole.
     #[tokio::test]
@@ -3233,6 +3338,14 @@ mod tests {
             ("XA COMMIT X'7831',X'',1", QueryKind::Statement),
             ("XA ROLLBACK X'7831',X'',1", QueryKind::Statement),
             ("INSERT INTO t VALUES (1)", QueryKind::StatementChange),
+            (
+                "/* app:billing */ UPDATE t SET n = 1",
+                QueryKind::StatementChange,
+            ),
+            (
+                "WITH d AS (SELECT 1) DELETE FROM t",
+                QueryKind::StatementChange,
+            ),
             ("TRUNCATE TABLE t", QueryKind::Statement),
         ] {
             assert_eq!(QueryKind::of(statement), kind, "{statement}");
@@ -3253,7 +3366,6 @@ mod tests {
                 MysqlBinlogMessage::Gtid {
                     gtid: "uuid:100-120".into(),
                 },
-                MysqlBinlogMessage::Heartbeat,
             ]]),
         );
 
@@ -3345,6 +3457,7 @@ mod tests {
                 MysqlBinlogMessage::Begin {
                     tx_id: 88,
                     timestamp_ms: 10,
+                    binlog_pos: 4,
                 },
                 MysqlBinlogMessage::WriteRows(row_change("users", None, Some(json!({"id": 5})))),
                 MysqlBinlogMessage::Commit {
@@ -3385,6 +3498,7 @@ mod tests {
                 MysqlBinlogMessage::Begin {
                     tx_id: 9,
                     timestamp_ms: 1,
+                    binlog_pos: 4,
                 },
                 MysqlBinlogMessage::WriteRows(row_change("users", None, Some(json!({"id": 1})))),
                 MysqlBinlogMessage::WriteRows(row_change("users", None, Some(json!({"id": 2})))),
@@ -3498,13 +3612,14 @@ mod tests {
         assert_eq!(qualified, "`app`.`users`");
     }
 
-    fn test_snapshot_handle(rows: Vec<serde_json::Value>) -> MysqlSnapshotHandle {
+    /// A snapshot of `testdb.users`, with no server behind it.
+    fn test_snapshot_handle(total_rows: u64) -> MysqlSnapshotHandle {
         let table = TableSnapshot {
             table: "users".into(),
-            total_rows: rows.len() as u64,
+            total_rows,
             rows_processed: 0,
             cursor_position: None,
-            is_complete: rows.is_empty(),
+            is_complete: total_rows == 0,
         };
         let snapshot = MysqlSnapshot {
             tables: vec![table.clone()],
@@ -3521,9 +3636,6 @@ mod tests {
             vec![TableSnapshotState {
                 snapshot: table,
                 primary_key_columns: vec!["id".into()],
-                rows,
-                next_row: 0,
-                live_query: false,
                 schema_name: "testdb".into(),
                 bare_table: "users".into(),
                 catalog_columns: Vec::new(),
@@ -3535,104 +3647,50 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    async fn snapshot_chunking_and_last_chunk_marker() {
-        let mut handle = test_snapshot_handle(vec![
-            json!({"id": 1, "name": "alice"}),
-            json!({"id": 2, "name": "bob"}),
-            json!({"id": 3, "name": "carol"}),
-        ]);
+    /// As a page of one row leaves it.
+    fn deliver_one_row(handle: &mut MysqlSnapshotHandle) {
+        handle.tables[0].snapshot.rows_processed += 1;
+        handle.tables[0].snapshot.cursor_position = Some(r#"["1"]"#.into());
+        handle.emitted_rows += 1;
+        handle.next_chunk_index += 1;
+        handle.sync_snapshot_tables();
+    }
 
-        let chunk1 = handle.next_chunk(2).await.unwrap();
-        assert_eq!(chunk1.len(), 2);
-        assert_eq!(chunk1[0].op, crate::core::Operation::Read);
-        assert_eq!(
-            chunk1[0]
-                .snapshot
-                .as_ref()
-                .expect("snapshot metadata")
-                .chunk_index,
-            0
-        );
-        assert!(
-            !chunk1[1]
-                .snapshot
-                .as_ref()
-                .expect("snapshot metadata")
-                .is_last_chunk
-        );
-
-        let chunk2 = handle.next_chunk(2).await.unwrap();
-        assert_eq!(chunk2.len(), 1);
-        assert!(
-            chunk2[0]
-                .snapshot
-                .as_ref()
-                .expect("snapshot metadata")
-                .is_last_chunk
-        );
-        assert_eq!(
-            chunk2[0]
-                .snapshot
-                .as_ref()
-                .expect("snapshot metadata")
-                .chunk_index,
-            1
-        );
-
-        let chunk3 = handle.next_chunk(2).await.unwrap();
-        assert!(chunk3.is_empty());
-
-        let seen_ids = chunk1
-            .iter()
-            .chain(chunk2.iter())
-            .map(|event| event.after.as_ref().expect("after payload")["id"].clone())
-            .collect::<Vec<_>>();
-        assert_eq!(seen_ids, vec![json!(1), json!(2), json!(3)]);
+    async fn checkpoint_of(handle: &MysqlSnapshotHandle) -> Vec<u8> {
+        let mut checkpoint = InMemoryCheckpoint::default();
+        handle.checkpoint(&mut checkpoint, 1).await.unwrap();
+        let saved = checkpoint.load().await.unwrap().expect("saved offset");
+        assert_eq!(saved.source_type(), "mysql_snapshot");
+        saved.encode().unwrap()
     }
 
     #[tokio::test]
-    async fn snapshot_checkpoint_resume_roundtrip() {
-        let mut handle = test_snapshot_handle(vec![
-            json!({"id": 10, "name": "nora"}),
-            json!({"id": 11, "name": "otto"}),
-            json!({"id": 12, "name": "pia"}),
-        ]);
+    async fn a_snapshot_resumes_after_its_last_row() {
+        let mut handle = test_snapshot_handle(3);
+        deliver_one_row(&mut handle);
+        let payload = checkpoint_of(&handle).await;
 
-        let first = handle.next_chunk(1).await.unwrap();
-        assert_eq!(first.len(), 1);
-
-        let mut checkpoint = InMemoryCheckpoint::default();
-        handle.checkpoint(&mut checkpoint, 9).await.unwrap();
-
-        let saved = checkpoint.load().await.unwrap().expect("saved offset");
-        assert_eq!(saved.source_type(), "mysql_snapshot");
-        let payload = saved.encode().unwrap();
-
-        let mut resumed = test_snapshot_handle(vec![
-            json!({"id": 10, "name": "nora"}),
-            json!({"id": 11, "name": "otto"}),
-            json!({"id": 12, "name": "pia"}),
-        ])
-        .resume_from_checkpoint_payload(&payload)
-        .unwrap();
-
-        let next = resumed.next_chunk(10).await.unwrap();
-        assert_eq!(next.len(), 2);
-        assert_eq!(next[0].after.as_ref().unwrap()["id"], json!(11));
-        assert_eq!(next[1].after.as_ref().unwrap()["id"], json!(12));
+        let resumed = test_snapshot_handle(3)
+            .resume_from_checkpoint_payload(&payload)
+            .unwrap();
+        assert_eq!(resumed.tables[0].snapshot, handle.tables[0].snapshot);
+        assert_eq!((resumed.emitted_rows, resumed.next_chunk_index), (1, 1));
+        // The same key, so a row read again carries the offset it had.
+        let offset = |handle: &MysqlSnapshotHandle| {
+            handle
+                .offset_key
+                .row_offset(&handle.snapshot.snapshot_id, "testdb", "users", "[\"1\"]")
+        };
+        assert_eq!(offset(&resumed), offset(&handle));
+        assert_ne!(offset(&test_snapshot_handle(3)), offset(&handle));
     }
 
     /// The runtime starts the stream here, also after a resume, whose own view is newer.
     #[tokio::test]
     async fn a_snapshot_names_where_the_stream_starts() {
-        let mut handle = test_snapshot_handle(vec![json!({"id": 1}), json!({"id": 2})]);
-        handle.next_chunk(1).await.unwrap();
-        let mut checkpoint = InMemoryCheckpoint::default();
-        handle.checkpoint(&mut checkpoint, 1).await.unwrap();
-        let payload = checkpoint.load().await.unwrap().unwrap().encode().unwrap();
+        let payload = checkpoint_of(&test_snapshot_handle(2)).await;
 
-        let mut later = test_snapshot_handle(vec![json!({"id": 1}), json!({"id": 2})]);
+        let mut later = test_snapshot_handle(2);
         later.snapshot.binlog_pos = 700;
         later.source_name = "mariadb".into();
         let resumed = later.resume_from_checkpoint_payload(&payload).unwrap();
@@ -3647,58 +3705,21 @@ mod tests {
 
     /// Rows can come and go while a snapshot is stopped, so its first count binds no more.
     #[tokio::test]
-    async fn a_resumed_snapshot_does_not_fail_on_a_changed_row_count() {
-        let mut handle = test_snapshot_handle(vec![json!({"id": 1}), json!({"id": 2})]);
-        handle.next_chunk(1).await.unwrap();
-        let mut checkpoint = InMemoryCheckpoint::default();
-        handle.checkpoint(&mut checkpoint, 1).await.unwrap();
-        let payload = checkpoint.load().await.unwrap().unwrap().encode().unwrap();
+    async fn only_a_resumed_snapshot_may_end_with_another_row_count() {
+        let mut handle = test_snapshot_handle(2);
+        deliver_one_row(&mut handle);
+        let payload = checkpoint_of(&handle).await;
+        assert!(handle.finish().await.is_err(), "a row is missing");
 
-        let rows = vec![json!({"id": 1}), json!({"id": 2}), json!({"id": 3})];
-        let mut resumed = test_snapshot_handle(rows)
+        let mut resumed = test_snapshot_handle(3)
             .resume_from_checkpoint_payload(&payload)
             .unwrap();
-        assert_eq!(resumed.next_chunk(10).await.unwrap().len(), 2);
-        resumed.finish().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn snapshot_finish_returns_end_timestamp() {
-        let mut handle = test_snapshot_handle(vec![json!({"id": 1, "name": "alice"})]);
-        let _ = handle.next_chunk(10).await.unwrap();
-        let end = handle.finish().await.unwrap();
-        assert!(end.snapshot_end_ts > 0);
-    }
-
-    #[tokio::test]
-    async fn a_snapshot_row_offset_is_stable_across_a_resume_and_hides_the_key() {
-        let rows = vec![json!({"id": 1}), json!({"id": 2})];
-        let mut handle = test_snapshot_handle(rows.clone());
-        let mut checkpoint = InMemoryCheckpoint::default();
-        handle.checkpoint(&mut checkpoint, 0).await.unwrap();
-        let payload = checkpoint.load().await.unwrap().unwrap().encode().unwrap();
-        let first = handle.next_chunk(10).await.unwrap();
-        let again = test_snapshot_handle(rows)
-            .resume_from_checkpoint_payload(&payload)
-            .unwrap()
-            .next_chunk(10)
-            .await
-            .unwrap();
-        assert_eq!(first[0].source.offset, again[0].source.offset);
-        assert_ne!(first[0].source.offset, first[1].source.offset);
-        assert!(
-            first[0]
-                .source
-                .offset
-                .starts_with("snapshot:mysql-snapshot-test:testdb.users:"),
-            "{}",
-            first[0].source.offset
-        );
+        assert!(resumed.finish().await.unwrap().snapshot_end_ts > 0);
     }
 
     #[tokio::test]
     async fn snapshot_empty_tables_return_no_events() {
-        let mut handle = test_snapshot_handle(Vec::new());
+        let mut handle = test_snapshot_handle(0);
         let chunk = handle.next_chunk(10).await.unwrap();
         assert!(chunk.is_empty());
         let end = handle.finish().await.unwrap();
@@ -3977,6 +3998,7 @@ mod tests {
         let mut first_batch: Vec<MysqlBinlogMessage> = vec![MysqlBinlogMessage::Begin {
             tx_id: 42,
             timestamp_ms: 1,
+            binlog_pos: 4,
         }];
         for i in 0..BATCH {
             first_batch.push(MysqlBinlogMessage::WriteRows(row_change(

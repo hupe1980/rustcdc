@@ -21,7 +21,10 @@ use crate::{
 };
 
 use super::{
-    parser::{parse_mysql_source_offset, quoted_mysql_identifier, split_table_reference},
+    ServerFlavor,
+    parser::{
+        column_list, parse_mysql_source_offset, quoted_mysql_identifier, split_table_reference,
+    },
     query::{KeyColumn, cursor_params, key_cursor},
     state::compare_binlog_position,
 };
@@ -44,6 +47,13 @@ pub(super) async fn start(
         MysqlSnapshotBackend {
             pool,
             default_database,
+            flavor: if source_name == ServerFlavor::MariaDb.source_name() {
+                ServerFlavor::MariaDb
+            } else {
+                ServerFlavor::Mysql
+            },
+            chunk_follows: false,
+            view: None,
         },
         inner,
         config,
@@ -71,8 +81,8 @@ pub struct BinlogPos {
     ///
     /// Empty for an **event's** position — an event carries one transaction, not a set — and
     /// empty on a server with `gtid_mode = OFF`. The connector treats an empty low watermark as
-    /// "no GTID information available" and falls back to the ordinal bracket, which is the
-    /// pre-0.12 behaviour and its documented residual window.
+    /// "no GTID information available" and falls back to the ordinal bracket; see
+    /// [`MysqlSnapshotBackend`]'s `current_position` for what that leaves open.
     ///
     /// This field takes no part in [`Ord`]. Ordering answers "has the stream caught up to the
     /// high watermark yet?", which is a question about the binlog coordinate and is safe on it:
@@ -107,21 +117,20 @@ fn event_gtid(event: &Event) -> Option<String> {
     (!gtid.is_empty()).then(|| gtid.to_string())
 }
 
-/// The ordinal bracket test, factored out so the GTID path's fallback and the trait's default
-/// cannot drift apart.
-fn default_bracket(
-    event: &Event,
+/// The ordinal bracket test: `position` is where the event's transaction starts.
+///
+/// A watermark stands between two transactions, so the one that starts exactly there is the
+/// first it does not cover.
+fn ordinal_bracket(
     position: &BinlogPos,
     low: &BinlogPos,
     high: &BinlogPos,
 ) -> crate::source::BracketPosition {
     use crate::source::BracketPosition;
 
-    let _ = event;
-    if position > high {
-        return BracketPosition::After;
-    }
-    if position > low {
+    if position >= high {
+        BracketPosition::After
+    } else if position >= low {
         BracketPosition::Inside
     } else {
         BracketPosition::Before
@@ -133,6 +142,52 @@ pub struct MysqlSnapshotBackend {
     pool: MysqlConnections,
     /// Schema applied to an unqualified table reference.
     default_database: String,
+    flavor: ServerFlavor,
+    /// Whether the next position is the low watermark of a chunk: the driver describes the
+    /// table right before it asks for one.
+    chunk_follows: bool,
+    /// The MariaDB session whose read view the low watermark belongs to. The chunk is read in
+    /// it, so the watermark says exactly which transactions the chunk saw.
+    view: Option<mysql_async::Conn>,
+}
+
+/// Open a consistent read view on a MariaDB session and read where in the binlog it stands.
+async fn open_view(conn: &mut mysql_async::Conn) -> Result<BinlogPos> {
+    let failed = |error: mysql_async::Error| {
+        Error::SourceError(format!(
+            "incremental snapshot: failed to open a consistent read view: {error}"
+        ))
+    };
+    // At any lower level WITH CONSISTENT SNAPSHOT is ignored.
+    for statement in [
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "START TRANSACTION WITH CONSISTENT SNAPSHOT",
+    ] {
+        conn.query_drop(statement).await.map_err(failed)?;
+    }
+    let status: Vec<(String, String)> = conn
+        .query("SHOW STATUS LIKE 'binlog_snapshot_%'")
+        .await
+        .map_err(failed)?;
+    let value = |wanted: &str| {
+        status
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .map(|(_, value)| value.as_str())
+    };
+    let position = value("binlog_snapshot_position").and_then(|position| position.parse().ok());
+    match (value("binlog_snapshot_file"), position) {
+        (Some(file), Some(position)) if !file.is_empty() => Ok(BinlogPos {
+            file: file.to_string(),
+            position,
+            executed_gtids: super::gtid::GtidSet::default(),
+        }),
+        _ => Err(Error::SourceError(
+            "incremental snapshot: the server did not report the binlog position of its read \
+             view (SHOW STATUS LIKE 'binlog_snapshot_%'). It needs log_bin=ON"
+                .into(),
+        )),
+    }
 }
 
 /// Render a table's row filter as a SQL fragment, or nothing when it has none.
@@ -197,6 +252,11 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
             }
         }
 
+        let columns = super::query::query_table_columns(&mut conn, &schema, &name)
+            .await?
+            .into_iter()
+            .map(|column| column.name)
+            .collect();
         let qualified = format!(
             "{}.{}",
             quoted_mysql_identifier(&schema),
@@ -211,7 +271,7 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
             qualified,
             pk_columns,
             pk_types,
-            columns: Vec::new(),
+            columns,
         }))
     }
 
@@ -219,6 +279,7 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
         &mut self,
         table: &SnapshotTable,
     ) -> Result<Option<std::sync::Arc<crate::RowShape>>> {
+        self.chunk_follows = true;
         let mut conn = self.pool.get_conn().await.map_err(|error| {
             error.context("incremental snapshot: failed to acquire mysql connection")
         })?;
@@ -247,15 +308,21 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
     ///
     /// # On MariaDB
     ///
-    /// **Always the ordinal bracket.** MariaDB has no `Executed_Gtid_Set`, and `@@gtid_binlog_pos`
-    /// is no substitute: it advances when the event group is **written to the binlog**, before the
-    /// engine commit, exactly as file-and-position does.
+    /// The low watermark is the position a consistent read view was opened at, which the server
+    /// records under the lock that orders commits. The chunk is read in that view, so there is
+    /// no such window.
     async fn current_position(&mut self) -> Result<BinlogPos> {
         let mut conn = self
             .pool
             .get_conn()
             .await
             .map_err(|error| error.context("incremental snapshot: failed to get mysql conn"))?;
+        // Only for a chunk: a view left open would keep the server from purging old row versions.
+        if std::mem::take(&mut self.chunk_follows) && self.flavor == ServerFlavor::MariaDb {
+            let position = open_view(&mut conn).await?;
+            self.view = Some(conn);
+            return Ok(position);
+        }
         let super::stream_start::BinlogStatus {
             file,
             position,
@@ -302,11 +369,11 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
 
         // No GTID information: the ordinal test is all there is.
         if low.executed_gtids.is_empty() && high.executed_gtids.is_empty() {
-            return default_bracket(event, position, low, high);
+            return ordinal_bracket(position, low, high);
         }
 
         let Some(gtid) = event_gtid(event) else {
-            return default_bracket(event, position, low, high);
+            return ordinal_bracket(position, low, high);
         };
 
         if !high.executed_gtids.contains_gtid(&gtid) {
@@ -334,18 +401,23 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
             .collect();
         let (order_expr, placeholders) = KeyColumn::lists(&keys);
 
-        let mut conn = self.pool.get_conn().await.map_err(|error| {
-            Error::SourceError(format!(
-                "incremental snapshot: chunk fetch failed to get conn for '{}': {error}",
-                table.qualified
-            ))
-        })?;
+        let columns = column_list(table.columns.iter().map(String::as_str));
+
+        let mut conn = match self.view.take() {
+            Some(conn) => conn,
+            None => self.pool.get_conn().await.map_err(|error| {
+                Error::SourceError(format!(
+                    "incremental snapshot: chunk fetch failed to get conn for '{}': {error}",
+                    table.qualified
+                ))
+            })?,
+        };
 
         let rows: Vec<mysql_async::Row> = if let Some(cursor) = cursor {
             // MySQL supports the row-value constructor `(pk1, pk2) > (?, ?)`, so a
             // composite key needs no manual expansion into an OR-chain.
             let sql = format!(
-                "SELECT * FROM {table_ref} AS t WHERE ({order_expr}) > ({placeholders}){filter} \
+                "SELECT {columns} FROM {table_ref} AS t WHERE ({order_expr}) > ({placeholders}){filter} \
                  ORDER BY {order_expr} LIMIT {limit}",
                 filter = condition_clause(table, " AND "),
             );
@@ -353,7 +425,7 @@ impl IncrementalSnapshotBackend for MysqlSnapshotBackend {
             conn.exec(sql, params).await
         } else {
             let sql = format!(
-                "SELECT * FROM {table_ref} AS t{filter} ORDER BY {order_expr} LIMIT {limit}",
+                "SELECT {columns} FROM {table_ref} AS t{filter} ORDER BY {order_expr} LIMIT {limit}",
                 filter = condition_clause(table, " WHERE "),
             );
             conn.exec(sql, ()).await
@@ -485,6 +557,9 @@ mod gtid_bracket_tests {
                     .tcp_port(1),
             )),
             default_database: "app".to_string(),
+            flavor: crate::source::mysql::ServerFlavor::Mysql,
+            chunk_follows: false,
+            view: None,
         }
     }
 
@@ -508,7 +583,7 @@ mod gtid_bracket_tests {
         let high = watermark("binlog.000001", 900, &format!("{A}:1-15"));
 
         assert_eq!(
-            super::default_bracket(&event, &position, &low, &high),
+            super::ordinal_bracket(&position, &low, &high),
             BracketPosition::Before,
             "the ordinal test is what gets this wrong: 500 <= 600, so it sees nothing to suppress"
         );
@@ -548,7 +623,7 @@ mod gtid_bracket_tests {
         let high = watermark("binlog.000001", 900, &format!("{A}:1-15"));
 
         assert_eq!(
-            super::default_bracket(&event, &position, &low, &high),
+            super::ordinal_bracket(&position, &low, &high),
             BracketPosition::Inside,
             "the ordinal test would suppress it: 800 is inside (600, 900]"
         );
@@ -566,7 +641,10 @@ mod gtid_bracket_tests {
         let backend = backend();
         for (position, expected) in [
             (500u64, BracketPosition::Before),
+            // The first transaction after a watermark starts where the watermark stands.
+            (600, BracketPosition::Inside),
             (700, BracketPosition::Inside),
+            (900, BracketPosition::After),
             (950, BracketPosition::After),
         ] {
             let event = event_at("binlog.000001", position, None);
@@ -578,7 +656,7 @@ mod gtid_bracket_tests {
                 expected,
                 "with no GTID sets the classification must match the ordinal test at {position}"
             );
-            assert_eq!(super::default_bracket(&event, &pos, &low, &high), expected,);
+            assert_eq!(super::ordinal_bracket(&pos, &low, &high), expected,);
         }
     }
 

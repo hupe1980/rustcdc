@@ -9,13 +9,15 @@
 //!
 //! For each chunk the driver:
 //! 1. Captures a **low watermark** position before the `SELECT`, with whatever the backend needs to
-//!    tell which transactions the `SELECT` cannot see.
+//!    tell which transactions the `SELECT` cannot see. It waits here while one of them has already
+//!    been delivered, and describes the table again after it.
 //! 2. Reads `chunk_size` rows using keyset pagination, outside any transaction.
 //! 3. Captures a **high watermark** position after the `SELECT`.
 //! 4. Keeps polling the live stream, recording the primary key of every event for the snapshotted
 //!    table that the `SELECT` could not have seen.
-//! 5. Once the stream advances past the high watermark, emits snapshot `Read` events only for chunk
-//!    rows whose primary key was **not** in that override set.
+//! 5. Once the stream advances past the high watermark, or has nothing to deliver, emits snapshot
+//!    `Read` events only for chunk rows whose primary key was **not** in that override set. An
+//!    event that arrives later follows the chunk and so still has the last word.
 //!
 //! The consumer sees one continuous, gap-free feed with snapshot rows interleaved. No long-held
 //! transaction is opened and the stream never pauses.
@@ -42,6 +44,15 @@
 //!   `xid` was invisible to the low watermark's snapshot — `xid >= xmax || xip.contains`.
 //! * **MySQL** captures `Executed_Gtid_Set`, which the server updates *after* the engine commit,
 //!   and takes the set difference between the two bounds.
+//!
+//! # Why a chunk waits for a transaction already delivered
+//!
+//! The same gap lets the stream hand over a transaction no new `SELECT` can see yet; a commit
+//! waiting for a synchronous standby stays there for as long as the standby takes. A chunk read
+//! then would hold the row's old image, and the newer event has already gone out, outside any
+//! bracket. So no chunk is read until every transaction delivered so far is visible. The driver
+//! knows only what it delivered itself: after a restart, a transaction delivered by the previous
+//! process and still invisible is not waited for.
 //!
 //! # Why events past the high watermark are held back
 //!
@@ -77,6 +88,17 @@ const EMIT_BATCH_SIZE: usize = 1_000;
 /// The caller's timeout governs the call as a whole, but a collect iteration must
 /// come back promptly enough to re-check the watermark against a quiet database.
 const COLLECT_POLL_CEILING_MS: u64 = 100;
+
+/// How long a chunk waits for a delivered transaction to become visible before it lets the
+/// stream continue, and how often it looks.
+///
+/// It waits without polling the stream: under load every poll delivers another transaction that
+/// is not visible yet, and the snapshot would never read a chunk.
+const VISIBILITY_WAIT_MS: u64 = 100;
+const VISIBILITY_POLL_MS: u64 = 5;
+
+/// Delivered transactions remembered before the visible ones are looked up and forgotten.
+const UNCONFIRMED_LIMIT: usize = 1_024;
 
 /// Where a live event sits relative to a chunk's watermark bracket.
 ///
@@ -172,13 +194,16 @@ pub trait IncrementalSnapshotBackend: Send + Sync {
     ///
     /// `None` when the catalog has no such table, and empty `pk_columns` when the table has no
     /// primary key. An error means the catalog could not be read, which says nothing about the
-    /// table: the driver drops an unfinished table from a resumed snapshot on the first two,
-    /// and never on an error.
+    /// table: the driver ends an unfinished table's snapshot on the first two, and never on an
+    /// error.
+    ///
+    /// Called when a table is configured or requested, and again before each chunk, so that a
+    /// chunk reads the columns the table has then.
     async fn describe_table(&mut self, table_ref: &str) -> Result<Option<SnapshotTable>>;
 
     /// The table's shape as the catalogue declares it now, in one catalogue query.
     ///
-    /// Called before each chunk. The driver stamps it on the chunk's rows only when the
+    /// Called before each chunk, with what `describe_table` just returned. The driver stamps it on the chunk's rows only when the
     /// chunk's column names match it; a type change between this read and the chunk's is
     /// not detected. The default describes nothing, and the rows carry no shape.
     async fn describe_shape(
@@ -211,6 +236,10 @@ pub trait IncrementalSnapshotBackend: Send + Sync {
     ///
     /// `None` for an event that carries no usable position; such an event is passed
     /// through but cannot participate in the override window.
+    ///
+    /// This and [`event_in_bracket`](Self::event_in_bracket) must depend on
+    /// [`Event::source`] and [`Event::transaction`] alone: the driver also asks about delivered
+    /// transactions, of which it keeps nothing else.
     fn position_of_event(&self, event: &Event) -> Option<Self::Position>;
 
     /// Render a position for logs. Defaults to the `Debug` form.
@@ -717,6 +746,11 @@ pub struct IncrementalSnapshotDriver<B: IncrementalSnapshotBackend> {
     /// already advanced past events the consumer has not been given. Persisting that
     /// position would skip them on restart.
     deferred: VecDeque<Event>,
+    /// One event, without its row, of each transaction handed over and not yet known to be
+    /// visible to a new read.
+    unconfirmed: Vec<Event>,
+    /// Length of `unconfirmed` at which visible transactions are dropped outside a chunk.
+    unconfirmed_limit: usize,
 }
 
 impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
@@ -858,6 +892,8 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
             generation: resume.as_ref().map_or(0, |state| state.generation),
             stopped,
             deferred: VecDeque::new(),
+            unconfirmed: Vec::new(),
+            unconfirmed_limit: UNCONFIRMED_LIMIT,
         })
     }
 
@@ -1083,17 +1119,139 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
         }
     }
 
+    /// Poll the live stream, remembering which transactions it handed over.
+    async fn poll_stream(&mut self, timeout_ms: u64) -> Result<Vec<Event>> {
+        // Before the poll, so that a failing query costs no events.
+        if self.unconfirmed.len() >= self.unconfirmed_limit {
+            let now = self.backend.current_position().await?;
+            self.forget_visible(&now);
+            self.unconfirmed_limit = UNCONFIRMED_LIMIT.max(2 * self.unconfirmed.len());
+        }
+        let events = self.inner.next_events(timeout_ms).await?;
+        for event in &events {
+            let known = event.transaction.as_ref().is_some_and(|transaction| {
+                self.unconfirmed
+                    .last()
+                    .and_then(|last| last.transaction.as_ref())
+                    .is_some_and(|last| last.tx_id == transaction.tx_id)
+            });
+            if !known {
+                self.unconfirmed.push(Event {
+                    before: BeforeImage::Unavailable,
+                    after: None,
+                    op: event.op,
+                    source: event.source.clone(),
+                    ts: event.ts,
+                    schema: None,
+                    table: String::new(),
+                    primary_key: None,
+                    snapshot: None,
+                    transaction: event.transaction.clone(),
+                    envelope_version: event.envelope_version,
+                    shape: None,
+                    unavailable_columns: Vec::new(),
+                });
+            }
+        }
+        Ok(events)
+    }
+
+    /// Forget the delivered transactions a read starting at `watermark` sees.
+    fn forget_visible(&mut self, watermark: &B::Position) {
+        let backend = &self.backend;
+        self.unconfirmed.retain(|event| {
+            backend.position_of_event(event).is_some_and(|position| {
+                backend.event_in_bracket(event, &position, watermark, watermark)
+                    != BracketPosition::Before
+            })
+        });
+    }
+
+    /// The low watermark, once every delivered transaction is visible to a read that starts now.
+    ///
+    /// `None` when one still is not after the wait.
+    async fn low_watermark(&mut self, timeout_ms: u64) -> Result<Option<B::Position>> {
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(timeout_ms.min(VISIBILITY_WAIT_MS));
+        loop {
+            let watermark = self.backend.current_position().await?;
+            self.forget_visible(&watermark);
+            if self.unconfirmed.is_empty() {
+                return Ok(Some(watermark));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::debug!(
+                    target: "rustcdc::source::incremental_snapshot",
+                    transactions = self.unconfirmed.len(),
+                    position = %self.unconfirmed[0].source.offset,
+                    "incremental snapshot: the next chunk waits for a delivered transaction the \
+                     source does not show to new reads yet, as while a commit waits for a \
+                     synchronous standby",
+                );
+                return Ok(None);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(VISIBILITY_POLL_MS)).await;
+        }
+    }
+
+    /// Describe a table again right before a chunk of it is read, keeping its row filter.
+    ///
+    /// The columns a chunk names must be the table's current ones: with the list the snapshot
+    /// started with, a column added since would be missing from every later row. `false` when the
+    /// table is gone or lost its key, and with it the rest of its snapshot.
+    async fn refresh_table(&mut self, table_idx: usize) -> Result<bool> {
+        let current = &self.tables[table_idx].spec;
+        let described = self.backend.describe_table(&current.qualified).await?;
+        let Some(mut spec) = described.filter(|spec| !spec.pk_columns.is_empty()) else {
+            tracing::warn!(
+                target: "rustcdc::source::incremental_snapshot",
+                table = %current.qualified,
+                "the table is gone, no longer visible to this user, or without a primary key; \
+                 its incremental snapshot ends here",
+            );
+            self.tables.remove(table_idx);
+            return Ok(false);
+        };
+        let current = &mut self.tables[table_idx];
+        if current.pk_cursor.is_some() && spec.pk_columns != current.spec.pk_columns {
+            return Err(Error::SourceError(format!(
+                "incremental snapshot: the primary key of '{}' changed from ({}) to ({}) while \
+                 its snapshot was running, so the snapshot cannot continue from its cursor. Stop \
+                 the snapshot and request the table again",
+                current.spec.qualified,
+                current.spec.pk_columns.join(", "),
+                spec.pk_columns.join(", "),
+            )));
+        }
+        // A failed describe costs this chunk its shape, not the chunk: a row without a shape is
+        // a stated outcome.
+        spec.shape = match self.backend.describe_shape(&spec).await {
+            Ok(shape) => shape,
+            Err(error) => {
+                tracing::warn!(
+                    target: "rustcdc::source::incremental_snapshot",
+                    table = %spec.qualified,
+                    error = %error,
+                    "incremental snapshot: could not describe the table; this chunk's rows \
+                     carry no shape",
+                );
+                None
+            }
+        };
+        let current = &mut self.tables[table_idx].spec;
+        spec.condition = current.condition.take();
+        *current = spec;
+        Ok(true)
+    }
+
     /// Fetch the next chunk and enter `ChunkCollect`, or complete the table.
     ///
-    /// A no-op while paused: the phase stays on `ChunkPrepare` so `drive` falls through to
-    /// the live stream, and resuming picks up exactly here.
-    async fn drive_chunk_prepare(&mut self) -> Result<()> {
+    /// `false` when the chunk has to wait for a delivered transaction to become visible: the
+    /// phase stays, and the caller lets the stream continue.
+    async fn drive_chunk_prepare(&mut self, timeout_ms: u64) -> Result<bool> {
         let Phase::ChunkPrepare { table_idx } = self.phase else {
-            return Ok(());
+            return Ok(true);
         };
-        if self.paused {
-            return Ok(());
-        }
 
         // Prefer the table the phase names — chunking one table to completion keeps its
         // keyset scan sequential — but fall back to a global scan so nothing is stranded.
@@ -1103,42 +1261,27 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
                 Some(idx) => idx,
                 None => {
                     self.phase = Phase::Done;
-                    return Ok(());
+                    return Ok(true);
                 }
             },
         };
 
-        // Watermarks bracket the read: any event between them may have superseded a
-        // row the read returned.
-        //
-        // The three calls below are ordered, and the order is what makes the bracket sound
-        // rather than merely plausible. The low watermark must be observed *before* the chunk
-        // read and the high one *after* it, because each carries the visibility evidence
-        // `event_in_bracket` tests against — PostgreSQL's transaction snapshot, MySQL's
-        // executed-GTID set — and evidence captured on the wrong side of the read answers a
-        // question about the wrong moment. See `IncrementalSnapshotBackend::event_in_bracket`
-        // for the commit-visibility race this closes.
-        // A failed describe costs this chunk its shape, not the chunk: nothing has been read
-        // yet, and a row without a shape is a stated outcome.
-        let described = match self
-            .backend
-            .describe_shape(&self.tables[table_idx].spec)
-            .await
-        {
-            Ok(shape) => shape,
-            Err(error) => {
-                tracing::warn!(
-                    target: "rustcdc::source::incremental_snapshot",
-                    table = %self.tables[table_idx].spec.qualified,
-                    error = %error,
-                    "incremental snapshot: could not describe the table; this chunk's rows \
-                     carry no shape",
-                );
-                None
-            }
+        // Watermarks bracket the read: any event between them may have superseded a row the read
+        // returned. The order is what makes the bracket sound: the low watermark carries the
+        // visibility evidence `event_in_bracket` tests against, and evidence captured after the
+        // read answers a question about the wrong moment.
+        let Some(low_watermark) = self.low_watermark(timeout_ms).await? else {
+            return Ok(false);
         };
-        self.tables[table_idx].spec.shape = described;
-        let low_watermark = self.backend.current_position().await?;
+        // After the low watermark: a schema change the chunk does not show is then in the
+        // bracket or behind it, and its own event follows.
+        if !self.refresh_table(table_idx).await? {
+            self.phase = match self.next_incomplete_table() {
+                Some(table_idx) => Phase::ChunkPrepare { table_idx },
+                None => Phase::Done,
+            };
+            return Ok(true);
+        }
         let rows = {
             let spec = self.tables[table_idx].spec.clone();
             let cursor = self.tables[table_idx].pk_cursor.clone();
@@ -1161,7 +1304,7 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
                 Some(idx) => Phase::ChunkPrepare { table_idx: idx },
                 None => Phase::Done,
             };
-            return Ok(());
+            return Ok(true);
         }
 
         // Held back, not applied: see `Phase::ChunkEmit::next_cursor`. The fetch above
@@ -1213,7 +1356,7 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
             superseded: HashSet::new(),
             next_cursor,
         };
-        Ok(())
+        Ok(true)
     }
 
     /// Apply an event the chunk read could not have seen to the buffered chunk.
@@ -1325,7 +1468,7 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
                     if !self.deferred.is_empty() {
                         return Ok(self.drain_deferred());
                     }
-                    return self.inner.next_events(timeout_ms).await;
+                    return self.poll_stream(timeout_ms).await;
                 }
 
                 Phase::ChunkEmit {
@@ -1355,20 +1498,19 @@ impl<B: IncrementalSnapshotBackend> IncrementalSnapshotDriver<B> {
                     }
                     // Paused: hold the phase and behave as a pass-through, so the live
                     // stream keeps flowing and resuming picks up at exactly this chunk.
-                    // Falling through to `drive_chunk_prepare` would spin, because it
-                    // returns without changing phase.
                     if self.paused {
-                        return self.inner.next_events(timeout_ms).await;
+                        return self.poll_stream(timeout_ms).await;
                     }
-                    self.drive_chunk_prepare().await?
+                    if !self.drive_chunk_prepare(timeout_ms).await? {
+                        return self.poll_stream(timeout_ms).await;
+                    }
                 }
 
                 Phase::ChunkCollect { .. } => {
                     // Bounded so a quiet database still lets us re-check the
                     // watermark rather than blocking for the caller's full timeout.
                     let mut stream_events = self
-                        .inner
-                        .next_events(timeout_ms.min(COLLECT_POLL_CEILING_MS))
+                        .poll_stream(timeout_ms.min(COLLECT_POLL_CEILING_MS))
                         .await?;
 
                     let Phase::ChunkCollect {
@@ -1578,6 +1720,10 @@ impl<B: IncrementalSnapshotBackend + 'static> StreamHandle for IncrementalSnapsh
         self.inner.confirm_lsn(lsn).await
     }
 
+    fn confirms_at_once(&self) -> bool {
+        self.inner.confirms_at_once()
+    }
+
     // The slot belongs to the inner stream; without these the slot signals vanish for the
     // whole of an incremental snapshot, which is when a backlog is most likely to build.
     fn replication_slot_lag_bytes(&self) -> Option<u64> {
@@ -1752,7 +1898,7 @@ mod tests {
         /// Every chunk read, recorded so a test can assert on pagination.
         reads: Arc<Mutex<Vec<Option<Vec<serde_json::Value>>>>>,
         /// Transactions reported as still in flight when the chunk is read.
-        in_flight: HashSet<u64>,
+        pub(super) in_flight: HashSet<u64>,
         /// What each `describe_shape` call answers, in order; `None` once exhausted.
         described: Arc<Mutex<VecDeque<Option<Arc<crate::RowShape>>>>>,
         /// What `describe_table` resolves every reference to.
@@ -3146,6 +3292,55 @@ mod commit_visibility_tests {
         assert!(
             snapshot_ids.contains(&2),
             "row 2 was untouched and must still be snapshotted: {snapshot_ids:?}"
+        );
+    }
+
+    /// A transaction can be delivered before a new read sees it, and its event is then outside
+    /// every later bracket: a chunk read now would put the row's old image after it.
+    #[tokio::test]
+    async fn no_chunk_is_read_while_a_delivered_transaction_is_invisible() {
+        let mut event = stream_event_at("users", 2, 90);
+        event.transaction = Some(crate::core::TransactionMetadata::new(4242, 0, None));
+        let (mut driver, reads) = driver_with_in_flight(
+            vec![json!({ "id": 1 }), json!({ "id": 2 })],
+            vec![vec![event]],
+            10,
+            1,
+            HashSet::from([4242]),
+        )
+        .await;
+
+        drain(&mut driver).await;
+        assert_eq!(
+            reads.lock().unwrap().len(),
+            1,
+            "only the chunk read before the delivery"
+        );
+
+        driver.backend.in_flight.clear();
+        let emitted = drain(&mut driver).await;
+        assert_eq!(emitted.len(), 1, "the second chunk follows: {emitted:?}");
+    }
+
+    /// A chunk reads the columns the table has when it is read.
+    #[tokio::test]
+    async fn a_table_is_described_again_before_each_chunk() {
+        let rows = vec![json!({ "id": 1 }), json!({ "id": 2 }), json!({ "id": 3 })];
+        let (mut driver, _) = driver_with(rows, vec![], 0, 1).await;
+        driver.tables[0].spec.condition = Some("id > 0".into());
+        driver.next_events(10).await.expect("first chunk");
+
+        driver.backend.spec.columns.push("added".into());
+        driver.next_events(10).await.expect("second chunk");
+        let spec = &driver.tables[0].spec;
+        assert_eq!(spec.columns, ["id", "added"]);
+        assert_eq!(spec.condition.as_deref(), Some("id > 0"));
+
+        driver.backend.spec.pk_columns = vec!["other".into()];
+        let error = driver.next_events(10).await.expect_err("the key changed");
+        assert!(
+            error.to_string().contains("request the table again"),
+            "{error}"
         );
     }
 

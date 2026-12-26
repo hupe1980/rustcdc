@@ -14,16 +14,21 @@ use super::{SnowflakeQueryExecutor, SnowflakeSourceConfig, mapping::events_from_
 
 /// Reads consecutive `CHANGES` windows and emits canonical events.
 ///
-/// The window is the whole design. Each poll fixes an upper bound from the **server's**
-/// clock, reads `(committed_end, upper]` for every selected table, and leaves the offset
-/// where it was until the runtime's commit barrier says the sink has the events. A crash
-/// re-reads the window: at-least-once, the same contract as every other connector here.
+/// A window's end is its start plus a fixed width, and it is read once the **server's** clock
+/// has passed that end. The end must not depend on when the window is read: `CHANGES` nets a
+/// window, so after a crash a wider one would hide the delete of a row the sink already has.
+/// Catching up after an outage therefore reads window after window, without waiting.
 #[derive(Debug)]
 pub struct SnowflakeStreamHandle {
     config: SnowflakeSourceConfig,
     executor: std::sync::Arc<dyn SnowflakeQueryExecutor>,
     /// Exclusive lower bound of the next window — the last window end handed to the caller.
     position_nanos: u64,
+    /// Width of the next window. The configured width takes over after a window with events,
+    /// whose checkpoint records it before the next window can be delivered.
+    window_nanos: u64,
+    /// The last server time read. A window that ends by then needs no new one.
+    server_nanos: u64,
     tables: Vec<String>,
     /// Events handed to the caller since this handle opened.
     ///
@@ -32,7 +37,7 @@ pub struct SnowflakeStreamHandle {
     /// stream that had already committed anything — turning an orderly stop into a
     /// checkpoint error. Every other connector here carries the same counter.
     events_polled: u64,
-    /// When the next window may open; see [`SnowflakeSourceConfig::poll_interval_ms`].
+    /// When the next window is over by the local clock, so a poll before then asks nothing.
     next_poll: Option<Instant>,
 }
 
@@ -66,12 +71,13 @@ impl WindowPlace {
         })
     }
 
-    /// Where a stream resumes once every event through this one is delivered.
-    fn resume_nanos(&self) -> u64 {
+    /// Start and width of the next window to read once every event through this one is
+    /// delivered.
+    fn resume(&self, configured_width: u64) -> (u64, u64) {
         if self.index + 1 == self.count {
-            self.to
+            (self.to, configured_width)
         } else {
-            self.from
+            (self.from, self.to.saturating_sub(self.from))
         }
     }
 }
@@ -81,6 +87,7 @@ impl SnowflakeStreamHandle {
         config: SnowflakeSourceConfig,
         executor: std::sync::Arc<dyn SnowflakeQueryExecutor>,
         start_nanos: u64,
+        window_nanos: u64,
     ) -> Result<Self> {
         let tables = config.selected_tables();
         if tables.is_empty() {
@@ -95,6 +102,8 @@ impl SnowflakeStreamHandle {
             config,
             executor,
             position_nanos: start_nanos,
+            window_nanos,
+            server_nanos: 0,
             tables,
             events_polled: 0,
             next_poll: None,
@@ -127,9 +136,10 @@ impl SnowflakeStreamHandle {
         })
     }
 
-    fn offset(&self, nanos: u64) -> SnowflakeOffset {
+    fn offset(&self, start_nanos: u64, window_nanos: u64) -> SnowflakeOffset {
         SnowflakeOffset::new(
-            nanos,
+            start_nanos,
+            window_nanos,
             self.config.database.clone(),
             self.config.schema.clone(),
         )
@@ -138,22 +148,26 @@ impl SnowflakeStreamHandle {
 
 #[async_trait]
 impl StreamHandle for SnowflakeStreamHandle {
+    fn confirms_at_once(&self) -> bool {
+        true
+    }
+
     async fn next_events(&mut self, timeout_ms: u64) -> Result<Vec<Event>> {
-        if let Some(due) = self.next_poll {
-            let give_up = Instant::now() + Duration::from_millis(timeout_ms);
-            tokio::time::sleep_until(due.min(give_up).into()).await;
-            if due > give_up {
+        let upper = self.position_nanos.saturating_add(self.window_nanos);
+        if self.server_nanos < upper {
+            if let Some(due) = self.next_poll {
+                let give_up = Instant::now() + Duration::from_millis(timeout_ms);
+                tokio::time::sleep_until(due.min(give_up).into()).await;
+                if due > give_up {
+                    return Ok(Vec::new());
+                }
+            }
+            self.server_nanos = Self::server_now_nanos(self.executor.as_ref()).await?;
+            if self.server_nanos < upper {
+                let remaining = Duration::from_nanos(upper - self.server_nanos);
+                self.next_poll = Some(Instant::now() + remaining);
                 return Ok(Vec::new());
             }
-        }
-        let upper = Self::server_now_nanos(self.executor.as_ref()).await?;
-
-        // A clock that has not advanced past the last window is not an error — two polls
-        // inside the same nanosecond are possible on a fast loop, and an empty window is
-        // the correct answer. Going *backwards* is: the offset would rewind and the same
-        // changes would be re-read forever.
-        if upper <= self.position_nanos {
-            return Ok(Vec::new());
         }
 
         let mut events = Vec::new();
@@ -209,24 +223,36 @@ impl StreamHandle for SnowflakeStreamHandle {
             .to_string();
         }
         self.position_nanos = upper;
-        self.next_poll = Some(Instant::now() + Duration::from_millis(self.config.poll_interval_ms));
+        if count > 0 {
+            self.window_nanos = self.config.window_nanos();
+        }
+        let remaining = upper
+            .saturating_add(self.window_nanos)
+            .saturating_sub(self.server_nanos);
+        self.next_poll = Some(Instant::now() + Duration::from_nanos(remaining));
         self.events_polled = self.events_polled.saturating_add(events.len() as u64);
         Ok(events)
     }
 
     async fn save_position(&self, checkpoint: &mut dyn Checkpoint) -> Result<()> {
         checkpoint
-            .save(&self.offset(self.position_nanos), self.events_polled)
+            .save(
+                &self.offset(self.position_nanos, self.window_nanos),
+                self.events_polled,
+            )
             .await
     }
 
     fn position_offset(&self) -> Option<Box<dyn Offset>> {
-        Some(Box::new(self.offset(self.position_nanos)))
+        Some(Box::new(
+            self.offset(self.position_nanos, self.window_nanos),
+        ))
     }
 
     fn resume_offset_for(&self, event: &Event) -> Option<String> {
         let place = WindowPlace::parse(&event.source.offset)?;
-        let encoded = self.offset(place.resume_nanos()).encode().ok()?;
+        let (start, width) = place.resume(self.config.window_nanos());
+        let encoded = self.offset(start, width).encode().ok()?;
         String::from_utf8(encoded).ok()
     }
 
@@ -238,8 +264,12 @@ impl StreamHandle for SnowflakeStreamHandle {
     }
 }
 
-/// Which of the configured tables this stream reads, after the include/exclude lists.
 impl SnowflakeSourceConfig {
+    pub(super) fn window_nanos(&self) -> u64 {
+        self.poll_interval_ms.saturating_mul(1_000_000)
+    }
+
+    /// Which of the configured tables this stream reads, after the include/exclude lists.
     pub(super) fn selected_tables(&self) -> Vec<String> {
         self.tables
             .iter()

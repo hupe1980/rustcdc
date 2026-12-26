@@ -1,6 +1,5 @@
 use crate::runtime::event_loop::{RuntimeLoopConfig, execute_event_loop};
 use crate::runtime::lifecycle::finalize_runtime_shutdown;
-use crate::runtime::reconciliation::{CheckpointTxnReconciler, RecoveredMarkerInfo};
 use rustcdc::core::{
     CdcRuntime, ConnectionRetryPolicy, IdempotencyOptions, PostCommitSourceConfirmPolicy,
     RuntimeConfig, RuntimeOptions, TransactionBoundaryPolicy, TransformErrorPolicy,
@@ -10,8 +9,8 @@ use std::path::Path;
 use crate::pipeline::transform;
 use crate::{
     admin::{self, AdminState, InstanceState},
-    cli::{CheckpointParityMode, RunArgs},
-    config::{self, AppConfig, schema::DeliveryContract},
+    cli::RunArgs,
+    config::{self, AppConfig},
     error::AppError,
 };
 use rustcdc::sink::SinkAdapter;
@@ -22,17 +21,14 @@ pub async fn execute(args: RunArgs, config_path: Option<&Path>) -> Result<(), Ap
     let mut app_config = config::load(config_path)?;
     config::apply_run_overrides(&mut app_config, args.state_dir, args.snapshot_tables)?;
 
-    run_pipeline(app_config, args.checkpoint_parity_mode).await
+    run_pipeline(app_config).await
 }
 
 const QUEUE_DEPTH_P95_WINDOW_SAMPLES: usize = 4096;
 
-async fn run_pipeline(
-    app_config: AppConfig,
-    checkpoint_parity_mode: CheckpointParityMode,
-) -> Result<(), AppError> {
+async fn run_pipeline(app_config: AppConfig) -> Result<(), AppError> {
     ensure_state_layout(&app_config)?;
-    let _state_lock = StateDirLock::acquire(&app_config.state.offset.dir)?;
+    let _state_lock = crate::state::file_lock::StateDirLock::acquire(&app_config.state.offset.dir)?;
 
     // ── Primary-node guard ────────────────────────────────────────────────
     // Fail fast with actionable guidance when the source is a read replica.
@@ -59,21 +55,6 @@ async fn run_pipeline(
     }
 
     let admin_state = AdminState::new(&app_config).await?;
-    let recovered_marker = if let Some(recovery) =
-        CheckpointTxnReconciler::recover_unresolved_marker(&app_config.state.offset.dir)?
-    {
-        tracing::warn!(
-            "checkpoint-transaction reconciliation marker was recovered during startup; {}",
-            recovery.detail
-        );
-        admin_state
-            .record_reconciliation_recovery(recovery.parse_ok, &recovery.detail)
-            .await;
-        Some(recovery)
-    } else {
-        None
-    };
-
     let mut admin_exit_rx = None;
 
     // ── Admin server ──────────────────────────────────────────────────────
@@ -118,21 +99,44 @@ async fn run_pipeline(
         ))
         .with_lineage(admin_state.lineage().cloned());
 
-    // ── Backend dispatch ──────────────────────────────────────────────────
+    // Before the state is taken and the source starts: a target that cannot be reached is found
+    // now, not by the first event that needs it.
+    let dlq = crate::dlq::DeadLetterQueue::build(&app_config.dlq)
+        .await?
+        .map(tokio::sync::Mutex::new);
+    if let Some(queue) = dlq.as_ref() {
+        tracing::info!(
+            target = queue.lock().await.target_name(),
+            "dead-letter quarantine enabled: permanently undeliverable events will be recorded \
+             and the pipeline will advance past them"
+        );
+    }
+
     let state =
         crate::state::build(&app_config.state, transaction_handle, durable_checkpoint).await?;
-    run_with_runtime_state(
+    let state_lease = state.state_lease.clone();
+    let outcome = run_with_runtime_state(
         app_config,
-        admin_state,
+        &admin_state,
         &transform_pipeline,
         &mut sink,
         &mut admin_exit_rx,
-        recovered_marker.clone(),
         state,
         &sink_metrics,
-        checkpoint_parity_mode,
+        dlq.as_ref(),
     )
-    .await
+    .await;
+
+    // Stop the admin background workers before the lease is released: they change the state the
+    // shutdown counters were just written to, and the signal ingress can still enqueue work.
+    admin_state.shutdown_workers().await;
+
+    // Last, once nothing can write a checkpoint any more, and however the run ended. Without it
+    // the next start is refused until the lease expires.
+    if let Some(lease) = state_lease {
+        lease.release().await;
+    }
+    outcome
 }
 
 /// The runtime's options, as the configuration asks for them.
@@ -166,9 +170,7 @@ fn runtime_options(app_config: &AppConfig) -> Result<RuntimeOptions, AppError> {
             }
         })
         .with_event_validation(app_config.runtime.validate_events)
-        // The runtime's own byte guard, so an oversized event is refused where it is
-        // produced. cdc-server also checks at encode time, which is the later of the
-        // two and cannot stop the event from being buffered first.
+        // Bounds the bytes of a batch. A single event is measured by the sink, encoded.
         .with_max_event_bytes(app_config.runtime.max_event_bytes)
         .with_sink_close_timeout_ms(
             (app_config.runtime.sink_close_timeout_ms > 0)
@@ -233,25 +235,20 @@ fn runtime_options(app_config: &AppConfig) -> Result<RuntimeOptions, AppError> {
 #[allow(clippy::too_many_arguments)] // internal wiring of long-lived pipeline components
 async fn run_with_runtime_state(
     app_config: AppConfig,
-    admin_state: AdminState,
+    admin_state: &AdminState,
     transform_pipeline: &transform::TransformPipeline,
     sink: &mut crate::pipeline::router::TableRouter,
     admin_exit_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
-    recovered_marker: Option<RecoveredMarkerInfo>,
     state: crate::state::RuntimeState,
     sink_metrics: &crate::sink::SinkMetricsRegistry,
-    checkpoint_parity_mode: CheckpointParityMode,
+    dlq: Option<&tokio::sync::Mutex<crate::dlq::DeadLetterQueue>>,
 ) -> Result<(), AppError> {
     let crate::state::RuntimeState {
         checkpoint,
         schema_history,
         checkpoint_age_source,
-        state_lease,
+        state_lease: _,
     } = state;
-
-    if let Some(recovery) = recovered_marker.as_ref() {
-        record_post_recovery_checkpoint_proof(&admin_state, &checkpoint_age_source, recovery).await;
-    }
     admin_state.attach_checkpoint_age_source(checkpoint_age_source.clone());
 
     let source_config = config::resolve_runtime_source_config(&app_config)?;
@@ -280,17 +277,12 @@ async fn run_with_runtime_state(
 
     let mut runtime = CdcRuntime::new(runtime_config)?;
 
-    // Verify sink reachability before marking the instance as running so that
-    // the readiness probe is only set to true after confirming connectivity.
+    // Before the source is touched: a sink that cannot be reached must not cost it a slot.
     if let Err(e) = crate::pipeline::router::preflight_check(sink).await {
         admin_state.set_state(InstanceState::Error).await;
         return Err(e);
     }
 
-    admin_state.set_state(InstanceState::Running).await;
-    if let Some(lineage) = admin_state.lineage() {
-        lineage.start();
-    }
     let sink_name = sink.name().to_string();
     let requested_delivery_contract = app_config.delivery_contract.as_label().to_string();
     let sink_delivery_guarantee = sink.delivery_guarantee().as_label().to_string();
@@ -298,25 +290,9 @@ async fn run_with_runtime_state(
     let sink_transactional_checkpoint_barrier_capable =
         sink.transactional_checkpoint_barrier_capable();
 
-    // Enforce the parity-mode contract at startup so the operator gets an
-    // explicit error rather than a silently-degraded effectively_once guarantee.
-    crate::runtime::batch::validate_parity_contract(
-        checkpoint_parity_mode,
-        sink,
-        app_config.delivery_contract,
-    )?;
     let delivery_contract_satisfied = app_config.delivery_contract.is_satisfied_by(
         sink.delivery_guarantee(),
         sink_transactional_checkpoint_barrier_capable,
-    );
-    let checkpoint_txn_reconciliation_enabled = app_config.delivery_contract
-        == DeliveryContract::EffectivelyOnce
-        && sink_transactional_checkpoint_barrier_capable;
-    let mut checkpoint_txn_reconciler = CheckpointTxnReconciler::new(
-        app_config.state.offset.dir.clone(),
-        checkpoint_txn_reconciliation_enabled,
-        sink_name.clone(),
-        requested_delivery_contract.clone(),
     );
 
     // ── Runtime control surface ───────────────────────────────────────────
@@ -353,7 +329,7 @@ async fn run_with_runtime_state(
         );
         start_or_park(
             &mut runtime,
-            &admin_state,
+            admin_state,
             admin_exit_rx,
             metrics_accumulator,
             &mut shutdown_signals,
@@ -373,29 +349,15 @@ async fn run_with_runtime_state(
             // We use poll_event_batch() instead of event_batches() so we can call
             // commit_ack / stop / admin snapshot in the same loop body
             // without a persistent mutable borrow of `runtime`.
-            // Built before the loop so a misconfigured dead-letter target fails at startup
-            // rather than at the moment it is first needed — which is during an incident.
-            let dlq = crate::dlq::DeadLetterQueue::build(&app_config.dlq)
-                .await?
-                .map(tokio::sync::Mutex::new);
-            if let Some(queue) = dlq.as_ref() {
-                tracing::info!(
-                    target = queue.lock().await.target_name(),
-                    "dead-letter quarantine enabled: permanently undeliverable events will be \
-                 recorded and the pipeline will advance past them"
-                );
-            }
-
             execute_event_loop(
                 &mut runtime,
                 sink,
                 transform_pipeline,
-                &admin_state,
+                admin_state,
                 admin_exit_rx,
                 &checkpoint_age_source,
-                &mut checkpoint_txn_reconciler,
                 sink_metrics,
-                dlq.as_ref(),
+                dlq,
                 RuntimeLoopConfig {
                     prepare_parallelism: app_config.runtime.prepare_parallelism,
                     sink_flush_interval_events: app_config.runtime.sink_flush_interval_events,
@@ -445,27 +407,16 @@ async fn run_with_runtime_state(
     // so — the rule looks configured and does nothing.
     transform_pipeline.report_unmatched_rules();
 
-    let shutdown = finalize_runtime_shutdown(&mut runtime, sink, &admin_state, loop_outcome).await;
+    finalize_runtime_shutdown(&mut runtime, sink, admin_state, loop_outcome).await
+}
 
-    // Stop the admin background workers before the lease is released. The signal-action
-    // worker mutates the same `AdminStateData` the shutdown counters above were just
-    // written to, and the signal ingress workers can still enqueue work; leaving either
-    // running past this point makes the exit-time state a race rather than a report.
-    admin_state.shutdown_workers().await;
-
-    // Release the remote state lease last, once nothing can write a checkpoint any
-    // more. Doing it earlier would open a window where a successor could acquire the
-    // lease while this process still had a durability path open.
-    //
-    // This is best-effort by design — the TTL is what makes the lease correct, and this
-    // only spares a successor from waiting it out. That matters in practice: with
-    // `strategy: Recreate` the replacement pod starts the moment this one exits, and
-    // without the release it would sit refusing to start for a full lease TTL.
-    if let Some(lease) = state_lease {
-        lease.release().await;
+/// Report the pipeline as running, now that the source has answered. Readiness follows this
+/// state, and a rollout must not go on over a pipeline that never connected.
+async fn report_running(admin_state: &AdminState) {
+    admin_state.set_state(InstanceState::Running).await;
+    if let Some(lineage) = admin_state.lineage() {
+        lineage.start();
     }
-
-    shutdown
 }
 
 /// Start the runtime, or park when the source has invalidated the replication slot.
@@ -495,8 +446,12 @@ pub(crate) async fn start_or_park(
         started = runtime.start() => started,
     };
     match started {
-        Ok(()) => Ok(None),
+        Ok(()) => {
+            report_running(admin_state).await;
+            Ok(None)
+        }
         Err(error) if crate::runtime::park::is_lost_source_position(&error) => {
+            report_running(admin_state).await;
             let recoverable = crate::runtime::recovery::RecoverableErrorState::new(0);
             Ok(Some(
                 crate::runtime::park::park_on_lost_source_position(
@@ -515,89 +470,9 @@ pub(crate) async fn start_or_park(
     }
 }
 
-async fn record_post_recovery_checkpoint_proof(
-    admin_state: &AdminState,
-    checkpoint_age_source: &crate::state::CheckpointAgeSource,
-    recovery: &RecoveredMarkerInfo,
-) {
-    let backend_name = checkpoint_age_source.backend_name();
-    let checkpoint_age_seconds = checkpoint_age_source.checkpoint_age_seconds().await;
-    let (proof_ok, proof_detail) = match checkpoint_age_seconds {
-        Some(age) => (
-            true,
-            format!(
-                "post-recovery checkpoint proof passed: backend={backend_name}, checkpoint_age_seconds={age:.3}, marker_parse_ok={}, marker_detail={}",
-                recovery.parse_ok, recovery.detail
-            ),
-        ),
-        None => (
-            false,
-            format!(
-                "post-recovery checkpoint proof incomplete: backend={backend_name}, checkpoint_age_seconds=unavailable, marker_parse_ok={}, marker_detail={}",
-                recovery.parse_ok, recovery.detail
-            ),
-        ),
-    };
-
-    if proof_ok {
-        tracing::info!("{proof_detail}");
-    } else {
-        tracing::warn!("{proof_detail}");
-    }
-
-    admin_state
-        .record_reconciliation_recovery_proof(proof_ok, &proof_detail)
-        .await;
-}
-
 fn ensure_state_layout(app_config: &AppConfig) -> Result<(), AppError> {
     std::fs::create_dir_all(&app_config.state.offset.dir)?;
     Ok(())
-}
-
-// ── Advisory lock on the state directory ─────────────────────────────────────
-// Refuses a second rustcdc process against the same state directory on this host, for
-// every state backend. The lock is the kernel's: released when this process exits, however
-// it exits, so it needs no PID check and no external program to tell a crash from a live
-// process.
-struct StateDirLock {
-    _lock: Option<crate::state::file_lock::HeldLock>,
-}
-
-impl StateDirLock {
-    const LOCK_FILE: &'static str = ".cdc-server.lock";
-
-    fn acquire(state_dir: &Path) -> Result<Self, AppError> {
-        use std::io::Write as _;
-
-        let lock_path = state_dir.join(Self::LOCK_FILE);
-        match crate::state::file_lock::try_lock(&lock_path)? {
-            crate::state::file_lock::TryLock::Held(mut lock) => {
-                // For an operator reading the file; nothing decides on it. The file is not
-                // removed on exit: the lock dies with the process, and deleting a lock file
-                // races a successor that opened the old one.
-                let _ = lock.file().set_len(0);
-                let _ = writeln!(lock.file(), "{}", std::process::id());
-                tracing::debug!(path = %lock_path.display(), "acquired state-dir lock");
-                Ok(Self { _lock: Some(lock) })
-            }
-            crate::state::file_lock::TryLock::Busy => Err(AppError::Other(format!(
-                "another rustcdc process is already running against state directory '{}' \
-                 (it holds the lock on '{}').",
-                state_dir.display(),
-                lock_path.display(),
-            ))),
-            crate::state::file_lock::TryLock::Unsupported(error) => {
-                tracing::warn!(
-                    error = %error,
-                    path = %lock_path.display(),
-                    "the filesystem refused an advisory lock on the state directory; a \
-                     second process on this host is not refused by it"
-                );
-                Ok(Self { _lock: None })
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -674,7 +549,7 @@ dir = "{}"
         .expect("write config");
         let config = crate::config::load(&config_path).expect("config loads");
 
-        let error = super::run_pipeline(config, super::CheckpointParityMode::Auto)
+        let error = super::run_pipeline(config)
             .await
             .expect_err("no topic exists");
         assert!(error.to_string().contains("not found"), "{error}");

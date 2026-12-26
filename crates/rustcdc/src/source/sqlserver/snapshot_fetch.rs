@@ -65,7 +65,7 @@ impl SqlServerSnapshotRowFetcher for LiveSqlServerSnapshotRowFetcher {
         let sql = build_snapshot_fetch_sql(
             &table_ref,
             &table.keys,
-            &table.column_names,
+            &table.projection,
             cursor.is_some(),
             None,
         );
@@ -120,7 +120,7 @@ impl SqlServerSnapshotRowFetcher for LiveSqlServerSnapshotRowFetcher {
                         table.schema, table.table
                     ))
                 })?;
-            let parsed_row = decode_row_json(&row_json, &table.column_names).map_err(|error| {
+            let parsed_row = decode_row_json(&row_json, &table.projection).map_err(|error| {
                 Error::SerializationError(format!(
                     "sqlserver snapshot JSON parse failed for table '{}.{}': {error}",
                     table.schema, table.table

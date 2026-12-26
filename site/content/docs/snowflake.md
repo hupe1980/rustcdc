@@ -49,6 +49,7 @@ impl SnowflakeQueryExecutor for RestExecutor {
 
 - **Return every value as Snowflake's text**, and `None` for `NULL`. See
   [the value contract](@/docs/api.md#column-values-are-text-on-every-connector-and-every-path).
+  The SQL REST API writes a `DATE` as days since 1970 and a timestamp as seconds, and events carry them so.
 - **Keep all rows and columns, in order.**
 - **Keep the server's error message.** rustcdc reads it to tell lost time travel, which is terminal, from a
   passing failure.
@@ -91,8 +92,8 @@ have neither. Every field is in the
 
 ## How does a poll read changes?
 
-It asks Snowflake for its current time, then reads every table's changes from the last position up to that
-time:
+Time is cut into windows of `poll_interval_ms`. Once Snowflake's clock has passed a window's end, rustcdc
+reads every table's changes in it:
 
 ```sql
 SELECT * FROM "ANALYTICS"."PUBLIC"."ORDERS"
@@ -101,19 +102,24 @@ AT(TIMESTAMP => TO_TIMESTAMP_LTZ(1754902800000000000, 9))
 END(TIMESTAMP => TO_TIMESTAMP_LTZ(1754902860000000000, 9));
 ```
 
-The checkpoint moves to a window's end once all its events are acknowledged. After a crash inside a window,
-the whole window is read again. An event's `source.offset` is `{start}-{end}:{index}/{count}`, with the
+The checkpoint moves to a window's end once all its events are acknowledged. After a crash, the same window is
+read again with the same bounds: a wider one would report the net effect of more time, and hide the delete of
+a row you already have. An event's `source.offset` is `{start}-{end}:{index}/{count}`, with the
 bounds in epoch nanoseconds.
 
-`poll_interval_ms` (30 000 by default) is the shortest time between two windows. Each poll runs a query per
-table and keeps the warehouse awake, so a short interval costs more.
+`poll_interval_ms` is 30 000 by default. Each window runs a query per table and keeps the warehouse awake, so
+a short interval costs more. A changed value takes effect after the first window that has events.
+
+*Limit:* after an outage, the missed windows are read one after the other. An hour at the default is 120
+queries per table.
 
 ### Snapshot and handoff
 
 The initial load reads each table in key order at one point in time, and the stream continues from the same
 point, so rows are neither missed nor repeated between the two.
 
-- Every table needs an entry in `primary_keys`. Without one it can be streamed, but not snapshotted.
+- Every table needs an entry in `primary_keys`, of `NUMBER` or text columns. Without one it can be streamed,
+  but not snapshotted.
 - An interrupted snapshot resumes after the last delivered row. The database, schema and tables must be the
   same.
 - *Limit:* a snapshot that runs longer than the tables' retention stops with an unrecoverable error.
@@ -126,11 +132,12 @@ point, so rows are neither missed nor repeated between the two.
 |---|---|
 | Transactions | `Event::transaction` is always `None` |
 | Intermediate versions | One event per row and window. A row inserted and deleted within a window gives none |
-| Order within a window | None from the source. Events are sorted by `METADATA$ROW_ID` |
+| Order within a window | None from the source. Each table's deletes come first, then its inserts and updates, so a key deleted and inserted again ends up present |
 | Truncate and schema changes | Not reported |
 | `shape` | Absent; values are text without declared types |
 
-An update arrives as one `Update` with both images, although Snowflake reports a delete and an insert.
+An update arrives as one `Update` with both images, although Snowflake reports a delete and an insert. An
+update that changes the declared key arrives as a `Delete` and an `Insert`.
 
 ## Why not Snowflake Streams?
 

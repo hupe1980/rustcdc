@@ -23,10 +23,9 @@ pub(super) async fn next_snapshot_chunk(
 
     while events.len() < requested && handle.current_table < handle.tables.len() {
         let table_index = handle.current_table;
-        let (live_query, cursor_position, primary_key_columns, schema_name, bare_table) = {
+        let (cursor_position, primary_key_columns, schema_name, bare_table) = {
             let table = &handle.tables[table_index];
             (
-                table.live_query,
                 table.snapshot.cursor_position.clone(),
                 table.primary_key_columns.clone(),
                 table.schema_name.clone(),
@@ -55,94 +54,49 @@ pub(super) async fn next_snapshot_chunk(
         let row_offset =
             |key: &str| offset_key.row_offset(&snapshot_id, &schema_name, &bare_table, key);
 
-        if live_query {
-            let rows = handle
-                .fetch_live_rows(table_index, cursor_position.as_deref(), remaining)
-                .await?;
-            if rows.is_empty() {
-                let table = &mut handle.tables[table_index];
-                table.snapshot.is_complete = true;
-                handle.current_table += 1;
-                continue;
-            }
-
-            for (cursor_json, row_json) in rows {
-                let cursor_text = serde_json::to_string(&cursor_json)?;
-                {
-                    let table = &mut handle.tables[table_index];
-                    table.snapshot.rows_processed += 1;
-                    table.snapshot.cursor_position = Some(cursor_text.clone());
-                }
-                handle.emitted_rows += 1;
-
-                let ts = now_millis();
-                events.push(Event {
-                    before: BeforeImage::Unavailable,
-                    after: Some(row_json),
-                    op: Operation::Read,
-                    source: SourceMetadata {
-                        source_name: handle.source_name.clone(),
-                        offset: row_offset(&cursor_text),
-                        timestamp: ts,
-                    },
-                    ts,
-                    schema: Some(schema_name.clone()),
-                    table: bare_table.clone(),
-                    primary_key: Some(primary_key_columns.clone()),
-                    snapshot: Some(SnapshotMetadata {
-                        snapshot_id: handle.snapshot.snapshot_id.clone(),
-                        chunk_index: handle.next_chunk_index,
-                        is_last_chunk: false,
-                    }),
-                    transaction: None,
-                    envelope_version: EVENT_ENVELOPE_VERSION,
-                    shape: table_shape.clone(),
-                    unavailable_columns: Vec::new(),
-                });
-            }
-        } else {
+        let rows = handle
+            .fetch_live_rows(table_index, cursor_position.as_deref(), remaining)
+            .await?;
+        if rows.is_empty() {
             let table = &mut handle.tables[table_index];
-            while events.len() < requested && table.next_row < table.rows.len() {
-                let cursor = serde_json::to_string(&serde_json::json!([table.next_row]))?;
+            table.snapshot.is_complete = true;
+            handle.current_table += 1;
+            continue;
+        }
+
+        for (cursor_json, row_json) in rows {
+            let cursor_text = serde_json::to_string(&cursor_json)?;
+            {
+                let table = &mut handle.tables[table_index];
                 table.snapshot.rows_processed += 1;
-                table.snapshot.cursor_position = Some(cursor.clone());
-
-                let row = table.rows[table.next_row].clone();
-                table.next_row += 1;
-                handle.emitted_rows += 1;
-                let ts = now_millis();
-
-                events.push(Event {
-                    before: BeforeImage::Unavailable,
-                    after: Some(row),
-                    op: Operation::Read,
-                    source: SourceMetadata {
-                        source_name: handle.source_name.clone(),
-                        offset: row_offset(&cursor),
-                        timestamp: ts,
-                    },
-                    ts,
-                    // Same identity as the live-query branch and the stream: schema and
-                    // bare table carried separately, never a joined string.
-                    schema: Some(table.schema_name.clone()),
-                    table: table.bare_table.clone(),
-                    primary_key: Some(table.primary_key_columns.clone()),
-                    snapshot: Some(SnapshotMetadata {
-                        snapshot_id: handle.snapshot.snapshot_id.clone(),
-                        chunk_index: handle.next_chunk_index,
-                        is_last_chunk: false,
-                    }),
-                    transaction: None,
-                    envelope_version: EVENT_ENVELOPE_VERSION,
-                    shape: table_shape.clone(),
-                    unavailable_columns: Vec::new(),
-                });
+                table.snapshot.cursor_position = Some(cursor_text.clone());
             }
+            handle.emitted_rows += 1;
 
-            if table.next_row >= table.rows.len() {
-                table.snapshot.is_complete = true;
-                handle.current_table += 1;
-            }
+            let ts = now_millis();
+            events.push(Event {
+                before: BeforeImage::Unavailable,
+                after: Some(row_json),
+                op: Operation::Read,
+                source: SourceMetadata {
+                    source_name: handle.source_name.clone(),
+                    offset: row_offset(&cursor_text),
+                    timestamp: ts,
+                },
+                ts,
+                schema: Some(schema_name.clone()),
+                table: bare_table.clone(),
+                primary_key: Some(primary_key_columns.clone()),
+                snapshot: Some(SnapshotMetadata {
+                    snapshot_id: handle.snapshot.snapshot_id.clone(),
+                    chunk_index: handle.next_chunk_index,
+                    is_last_chunk: false,
+                }),
+                transaction: None,
+                envelope_version: EVENT_ENVELOPE_VERSION,
+                shape: table_shape.clone(),
+                unavailable_columns: Vec::new(),
+            });
         }
     }
 

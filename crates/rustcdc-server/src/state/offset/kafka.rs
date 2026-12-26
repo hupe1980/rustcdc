@@ -11,9 +11,7 @@ use krafka::admin::{ConfigEntry, ConfigResource, DescribeConfigsOptions, Describ
 use krafka::consumer::CompactedTopicConsumer;
 use krafka::error::ErrorCode;
 use krafka::producer::TransactionalProducer;
-use rustcdc::checkpoint::{
-    Checkpoint, FileCheckpoint, GenericOffset, StoredCheckpointRecord, validate_checkpoint_progress,
-};
+use rustcdc::checkpoint::{Checkpoint, StoredCheckpointRecord, validate_checkpoint_progress};
 use rustcdc::core::Offset;
 use rustcdc::schema_history::{
     DDLEvent, FileSchemaHistory, SchemaHistory, SchemaHistoryRetention, TableSchema,
@@ -29,14 +27,11 @@ use crate::state::metrics;
 // Wire-format constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Kafka compacted-topic key for checkpoint records (v2 layout).
+/// Kafka compacted-topic key for checkpoint records.
 pub(crate) const KAFKA_STATE_KEY_CHECKPOINT: &[u8] = b"checkpoint";
 
-/// Kafka compacted-topic key for schema-history records (v2 layout).
+/// Kafka compacted-topic key for schema-history records.
 pub(crate) const KAFKA_STATE_KEY_SCHEMA_HISTORY: &[u8] = b"schema_history";
-
-/// Recognised during bootstrap detection only; never written by v2 code.
-const KAFKA_STATE_KEY_LEGACY_SNAPSHOT: &[u8] = b"state";
 
 const KAFKA_STATE_BOOTSTRAP_SOURCE_TYPE: &str = "__bootstrap_empty__";
 
@@ -299,13 +294,13 @@ impl KafkaTopicStateWriter {
         Ok(())
     }
 
-    pub(super) async fn restore_from_loaded(
+    async fn restore_from_loaded(
         &self,
-        checkpoint: Option<KafkaTopicCheckpointRecord>,
-        schema_history_bytes: Option<Vec<u8>>,
+        checkpoint: KafkaTopicCheckpointRecord,
+        schema_history_bytes: Vec<u8>,
     ) {
-        *self.last_checkpoint.lock().await = checkpoint;
-        *self.last_schema_history_bytes.lock().await = schema_history_bytes;
+        *self.last_checkpoint.lock().await = Some(checkpoint);
+        *self.last_schema_history_bytes.lock().await = Some(schema_history_bytes);
         self.schema_history_dirty.store(false, Ordering::Relaxed);
     }
 
@@ -384,37 +379,16 @@ impl KafkaTopicStateWriter {
 // Checkpoint adapter
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Wraps a `FileCheckpoint` with a Kafka durable publish on every `save()`.
+/// The checkpoint record of a state topic.
 ///
-/// The local file is updated only after the Kafka publish succeeds, so the
-/// authoritative offset is always the value in Kafka.
+/// The topic is the only copy. What this process knows of it is in memory, read once at startup
+/// after every earlier writer was fenced and moved by its own writes since.
 pub(crate) struct KafkaTopicCheckpoint {
-    inner: FileCheckpoint,
     writer: Arc<KafkaTopicStateWriter>,
-    /// The last record known to be published, for the pre-write guard.
-    ///
-    /// Seeded from the topic at startup and advanced after each accepted write, so the
-    /// guard needs no read of the state topic on the durability path. Transactional
-    /// fencing on the state topic is what makes an in-memory copy sound: a second writer
-    /// for the same transactional id is fenced out before it can publish.
-    last: Option<StoredCheckpointRecord>,
-    /// The last save is inside the sink's transaction and that has not committed.
-    joined: bool,
-}
-
-impl KafkaTopicCheckpoint {
-    pub(crate) fn new(
-        inner: FileCheckpoint,
-        writer: Arc<KafkaTopicStateWriter>,
-        last: Option<StoredCheckpointRecord>,
-    ) -> Self {
-        Self {
-            inner,
-            writer,
-            last,
-            joined: false,
-        }
-    }
+    /// The position a restart resumes from.
+    durable: Option<StoredCheckpointRecord>,
+    /// Written into the sink's transaction, which has not committed.
+    joined: Option<StoredCheckpointRecord>,
 }
 
 #[async_trait]
@@ -424,60 +398,53 @@ impl Checkpoint for KafkaTopicCheckpoint {
         offset: &dyn Offset,
         committed_event_count: u64,
     ) -> rustcdc::core::Result<()> {
-        // Validate before publishing. The guard refuses a record whose committed-event
-        // count regresses, whose count collides with a different payload, or whose
-        // connector-native stream position rewinds while the count keeps rising — the
-        // shape a connector defect takes, and the one that makes a pipeline resume before
-        // data the sink already committed while every counter reports health.
-        //
-        // The guard is called directly rather than through `FileCheckpoint::save`, so the
-        // publish can go first: the topic is authoritative and the file is a cache
-        // `build_both` rebuilds from it on every startup.
-        //
-        // Under `at_least_once` on this backend the publish is outside any transaction, so
-        // a record that reached the topic *is* durable — there is no barrier abort to
-        // retract it. That is precisely why the check cannot come after it.
+        // Before publishing: outside the sink's transaction a published record is durable at
+        // once, and nothing retracts a position that went backwards.
         let next = StoredCheckpointRecord::from_offset(offset, committed_event_count)?;
-        validate_checkpoint_progress(self.last.as_ref(), &next)?;
+        validate_checkpoint_progress(self.joined.as_ref().or(self.durable.as_ref()), &next)?;
 
-        let record = KafkaTopicCheckpointRecord {
-            record_version: KAFKA_TOPIC_CHECKPOINT_VERSION,
-            source_type: offset.source_type().to_string(),
-            offset_hex: hex::encode(offset.encode()?),
-            committed_event_count,
-            saved_at_unix_ms: now_unix_ms(),
-        };
-
-        self.joined = self
+        let joined = self
             .writer
-            .update_checkpoint(record)
+            .update_checkpoint(KafkaTopicCheckpointRecord {
+                record_version: KAFKA_TOPIC_CHECKPOINT_VERSION,
+                source_type: offset.source_type().to_string(),
+                offset_hex: hex::encode(offset.encode()?),
+                committed_event_count,
+                saved_at_unix_ms: now_unix_ms(),
+            })
             .await
             .map_err(|e| rustcdc::core::Error::StateError(e.to_string()))?;
-
-        // The local file trails the topic: it is a cache, and `build_both` purges and
-        // rebuilds it from the topic on every startup, so a file that ran ahead of an
-        // aborted transaction is corrected before it is ever read.
-        self.inner.save(offset, committed_event_count).await?;
-        self.last = Some(next);
-
+        if joined {
+            self.joined = Some(next);
+        } else {
+            self.durable = Some(next);
+        }
         Ok(())
     }
 
     async fn load(&self) -> rustcdc::core::Result<Option<Box<dyn Offset>>> {
-        self.inner.load().await
+        self.durable
+            .as_ref()
+            .map(StoredCheckpointRecord::decode_offset)
+            .transpose()
     }
 
     async fn get_committed_count(&self) -> rustcdc::core::Result<u64> {
-        self.inner.get_committed_count().await
+        Ok(self
+            .durable
+            .as_ref()
+            .map_or(0, |record| record.committed_event_count))
     }
 
     fn awaits_external_commit(&self) -> bool {
-        self.joined
+        self.joined.is_some()
     }
 
     async fn external_commit_succeeded(&mut self) -> rustcdc::core::Result<()> {
         self.writer.joined_checkpoint_committed().await;
-        self.joined = false;
+        if let Some(record) = self.joined.take() {
+            self.durable = Some(record);
+        }
         Ok(())
     }
 }
@@ -495,18 +462,6 @@ pub(crate) struct KafkaTopicSchemaHistory {
 }
 
 impl KafkaTopicSchemaHistory {
-    pub(crate) fn new(
-        inner: FileSchemaHistory,
-        writer: Arc<KafkaTopicStateWriter>,
-        state_file: PathBuf,
-    ) -> Self {
-        Self {
-            inner,
-            writer,
-            state_file,
-        }
-    }
-
     /// Read the local schema-history state file and publish to Kafka when dirty.
     /// On publish failure, rolls back the local file to the last successfully
     /// published bytes to keep local and remote state consistent.
@@ -607,185 +562,160 @@ impl SchemaHistory for KafkaTopicSchemaHistory {
 // Build + initialize
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Rebuild the local checkpoint mirror from the topic, and the guard's baseline with it.
+/// A state topic this process owns: its one writer, and what the topic held when it took over.
 ///
-/// The local file is a **cache** of what Kafka holds, never a second source of truth, so
-/// it is rebuilt on every startup — including when the topic says there is no position
-/// yet.
-///
-/// Purging first is the part that matters. Restoring only when Kafka has a real record
-/// left a stale local file in place whenever the topic held nothing, and `load()` reads
-/// the file: the pipeline would resume from a position Kafka had never confirmed and skip
-/// everything after it. That is silent data loss, and it became easier to reach once the
-/// checkpoint moved inside the sink transaction, where an aborted transaction deliberately
-/// leaves the topic without the record the local file may already have.
-///
-/// Split out of [`build_both`] so it can be tested against a `FakeBroker`, which does not
-/// implement `DescribeConfigs` and so cannot reach the durability preflight `build_both`
-/// runs first.
-async fn restore_checkpoint_mirror(
-    state_dir: &Path,
-    checkpoint: Option<KafkaTopicCheckpointRecord>,
-) -> Result<(FileCheckpoint, Option<StoredCheckpointRecord>), AppError> {
-    let checkpoint_dir = state_dir.join("checkpoint");
-    if checkpoint_dir.exists() {
-        std::fs::remove_dir_all(&checkpoint_dir)?;
-    }
-    std::fs::create_dir_all(&checkpoint_dir)?;
-    let mut file_checkpoint = FileCheckpoint::new(checkpoint_dir.clone());
-
-    let Some(record) = checkpoint.filter(|r| !is_bootstrap_checkpoint_record(r)) else {
-        return Ok((file_checkpoint, None));
-    };
-
-    let offset_bytes = hex::decode(&record.offset_hex).map_err(|e| {
-        AppError::Other(format!(
-            "state.backend.kafka_topic snapshot checkpoint has invalid offset_hex: {e}"
-        ))
-    })?;
-    let offset = GenericOffset::new(record.source_type, offset_bytes);
-    file_checkpoint
-        .save(&offset, record.committed_event_count)
-        .await
-        .map_err(|e| {
-            AppError::Other(format!(
-                "failed restoring checkpoint from kafka topic state: {e}"
-            ))
-        })?;
-
-    // Seed the pre-write guard from what the topic already holds, so the first write after
-    // a restart is guarded like every other one. A restart is exactly when a repointed
-    // source or a recreated slot first surfaces.
-    let baseline = StoredCheckpointRecord::from_offset(&offset, record.committed_event_count)
-        .map_err(|e| {
-            AppError::Other(format!(
-                "state topic checkpoint offset payload is not JSON, so the stream-position \
-                 guard cannot be applied: {e}"
-            ))
-        })?;
-
-    Ok((file_checkpoint, Some(baseline)))
+/// One per topic, whichever stores it serves. A second writer would register the same
+/// transactional id and fence the first, which is the same process.
+pub(crate) struct KafkaStateTopic {
+    writer: Arc<KafkaTopicStateWriter>,
+    checkpoint: KafkaTopicCheckpointRecord,
+    schema_history: Vec<u8>,
+    config: KafkaTopicStateConfig,
 }
 
-/// Build a fully initialised Kafka-backed `RuntimeState` from the loaded
-/// topic records.  Restores local filesystem mirrors from the Kafka snapshot
-/// so that `FileCheckpoint` / `FileSchemaHistory` remain the immediate-access
-/// layer while Kafka is the authoritative durability layer.
-/// Build both checkpoint and schema-history backed by a shared Kafka topic writer.
-/// Returns checkpoint, schema_history, and the shared writer (for `CheckpointAgeSource`).
-async fn build_both(
-    state_dir: &Path,
-    config: &KafkaTopicStateConfig,
-    sink_transaction: Option<crate::sink::KafkaTransactionHandle>,
-) -> Result<
-    (
-        KafkaTopicCheckpoint,
-        KafkaTopicSchemaHistory,
-        Arc<KafkaTopicStateWriter>,
-    ),
-    AppError,
-> {
-    std::fs::create_dir_all(state_dir)?;
-    validate_prerequisites(config).await?;
+impl KafkaStateTopic {
+    pub(crate) async fn open(
+        config: &KafkaTopicStateConfig,
+        sink_transaction: Option<crate::sink::KafkaTransactionHandle>,
+    ) -> Result<Self, AppError> {
+        validate_prerequisites(config).await?;
 
-    let loaded = load_records(config).await?;
-    validate_loaded_records(&loaded, config)?;
+        // The writer first: registering it fences every earlier one, so nothing can be added
+        // after the read. The sink's producer registered when the sink was built.
+        let writer = match sink_transaction {
+            Some(handle) => KafkaTopicStateWriter::with_sink_transaction(config, handle),
+            None => KafkaTopicStateWriter::new(config).await?,
+        };
+        let (checkpoint, schema_history) =
+            validate_loaded_records(load_records(config).await?, config)?;
+        writer
+            .restore_from_loaded(checkpoint.clone(), schema_history.clone())
+            .await;
 
-    let (file_checkpoint, restored) =
-        restore_checkpoint_mirror(state_dir, loaded.checkpoint.clone()).await?;
-
-    let schema_history_path = state_dir.join("schema_history");
-    if let Some(bytes) = loaded.schema_history_bytes.clone() {
-        std::fs::write(&schema_history_path, bytes)?;
+        Ok(Self {
+            writer: Arc::new(writer),
+            checkpoint,
+            schema_history,
+            config: config.clone(),
+        })
     }
-    let file_schema_history = FileSchemaHistory::new(&schema_history_path)
-        .await
-        .map_err(|e| {
+
+    /// Whether `config` names this topic.
+    pub(crate) fn serves(&self, config: &KafkaTopicStateConfig) -> bool {
+        same_topic(&self.config, config)
+    }
+
+    pub(crate) fn writer(&self) -> Arc<KafkaTopicStateWriter> {
+        Arc::clone(&self.writer)
+    }
+
+    pub(crate) fn checkpoint(&self) -> Result<KafkaTopicCheckpoint, AppError> {
+        Ok(KafkaTopicCheckpoint {
+            writer: self.writer(),
+            durable: stored_checkpoint(&self.checkpoint)?,
+            joined: None,
+        })
+    }
+
+    /// The schema history, worked on in a local file that is written anew from the topic.
+    pub(crate) async fn schema_history(
+        &self,
+        dir: &Path,
+    ) -> Result<KafkaTopicSchemaHistory, AppError> {
+        std::fs::create_dir_all(dir)?;
+        let state_file = dir.join("schema_history");
+        std::fs::write(&state_file, &self.schema_history)?;
+        let inner = FileSchemaHistory::new(&state_file).await.map_err(|e| {
             AppError::Other(format!(
                 "failed opening schema history file '{}': {e}",
-                schema_history_path.display()
+                state_file.display()
             ))
         })?;
-
-    // A shared handle means the sink's producer writes this topic, so no second
-    // transactional producer is built — and, importantly, no second fencing domain is
-    // created for the same topic.
-    let writer = Arc::new(match sink_transaction {
-        Some(handle) => KafkaTopicStateWriter::with_sink_transaction(config, handle),
-        None => KafkaTopicStateWriter::new(config).await?,
-    });
-    writer
-        .restore_from_loaded(loaded.checkpoint, loaded.schema_history_bytes)
-        .await;
-
-    Ok((
-        KafkaTopicCheckpoint::new(file_checkpoint, writer.clone(), restored),
-        KafkaTopicSchemaHistory::new(file_schema_history, writer.clone(), schema_history_path),
-        writer,
-    ))
+        Ok(KafkaTopicSchemaHistory {
+            inner,
+            writer: self.writer(),
+            state_file,
+        })
+    }
 }
 
-/// Build the Kafka-backed checkpoint. Returns the checkpoint and the shared
-/// writer (to be wrapped in `CheckpointAgeSource::KafkaTopic`).
-pub(crate) async fn build_checkpoint(
-    state_dir: &Path,
+pub(crate) fn same_topic(a: &KafkaTopicStateConfig, b: &KafkaTopicStateConfig) -> bool {
+    let brokers = |config: &KafkaTopicStateConfig| {
+        config
+            .normalized_brokers()
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    a.topic == b.topic && brokers(a) == brokers(b)
+}
+
+/// The position a record holds, or `None` for the one `init-state` writes.
+fn stored_checkpoint(
+    record: &KafkaTopicCheckpointRecord,
+) -> Result<Option<StoredCheckpointRecord>, AppError> {
+    if is_bootstrap_checkpoint_record(record) {
+        return Ok(None);
+    }
+    let corrupted = |error: &dyn std::fmt::Display| {
+        metrics::mark_corruption_detected();
+        AppError::Other(format!(
+            "the checkpoint record in the kafka_topic state is corrupted: {error}"
+        ))
+    };
+    let offset = hex::decode(&record.offset_hex).map_err(|e| corrupted(&e))?;
+    let offset = serde_json::from_slice(&offset).map_err(|e| corrupted(&e))?;
+    let stored = StoredCheckpointRecord::new(
+        record.source_type.clone(),
+        record.committed_event_count,
+        offset,
+    );
+    stored.decode_offset().map_err(|e| corrupted(&e))?;
+    Ok(Some(stored))
+}
+
+/// The checkpoint a state topic holds, read without taking the topic over.
+pub(crate) async fn inspect(
     config: &KafkaTopicStateConfig,
-    sink_transaction: Option<crate::sink::KafkaTransactionHandle>,
-) -> Result<(KafkaTopicCheckpoint, Arc<KafkaTopicStateWriter>), AppError> {
-    let (checkpoint, _schema_history, writer) =
-        build_both(state_dir, config, sink_transaction).await?;
-    Ok((checkpoint, writer))
+) -> Result<Option<StoredCheckpointRecord>, AppError> {
+    let (checkpoint, _) = read_state(config).await?;
+    stored_checkpoint(&checkpoint)
 }
 
-/// Build the Kafka-backed schema-history.
-pub(crate) async fn build_schema_history(
-    state_dir: &Path,
+/// The checkpoint record and the schema history file a state topic holds.
+pub(crate) async fn read_state(
     config: &KafkaTopicStateConfig,
-) -> Result<KafkaTopicSchemaHistory, AppError> {
-    // Schema history is built on its own path (a different `[state.schema_history]`
-    // backend), so it never shares the sink transaction: a DDL record is not part of any
-    // one batch.
-    let (_checkpoint, schema_history, _writer) = build_both(state_dir, config, None).await?;
-    Ok(schema_history)
+) -> Result<(KafkaTopicCheckpointRecord, Vec<u8>), AppError> {
+    validate_loaded_records(load_records(config).await?, config)
 }
 
-/// Seed an empty compacted topic with bootstrap records so that subsequent
-/// `build()` calls find a consistent (checkpoint + schema_history) pair.
+/// Seed an empty compacted topic with bootstrap records. `false` when it holds state already
+/// and `force` does not say to replace it.
 pub(crate) async fn initialize(
     config: &KafkaTopicStateConfig,
     force: bool,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     validate_prerequisites(config).await?;
 
+    // Read before a writer registers: registering stops a pipeline that is running.
     let loaded = load_records(config).await?;
-    let has_existing_state = loaded.checkpoint.is_some() || loaded.schema_history.is_some();
-
-    if has_existing_state && !force {
-        return Err(AppError::Other(format!(
-            "state.backend.kafka_topic.topic '{}' already contains state records; \
-             re-run with --force to overwrite",
-            config.topic
-        )));
+    if !force && (loaded.checkpoint.is_some() || loaded.schema_history.is_some()) {
+        return Ok(false);
     }
 
     let writer = KafkaTopicStateWriter::new(config).await?;
     writer.seed_bootstrap().await?;
 
-    metrics::mark_bootstrap_seeded();
-    Ok(())
+    Ok(true)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Container for the two records read from the compacted topic.
-pub(crate) struct LoadedKafkaRecords {
-    pub(crate) checkpoint: Option<KafkaTopicCheckpointRecord>,
-    pub(crate) schema_history_bytes: Option<Vec<u8>>,
-    pub(crate) schema_history: Option<KafkaTopicSchemaHistoryRecord>,
-    /// `true` when the topic still contains the legacy monolithic `b"state"` key.
-    pub(crate) legacy_format_detected: bool,
+/// The two records of a state topic, as far as they are there.
+struct LoadedKafkaRecords {
+    checkpoint: Option<KafkaTopicCheckpointRecord>,
+    schema_history: Option<KafkaTopicSchemaHistoryRecord>,
 }
 
 fn bootstrap_checkpoint_record() -> KafkaTopicCheckpointRecord {
@@ -990,7 +920,7 @@ pub(crate) fn validate_topic_config_entries(
 ///
 /// Under `effectively_once` the checkpoint record is published *inside the sink's Kafka
 /// transaction*. A `read_uncommitted` scanner would see the record of an aborted batch, and
-/// `build_both` would resume past events that were never published. `from_consumer_builder` imposes
+/// the pipeline would resume past events that were never published. `from_consumer_builder` imposes
 /// `ReadCommitted`, `Earliest` and no auto-commit.
 async fn build_state_scanner(
     config: &KafkaTopicStateConfig,
@@ -1042,8 +972,7 @@ async fn load_records(config: &KafkaTopicStateConfig) -> Result<LoadedKafkaRecor
     let table = consumer.table();
 
     let mut checkpoint: Option<KafkaTopicCheckpointRecord> = None;
-    let mut schema_history_record: Option<KafkaTopicSchemaHistoryRecord> = None;
-    let mut legacy_format_detected = false;
+    let mut schema_history: Option<KafkaTopicSchemaHistoryRecord> = None;
 
     if let Some(bytes) = table.get(KAFKA_STATE_KEY_CHECKPOINT) {
         checkpoint = Some(serde_json::from_slice(bytes.value.as_ref()).map_err(|e| {
@@ -1056,24 +985,13 @@ async fn load_records(config: &KafkaTopicStateConfig) -> Result<LoadedKafkaRecor
     }
 
     if let Some(bytes) = table.get(KAFKA_STATE_KEY_SCHEMA_HISTORY) {
-        schema_history_record =
-            Some(serde_json::from_slice(bytes.value.as_ref()).map_err(|e| {
-                metrics::mark_corruption_detected();
-                AppError::Other(format!(
-                    "topic '{}' schema_history record is corrupted: {e}",
-                    config.topic
-                ))
-            })?);
-    }
-
-    if table.contains_key(KAFKA_STATE_KEY_LEGACY_SNAPSHOT) {
-        legacy_format_detected = true;
-        tracing::warn!(
-            topic = config.topic.as_str(),
-            "Detected legacy monolithic state snapshot (key=`state`) in topic. \
-             This format is no longer supported. Run `cdc init-state --force` \
-             after upgrading to v2 key layout."
-        );
+        schema_history = Some(serde_json::from_slice(bytes.value.as_ref()).map_err(|e| {
+            metrics::mark_corruption_detected();
+            AppError::Other(format!(
+                "topic '{}' schema_history record is corrupted: {e}",
+                config.topic
+            ))
+        })?);
     }
 
     consumer.close().await.map_err(|e| {
@@ -1083,85 +1001,56 @@ async fn load_records(config: &KafkaTopicStateConfig) -> Result<LoadedKafkaRecor
         ))
     })?;
 
-    let schema_history_bytes = schema_history_record
-        .as_ref()
-        .map(|r| r.schema_history_bytes.clone());
-
     Ok(LoadedKafkaRecords {
         checkpoint,
-        schema_history_bytes,
-        schema_history: schema_history_record,
-        legacy_format_detected,
+        schema_history,
     })
 }
 
-/// Read raw state bytes from a Kafka compacted-topic for migration purposes.
-///
-/// Returns `(checkpoint_json_bytes, schema_history_bytes_opt)`.  The checkpoint
-/// bytes are the raw JSON from the Kafka record; schema history bytes are the
-/// inner `FileSchemaHistory` blob (already unwrapped from the Kafka envelope).
-pub(crate) async fn load_raw_bytes_for_migration(
+fn validate_loaded_records(
+    loaded: LoadedKafkaRecords,
     config: &KafkaTopicStateConfig,
-) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), AppError> {
-    let loaded = load_records(config).await?;
-
-    // Mapped to an error rather than `.expect(...)`. The claim that this record always
-    // serialises is true of the struct as written today and is not enforced by anything —
-    // a future non-string map key or a non-finite float in a nested `serde_json::Value`
-    // would make `to_vec` fail, and `migrate-state` would abort a disaster-recovery
-    // operation with a panic and a backtrace instead of a diagnosable message.
-    let checkpoint_bytes = match loaded.checkpoint.as_ref() {
-        Some(record) => Some(serde_json::to_vec(record).map_err(|e| {
-            AppError::Other(format!(
-                "state.backend.kafka_topic checkpoint record could not be serialized for \
-                 migration: {e}"
-            ))
-        })?),
-        None => None,
-    };
-
-    Ok((checkpoint_bytes, loaded.schema_history_bytes))
-}
-
-pub(crate) fn validate_loaded_records(
-    loaded: &LoadedKafkaRecords,
-    config: &KafkaTopicStateConfig,
-) -> Result<(), AppError> {
-    if loaded.legacy_format_detected {
-        return Err(AppError::Other(format!(
-            "state.backend.kafka_topic.topic '{}' contains a legacy monolithic state snapshot \
-             (key=`state`). Re-initialize with `cdc init-state --force`.",
-            config.topic
-        )));
-    }
-
-    match (&loaded.checkpoint, &loaded.schema_history) {
-        (None, None) => Err(AppError::Other(format!(
-            "state.backend.kafka_topic.topic '{}' has no state records. \
-             Run `cdc init-state` first or check topic compaction configuration.",
-            config.topic
-        ))),
-        (Some(_), None) | (None, Some(_)) => {
+) -> Result<(KafkaTopicCheckpointRecord, Vec<u8>), AppError> {
+    let topic = &config.topic;
+    let (checkpoint, schema_history) = match (loaded.checkpoint, loaded.schema_history) {
+        (Some(checkpoint), Some(schema_history)) => (checkpoint, schema_history),
+        (None, None) => {
+            return Err(AppError::Other(format!(
+                "state.backend.kafka_topic.topic '{topic}' has no state records. \
+                 Run `rustcdc init-state` first or check topic compaction configuration."
+            )));
+        }
+        _ => {
             metrics::mark_corruption_detected();
-            Err(AppError::Other(format!(
-                "state.backend.kafka_topic.topic '{}' has inconsistent state: \
-                 checkpoint and schema_history records must both be present or both absent. \
-                 Topic may have been partially written or compacted unevenly.",
-                config.topic
-            )))
+            return Err(AppError::Other(format!(
+                "state.backend.kafka_topic.topic '{topic}' has inconsistent state: \
+                 checkpoint and schema_history records must both be present. \
+                 Topic may have been partially written or compacted unevenly."
+            )));
         }
-        (Some(chk), Some(_)) => {
-            if chk.record_version != KAFKA_TOPIC_CHECKPOINT_VERSION {
-                metrics::mark_corruption_detected();
-                return Err(AppError::Other(format!(
-                    "state.backend.kafka_topic.topic '{}' checkpoint record_version={} is not \
-                     supported (expected {}). Please re-initialize state.",
-                    config.topic, chk.record_version, KAFKA_TOPIC_CHECKPOINT_VERSION
-                )));
-            }
-            Ok(())
+    };
+    for (name, found, supported) in [
+        (
+            "checkpoint",
+            checkpoint.record_version,
+            KAFKA_TOPIC_CHECKPOINT_VERSION,
+        ),
+        (
+            "schema_history",
+            schema_history.record_version,
+            KAFKA_TOPIC_SCHEMA_HISTORY_VERSION,
+        ),
+    ] {
+        if found != supported {
+            metrics::mark_corruption_detected();
+            return Err(AppError::Other(format!(
+                "state.backend.kafka_topic.topic '{topic}' {name} record_version={found} is not \
+                 supported (expected {supported}). Use the rustcdc version that wrote it, or \
+                 start a new pipeline on a new topic."
+            )));
         }
     }
+    Ok((checkpoint, schema_history.schema_history_bytes))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1551,90 +1440,38 @@ mod tests {
         }
     }
 
-    fn loaded_with_both(
-        chk: KafkaTopicCheckpointRecord,
-        sh: KafkaTopicSchemaHistoryRecord,
-    ) -> LoadedKafkaRecords {
-        LoadedKafkaRecords {
-            checkpoint: Some(chk),
-            schema_history_bytes: Some(sh.schema_history_bytes.clone()),
-            schema_history: Some(sh),
-            legacy_format_detected: false,
-        }
-    }
-
-    fn loaded_empty() -> LoadedKafkaRecords {
-        LoadedKafkaRecords {
-            checkpoint: None,
-            schema_history_bytes: None,
-            schema_history: None,
-            legacy_format_detected: false,
-        }
-    }
-
-    #[test]
-    fn rejects_empty_topic() {
-        let err = validate_loaded_records(&loaded_empty(), &sample_config())
-            .expect_err("empty topic must fail closed");
-        assert!(err.to_string().contains("no state records"));
-    }
-
-    #[test]
-    fn rejects_checkpoint_without_schema_history() {
-        let before = kafka_topic_state_corruption_detected_total();
+    fn refused(
+        checkpoint: Option<KafkaTopicCheckpointRecord>,
+        schema_history: Option<KafkaTopicSchemaHistoryRecord>,
+    ) -> String {
         let loaded = LoadedKafkaRecords {
-            checkpoint: Some(sample_checkpoint()),
-            schema_history_bytes: None,
-            schema_history: None,
-            legacy_format_detected: false,
+            checkpoint,
+            schema_history,
         };
-        let err = validate_loaded_records(&loaded, &sample_config())
-            .expect_err("incomplete records must fail closed");
-        assert!(err.to_string().contains("inconsistent state"));
-        assert!(kafka_topic_state_corruption_detected_total() > before);
+        validate_loaded_records(loaded, &sample_config())
+            .expect_err("must fail closed")
+            .to_string()
     }
 
     #[test]
-    fn rejects_schema_history_without_checkpoint() {
+    fn a_topic_without_both_records_is_refused() {
+        assert!(refused(None, None).contains("no state records"));
         let before = kafka_topic_state_corruption_detected_total();
-        let sh = sample_schema_history();
-        let loaded = LoadedKafkaRecords {
-            checkpoint: None,
-            schema_history_bytes: Some(sh.schema_history_bytes.clone()),
-            schema_history: Some(sh),
-            legacy_format_detected: false,
-        };
-        let err = validate_loaded_records(&loaded, &sample_config())
-            .expect_err("schema history without checkpoint must fail closed");
-        assert!(err.to_string().contains("inconsistent state"));
-        assert!(kafka_topic_state_corruption_detected_total() > before);
+        assert!(refused(Some(sample_checkpoint()), None).contains("inconsistent state"));
+        assert!(refused(None, Some(sample_schema_history())).contains("inconsistent state"));
+        assert!(kafka_topic_state_corruption_detected_total() >= before + 2);
     }
 
     #[test]
-    fn rejects_legacy_format() {
-        let loaded = LoadedKafkaRecords {
-            checkpoint: None,
-            schema_history_bytes: None,
-            schema_history: None,
-            legacy_format_detected: true,
-        };
-        let err = validate_loaded_records(&loaded, &sample_config())
-            .expect_err("legacy format must fail with guidance");
-        assert!(err.to_string().contains("legacy"));
-    }
-
-    #[test]
-    fn rejects_unsupported_checkpoint_version() {
-        let before = kafka_topic_state_corruption_detected_total();
-        let mut chk = sample_checkpoint();
-        chk.record_version = KAFKA_TOPIC_CHECKPOINT_VERSION + 1;
-        let err = validate_loaded_records(
-            &loaded_with_both(chk, sample_schema_history()),
-            &sample_config(),
-        )
-        .expect_err("unsupported version must fail");
-        assert!(err.to_string().contains("record_version"));
-        assert!(kafka_topic_state_corruption_detected_total() > before);
+    fn a_record_of_another_version_is_refused() {
+        let mut checkpoint = sample_checkpoint();
+        checkpoint.record_version += 1;
+        let error = refused(Some(checkpoint), Some(sample_schema_history()));
+        assert!(error.contains("checkpoint record_version"), "{error}");
+        let mut schema_history = sample_schema_history();
+        schema_history.record_version += 1;
+        let error = refused(Some(sample_checkpoint()), Some(schema_history));
+        assert!(error.contains("schema_history record_version"), "{error}");
     }
 
     #[test]
@@ -1771,7 +1608,6 @@ mod tests {
             .expect("checkpoint publish");
 
         let loaded = load_records(&config).await.expect("readback scan");
-        assert!(!loaded.legacy_format_detected);
         let record = loaded.checkpoint.expect("checkpoint record present");
         assert_eq!(record.source_type, "postgres");
         assert_eq!(record.committed_event_count, 7);
@@ -1819,9 +1655,11 @@ mod tests {
         let writer = Arc::new(KafkaTopicStateWriter::new(&config).await.expect("writer"));
         writer.seed_bootstrap().await.expect("seed bootstrap");
 
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut checkpoint =
-            KafkaTopicCheckpoint::new(FileCheckpoint::new(temp.path()), Arc::clone(&writer), None);
+        let mut checkpoint = KafkaTopicCheckpoint {
+            writer,
+            durable: None,
+            joined: None,
+        };
 
         checkpoint
             .save(&PostgresOffset::new(0x16B_6A70, "slot"), 1)
@@ -1847,81 +1685,37 @@ mod tests {
         );
     }
 
-    /// The guard must survive a restart, because a restart is when it matters most.
-    ///
-    /// The comparison baseline lives in memory so the durability path needs no read of the
-    /// state topic. That makes the *first* write of each process the one at risk: if the
-    /// baseline started empty, a rewound position would sail through and become durable.
-    /// And a restart is exactly when a repointed source or a recreated replication slot
-    /// first shows up — the conditions that produce a rewind in the first place.
-    ///
-    /// Returning `None` instead of `Some(baseline)` from `restore_checkpoint_mirror`
-    /// fails this test.
-    ///
-    /// The restart is simulated through `restore_checkpoint_mirror` rather than
-    /// `build_checkpoint`, because the latter starts with a `DescribeConfigs` durability
-    /// preflight the `FakeBroker` does not implement. Everything downstream of that
-    /// preflight — the topic readback, the mirror rebuild, the baseline seeding, and the
-    /// wiring into `KafkaTopicCheckpoint` — is the real code path.
+    /// A record in the sink's open transaction is not where a restart resumes: an abort
+    /// takes it back.
     #[tokio::test]
-    async fn the_guard_baseline_survives_a_restart() {
+    async fn a_joined_checkpoint_is_the_position_only_once_the_transaction_commits() {
         use rustcdc::checkpoint::PostgresOffset;
 
         let broker = krafka::testing::FakeBroker::start()
             .await
             .expect("fake broker");
-        broker.create_topic("cdc.fake.restart", 1);
-
-        let config = KafkaTopicStateConfig {
-            brokers: broker.bootstrap_servers(),
-            topic: "cdc.fake.restart".to_string(),
-            client_id: "fake-restart-test".to_string(),
-            request_timeout_ms: 2_000,
-            readback_poll_timeout_ms: 500,
-            min_replication_factor: 1,
-            min_insync_replicas: 1,
-            durability_profile: crate::config::schema::KafkaStateDurabilityProfile::Development,
-            security: KafkaSecurityConfig::default(),
+        let (mut sink, writer) = eos_pipeline(&broker, "eos.data.load", "eos.state.load").await;
+        let mut checkpoint = KafkaTopicCheckpoint {
+            writer: Arc::new(writer),
+            durable: None,
+            joined: None,
         };
 
-        let writer = Arc::new(KafkaTopicStateWriter::new(&config).await.expect("writer"));
-        writer.seed_bootstrap().await.expect("seed bootstrap");
-        let temp = tempfile::tempdir().expect("tempdir");
-
-        // ── First process: record a healthy position, then exit ───────────────
-        {
-            let (mirror, baseline) = restore_checkpoint_mirror(temp.path(), None)
-                .await
-                .expect("first mirror rebuild");
-            assert!(baseline.is_none(), "nothing durable yet");
-            let mut checkpoint = KafkaTopicCheckpoint::new(mirror, Arc::clone(&writer), baseline);
-            checkpoint
-                .save(&PostgresOffset::new(0x16B_6A70, "slot"), 1)
-                .await
-                .expect("the first checkpoint must be accepted");
-        }
-
-        // ── Second process: rebuild from the topic, rewind on the first write ─
-        let loaded = load_records(&config).await.expect("restart readback");
-        let (mirror, baseline) = restore_checkpoint_mirror(temp.path(), loaded.checkpoint)
+        sink.begin_checkpoint_barrier().await.expect("begin");
+        checkpoint
+            .save(&PostgresOffset::new(1, "slot"), 1)
             .await
-            .expect("second mirror rebuild");
-        let mut checkpoint = KafkaTopicCheckpoint::new(mirror, Arc::clone(&writer), baseline);
+            .expect("joins");
+        assert!(checkpoint.awaits_external_commit());
+        assert!(checkpoint.load().await.expect("load").is_none());
 
-        let refused = checkpoint
-            .save(&PostgresOffset::new(0, "slot"), 2)
+        sink.commit_checkpoint_barrier().await.expect("commit");
+        checkpoint
+            .external_commit_succeeded()
             .await
-            .expect_err("a rewound stream position must be refused after a restart");
-        assert!(
-            refused.to_string().contains("backwards"),
-            "the error must name the regression: {refused}"
-        );
-
-        let loaded = load_records(&config).await.expect("readback scan");
-        let record = loaded.checkpoint.expect("checkpoint record present");
-        assert_eq!(
-            record.committed_event_count, 1,
-            "the refused record must not have reached the state topic"
-        );
+            .expect("confirm");
+        assert!(!checkpoint.awaits_external_commit());
+        assert!(checkpoint.load().await.expect("load").is_some());
+        assert_eq!(checkpoint.get_committed_count().await.expect("count"), 1);
     }
 }

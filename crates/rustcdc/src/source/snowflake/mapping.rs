@@ -144,10 +144,11 @@ fn parse_rows(result: &SnowflakeResultSet, table: &str) -> Result<Vec<ChangeRow>
 
 /// Convert a `CHANGES` result set into events, collapsing update pairs.
 ///
-/// Ordering is deterministic but is **not** source order: `CHANGES` reports the net effect
-/// of a window, not a sequence, so there is no source order to preserve. Rows are emitted
-/// sorted by `METADATA$ROW_ID` so that two runs over the same window produce byte-identical
-/// output — which is what makes a replay fixture and the idempotency guard meaningful.
+/// `CHANGES` reports the net effect of a window, not a sequence, so the order is this
+/// connector's: every removal first, then everything that writes a row, each sorted by
+/// `METADATA$ROW_ID`. A key deleted and inserted again in one window belongs to two row ids,
+/// and the other way round a keyed sink would delete the new row. An update that changes the
+/// declared key frees one key and takes another, so it is emitted as its two halves.
 pub(super) fn events_from_changes(
     result: &SnowflakeResultSet,
     source_name: &str,
@@ -182,7 +183,39 @@ pub(super) fn events_from_changes(
     // `(from, to]` provably happened at or before `to`, so `to` is the tightest honest
     // bound available.
     let ts = epoch_millis_from_nanos(window_end_nanos);
-    let mut events = Vec::with_capacity(order.len());
+    let mut removals = Vec::new();
+    let mut writes = Vec::with_capacity(order.len());
+    let key_changed = |before: &Value, after: &Value| {
+        primary_key.is_some_and(|key| {
+            key.iter()
+                .any(|column| before.get(column) != after.get(column))
+        })
+    };
+    let event = |before: Option<Value>, after: Option<Value>, op: Operation| Event {
+        // A CHANGES window reports the net effect as whole rows.
+        before: before.map_or(BeforeImage::Unavailable, BeforeImage::full),
+        after,
+        op,
+        source: SourceMetadata {
+            source_name: source_name.to_string(),
+            // Set by the stream once it knows how many events the window holds.
+            offset: String::new(),
+            timestamp: ts,
+        },
+        ts,
+        schema: Some(schema.to_string()),
+        table: table.to_string(),
+        primary_key: primary_key.cloned(),
+        snapshot: None,
+        // `CHANGES` carries no transaction id and no commit grouping, and a synthesised
+        // transaction would make `TransactionBoundaryPolicy` preserve a boundary that never
+        // existed.
+        transaction: None,
+        envelope_version: EVENT_ENVELOPE_VERSION,
+        shape: None,
+        // Every column of the row image is present or explicitly NULL.
+        unavailable_columns: Vec::new(),
+    };
 
     for row_id in order {
         let group = grouped.remove(&row_id).unwrap_or_default();
@@ -231,36 +264,18 @@ pub(super) fn events_from_changes(
             )));
         };
 
-        events.push(Event {
-            // A CHANGES window reports the net effect as whole rows.
-            before: before.map_or(BeforeImage::Unavailable, BeforeImage::full),
-            after,
-            op,
-            source: SourceMetadata {
-                source_name: source_name.to_string(),
-                // Set by the stream once it knows how many events the window holds.
-                offset: String::new(),
-                timestamp: ts,
-            },
-            ts,
-            schema: Some(schema.to_string()),
-            table: table.to_string(),
-            primary_key: primary_key.cloned(),
-            snapshot: None,
-            // `CHANGES` carries no transaction id and no commit grouping: it is the net
-            // effect of an interval, not a log. Synthesising a transaction here would be a
-            // fabrication, and `TransactionBoundaryPolicy` would then preserve a boundary
-            // that never existed.
-            transaction: None,
-            envelope_version: EVENT_ENVELOPE_VERSION,
-            shape: None,
-            // Every column of the row image is present or explicitly NULL. Snowflake has
-            // no equivalent of PostgreSQL's unchanged-TOAST omission.
-            unavailable_columns: Vec::new(),
-        });
+        match (before, after) {
+            (Some(before), Some(after)) if key_changed(&before, &after) => {
+                removals.push(event(Some(before), None, Operation::Delete));
+                writes.push(event(None, Some(after), Operation::Insert));
+            }
+            (before, None) => removals.push(event(before, None, op)),
+            (before, after) => writes.push(event(before, after, op)),
+        }
     }
 
-    Ok(events)
+    removals.append(&mut writes);
+    Ok(removals)
 }
 
 /// Everything a snapshot chunk needs to label its rows.
@@ -451,10 +466,56 @@ mod tests {
         ]);
         let events = events_from_changes(&set, "s", "PUBLIC", "T", None, 1).expect("maps");
         assert_eq!(events.len(), 2);
-        assert_eq!(events[0].op, Operation::Insert);
-        assert!(events[0].before.is_unavailable());
-        assert_eq!(events[1].op, Operation::Delete);
-        assert!(events[1].after.is_none());
+        assert_eq!(events[0].op, Operation::Delete);
+        assert!(events[0].after.is_none());
+        assert_eq!(events[1].op, Operation::Insert);
+        assert!(events[1].before.is_unavailable());
+    }
+
+    fn change(key: &str, action: &str, update: &str, row_id: &str) -> Vec<Option<String>> {
+        [key, "x", action, update, row_id].map(cell).to_vec()
+    }
+
+    /// What a keyed sink holds after applying the events in order.
+    fn applied(events: &[Event], held: &[&str]) -> Vec<String> {
+        let key = |row: &Value| row["ID"].as_str().expect("a key").to_string();
+        let mut rows: std::collections::BTreeSet<String> =
+            held.iter().map(|id| (*id).to_string()).collect();
+        for event in events {
+            if let Some(before) = event.before.row() {
+                rows.remove(&key(before));
+            }
+            if let Some(after) = &event.after {
+                rows.insert(key(after));
+            }
+        }
+        rows.into_iter().collect()
+    }
+
+    #[test]
+    fn a_key_deleted_and_inserted_again_in_one_window_survives() {
+        for (new_row, old_row) in [("a", "b"), ("b", "a")] {
+            let set = result(vec![
+                change("1", "INSERT", "false", new_row),
+                change("1", "DELETE", "false", old_row),
+            ]);
+            let key = vec!["ID".to_string()];
+            let events = events_from_changes(&set, "s", "PUBLIC", "T", Some(&key), 1).unwrap();
+            assert_eq!(applied(&events, &["1"]), ["1"], "{events:#?}");
+        }
+    }
+
+    #[test]
+    fn rows_that_swap_keys_in_one_window_both_survive() {
+        let set = result(vec![
+            change("1", "DELETE", "true", "a"),
+            change("2", "INSERT", "true", "a"),
+            change("2", "DELETE", "true", "b"),
+            change("1", "INSERT", "true", "b"),
+        ]);
+        let key = vec!["ID".to_string()];
+        let events = events_from_changes(&set, "s", "PUBLIC", "T", Some(&key), 1).unwrap();
+        assert_eq!(applied(&events, &["1", "2"]), ["1", "2"], "{events:#?}");
     }
 
     #[test]

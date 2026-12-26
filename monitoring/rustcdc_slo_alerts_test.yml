@@ -78,24 +78,6 @@ tests:
           - labels: 'ALERTS{alertname="RUSTCDCAdminControlPlaneDown",alertstate="firing",instance="a",job="cdc",severity="critical"}'
             value: 1
 
-  # The test clock starts at the epoch, so this process recovered, and started, at 2 h.
-  - name: a startup recovery already counted at the first scrape is still reported
-    interval: 1m
-    input_series:
-      - series: rustcdc_admin_reconciliation_recovery_last_unix_seconds{instance="recovered"}
-        values: _x120 7200x120
-      - series: rustcdc_admin_reconciliation_recovery_last_unix_seconds{instance="clean"}
-        values: _x120 -1x120
-    promql_expr_test:
-      - expr: ALERTS{alertname="RUSTCDCReconciliationRecoveryDetected",alertstate="firing"}
-        eval_time: 125m
-        exp_samples:
-          - labels: 'ALERTS{alertname="RUSTCDCReconciliationRecoveryDetected",alertstate="firing",instance="recovered",severity="warning"}'
-            value: 1
-      - expr: ALERTS{alertname="RUSTCDCReconciliationRecoveryDetected",alertstate="firing"}
-        eval_time: 200m
-        exp_samples: []
-
   - name: duplicates alert once per sink and clear after a replay
     interval: 1m
     input_series:

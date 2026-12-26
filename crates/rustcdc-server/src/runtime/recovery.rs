@@ -22,9 +22,6 @@ pub(crate) struct RecoverableErrorSnapshot {
     pub(crate) backoff_last_ms: u64,
     pub(crate) breaker_open_total: u64,
     pub(crate) breaker_open_consecutive: u64,
-    /// Monotonic count of circuit-breaker open events across the full session.
-    /// Never resets; used for long-running liveness monitoring.
-    pub(crate) lifetime_breaker_open_total: u64,
 }
 
 pub(crate) enum RecoveryAction {
@@ -55,8 +52,6 @@ pub(crate) struct RecoverableErrorState {
     /// `breaker_open_consecutive` resets so that a single successful poll does
     /// not mask persistent flapping.
     consecutive_successes: u64,
-    /// Monotonic count of circuit-breaker open events.  Never resets.
-    lifetime_breaker_open_total: u64,
 }
 
 impl RecoverableErrorState {
@@ -69,7 +64,6 @@ impl RecoverableErrorState {
             breaker_open_total: 0,
             breaker_open_consecutive: 0,
             consecutive_successes: 0,
-            lifetime_breaker_open_total: 0,
         }
     }
 
@@ -94,7 +88,6 @@ impl RecoverableErrorState {
             backoff_last_ms: self.backoff_last_ms,
             breaker_open_total: self.breaker_open_total,
             breaker_open_consecutive: self.breaker_open_consecutive,
-            lifetime_breaker_open_total: self.lifetime_breaker_open_total,
         }
     }
 
@@ -123,7 +116,6 @@ impl RecoverableErrorState {
         if self.consecutive >= policy.breaker_consecutive_threshold {
             self.breaker_open_total = self.breaker_open_total.saturating_add(1);
             self.breaker_open_consecutive = self.breaker_open_consecutive.saturating_add(1);
-            self.lifetime_breaker_open_total = self.lifetime_breaker_open_total.saturating_add(1);
 
             if self.breaker_open_consecutive >= policy.breaker_max_open_cycles {
                 return RecoveryAction::Escalate {

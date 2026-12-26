@@ -231,7 +231,7 @@ recorded:
 
 ```bash
 jq -c 'select(.stage == "sink") | .event' /var/lib/rustcdc/dlq.jsonl > replay.jsonl
-rustcdc replay replay.jsonl --config-file /etc/rustcdc/config.toml --sink kafka
+rustcdc replay replay.jsonl --config-file /etc/rustcdc/config.toml
 ```
 
 A transform-stage record holds no row, because the row was not masked yet. Backfill the table with

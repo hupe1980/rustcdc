@@ -73,7 +73,6 @@ pub(super) async fn database_status(
 #[async_trait]
 pub(super) trait SqlServerPrereqProbe: Send + Sync {
     async fn probe(&self, config: &SqlServerSourceConfig) -> Result<SqlServerDatabaseStatus>;
-    async fn heartbeat(&self, config: &SqlServerSourceConfig) -> Result<()>;
 }
 
 pub(super) struct LiveSqlServerPrereqProbe {
@@ -98,15 +97,6 @@ impl SqlServerPrereqProbe for LiveSqlServerPrereqProbe {
 
         database_status(&mut client).await
     }
-
-    async fn heartbeat(&self, config: &SqlServerSourceConfig) -> Result<()> {
-        let _permit = self.connection_slots.acquire().await.map_err(|_| {
-            Error::StateError("sqlserver connection pool semaphore was closed".into())
-        })?;
-        let mut client = query::connect_client(config).await?;
-        let _ = query::query_u32(&mut client, "heartbeat", "SELECT 1").await?;
-        Ok(())
-    }
 }
 
 /// Read-only observations. Failure to scan capture instances preserves database evidence.
@@ -128,7 +118,7 @@ pub enum SqlServerCaptureStatus {
     Denied,
     /// CDC is enabled but no capture instances exist in the visible catalog.
     Empty,
-    /// A selected capture instance cannot be used in a change function name.
+    /// A selected capture instance has a name this connector does not accept.
     UnsupportedName,
     /// All catalog rows were inspected.
     Observed {

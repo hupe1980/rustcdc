@@ -10,9 +10,8 @@ impl CdcRuntime {
     /// nothing for an unchanged table. The identity is `shape:<schema>.<table>:<offset>` —
     /// per occurrence, so A → B → A records A again, and stable under replay.
     ///
-    /// Every error here is [`Error::Unrecoverable`]: the batch is already taken from the
-    /// stream, and a poll retried on a transient error would read past it. A restart
-    /// redelivers it from the checkpoint.
+    /// An error keeps its kind: a poll that failed reads the batch again, so a store that was
+    /// away for a moment is worth the retry.
     pub(crate) async fn record_row_shape(&mut self, event: &Event) -> Result<()> {
         let Some(shape) = event.shape.as_deref() else {
             return Ok(());
@@ -24,13 +23,10 @@ impl CdcRuntime {
         if self.recorded_shapes.get(&key).map(String::as_str) == Some(shape.id()) {
             return Ok(());
         }
-        let terminal = |step: &str, error: Error| {
-            Error::Unrecoverable(format!(
-                "{step} the row shape of {key} at offset {} in the schema history failed: {}. \
-                 The batch was already taken from the source, so a retried poll would skip \
-                 it; restart the pipeline to redeliver it from the checkpoint.",
-                event.source.offset,
-                error.report()
+        let failed = |step: &str, error: Error| {
+            error.context(format!(
+                "{step} the row shape of {key} at offset {} in the schema history",
+                event.source.offset
             ))
         };
 
@@ -39,7 +35,7 @@ impl CdcRuntime {
             .schema_history
             .latest_schema(&key)
             .await
-            .map_err(|error| terminal("reading", error))?;
+            .map_err(|error| failed("reading", error))?;
         let unchanged = latest.as_ref().is_some_and(|latest| {
             crate::RowShape::from_table_schema(shape.schema(), shape.table(), latest)
                 .is_some_and(|recorded| recorded.id() == shape.id())
@@ -69,13 +65,13 @@ impl CdcRuntime {
                 .schema_history
                 .record_ddl(&identity, DDLEvent::CreateTable(table_schema))
                 .await
-                .map_err(|error| terminal("recording", error))?;
+                .map_err(|error| failed("recording", error))?;
             if let Some(retention) = self.config.options.schema_history_retention {
                 self.config
                     .schema_history
                     .apply_retention(retention)
                     .await
-                    .map_err(|error| terminal("pruning after", error))?;
+                    .map_err(|error| failed("pruning after", error))?;
             }
         }
         self.recorded_shapes.insert(key, shape.id().to_string());
@@ -272,12 +268,16 @@ mod tests {
     #[derive(Clone, Default)]
     struct FlakyHistory {
         inner: InMemorySchemaHistory,
+        failed: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[async_trait]
     impl SchemaHistory for FlakyHistory {
-        async fn record_ddl(&mut self, _ddl_id: &str, _ddl: DDLEvent) -> Result<u32> {
-            Err(Error::TimeoutError("schema history store timed out".into()))
+        async fn record_ddl(&mut self, ddl_id: &str, ddl: DDLEvent) -> Result<u32> {
+            if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::TimeoutError("schema history store timed out".into()));
+            }
+            self.inner.record_ddl(ddl_id, ddl).await
         }
         async fn get_schema_at_version(
             &self,
@@ -301,25 +301,25 @@ mod tests {
         }
     }
 
-    /// A transient store error must not be retried as a poll: the batch is already off the
-    /// stream, so the retry would read past it.
+    /// The rows of a failed poll come again with the next one, so a store that is away for a
+    /// moment costs a retry and not the pipeline.
     #[tokio::test]
-    async fn a_history_failure_on_a_row_shape_is_terminal() {
-        let mut runtime = runtime_over(FlakyHistory::default()).await;
+    async fn a_transient_history_failure_on_a_row_shape_is_retried() {
+        let history = FlakyHistory::default();
+        let mut runtime = runtime_over(history.clone()).await;
         let a = shape(&[("id", "bigint")]);
 
         let error = poll(&mut runtime, vec![row("1", &a)])
             .await
             .expect_err("the record failed");
-
-        assert!(
-            matches!(error.root_cause(), Error::Unrecoverable(_)),
-            "got {error:?}"
-        );
-        assert!(!error.is_recoverable());
+        assert!(error.is_recoverable(), "got {error:?}");
         assert!(
             error.to_string().contains("public.users"),
             "the error names the table: {error}"
         );
+
+        let batch = runtime.poll_event_batch().await.unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(latest(&history.inner).await.unwrap().version, 1);
     }
 }

@@ -824,7 +824,7 @@ impl RuntimeSourceConfig {
             snapshot_checkpoint_resume: true,
             handoff: true,
             ddl_capture: true,
-            heartbeat: true,
+            heartbeat: false,
             tls: cfg!(feature = "tls"),
             schema_introspection: true,
             truncate: false,
@@ -2986,7 +2986,7 @@ mod tests {
         assert!(caps.snapshot_checkpoint_resume);
         assert!(caps.handoff);
         assert!(caps.ddl_capture);
-        assert!(caps.heartbeat);
+        assert!(!caps.heartbeat);
         assert!(caps.schema_introspection);
         assert!(!caps.truncate);
     }
@@ -3764,6 +3764,10 @@ mod tests {
                 })?
                 .push(lsn);
             Ok(())
+        }
+
+        fn confirms_at_once(&self) -> bool {
+            self.replay_batch.is_some()
         }
     }
 
@@ -5060,6 +5064,23 @@ mod tests {
         assert_eq!(*confirmed.lock().unwrap(), vec![0x10, 0x20]);
     }
 
+    /// Such a stream has nothing new to give until it is told.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_reads_from_the_confirmed_position_is_told_at_once() {
+        let (mut runtime, confirmed, _) =
+            cadence_runtime(&[], std::time::Duration::from_secs(3600), 100_000).await;
+        let stream = MockStreamHandle::new(Vec::new(), Arc::clone(&confirmed), Arc::default());
+        runtime.stream = Some(Box::new(
+            stream.with_replay_batch(vec![postgres_event("0/10")]),
+        ));
+
+        let batch = runtime.poll_event_batch().await.unwrap();
+        runtime.commit_ack(batch.ack_mode()).await.unwrap();
+        assert_eq!(durable_count(&runtime).await, 1);
+        assert_eq!(*confirmed.lock().unwrap(), vec![0x10]);
+    }
+
     #[cfg(feature = "postgres")]
     #[tokio::test(start_paused = true)]
     async fn the_event_cap_writes_within_the_interval() {
@@ -5119,6 +5140,25 @@ mod tests {
         runtime.force_stop().await.unwrap();
         assert_eq!(durable_count(&runtime).await, 1);
         assert_eq!(*confirmed.lock().unwrap(), vec![0x10]);
+    }
+
+    /// What an earlier run still owed belongs to that run: written after a restart, it would move
+    /// a checkpoint the source was just reopened from.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_forgets_what_the_last_run_could_not_write() {
+        let (mut runtime, confirmed, failing) =
+            cadence_runtime(&["0/10"], std::time::Duration::from_secs(3600), 100_000).await;
+        let batch = runtime.poll_event_batch().await.unwrap();
+        runtime.commit_ack(batch.ack_mode()).await.unwrap();
+        failing.store(true, Ordering::SeqCst);
+        runtime.force_stop().await.unwrap();
+
+        failing.store(false, Ordering::SeqCst);
+        runtime.start().await.unwrap();
+        runtime.flush_checkpoint().await.unwrap();
+        assert_eq!(durable_count(&runtime).await, 0);
+        assert!(confirmed.lock().unwrap().is_empty());
     }
 
     #[cfg(feature = "postgres")]

@@ -7,6 +7,7 @@
 //! [`SqlServerOffset`](crate::checkpoint::SqlServerOffset) encoding that carries the
 //! snapshot state inside the checkpoint record.
 
+use ahash::AHashMap;
 use async_trait::async_trait;
 
 use crate::{
@@ -20,8 +21,8 @@ use crate::{
 use super::{
     SqlClient, SqlServerSourceConfig,
     parser::{
-        KeyColumn, build_snapshot_fetch_sql, decode_cursor, decode_row_json, lsn_bytes_to_hex,
-        lsn_from_source_offset, parse_schema_table, qualified_table_name,
+        KeyColumn, ProjectedColumn, build_snapshot_fetch_sql, decode_cursor, decode_row_json,
+        lsn_bytes_to_hex, lsn_from_source_offset, parse_schema_table, qualified_table_name,
     },
     query::{self, connect_client},
 };
@@ -43,7 +44,10 @@ pub(super) async fn start(
     // and tiberius clients are not shareable across concurrent queries.
     let client = connect_client(&config).await?;
     IncrementalSnapshotDriver::new(
-        SqlServerSnapshotBackend { client },
+        SqlServerSnapshotBackend {
+            client,
+            projections: AHashMap::new(),
+        },
         inner,
         snapshot_config,
         source_name,
@@ -60,6 +64,8 @@ pub struct CdcLsn(pub [u8; 10]);
 /// SQL Server half of the incremental snapshot.
 pub struct SqlServerSnapshotBackend {
     client: SqlClient,
+    /// How a chunk reads each described table's columns, by qualified name.
+    projections: AHashMap<String, Vec<ProjectedColumn>>,
 }
 
 #[async_trait]
@@ -70,15 +76,14 @@ impl IncrementalSnapshotBackend for SqlServerSnapshotBackend {
         let (schema, name) = parse_schema_table(table_ref)?;
         let pk_columns = query::load_key_columns(&mut self.client, &schema, &name).await?;
         let (pk_columns, pk_types) = pk_columns.into_iter().unzip();
-        let columns = super::load_table_catalog_columns(&mut self.client, &schema, &name)
-            .await?
-            .into_iter()
-            .map(|column| column.name)
-            .collect::<Vec<_>>();
+        let (columns, projection) =
+            super::load_table_catalog_columns(&mut self.client, &schema, &name).await?;
+        let columns: Vec<String> = columns.into_iter().map(|column| column.name).collect();
         if columns.is_empty() {
             return Ok(None);
         }
         let qualified = qualified_table_name(&schema, &name);
+        self.projections.insert(qualified.clone(), projection);
         Ok(Some(SnapshotTable {
             // Filled in by the driver from `IncrementalSnapshotConfig::table_conditions`.
             condition: None,
@@ -96,7 +101,7 @@ impl IncrementalSnapshotBackend for SqlServerSnapshotBackend {
         &mut self,
         table: &SnapshotTable,
     ) -> Result<Option<std::sync::Arc<crate::RowShape>>> {
-        let columns =
+        let (columns, _) =
             super::load_table_catalog_columns(&mut self.client, &table.schema, &table.name).await?;
         Ok(crate::source::schema_catalog::row_shape_from_catalog(
             &table.schema,
@@ -139,10 +144,16 @@ impl IncrementalSnapshotBackend for SqlServerSnapshotBackend {
             .zip(&table.pk_types)
             .map(|(name, spec)| KeyColumn::new(name, spec))
             .collect::<Result<Vec<_>>>()?;
+        let projection = self.projections.get(&table.qualified).ok_or_else(|| {
+            Error::StateError(format!(
+                "incremental snapshot: '{}' was not described before it was read",
+                table.qualified
+            ))
+        })?;
         let sql = build_snapshot_fetch_sql(
             &table.qualified,
             &keys,
-            &table.columns,
+            projection,
             cursor.is_some(),
             table.condition.as_deref(),
         );
@@ -201,7 +212,7 @@ impl IncrementalSnapshotBackend for SqlServerSnapshotBackend {
                     .into_iter()
                     .map(serde_json::Value::String)
                     .collect(),
-                row: decode_row_json(row_json, &table.columns)?,
+                row: decode_row_json(row_json, projection)?,
             });
         }
         Ok(decoded)

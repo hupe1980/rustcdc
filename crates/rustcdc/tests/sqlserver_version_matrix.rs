@@ -103,8 +103,8 @@ async fn sqlserver_cdc_capabilities_are_consistent() -> rustcdc::Result<()> {
         "SQL Server DDL capture should be enabled"
     );
     assert!(
-        capabilities.heartbeat,
-        "SQL Server should support heartbeats"
+        !capabilities.heartbeat,
+        "every SQL Server poll opens its own connection"
     );
     assert!(
         capabilities.schema_introspection,

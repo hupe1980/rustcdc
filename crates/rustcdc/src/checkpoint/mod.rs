@@ -337,14 +337,14 @@ impl Offset for MysqlOffset {
 
 /// Concrete SQL Server checkpoint offset.
 ///
-/// `cursor` is either a bare `"{lsn}"` window boundary or `"{lsn}:{seqval}:{op}"`,
-/// a resume point *inside* a window that a previous poll truncated. The three-part
+/// `cursor` is either a bare `"{lsn}"` window boundary or `"{lsn}:{command}:{seqval}:{op}"`,
+/// a resume point *inside* a window that a previous poll truncated. The long
 /// form is what makes a mid-LSN resume representable at all: a single commit can
 /// produce more rows than `max_events_per_poll`, and `__$operation` is part of the
-/// key because `'all update old'` emits op=3 and op=4 sharing one `(lsn, seqval)`.
+/// key because `'all update old'` emits op=3 and op=4 alike in all else.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlServerOffset {
-    /// Encoded CDC cursor — `"{lsn}"` or `"{lsn}:{seqval}:{op}"`.
+    /// Encoded CDC cursor — `"{lsn}"` or `"{lsn}:{command}:{seqval}:{op}"`.
     pub cursor: String,
     /// Progress of an in-flight incremental (DBLog) snapshot, when one is running.
     ///
@@ -424,6 +424,12 @@ pub struct SnowflakeOffset {
     /// so re-using it as the next `AT` marker is what makes consecutive windows join
     /// without a gap and without re-reading the boundary change.
     pub window_end_nanos: u64,
+    /// Width of the window that opens at `window_end_nanos`, in nanoseconds.
+    ///
+    /// Stored, because `CHANGES` nets a window as a whole: a window that was delivered but not
+    /// yet checkpointed has to be read again with the same end, whatever the configuration
+    /// says by then.
+    pub window_nanos: u64,
     /// Database the window was read from — part of the identity, so a checkpoint cannot be
     /// carried to a different database and silently resumed there.
     pub database: String,
@@ -435,11 +441,13 @@ impl SnowflakeOffset {
     /// Construct an offset at a window boundary.
     pub fn new(
         window_end_nanos: u64,
+        window_nanos: u64,
         database: impl Into<String>,
         schema: impl Into<String>,
     ) -> Self {
         Self {
             window_end_nanos,
+            window_nanos,
             database: database.into(),
             schema: schema.into(),
         }
@@ -1350,10 +1358,10 @@ pub fn stream_position_regression(
             })
         }
         "sqlserver" => {
-            // The cursor is `"{lsn}"` or `"{lsn}:{seqval}:{op}"`, and **both forms occur in
+            // The cursor is `"{lsn}"` or `"{lsn}:{command}:{seqval}:{op}"`, and **both forms occur in
             // the same stream**: per-event checkpoints carry a bare commit LSN, while an
-            // orderly shutdown records the three-part within-window position. Comparing
-            // the strings whole would make the bare form look *behind* the three-part form
+            // orderly shutdown records the long within-window position. Comparing
+            // the strings whole would make the bare form look *behind* the long form
             // at the same LSN — it is a prefix of it — so the first commit after a
             // graceful restart would be refused and the pipeline would wedge on a false
             // positive.

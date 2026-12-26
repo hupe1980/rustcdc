@@ -63,8 +63,28 @@ chunk_size = 5000
 ```
 
 It writes nothing to the source. A row that changes while its chunk is read is delivered from the
-stream, not with a stale value. A restart resumes from the checkpoint. It cannot be combined with
-`snapshot_tables`.
+stream, not with a stale value. A column added while the snapshot runs is in the chunks read after
+it. A restart resumes from the checkpoint. It cannot be combined with `snapshot_tables`.
+
+The next chunk waits while a delivered transaction is not visible to new reads yet, as when its commit
+waits for a synchronous standby. *Limit:* after a reconnect the connector no longer knows which
+transactions it delivered before, so a chunk can then show a row's old value after its change, until
+the row changes again.
+
+### What a snapshot reads
+
+Both kinds of snapshot read what the publication publishes, so a snapshot and the stream show the same
+rows and columns:
+
+- **Column list and row filter** of the publication apply. The column list must contain the primary
+  key, or the snapshot refuses to start.
+- **Generated columns** are read only when the publication publishes them, which needs PostgreSQL 18.
+- **A partition** follows its own entry in the publication or that of its partitioned table.
+- **A table with inheritance children** gives only its own rows, because the children's changes arrive
+  under their own names. Snapshot each child as a table of its own; a WARN names the parent. A
+  TimescaleDB hypertable keeps its rows in such children.
+
+A table that is not in the publication is read whole.
 
 ### WAL transport — how the stream is read
 
@@ -75,7 +95,9 @@ stream, not with a stale value. A restart resumes from the checkpoint. It cannot
 
 Both need the `REPLICATION` attribute. `sql_peek` is slower: latency depends on
 `stream_poll_interval_ms`, and while a long transaction is open on the source every poll reads the WAL
-since its start again. rustcdc logs a warning when it is selected.
+since its start again. A poll reads on from the confirmed position, so confirm each batch: once
+`max_events_per_poll` changes are unconfirmed, polls return nothing new. rustcdc logs a warning when
+it is selected.
 
 While the sink is slow, the connector reports its checkpointed position every 6 s to keep the
 connection open. A `wal_sender_timeout` below 10 s can still end it.
@@ -182,7 +204,7 @@ only in the WAL, so the consumer has to store it.
 
 | Setting | `before` of an UPDATE | `before` of a DELETE |
 |---|---|---|
-| `DEFAULT` | Key columns, only when the key changed | Key columns |
+| `DEFAULT` | Key columns, only when the key changed or is stored out of line | Key columns |
 | `USING INDEX` | Indexed columns, only when one changed | Indexed columns |
 | `FULL` | All columns | All columns |
 | `NOTHING` | PostgreSQL refuses the `UPDATE` | PostgreSQL refuses the `DELETE` |

@@ -323,8 +323,9 @@ assert!(!caps.handoff);
 assert!(!caps.ddl_capture);
 ```
 
-PostgreSQL, MySQL, MariaDB and SQL Server support `snapshot`, `handoff`, `ddl_capture`, `heartbeat`
-and `schema_introspection`. Configuring `snapshot_tables` with a source that cannot snapshot is
+PostgreSQL, MySQL, MariaDB and SQL Server support `snapshot`, `handoff`, `ddl_capture` and
+`schema_introspection`. `heartbeat` is true for all but SQL Server, whose polls each open a connection of their
+own. Configuring `snapshot_tables` with a source that cannot snapshot is
 rejected at construction.
 
 ## Table filter patterns
@@ -459,6 +460,8 @@ event's position:
 
 - a later update of that column can attach the newer value to the older event;
 - after a later delete the column stays unavailable, never `NULL`;
+- it also stays unavailable while the server does not show the event's own transaction to new reads,
+  as when its commit waits for a synchronous standby. An older value is never filled in;
 - the `before` image is never filled.
 
 ### `wal_transport`
@@ -840,9 +843,9 @@ runtime.register_source(Box::new(SnowflakeSource::new(snowflake_config, executor
 | `database` | `String` | required | Database with the tables |
 | `schema` | `String` | required | Schema with the tables |
 | `tables` | `Vec<String>` | required | Table names within `schema`, at least one. Each needs `CHANGE_TRACKING = TRUE` |
-| `primary_keys` | `HashMap<String, Vec<String>>` | `{}` | Key columns per table. Required for a snapshot; without them events carry no key |
+| `primary_keys` | `HashMap<String, Vec<String>>` | `{}` | Key columns per table. Required for a snapshot, as `NUMBER` or text; without them events carry no key |
 | `append_only` | `bool` | `false` | Cheaper, but updates and deletes are silently absent |
-| `poll_interval_ms` | `u64` | 30 000 | Shortest time between two reads. Must be > 0. See below |
+| `poll_interval_ms` | `u64` | 30 000 | Width of a window: how often changes are read. Must be > 0. See below |
 | `max_events_per_poll` | `usize` | 10 000 | Logs a warning past this; it does not truncate |
 | `snapshot_chunk_size` | `usize` | 10 000 | Rows per snapshot chunk |
 | `table_include_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to capture. Other tables are not queried |

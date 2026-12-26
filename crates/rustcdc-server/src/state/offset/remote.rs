@@ -79,7 +79,7 @@ return {1,false}
 
 enum Store {
     Postgres(sqlx::PgPool, String),
-    Redis(redis::aio::MultiplexedConnection, String),
+    Redis(redis::aio::ConnectionManager, String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -89,6 +89,22 @@ enum Action<'a> {
     Renew,
     Save(&'a [u8]),
     Release,
+}
+
+/// Why the store did not do what was asked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Failure {
+    /// It answered no: the lease is someone else's, or the namespace is not usable.
+    Refused(&'static str),
+    /// It did not answer. Whether it acted is unknown.
+    Unavailable(&'static str),
+}
+
+impl From<Failure> for AppError {
+    fn from(failure: Failure) -> Self {
+        let (Failure::Refused(message) | Failure::Unavailable(message)) = failure;
+        Self::Other(message.into())
+    }
 }
 
 impl Store {
@@ -141,7 +157,7 @@ impl Store {
                 }
                 let client = redis::Client::open(info.set_redis_settings(settings))
                     .map_err(|_| AppError::Other(INVALID.into()))?;
-                let conn = tokio::time::timeout(TIMEOUT, client.get_multiplexed_async_connection())
+                let conn = tokio::time::timeout(TIMEOUT, client.get_connection_manager())
                     .await
                     .ok()
                     .and_then(Result::ok)
@@ -180,21 +196,13 @@ impl Store {
         }
     }
 
-    async fn apply(
-        &self,
-        token: &str,
-        action: Action<'_>,
-    ) -> Result<Option<Vec<u8>>, &'static str> {
+    async fn apply(&self, token: &str, action: Action<'_>) -> Result<Option<Vec<u8>>, Failure> {
         tokio::time::timeout(TIMEOUT, self.execute(token, action))
             .await
-            .map_err(|_| LOST)?
+            .map_err(|_| Failure::Unavailable(LOST))?
     }
 
-    async fn execute(
-        &self,
-        token: &str,
-        action: Action<'_>,
-    ) -> Result<Option<Vec<u8>>, &'static str> {
+    async fn execute(&self, token: &str, action: Action<'_>) -> Result<Option<Vec<u8>>, Failure> {
         let verb = match action {
             Action::Init => "init",
             Action::Acquire => "acquire",
@@ -220,15 +228,15 @@ impl Store {
                     sqlx::query(CREATE)
                         .execute(pool)
                         .await
-                        .map_err(|_| INVALID)?;
+                        .map_err(|_| Failure::Unavailable(INVALID))?;
                     let result = sqlx::query(
                         "INSERT INTO public.rustcdc_checkpoints(namespace) VALUES($1) ON CONFLICT DO NOTHING"
                     )
-                        .bind(ns).execute(pool).await.map_err(|_| INVALID)?;
+                        .bind(ns).execute(pool).await.map_err(|_| Failure::Unavailable(INVALID))?;
                     return if result.rows_affected() == 1 {
                         Ok(None)
                     } else {
-                        Err(rejected)
+                        Err(Failure::Refused(rejected))
                     };
                 }
                 let result = sqlx::query_scalar::<_, Option<Vec<u8>>>(MUTATE)
@@ -240,11 +248,11 @@ impl Store {
                     .fetch_optional(pool)
                     .await
                     .map_err(|_| {
-                        if action == Action::Acquire {
+                        Failure::Unavailable(if action == Action::Acquire {
                             INVALID
                         } else {
                             LOST
-                        }
+                        })
                     })?;
                 if result.is_none() && action == Action::Acquire {
                     let exists: bool = sqlx::query_scalar(
@@ -253,12 +261,12 @@ impl Store {
                     .bind(ns)
                     .fetch_one(pool)
                     .await
-                    .map_err(|_| INVALID)?;
+                    .map_err(|_| Failure::Unavailable(INVALID))?;
                     if !exists {
-                        return Err(INVALID);
+                        return Err(Failure::Refused(INVALID));
                     }
                 }
-                result.ok_or(rejected)
+                result.ok_or(Failure::Refused(rejected))
             }
             Self::Redis(conn, key) => {
                 let (status, bytes): (i32, Option<Vec<u8>>) = redis::cmd("EVAL")
@@ -271,11 +279,11 @@ impl Store {
                     .arg(payload.unwrap_or_default())
                     .query_async(&mut conn.clone())
                     .await
-                    .map_err(|_| LOST)?;
+                    .map_err(|_| Failure::Unavailable(LOST))?;
                 match status {
                     1 => Ok(bytes.filter(|v| !v.is_empty())),
-                    0 => Err(rejected),
-                    _ => Err(INVALID),
+                    0 => Err(Failure::Refused(rejected)),
+                    _ => Err(Failure::Refused(INVALID)),
                 }
             }
         }
@@ -371,8 +379,7 @@ pub(crate) async fn initialize(backend: &StateBackend) -> Result<(), AppError> {
     Store::connect(backend)
         .await?
         .apply("", Action::Init)
-        .await
-        .map_err(|e| AppError::Other(e.into()))?;
+        .await?;
     Ok(())
 }
 
@@ -392,13 +399,6 @@ pub(crate) struct Owner {
 }
 
 impl Owner {
-    pub(crate) fn backend_name(&self) -> &'static str {
-        match self.store {
-            Store::Postgres(..) => "postgresql",
-            Store::Redis(..) => "redis",
-        }
-    }
-
     pub(crate) fn age(&self) -> Option<f64> {
         let ts = self.saved_at.load(std::sync::atomic::Ordering::Relaxed);
         (ts != 0)
@@ -425,15 +425,24 @@ impl Owner {
         }
     }
 
+    /// Extend the grant. A store that cannot be reached costs an attempt, not the grant: that
+    /// holds until [`check`](Self::check) says it may have run out.
     async fn renew(&self) -> Result<(), RtError> {
         self.check()?;
         let started = Instant::now();
-        if self.store.apply(&self.token, Action::Renew).await.is_err() {
-            self.stop();
-        } else if let Ok(mut state) = self.renewed.lock()
-            && state.is_some()
-        {
-            *state = Some(started);
+        match self.store.apply(&self.token, Action::Renew).await {
+            Ok(_) => {
+                if let Ok(mut state) = self.renewed.lock()
+                    && state.is_some()
+                {
+                    *state = Some(started);
+                }
+            }
+            Err(Failure::Refused(_)) => self.stop(),
+            Err(Failure::Unavailable(_)) => tracing::warn!(
+                "the checkpoint store did not answer a lease renewal; trying again until the \
+                 lease runs out"
+            ),
         }
         self.check()
     }
@@ -454,7 +463,7 @@ impl Owner {
 }
 
 pub(crate) struct RemoteCheckpoint {
-    pub(super) owner: Arc<Owner>,
+    pub(crate) owner: Arc<Owner>,
     last: Option<StoredCheckpointRecord>,
     heartbeat: tokio::task::JoinHandle<()>,
 }
@@ -487,10 +496,7 @@ impl RemoteCheckpoint {
         let store = Store::connect(backend).await?;
         let token = uuid::Uuid::new_v4().to_string();
         let started = Instant::now();
-        let bytes = store
-            .apply(&token, Action::Acquire)
-            .await
-            .map_err(|e| AppError::Other(e.into()))?;
+        let bytes = store.apply(&token, Action::Acquire).await?;
         let (last, saved) = decode(bytes)?;
         let owner = Arc::new(Owner {
             store,

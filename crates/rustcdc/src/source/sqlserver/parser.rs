@@ -253,12 +253,64 @@ fn json_projection<'a>(expressions: impl Iterator<Item = std::borrow::Cow<'a, st
     )
 }
 
-fn row_projection(columns: &[String], alias: &str) -> String {
-    json_projection(
-        columns
-            .iter()
-            .map(|column| format!("{alias}.{}", quoted_identifier(column)).into()),
-    )
+/// A column as a row projection reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProjectedColumn {
+    name: String,
+    float: Option<Float>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Float {
+    Single,
+    Double,
+}
+
+impl ProjectedColumn {
+    /// `base_type` is the system type, not an alias of it.
+    pub(super) fn new(name: &str, base_type: &str) -> Self {
+        let float = if base_type.eq_ignore_ascii_case("real") {
+            Some(Float::Single)
+        } else if base_type.eq_ignore_ascii_case("float") {
+            Some(Float::Double)
+        } else {
+            None
+        };
+        Self {
+            name: name.to_string(),
+            float,
+        }
+    }
+
+    fn expression(&self, alias: &str) -> String {
+        let column = format!("{alias}.{}", quoted_identifier(&self.name));
+        match self.float {
+            // `FOR JSON` writes 16 digits, one too few for every float to survive.
+            Some(_) => format!("CONVERT(varchar(64), {column}, 3)"),
+            None => column,
+        }
+    }
+
+    /// The server's 17 digits as the shortest text of the same value, as other sources write it.
+    fn decode(&self, value: serde_json::Value) -> Result<serde_json::Value> {
+        let (Some(float), Some(text)) = (self.float, value.as_str()) else {
+            return Ok(value);
+        };
+        let shortest = match float {
+            Float::Single => text.parse::<f32>().map(|value| value.to_string()),
+            Float::Double => text.parse::<f64>().map(|value| value.to_string()),
+        };
+        shortest.map(serde_json::Value::String).map_err(|error| {
+            Error::SerializationError(format!(
+                "sqlserver column '{}' holds {text}, which is not a number: {error}",
+                self.name
+            ))
+        })
+    }
+}
+
+fn row_projection(columns: &[ProjectedColumn], alias: &str) -> String {
+    json_projection(columns.iter().map(|column| column.expression(alias).into()))
 }
 
 /// One key column of a keyset scan: how its value leaves the server as text, and how that text
@@ -347,7 +399,7 @@ fn build_seek_where_clause(keys: &[KeyColumn]) -> String {
 pub(super) fn build_snapshot_fetch_sql(
     table_ref: &str,
     keys: &[KeyColumn],
-    column_names: &[String],
+    columns: &[ProjectedColumn],
     seek: bool,
     condition: Option<&str>,
 ) -> String {
@@ -373,34 +425,34 @@ pub(super) fn build_snapshot_fetch_sql(
         "SELECT TOP (@P{limit_index}) {} AS cursor_json, {} AS row_json \
          FROM {table_ref} AS t {where_clause}ORDER BY {order_by}",
         json_projection(keys.iter().map(|key| key.projection().into())),
-        row_projection(column_names, "t"),
+        row_projection(columns, "t"),
     )
 }
 
-/// A resume point *within* a CDC window.
+/// The place of one change in the stream, and so a resume point *within* a CDC window.
 ///
-/// A window can contain more changes than `max_events_per_poll`, so a poll may stop
-/// part-way through it. The cursor records exactly where, using the same triple the
-/// `ORDER BY` sorts on, so the next poll resumes with no gap and no repeat.
+/// The order of the fields is the order of the changes. `__$command_id` is what SQL Server
+/// numbers the changes of a transaction by, over all its tables; `__$seqval` is the log record a
+/// change came from, and an update that moves keys has several changes per record.
 ///
-/// `operation` is part of the key because `'all update old'` emits **two rows sharing
-/// one `(start_lsn, seqval)`** — op=3 (before-image) and op=4 (after-image). A cursor
-/// keyed only on `(lsn, seqval)` would skip the op=4 partner when a batch boundary
-/// falls between them, silently turning an UPDATE into a lost after-image.
+/// `operation` is part of it because an update is two rows, op=3 (before) and op=4 (after),
+/// alike in all else. Without it a page ending between them would lose the after-image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SqlServerCdcCursor {
     pub(crate) lsn: [u8; 10],
+    pub(crate) command: i32,
     pub(crate) seqval: [u8; 10],
     pub(crate) operation: i32,
 }
 
 impl std::fmt::Display for SqlServerCdcCursor {
-    /// `"{lsn}:{seqval}:{op}"`, the form an event offset and a checkpoint carry.
+    /// `"{lsn}:{command}:{seqval}:{op}"`, the form an event offset and a checkpoint carry.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}:{}:{}",
+            "{}:{}:{}:{}",
             lsn_bytes_to_hex(&self.lsn),
+            self.command,
             lsn_bytes_to_hex(&self.seqval),
             self.operation
         )
@@ -408,15 +460,17 @@ impl std::fmt::Display for SqlServerCdcCursor {
 }
 
 impl SqlServerCdcCursor {
-    /// Parse `"{lsn}:{seqval}:{op}"`. Returns `None` for a bare `"{lsn}"` offset,
+    /// Parse `"{lsn}:{command}:{seqval}:{op}"`. Returns `None` for a bare `"{lsn}"` offset,
     /// which means "start of window".
     pub(crate) fn decode(offset: &str) -> Option<Self> {
         let mut parts = offset.split(':');
         let lsn = lsn_hex_to_bytes(parts.next()?).ok()?;
+        let command = parts.next()?.parse::<i32>().ok()?;
         let seqval = lsn_hex_to_bytes(parts.next()?).ok()?;
         let operation = parts.next()?.parse::<i32>().ok()?;
         Some(Self {
             lsn,
+            command,
             seqval,
             operation,
         })
@@ -437,15 +491,24 @@ pub(super) struct LargeColumn {
     pub(super) legacy: bool,
 }
 
+/// One page of a capture instance's changes, then the low endpoint of what it retains.
+///
+/// The page comes from the change table itself: `cdc.fn_cdc_get_all_changes_*` leaves
+/// `__$command_id` out, and nothing else orders the changes of a transaction. What the function
+/// checks before it reads is the second result; it is read after the rows because cleanup moves
+/// the endpoint first and deletes second.
 pub(super) fn build_cdc_poll_sql(
     capture_instance: &str,
-    columns: &[String],
+    columns: &[ProjectedColumn],
     large_columns: &[LargeColumn],
     limit: usize,
-    (start_lsn_hex, end_lsn_hex): (&str, &str),
+    (start, end): (&[u8; 10], &[u8; 10]),
     cursor: Option<&SqlServerCdcCursor>,
-    before_lsn_hex: Option<&str>,
+    before: Option<&[u8; 10]>,
 ) -> String {
+    const ORDER: &str = "c.__$start_lsn, c.__$command_id, c.__$seqval, c.__$operation";
+    let binary = |lsn: &[u8; 10]| format!("CONVERT(binary(10), '{}', 1)", lsn_bytes_to_hex(lsn));
+
     // SQL Server renders every type, as on the snapshot path: one row reads the same on both.
     let row_projection = row_projection(columns, "c");
     // One digit per large column: whether the update changed it.
@@ -459,42 +522,49 @@ pub(super) fn build_cdc_poll_sql(
         })
         .collect();
 
-    // Lexicographic strict-greater-than on the same triple as the ORDER BY, so a
-    // resumed poll starts immediately after the last delivered row.
-    let cursor_clause = match cursor {
-        Some(c) => format!(
-            "(c.__$start_lsn > CONVERT(binary(10), '{lsn}', 1) \
-              OR (c.__$start_lsn = CONVERT(binary(10), '{lsn}', 1) \
-                  AND c.__$seqval > CONVERT(binary(10), '{seq}', 1)) \
-              OR (c.__$start_lsn = CONVERT(binary(10), '{lsn}', 1) \
-                  AND c.__$seqval = CONVERT(binary(10), '{seq}', 1) \
-                  AND c.__$operation > {op}))",
-            lsn = lsn_bytes_to_hex(&c.lsn),
-            seq = lsn_bytes_to_hex(&c.seqval),
-            op = c.operation
-        ),
-        None => String::new(),
-    };
+    let mut upper = format!("c.__$start_lsn <= {}", binary(end));
     // Where a newer capture instance of the same table takes over; see
     // `SqlServerStreamHandle::successor_floor`.
-    let before_clause = before_lsn_hex
-        .map(|lsn| format!("c.__$start_lsn < CONVERT(binary(10), '{lsn}', 1)"))
-        .unwrap_or_default();
-    let conditions: Vec<&str> = [cursor_clause.as_str(), before_clause.as_str()]
-        .into_iter()
-        .filter(|clause| !clause.is_empty())
-        .collect();
-    let where_clause = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", conditions.join(" AND "))
+    if let Some(before) = before {
+        upper.push_str(&format!(" AND c.__$start_lsn < {}", binary(before)));
+    }
+    // One range of the clustered index per arm, so each is a seek. A single predicate with `OR`
+    // leaves it to the optimizer whether to read the transaction from its start on every page.
+    let ranges = match cursor.filter(|cursor| cursor.lsn >= *start) {
+        None => vec![format!("c.__$start_lsn >= {}", binary(start))],
+        Some(cursor) => {
+            let (lsn, seqval) = (binary(&cursor.lsn), binary(&cursor.seqval));
+            let (command, operation) = (cursor.command, cursor.operation);
+            vec![
+                format!(
+                    "c.__$start_lsn = {lsn} AND c.__$command_id = {command} \
+                     AND c.__$seqval = {seqval} AND c.__$operation > {operation}"
+                ),
+                format!(
+                    "c.__$start_lsn = {lsn} AND c.__$command_id = {command} \
+                     AND c.__$seqval > {seqval}"
+                ),
+                format!("c.__$start_lsn = {lsn} AND c.__$command_id > {command}"),
+                format!("c.__$start_lsn > {lsn}"),
+            ]
+        }
     };
+    let arms: Vec<String> = ranges
+        .iter()
+        .map(|range| {
+            format!(
+                "SELECT * FROM (SELECT TOP ({limit}) * FROM cdc.[{capture_instance}_CT] AS c \
+                 WHERE {range} AND {upper} ORDER BY {ORDER}) AS arm"
+            )
+        })
+        .collect();
 
     // `fn_cdc_map_lsn_to_time` answers in the server's local time. The offset is today's, so an
     // event from the other side of a daylight-saving change is an hour off.
     format!(
         "SELECT TOP ({limit}) \
          sys.fn_varbintohexstr(c.__$start_lsn) AS start_lsn_hex, \
+         c.__$command_id AS command_id, \
          sys.fn_varbintohexstr(c.__$seqval) AS seqval_hex, \
          c.__$operation AS operation, \
          DATEDIFF_BIG(MILLISECOND, '1970-01-01T00:00:00+00:00', \
@@ -502,11 +572,9 @@ pub(super) fn build_cdc_poll_sql(
                  DATEPART(TZOFFSET, SYSDATETIMEOFFSET())), SYSDATETIMEOFFSET())) AS ts_ms, \
          {row_projection} AS row_json, \
          CONCAT('', ''{changed}) AS changed_large \
-         FROM cdc.fn_cdc_get_all_changes_{capture_instance}(\
-             CONVERT(binary(10), '{start_lsn_hex}', 1), \
-             CONVERT(binary(10), '{end_lsn_hex}', 1), 'all update old') AS c\
-         {where_clause} \
-         ORDER BY c.__$start_lsn, c.__$seqval, c.__$operation"
+         FROM ({}) AS c ORDER BY {ORDER}; \
+         SELECT sys.fn_varbintohexstr(sys.fn_cdc_get_min_lsn('{capture_instance}'))",
+        arms.join(" UNION ALL "),
     )
 }
 
@@ -515,14 +583,6 @@ pub(super) fn build_snapshot_row_count_sql(schema: &str, table: &str) -> String 
         "SELECT COUNT_BIG(1) FROM {}",
         qualified_table_name(schema, table)
     )
-}
-
-pub(super) fn is_sqlserver_cdc_window_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    let mentions_cdc_fn = lower.contains("fn_cdc_get_all_changes_");
-    let mentions_arg_shape =
-        lower.contains("insufficient number of arguments") || lower.contains("expects parameter");
-    mentions_cdc_fn && mentions_arg_shape
 }
 
 /// Decode a `FOR JSON PATH` row payload with every scalar rendered as its source text.
@@ -572,15 +632,19 @@ pub(super) fn decode_row_json_as_text(
 }
 
 /// A projected row under its column names; see [`json_projection`].
-pub(super) fn decode_row_json(row_json: &str, columns: &[String]) -> Result<serde_json::Value> {
+pub(super) fn decode_row_json(
+    row_json: &str,
+    columns: &[ProjectedColumn],
+) -> Result<serde_json::Value> {
     let mut row = decode_row_json_as_text(row_json)?;
     columns
         .iter()
         .enumerate()
         .map(|(index, column)| match row.remove(&index.to_string()) {
-            Some(value) => Ok((column.clone(), value)),
+            Some(value) => Ok((column.name.clone(), column.decode(value)?)),
             None => Err(Error::SerializationError(format!(
-                "sqlserver row JSON has no value for column '{column}'"
+                "sqlserver row JSON has no value for column '{}'",
+                column.name
             ))),
         })
         .collect::<Result<serde_json::Map<_, _>>>()
@@ -660,7 +724,10 @@ mod tests {
         let sql = build_snapshot_fetch_sql(
             "[dbo].[t]",
             &[key("a", "int"), key("b", "int")],
-            &["a".to_string(), "b".to_string()],
+            &[
+                ProjectedColumn::new("a", "int"),
+                ProjectedColumn::new("b", "int"),
+            ],
             true,
             None,
         );
@@ -678,13 +745,48 @@ mod tests {
     /// `FOR JSON PATH` would nest `a.b` under `a`, and the value would read as missing.
     #[test]
     fn a_column_name_with_a_dot_keeps_its_value() {
-        let columns = ["id".to_string(), "a.b".to_string()];
+        let columns = [
+            ProjectedColumn::new("id", "int"),
+            ProjectedColumn::new("a.b", "int"),
+        ];
         assert!(row_projection(&columns, "t").contains("t.[a.b] AS [1]"));
         assert_eq!(
             decode_row_json(r#"{"0":1,"1":"x"}"#, &columns).unwrap(),
             serde_json::json!({"id": "1", "a.b": "x"})
         );
         assert!(decode_row_json(r#"{"0":1}"#, &columns).is_err());
+    }
+
+    /// `FOR JSON` alone writes 0.1 + 0.2 as `3.000000000000000e-001`.
+    #[test]
+    fn a_float_is_read_with_every_digit_and_written_shortest() {
+        let columns = [
+            ProjectedColumn::new("f", "float"),
+            ProjectedColumn::new("r", "real"),
+            ProjectedColumn::new("t", "varchar"),
+        ];
+        let sql = row_projection(&columns, "c");
+        assert!(
+            sql.contains("CONVERT(varchar(64), c.[f], 3) AS [0]"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("CONVERT(varchar(64), c.[r], 3) AS [1]"),
+            "{sql}"
+        );
+        assert!(sql.contains("c.[t] AS [2]"), "{sql}");
+        assert_eq!(
+            decode_row_json(
+                r#"{"0":"3.0000000000000004e-001","1":"1.0000000149011612e-001","2":"1e1"}"#,
+                &columns
+            )
+            .unwrap(),
+            serde_json::json!({"f": "0.30000000000000004", "r": "0.1", "t": "1e1"})
+        );
+        assert_eq!(
+            decode_row_json(r#"{"0":null,"1":null,"2":null}"#, &columns).unwrap(),
+            serde_json::json!({"f": null, "r": null, "t": null})
+        );
     }
 
     #[test]
@@ -755,7 +857,7 @@ mod tests {
         let sql = build_snapshot_fetch_sql(
             "[dbo].[orders]",
             &[key("id", "bigint")],
-            &["id".to_string()],
+            &[ProjectedColumn::new("id", "int")],
             true,
             Some("tenant = 1 OR legacy = 1"),
         );
@@ -773,7 +875,10 @@ mod tests {
         let sql = build_snapshot_fetch_sql(
             "[dbo].[orders]",
             &[key("id", "bigint")],
-            &["id".to_string(), "note".to_string()],
+            &[
+                ProjectedColumn::new("id", "int"),
+                ProjectedColumn::new("note", "int"),
+            ],
             false,
             None,
         );
@@ -788,7 +893,7 @@ mod tests {
         let sql = build_snapshot_fetch_sql(
             "[dbo].[orders]",
             &[key("id", "bigint")],
-            &["id".to_string()],
+            &[ProjectedColumn::new("id", "int")],
             false,
             Some("tenant = 1"),
         );
@@ -800,7 +905,7 @@ mod tests {
         let sql = build_snapshot_fetch_sql(
             "[dbo].[orders]",
             &[key("id", "bigint")],
-            &["id".to_string()],
+            &[ProjectedColumn::new("id", "int")],
             false,
             None,
         );

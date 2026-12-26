@@ -1,11 +1,8 @@
-use tokio::task::JoinHandle;
-
 use super::TableSnapshot;
 
 #[derive(Default)]
 pub(super) struct ConnectionState {
     pub(super) connected: bool,
-    pub(super) heartbeat_task: Option<JoinHandle<()>>,
     pub(super) snapshot_lsn_start: Option<[u8; 10]>,
     pub(super) stream_lsn_start: Option<[u8; 10]>,
 }
@@ -17,11 +14,8 @@ pub(super) struct TableSnapshotState {
     pub(super) table: String,
     pub(super) primary_key_columns: Vec<String>,
     pub(super) keys: Vec<super::KeyColumn>,
-    pub(super) column_names: Vec<String>,
-    /// The table's declared columns, read alongside the names at snapshot start.
-    ///
-    /// The projection wants names; the rows' shape wants types. One read serves both, so the
-    /// two cannot disagree about which columns the table has.
+    pub(super) projection: Vec<super::ProjectedColumn>,
+    /// The table's declared columns, from the same read as `projection`.
     pub(super) catalog_columns: Vec<crate::source::schema_catalog::CatalogColumn>,
     /// The shape the snapshot's rows carry, built from `catalog_columns` before the table's
     /// first chunk. `None` when the catalogue read nothing.

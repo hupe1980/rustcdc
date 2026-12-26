@@ -91,7 +91,7 @@ pub(super) async fn start_sqlserver_stream(
     let lsn_end = query::max_lsn(&mut query::connect_client(&connection.config).await?).await?;
 
     // A checkpoint offset is either a bare `"{lsn}"`, the first LSN not read, or
-    // `"{lsn}:{seqval}:{op}"`, the last change delivered.
+    // `"{lsn}:{command}:{seqval}:{op}"`, the last change delivered.
     let mut delivered_through: Option<SqlServerCdcCursor> = None;
     let resume = if let Some(offset) = resume_from {
         if offset.source_type() != connection.source_type() {

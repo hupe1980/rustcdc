@@ -35,7 +35,7 @@ rustcdc [OPTIONS] <COMMAND>
 | `snapshot` | Backfills tables on a running instance ([§6b](#6b-backfill-a-table-without-a-restart)) |
 | `inspect-checkpoint` | Prints the stored checkpoint ([§4](#4-inspect-checkpoint)) |
 | `replay` | Delivers events from a JSONL file ([§5](#5-replay-events)) |
-| `migrate-state` | Copies local or Kafka state into a directory ([§6](#6-migrate-state)) |
+| `migrate-state` | Copies remote state into a local directory ([§6](#6-migrate-state)) |
 | `webhook-keygen` | Generates a webhook signing key. `--scheme ed25519` (default) or `hmac-sha256` |
 
 Commands exit 0 on success and 1 on failure; invalid command-line syntax exits 2. `test` has its
@@ -59,7 +59,6 @@ WebAssembly module.
 |---|---|---|
 | `--state-dir <DIR>` | config value | [env: `RUSTCDC_STATE_DIR`] |
 | `--snapshot-table <SCHEMA.TABLE>` | config value | Repeatable. Replaces `snapshot_tables`; conflicts with `[incremental_snapshot]` |
-| `--checkpoint-parity-mode <MODE>` | `auto` | `auto`, `enabled` or `disabled`: whether batches and checkpoints commit together. `auto` does so when the sink supports it |
 
 ### `rustcdc status` and `rustcdc snapshot`
 
@@ -84,12 +83,11 @@ rustcdc status --require-running --admin-read-token-file /run/secrets/rustcdc-ad
 
 | Option | Default | |
 |---|---|---|
-| `--sink <SINK>` | `stdout` | `stdout`, `file_jsonl`, `http`, `kafka` or `iceberg`. Must match `[sink]`, except `stdout` |
+| `--stdout` | | Print the events instead of delivering them to `[sink]` |
 | `--limit <N>` | all | Stop after N events |
-| `--skip-before-offset <OFFSET>` | | Skip events before this WAL LSN or hex number |
+| `--skip-before-offset <OFFSET>` | | Skip events before this PostgreSQL position, such as `0/1A2B3C4D` |
 | `--max-file-bytes <BYTES>` | none | Reject larger files |
 | `--max-line-bytes <BYTES>` | 1048576 | Reject longer lines |
-| `--checkpoint-parity-mode <MODE>` | `auto` | As for `run` |
 
 
 ## 2. Health and status
@@ -98,7 +96,7 @@ rustcdc status --require-running --admin-read-token-file /run/secrets/rustcdc-ad
 |---|---|---|
 | `/healthz` | none | 200 while the HTTP server is up |
 | `/livez` | none | 200, or 503 when the process should be restarted |
-| `/readyz` | read | 200, or 503 while initialising, degraded or stalled |
+| `/readyz` | read | 200, or 503 until the source is connected, and while degraded or stalled |
 | `/status` | read | State, health verdict, source, slot and snapshot progress as JSON |
 | `/config` | read | The running configuration, credentials redacted |
 | `/metrics` | read | Prometheus metrics |
@@ -115,7 +113,9 @@ curl -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" http://localhost:8080/
 ### What do the probes decide? {#what-the-probes-actually-decide}
 
 `/livez` answers "should this process be restarted?" and `/readyz` answers "should a rollout
-proceed?". An idle pipeline passes both: a quiet source is not a fault.
+proceed?". An idle pipeline passes both: a quiet source is not a fault. `/readyz` answers 503
+`initializing` until the source is connected, so a rollout does not go on over a pipeline that
+never connected.
 
 | Condition | `/livez` | `/readyz` | Why |
 |---|---|---|---|
@@ -212,8 +212,8 @@ rustcdc inspect-checkpoint --config-file cdc.toml --schema-history
 
 It prints `Checkpoint offset: …`, `Checkpoint: no checkpoint saved yet` or
 `Checkpoint error: …`, then `Committed event count: N`. `--state-dir` reads a local directory
-instead of the configured backend. `--schema-history` works for local state only. With
-`kafka_topic` the command reads the local copy under `state.dir`, not the topic.
+instead of the configured backend. `--schema-history` works for local state only. Kafka, PostgreSQL
+and Redis are read without taking the pipeline's ownership, so a running pipeline is not disturbed.
 
 ### Checkpoint integrity
 
@@ -292,7 +292,7 @@ Use the login and database of the stream.
 
 | Finding | What to do |
 |---|---|
-| `sqlserver_metadata_denied`, `sqlserver_catalog_denied` | Check the [reader grants](@/docs/connectors/sqlserver.md): `SELECT` on the three CDC metadata tables, then each table, function and gating role |
+| `sqlserver_metadata_denied`, `sqlserver_catalog_denied` | Check the [reader grants](@/docs/connectors/sqlserver.md): `SELECT` on the three CDC metadata tables, then each table, its change table and gating role |
 | `sqlserver_instances_empty`, `sqlserver_catalog_unknown` | Check that CDC is enabled on the tables and visible to this login |
 | `sqlserver_include_unmatched`, `sqlserver_tables_excluded` | Compare the patterns with the active capture instances |
 | `sqlserver_instance_invalid` | Name capture instances with ASCII letters, digits and underscores only |
@@ -441,48 +441,61 @@ from a `file_jsonl` or `stdout` sink, or from the `event` field of
 [sink-stage DLQ records](@/docs/runbook.md#5-events-are-being-quarantined).
 
 ```bash
-rustcdc replay events.jsonl --config-file cdc.toml               # to stdout
-rustcdc replay events.jsonl --config-file cdc.toml --sink http   # to [sink]
-rustcdc replay events.jsonl --config-file cdc.toml --sink http --limit 1000 \
+rustcdc replay events.jsonl --stdout                             # print the events
+rustcdc replay events.jsonl --config-file cdc.toml               # to [sink], of any type
+rustcdc replay events.jsonl --config-file cdc.toml --limit 1000 \
   --skip-before-offset 0/1A2B3C4D
 ```
 
 Events are delivered as recorded: transforms and routes are not applied again. Replay does not
 move the checkpoint, and it can create duplicates of events that were already delivered.
 
+- Replay may run beside the pipeline. It writes under a name of its own, `<name>-replay-<id>`, in
+  place of the Kafka `transactional_id`, the Iceberg `writer_id` or the Snowflake `channel`. Allow
+  that prefix where the destination restricts names.
+- A `file_jsonl` sink cannot replay the file it writes to. Copy the file first.
+- A crash can cut off the last line of a JSONL file. rustcdc leaves it and continues on a new line;
+  replay stops at it, so remove it first.
+- `--skip-before-offset` compares PostgreSQL positions only. A file with any other offset, such as a
+  snapshot row's or a MySQL event's, is refused. Select those events with `jq` instead.
+
 
 ## 6. Migrate state
 
-`migrate-state` copies a checkpoint and schema history into a local directory. It writes files
-only; there is no tool that loads files into Kafka, PostgreSQL or Redis.
+`migrate-state` copies the state that `[state]` of a configuration names in Kafka, PostgreSQL or
+Redis into a local directory. It reads the connection and its security settings from that file. No
+tool loads local files into Kafka, PostgreSQL or Redis.
 
-| From | Options |
+| Option | |
 |---|---|
-| `local_fs` (default) | `--source-dir <DIR>` |
-| Kafka state topic | `--source-backend kafka --kafka-brokers <BROKERS> --kafka-topic <TOPIC>` |
+| `--target-dir <DIR>` | Required. The state directory to write |
+| `--overwrite` | Replace the state the directory holds. Without it the command refuses |
 
-Both need `--target-dir <DIR>`. `--output <FILE>` writes a JSON report and `--overwrite` replaces
-existing files. The command verifies each migrated checkpoint by loading it.
+**Remote state to local files**
 
-**Kafka state to local files**
-
-1. Stop the pipeline and wait for it to exit.
-2. Copy the state:
+1. Stop the pipeline and wait for it to exit. A position copied from a running pipeline is out of
+   date at once.
+2. Copy the state, with the configuration the pipeline runs with:
 
    ```bash
-   rustcdc migrate-state --source-backend kafka --kafka-brokers broker:9092 \
-     --kafka-topic cdc-state --target-dir /var/lib/rustcdc/state --output report.json
+   rustcdc migrate-state --config-file cdc.toml --target-dir /var/lib/rustcdc/state
    ```
+
+   It prints the written files with their SHA-256 as JSON. It refuses a directory a running pipeline
+   uses, and reads the checkpoint back before it reports success.
 3. Set `[state]` to the `local_fs` backend with that directory, and start the pipeline.
+
+Schema history is copied from Kafka only. With schema history in PostgreSQL or Redis, keep that
+`[state.schema_history]` section.
+
+**Local files to another directory or host**
+
+Stop the pipeline and copy the whole state directory.
 
 **Local files to a remote backend**
 
 The position cannot be carried over. Back up the state directory, initialise the new backend with
 `rustcdc init-state`, and start with a snapshot of the captured tables.
-
-> [!WARNING]
-> Do not point `kafka_topic` at a state directory you still need: startup replaces its checkpoint
-> files with the contents of the topic.
 
 
 ## 6b. Backfill a table without a restart
@@ -540,7 +553,8 @@ rustcdc dry-run --config-file cdc.toml --event-count 50
 ```
 
 It sends inserts into `public.dry_run_events` with the columns `id` and `name` (default 10
-events), so it proves that the sink accepts data, not that your tables are routed correctly. To
+events), so it proves that the sink accepts data, not that your tables are routed correctly. Like
+[replay](#5-replay-events), it writes under a name of its own, `<name>-dry-run-<id>`. To
 check transforms and routes without writing anything, use
 [`rustcdc test`](@/docs/transforms.md#5-testing-transforms).
 

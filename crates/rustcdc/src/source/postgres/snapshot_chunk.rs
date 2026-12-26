@@ -1,9 +1,9 @@
 use crate::{
     core::{
-        BeforeImage, EVENT_ENVELOPE_VERSION, Error, Event, Operation, Result, SnapshotMetadata,
+        BeforeImage, EVENT_ENVELOPE_VERSION, Event, Operation, Result, SnapshotMetadata,
         SourceMetadata,
     },
-    source::{helpers::now_millis, schema_catalog::row_shape_from_catalog},
+    source::helpers::now_millis,
 };
 
 use super::{DEFAULT_SNAPSHOT_CHUNK_SIZE, PostgresSnapshotHandle, parse_table_reference};
@@ -29,207 +29,29 @@ pub(super) async fn next_postgres_snapshot_chunk(
     };
 
     while events.len() < requested && handle.current_table < handle.tables.len() {
-        let table_index = handle.current_table;
-        let (table_name, live_query, cursor_position, key_columns, key_types) = {
-            let table = &handle.tables[table_index];
-            (
-                table.snapshot.table.clone(),
-                table.live_query,
-                table.snapshot.cursor_position.clone(),
-                table.primary_key_columns.clone(),
-                table.primary_key_types.clone(),
-            )
-        };
-
-        // The same identity the streaming path emits: without the key a snapshot row is an
-        // unkeyed record that compaction and upserts cannot correlate with later updates, and
-        // without the schema a router for `public.users` receives no snapshot rows. The schema
-        // stays out of the table name, which `Event::qualified_table_name` joins it to.
-        let (schema_name, bare_table) = parse_table_reference(&table_name)?;
-        let offset_key = handle.offset_key.clone();
-        let snapshot_id = handle.snapshot.snapshot_id.clone();
-        let row_offset =
-            |key: &str| offset_key.row_offset(&snapshot_id, &schema_name, &bare_table, key);
-        let primary_key = if key_columns.is_empty() {
-            None
-        } else {
-            Some(key_columns.clone())
-        };
-
-        // Derived once per table per run from the catalog read at snapshot setup. An offline
-        // snapshot has no catalog, and its rows carry no shape rather than an invented one.
-        if handle.tables[table_index].shape.is_none() {
-            handle.tables[table_index].shape = row_shape_from_catalog(
-                &schema_name,
-                &bare_table,
-                &handle.tables[table_index].catalog_columns,
-                &key_columns,
-            );
-        }
-
-        let remaining = requested - events.len();
-        // Cloned once: the row loops below borrow `handle.tables[table_index]` mutably.
-        let table_shape = handle.tables[table_index].shape.clone();
-
-        if live_query {
-            if handle.client.is_none() {
-                let table = &mut handle.tables[table_index];
-                while events.len() < requested && table.next_row < table.rows.len() {
-                    let row = table.rows[table.next_row].clone();
-                    let offset = row_offset(&table.next_row.to_string());
-                    table.next_row += 1;
-                    table.snapshot.rows_processed += 1;
-                    handle.emitted_rows += 1;
-                    handle.emitted_in_run += 1;
-
-                    events.push(Event {
-                        before: BeforeImage::Unavailable,
-                        after: Some(row),
-                        op: Operation::Read,
-                        source: SourceMetadata {
-                            source_name: handle.source_name.clone(),
-                            offset,
-                            timestamp: now_millis(),
-                        },
-                        ts: now_millis(),
-                        schema: Some(schema_name.clone()),
-                        table: bare_table.clone(),
-                        primary_key: primary_key.clone(),
-                        snapshot: Some(SnapshotMetadata {
-                            snapshot_id: handle.snapshot.snapshot_id.clone(),
-                            chunk_index: handle.next_chunk_index,
-                            is_last_chunk: false,
-                        }),
-                        transaction: None,
-                        envelope_version: EVENT_ENVELOPE_VERSION,
-                        shape: table_shape.clone(),
-                        unavailable_columns: Vec::new(),
-                    });
-                }
-
-                if table.next_row >= table.rows.len() {
-                    table.snapshot.is_complete = true;
-                    handle.current_table += 1;
-                }
-                continue;
-            }
-
-            let rows = match handle
-                .fetch_live_rows(
-                    &table_name,
-                    &key_columns,
-                    &key_types,
-                    cursor_position.as_deref(),
-                    remaining,
-                )
-                .await
-            {
-                Ok(rows) => rows,
-                Err(error) => {
-                    abandon_aborted_snapshot_transaction(handle).await;
-                    // Events already in this chunk have moved their table's cursor, its
-                    // completion flag. Dropping them with the error
-                    // would leave that state past rows nobody received, and a retry would
-                    // never produce them again. Hand them over; the next call meets the
-                    // error again if it is still there.
-                    if events.is_empty() {
-                        return Err(error);
-                    }
-                    tracing::warn!(
-                        table = %table_name,
-                        error = %error,
-                        delivered = events.len(),
-                        "postgres snapshot chunk failed after part of it was read; \
-                         delivering that part and retrying the rest on the next chunk"
-                    );
-                    break;
-                }
-            };
-            if rows.is_empty() {
-                let table = &mut handle.tables[table_index];
-                table.snapshot.is_complete = true;
+        match handle.fetch_rows(requested - events.len()).await {
+            Ok(rows) if rows.is_empty() => {
+                handle.tables[handle.current_table].snapshot.is_complete = true;
                 handle.current_table += 1;
-                continue;
             }
-
-            for (key_values, row) in rows {
-                let key_cursor = serde_json::to_string(&key_values).map_err(|error| {
-                    Error::SerializationError(format!(
-                        "failed encoding snapshot keyset cursor for table '{table_name}': {error}"
-                    ))
-                })?;
-                {
-                    let table = &mut handle.tables[table_index];
-                    table.snapshot.rows_processed += 1;
-                    table.snapshot.cursor_position = Some(key_cursor.clone());
+            Ok(rows) => events.extend(record_rows(handle, rows)?),
+            Err(error) => {
+                abandon_aborted_snapshot_transaction(handle).await;
+                // Events already in this chunk have moved their table's cursor. Dropping them
+                // with the error would leave that state past rows nobody received, and a retry
+                // would never produce them again. Hand them over; the next call meets the error
+                // again if it is still there.
+                if events.is_empty() {
+                    return Err(error);
                 }
-                handle.emitted_rows += 1;
-                handle.emitted_in_run += 1;
-
-                events.push(Event {
-                    before: BeforeImage::Unavailable,
-                    after: Some(row),
-                    op: Operation::Read,
-                    source: SourceMetadata {
-                        source_name: handle.source_name.clone(),
-                        offset: row_offset(&key_cursor),
-                        timestamp: now_millis(),
-                    },
-                    ts: now_millis(),
-                    schema: Some(schema_name.clone()),
-                    table: bare_table.clone(),
-                    primary_key: primary_key.clone(),
-                    snapshot: Some(SnapshotMetadata {
-                        snapshot_id: handle.snapshot.snapshot_id.clone(),
-                        chunk_index: handle.next_chunk_index,
-                        is_last_chunk: false,
-                    }),
-                    transaction: None,
-                    envelope_version: EVENT_ENVELOPE_VERSION,
-                    shape: table_shape.clone(),
-                    unavailable_columns: Vec::new(),
-                });
-            }
-        } else {
-            let table = &mut handle.tables[table_index];
-            while events.len() < requested && table.next_row < table.rows.len() {
-                let cursor = format!("{}:{}", table_index, table.next_row);
-                table.snapshot.rows_processed += 1;
-                table.snapshot.cursor_position = Some(cursor.clone());
-
-                let row = table.rows[table.next_row].clone();
-                table.next_row += 1;
-                handle.emitted_rows += 1;
-                handle.emitted_in_run += 1;
-
-                events.push(Event {
-                    before: BeforeImage::Unavailable,
-                    after: Some(row),
-                    op: Operation::Read,
-                    source: SourceMetadata {
-                        source_name: handle.source_name.clone(),
-                        offset: row_offset(&cursor),
-                        timestamp: now_millis(),
-                    },
-                    ts: now_millis(),
-                    schema: Some(schema_name.clone()),
-                    table: bare_table.clone(),
-                    primary_key: primary_key.clone(),
-                    snapshot: Some(SnapshotMetadata {
-                        snapshot_id: handle.snapshot.snapshot_id.clone(),
-                        chunk_index: handle.next_chunk_index,
-                        is_last_chunk: false,
-                    }),
-                    transaction: None,
-                    envelope_version: EVENT_ENVELOPE_VERSION,
-                    shape: table_shape.clone(),
-                    unavailable_columns: Vec::new(),
-                });
-            }
-
-            if table.next_row >= table.rows.len() {
-                table.snapshot.is_complete = true;
-                handle.current_table += 1;
+                tracing::warn!(
+                    table = %handle.tables[handle.current_table].snapshot.table,
+                    error = %error,
+                    delivered = events.len(),
+                    "postgres snapshot chunk failed after part of it was read; \
+                     delivering that part and retrying the rest on the next chunk"
+                );
+                break;
             }
         }
     }
@@ -248,6 +70,56 @@ pub(super) async fn next_postgres_snapshot_chunk(
     if handle.is_complete() {
         handle.snapshot.snapshot_end_ts = now_millis();
     }
+    Ok(events)
+}
+
+/// Turn rows read from the current table into events, moving its cursor past them.
+pub(super) fn record_rows(
+    handle: &mut PostgresSnapshotHandle,
+    rows: Vec<(Vec<String>, serde_json::Value)>,
+) -> Result<Vec<Event>> {
+    let table = &mut handle.tables[handle.current_table];
+    // The identity the streaming path emits: without the key a snapshot row is a record that
+    // compaction and upserts cannot correlate with later updates, and without the schema a router
+    // for `public.users` receives no snapshot rows.
+    let (schema, name) = parse_table_reference(&table.snapshot.table)?;
+    let mut events = Vec::with_capacity(rows.len());
+    for (key, row) in rows {
+        let cursor = serde_json::to_string(&key)?;
+        let now = now_millis();
+        events.push(Event {
+            before: BeforeImage::Unavailable,
+            after: Some(row),
+            op: Operation::Read,
+            source: SourceMetadata {
+                source_name: handle.source_name.clone(),
+                offset: handle.offset_key.row_offset(
+                    &handle.snapshot.snapshot_id,
+                    &schema,
+                    &name,
+                    &cursor,
+                ),
+                timestamp: now,
+            },
+            ts: now,
+            schema: Some(schema.clone()),
+            table: name.clone(),
+            primary_key: Some(table.primary_key_columns.clone()),
+            snapshot: Some(SnapshotMetadata {
+                snapshot_id: handle.snapshot.snapshot_id.clone(),
+                chunk_index: handle.next_chunk_index,
+                is_last_chunk: false,
+            }),
+            transaction: None,
+            envelope_version: EVENT_ENVELOPE_VERSION,
+            shape: table.shape.clone(),
+            unavailable_columns: Vec::new(),
+        });
+        table.snapshot.rows_processed += 1;
+        table.snapshot.cursor_position = Some(cursor);
+    }
+    handle.emitted_rows += events.len() as u64;
+    handle.emitted_in_run += events.len() as u64;
     Ok(events)
 }
 

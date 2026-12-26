@@ -15,9 +15,6 @@ pub mod incremental_snapshot;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver"))]
 pub(crate) mod schema_catalog;
 mod snapshot_offset;
-pub mod snapshot_progress;
-pub mod snapshot_tracker;
-pub mod snapshot_validator;
 #[cfg(feature = "snowflake")]
 pub mod snowflake;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
@@ -31,9 +28,6 @@ pub use incremental_snapshot::{
     state_from_offset as incremental_snapshot_state_from_offset,
 };
 pub use snapshot_offset::SnapshotOffsetKey;
-pub use snapshot_progress::{SnapshotCheckpointHelper, SnapshotProgress, TableProgress};
-pub use snapshot_tracker::{SnapshotProgressTracker, SnapshotTrackerConfig, SnapshotTrackerReport};
-pub use snapshot_validator::{SnapshotValidationResult, SnapshotValidator};
 
 /// Authentication mode for database source connectors.
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
@@ -718,6 +712,18 @@ pub trait StreamHandle: Send + Sync {
     /// nothing, for a log that is retained by time or size.
     async fn confirm_lsn(&mut self, _lsn: u64) -> Result<()> {
         Ok(())
+    }
+
+    /// Whether each batch's checkpoint should be saved and confirmed at once rather than grouped
+    /// with later ones.
+    ///
+    /// `true` for a stream that reads on only from the confirmed position, as PostgreSQL's
+    /// `sql_peek` does: until it moves, the server decodes the same changes for every poll, and
+    /// has nothing new to give once they fill one. Snowflake's windows ask for it too, so that a
+    /// changed poll interval never cuts a delivered window differently after a crash. A handle
+    /// that wraps another stream must forward this.
+    fn confirms_at_once(&self) -> bool {
+        false
     }
 
     /// Return the most recently observed replication slot WAL lag in bytes.

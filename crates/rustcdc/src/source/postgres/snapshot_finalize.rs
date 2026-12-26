@@ -47,11 +47,6 @@ pub(super) async fn finish_postgres_snapshot(
             handle.emitted_rows
         )));
     }
-    if !handle.has_live_query_tables() && handle.total_expected_rows() != total_processed {
-        return Err(Error::SourceError(
-            "snapshot consistency check failed: not all rows were emitted".into(),
-        ));
-    }
     if handle.emitted_in_run > handle.emitted_rows {
         return Err(Error::StateError(
             "snapshot consistency check failed: emitted_in_run exceeds emitted_rows".into(),

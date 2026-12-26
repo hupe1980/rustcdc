@@ -19,7 +19,7 @@
 //! and abort markers directly. What is asserted *here* is the property those tests
 //! cannot see: that the crash window documented at
 //! <https://hupe1980.github.io/rustcdc/docs/concepts/#3-delivery-contracts>
-//! is real, and that the reconciliation marker detects it.
+//! is real.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,7 +42,6 @@ use crate::pipeline::transform::TransformPipeline;
 use crate::runtime::batch_commit::handle_polled_batch;
 use crate::runtime::event_loop::RuntimeLoopConfig;
 use crate::runtime::metrics::RuntimeLoopMetricsAccumulator;
-use crate::runtime::reconciliation::CheckpointTxnReconciler;
 use crate::runtime::recovery::{RecoverableErrorState, RecoveryPolicyConfig};
 use crate::state::CheckpointAgeSource;
 
@@ -220,7 +219,9 @@ struct Pipeline {
     transform_pipeline: TransformPipeline,
     admin_state: AdminState,
     checkpoint_age_source: CheckpointAgeSource,
-    reconciler: CheckpointTxnReconciler,
+    /// Dropped with the pipeline: no test wants it to stop by itself.
+    _running: tokio::sync::oneshot::Sender<()>,
+    signals: crate::runtime::event_loop::ShutdownSignals,
     loop_config: RuntimeLoopConfig,
     recovery_policy: RecoveryPolicyConfig,
     recoverable: RecoverableErrorState,
@@ -389,6 +390,7 @@ impl Pipeline {
             runtime.start().await.expect("runtime start");
         }
 
+        let (running, signals) = crate::runtime::event_loop::ShutdownSignals::for_tests();
         let recovery_policy = RecoveryPolicyConfig {
             initial_backoff_ms: 1,
             max_backoff_ms: 2,
@@ -406,12 +408,8 @@ impl Pipeline {
                 .expect("an empty transform pipeline"),
             admin_state,
             checkpoint_age_source: state.checkpoint_age_source,
-            reconciler: CheckpointTxnReconciler::new(
-                state_dir.to_path_buf(),
-                false,
-                "file_jsonl".to_string(),
-                DeliveryContract::AtLeastOnce.as_label().to_string(),
-            ),
+            _running: running,
+            signals,
             loop_config: loop_config_for(&app_config),
             recoverable: RecoverableErrorState::new(recovery_policy.initial_backoff_ms),
             recovery_policy,
@@ -449,14 +447,13 @@ impl Pipeline {
                 &self.transform_pipeline,
                 &self.admin_state,
                 &self.checkpoint_age_source,
-                &mut self.reconciler,
                 &self.loop_config,
                 &self.recovery_policy,
                 &mut self.recoverable,
                 &mut self.metrics,
                 &self.sink_metrics,
                 None,
-                None,
+                &mut self.signals,
                 batch,
             )
             .await;
@@ -568,14 +565,13 @@ async fn a_transient_sink_failure_is_retried_under_the_recovery_policy_then_esca
         &pipeline.transform_pipeline,
         &pipeline.admin_state,
         &pipeline.checkpoint_age_source,
-        &mut pipeline.reconciler,
         &pipeline.loop_config,
         &pipeline.recovery_policy,
         &mut pipeline.recoverable,
         &mut pipeline.metrics,
         &pipeline.sink_metrics,
         None,
-        None,
+        &mut pipeline.signals,
         batch,
     )
     .await;
@@ -625,14 +621,13 @@ async fn a_failing_delivery_is_published_as_its_own_stall_while_the_batch_is_ret
         &pipeline.transform_pipeline,
         &pipeline.admin_state,
         &pipeline.checkpoint_age_source,
-        &mut pipeline.reconciler,
         &pipeline.loop_config,
         &pipeline.recovery_policy,
         &mut pipeline.recoverable,
         &mut pipeline.metrics,
         &pipeline.sink_metrics,
         None,
-        None,
+        &mut pipeline.signals,
         batch,
     )
     .await;
@@ -686,14 +681,13 @@ async fn a_shutdown_request_interrupts_a_retry_backoff() {
         &pipeline.transform_pipeline,
         &pipeline.admin_state,
         &pipeline.checkpoint_age_source,
-        &mut pipeline.reconciler,
         &pipeline.loop_config,
         &pipeline.recovery_policy,
         &mut pipeline.recoverable,
         &mut pipeline.metrics,
         &pipeline.sink_metrics,
         None,
-        Some(&mut signals),
+        &mut signals,
         batch,
     )
     .await;
@@ -741,7 +735,7 @@ async fn a_blocked_batch_neither_reads_a_successor_nor_advances_the_checkpoint()
     let _peer = tokio::select! {
         _ = super::event_loop::execute_event_loop(
             &mut p.runtime, &mut p.router, &p.transform_pipeline, &p.admin_state,
-            &mut exit, &p.checkpoint_age_source, &mut p.reconciler,
+            &mut exit, &p.checkpoint_age_source,
             &p.sink_metrics, None, loop_config, signals,
         ) => panic!("delivery exited before the peer replied"),
         socket = async {
@@ -810,14 +804,13 @@ async fn a_deferred_kafka_rejection_cannot_quarantine_the_next_row() {
         &pipeline.transform_pipeline,
         &pipeline.admin_state,
         &pipeline.checkpoint_age_source,
-        &mut pipeline.reconciler,
         &pipeline.loop_config,
         &pipeline.recovery_policy,
         &mut pipeline.recoverable,
         &mut pipeline.metrics,
         &pipeline.sink_metrics,
         Some(&dlq),
-        None,
+        &mut pipeline.signals,
         batch,
     )
     .await;
@@ -837,6 +830,68 @@ async fn a_deferred_kafka_rejection_cannot_quarantine_the_next_row() {
     );
     restarted.pump(1).await;
     assert_eq!(delivered_ids(&output), vec![1, 2]);
+}
+
+/// **A transaction that could not be aborted does not end the pipeline.**
+///
+/// The broker election that failed the batch fails the abort as well. The next attempt aborts
+/// first, so the retry policy covers both.
+#[tokio::test]
+async fn a_failed_abort_is_retried_with_the_batch() {
+    use krafka::error::ErrorCode;
+    use krafka::testing::{ApiKey, Control, FakeBroker};
+    use std::sync::atomic::AtomicBool;
+
+    let broker = FakeBroker::start().await.unwrap();
+    broker.create_topic("data", 1);
+    let dir = tempfile::tempdir().unwrap();
+    let mut pipeline = Pipeline::start(dir.path(), &dir.path().join("out"), 2, 2, &[]).await;
+    let config = serde_json::from_value(serde_json::json!({
+        "type": "kafka", "brokers": broker.bootstrap_servers(), "topic": "data",
+        "delivery_mode": "transactional", "transactional_id": "cdc-abort",
+        "ack_timeout_ms": 500,
+    }))
+    .unwrap();
+    let binding = crate::sink::build_binding(&config, &crate::sink::SinkBuildContext::new(1 << 20))
+        .await
+        .unwrap();
+    pipeline.router = crate::pipeline::router::single(binding);
+
+    let away = Arc::new(AtomicBool::new(true));
+    let writes = Arc::clone(&away);
+    let _writes = broker.on(ApiKey::Produce, move |_| {
+        if writes.load(Ordering::SeqCst) {
+            Control::Error(ErrorCode::NotEnoughReplicas)
+        } else {
+            Control::Pass
+        }
+    });
+    let abort = broker.on_once(ApiKey::EndTxn, move |_| {
+        away.store(false, Ordering::SeqCst);
+        Control::Error(ErrorCode::UnknownServerError)
+    });
+
+    let batch = pipeline.runtime.poll_event_batch().await.expect("poll");
+    let outcome = handle_polled_batch(
+        &mut pipeline.runtime,
+        &mut pipeline.router,
+        &pipeline.transform_pipeline,
+        &pipeline.admin_state,
+        &pipeline.checkpoint_age_source,
+        &pipeline.loop_config,
+        &pipeline.recovery_policy,
+        &mut pipeline.recoverable,
+        &mut pipeline.metrics,
+        &pipeline.sink_metrics,
+        None,
+        &mut pipeline.signals,
+        batch,
+    )
+    .await;
+    assert_eq!(abort.hits(), 1, "the abort never failed");
+    if let Some(crate::runtime::lifecycle::RuntimeLoopOutcome::Error(failure)) = outcome {
+        panic!("{:?}: {}", failure.reason, failure.error);
+    }
 }
 
 /// **A poison event must not be retried.**
@@ -862,14 +917,13 @@ async fn an_oversized_event_fails_immediately_without_retrying() {
         &pipeline.transform_pipeline,
         &pipeline.admin_state,
         &pipeline.checkpoint_age_source,
-        &mut pipeline.reconciler,
         &pipeline.loop_config,
         &pipeline.recovery_policy,
         &mut pipeline.recoverable,
         &mut pipeline.metrics,
         &pipeline.sink_metrics,
         None,
-        None,
+        &mut pipeline.signals,
         batch,
     )
     .await;
@@ -912,14 +966,13 @@ async fn a_poison_event_is_quarantined_and_the_batch_completes() {
         &pipeline.transform_pipeline,
         &pipeline.admin_state,
         &pipeline.checkpoint_age_source,
-        &mut pipeline.reconciler,
         &pipeline.loop_config,
         &pipeline.recovery_policy,
         &mut pipeline.recoverable,
         &mut pipeline.metrics,
         &pipeline.sink_metrics,
         Some(&dlq),
-        None,
+        &mut pipeline.signals,
         batch,
     )
     .await;
@@ -970,14 +1023,13 @@ async fn without_a_dead_letter_target_a_poison_event_still_halts() {
         &pipeline.transform_pipeline,
         &pipeline.admin_state,
         &pipeline.checkpoint_age_source,
-        &mut pipeline.reconciler,
         &pipeline.loop_config,
         &pipeline.recovery_policy,
         &mut pipeline.recoverable,
         &mut pipeline.metrics,
         &pipeline.sink_metrics,
         None,
-        None,
+        &mut pipeline.signals,
         batch,
     )
     .await;
@@ -1225,7 +1277,6 @@ async fn the_server_parks_rather_than_exits_on_a_lost_slot() {
         &pipeline.admin_state,
         &mut admin_exit_rx,
         &pipeline.checkpoint_age_source,
-        &mut pipeline.reconciler,
         &pipeline.sink_metrics,
         None,
         loop_config_for(&config_for(dir.path(), &output)),
@@ -1458,14 +1509,13 @@ include_tables = ["orders"]
         &pipeline.transform_pipeline,
         &pipeline.admin_state,
         &pipeline.checkpoint_age_source,
-        &mut pipeline.reconciler,
         &pipeline.loop_config,
         &pipeline.recovery_policy,
         &mut pipeline.recoverable,
         &mut pipeline.metrics,
         &pipeline.sink_metrics,
         Some(&dlq),
-        None,
+        &mut pipeline.signals,
         batch,
     )
     .await;

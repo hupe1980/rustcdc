@@ -397,10 +397,7 @@ pub(crate) struct RecoverableErrorMetrics {
     breaker_open_total: u64,
     breaker_open_consecutive: u64,
     kafka_topic_state_corruption_detected_total: u64,
-    kafka_topic_state_bootstrap_seeded_total: u64,
     opendal_state_write_failures_total: u64,
-    /// Monotonic count of circuit-breaker open events since process start.
-    lifetime_breaker_open_total: u64,
 }
 
 impl RecoverableErrorMetrics {
@@ -449,22 +446,10 @@ impl RecoverableErrorMetrics {
             self.kafka_topic_state_corruption_detected_total,
         );
         encoder.counter(
-            "rustcdc_runtime_state_kafka_bootstrap_seeded_total",
-            "Total kafka topic state bootstrap initializations seeded via init-state",
-            &[],
-            self.kafka_topic_state_bootstrap_seeded_total,
-        );
-        encoder.counter(
             "rustcdc_runtime_state_opendal_write_failures_total",
             "Total OpenDAL schema history write failures",
             &[],
             self.opendal_state_write_failures_total,
-        );
-        encoder.counter(
-            "rustcdc_runtime_recoverable_breaker_lifetime_open_total",
-            "Monotonic count of circuit-breaker open events since process start",
-            &[],
-            self.lifetime_breaker_open_total,
         );
         encoder.finish()
     }
@@ -1606,7 +1591,6 @@ pub(crate) fn recoverable_error_metrics_prometheus(
         backoff_last_ms,
         breaker_open_total,
         breaker_open_consecutive,
-        0, // lifetime_breaker_open_total not exercised in unit tests
     )
     .render_prometheus()
 }
@@ -1618,7 +1602,6 @@ pub(crate) fn recoverable_error_metrics_snapshot(
     backoff_last_ms: u64,
     breaker_open_total: u64,
     breaker_open_consecutive: u64,
-    lifetime_breaker_open_total: u64,
 ) -> RecoverableErrorMetrics {
     RecoverableErrorMetrics {
         total,
@@ -1629,9 +1612,7 @@ pub(crate) fn recoverable_error_metrics_snapshot(
         breaker_open_consecutive,
         kafka_topic_state_corruption_detected_total:
             state::kafka_topic_state_corruption_detected_total(),
-        kafka_topic_state_bootstrap_seeded_total: state::kafka_topic_state_bootstrap_seeded_total(),
         opendal_state_write_failures_total: state::opendal_state_write_failures_total(),
-        lifetime_breaker_open_total,
     }
 }
 
@@ -2380,7 +2361,6 @@ impl RuntimeLoopMetricsAccumulator {
                 recoverable.backoff_last_ms,
                 recoverable.breaker_open_total,
                 recoverable.breaker_open_consecutive,
-                recoverable.lifetime_breaker_open_total,
             ),
             sink: sink_metrics,
         }

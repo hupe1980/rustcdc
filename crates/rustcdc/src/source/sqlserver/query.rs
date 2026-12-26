@@ -118,15 +118,6 @@ pub(super) async fn load_key_columns(
         .collect()
 }
 
-pub(super) async fn query_u32(client: &mut SqlClient, operation: &str, query: &str) -> Result<u32> {
-    let value = query_i32(client, operation, query).await?;
-    u32::try_from(value).map_err(|_| {
-        Error::SourceError(format!(
-            "sqlserver prerequisite operation '{operation}' returned unexpected negative value: {value}"
-        ))
-    })
-}
-
 pub(super) async fn query_i32(client: &mut SqlClient, operation: &str, query: &str) -> Result<i32> {
     let rows = client
         .query(query, &[])

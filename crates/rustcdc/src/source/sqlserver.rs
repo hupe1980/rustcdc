@@ -44,8 +44,8 @@ mod stream_window;
 
 use self::connection_lifecycle::connect_sqlserver_with_probe;
 use self::parser::{
-    KeyColumn, LargeColumn, SqlServerCdcCursor, increment_lsn, lsn_bytes_to_hex, lsn_hex_to_bytes,
-    parse_schema_table, qualified_table_name, validate_capture_instance_name,
+    KeyColumn, LargeColumn, ProjectedColumn, SqlServerCdcCursor, increment_lsn, lsn_bytes_to_hex,
+    lsn_hex_to_bytes, parse_schema_table, qualified_table_name, validate_capture_instance_name,
 };
 use self::snapshot_chunk::next_sqlserver_snapshot_chunk;
 use self::snapshot_finalize::{checkpoint_sqlserver_snapshot, finish_sqlserver_snapshot};
@@ -67,7 +67,6 @@ use self::state::{
     ConnectionState, SqlServerHandoff, SqlServerSnapshotCheckpointState, TableSnapshotState,
 };
 
-const HEARTBEAT_SECS: u64 = 60;
 const DEFAULT_POOL_SIZE: usize = 4;
 const DEFAULT_STREAM_POLL_INTERVAL_MS: u64 = 5000;
 // Keep this high enough to avoid dropping or starving busy CDC windows when
@@ -103,14 +102,13 @@ pub struct SqlServerSourceConfig {
     /// Maximum concurrent SQL Server connections used by prerequisite checks.
     ///
     /// This does not change stream snapshot semantics directly, but it bounds
-    /// probe/heartbeat fanout pressure under multi-runtime deployments.
+    /// probe pressure under multi-runtime deployments.
     pub prereq_pool_size: usize,
     /// Stream poll interval in milliseconds.
     ///
     /// # Latency characteristic
     ///
-    /// SQL Server CDC uses **polling** against the `cdc.fn_cdc_get_all_changes_*`
-    /// table-valued functions rather than a push-based protocol like PostgreSQL
+    /// SQL Server CDC uses **polling** against the change tables rather than a push-based protocol like PostgreSQL
     /// logical replication. The interval controls polling cadence. Capture job
     /// lag, query time and downstream backpressure also affect delivery latency.
     pub stream_poll_interval_ms: u64,
@@ -142,18 +140,16 @@ struct CaptureInstanceMeta {
     captured_columns: Vec<CatalogColumn>,
     /// Those of them whose NULL may only mean that SQL Server did not record the value.
     large_columns: Vec<LargeColumn>,
+    /// The captured columns as a poll reads them, in the order of `captured_columns`.
+    projection: Vec<ProjectedColumn>,
     /// Oldest LSN this capture instance can serve — `sys.fn_cdc_get_min_lsn`, read when
     /// the instance was first observed by this stream.
     ///
     /// Capture instances do not all begin at the same LSN. Enabling CDC on a second
     /// table, or adding a table to a pipeline that is already running, creates an
-    /// instance whose floor is *later* than the stream's current window. Asking
-    /// `cdc.fn_cdc_get_all_changes_*` for anything below that floor makes SQL Server
-    /// raise error 313 — "An insufficient number of arguments were supplied for the
-    /// procedure or function" — which is the same error it raises when the cleanup job
-    /// has purged changes. Reading the floor lets the poll start each instance at
-    /// `max(window_start, floor)` so the routine case never produces the error at all,
-    /// and the error that remains means what the classifier says it means.
+    /// instance whose floor is *later* than the stream's current window. Reading the floor lets
+    /// the poll start each instance at `max(window_start, floor)`, so a window that opens below
+    /// what an instance retains means one thing: cleanup removed changes nobody read.
     ///
     /// Deliberately **not** refreshed for an instance already known to the stream: if
     /// cleanup advances an instance's real floor past a window this connector has not
@@ -178,18 +174,6 @@ impl CaptureInstanceMeta {
             &self.primary_key,
         );
         self
-    }
-
-    /// The captured column names, in source-table order.
-    ///
-    /// The poll projection and the row decoder want names; the schema event wants types.
-    /// One metadata read serves both rather than two queries disagreeing about which
-    /// columns a capture instance has.
-    fn column_names(&self) -> Vec<String> {
-        self.captured_columns
-            .iter()
-            .map(|column| column.name.clone())
-            .collect()
     }
 }
 
@@ -497,7 +481,7 @@ async fn load_capture_metas_for_config(
         }
 
         validate_capture_instance_name(capture_instance)?;
-        let (captured_columns, large_columns) =
+        let (captured_columns, large_columns, projection) =
             load_captured_columns_for_instance(&mut client, capture_instance, error_prefix).await?;
         if require_non_empty_columns && captured_columns.is_empty() {
             return Err(Error::SourceError(format!(
@@ -524,6 +508,7 @@ async fn load_capture_metas_for_config(
                 primary_key,
                 captured_columns,
                 large_columns,
+                projection,
                 capture_floor,
                 created_at,
                 shape: None,
@@ -605,11 +590,11 @@ async fn load_captured_columns_for_instance(
     client: &mut SqlClient,
     capture_instance: &str,
     error_prefix: &str,
-) -> Result<(Vec<CatalogColumn>, Vec<LargeColumn>)> {
+) -> Result<(Vec<CatalogColumn>, Vec<LargeColumn>, Vec<ProjectedColumn>)> {
     let rows = client
         .query(
             "SELECT cc.column_name, t.name, c.max_length, c.precision, c.scale, c.is_nullable, \
-                    cc.column_ordinal, c.system_type_id \
+                    cc.column_ordinal, c.system_type_id, cc.column_type \
              FROM cdc.captured_columns cc \
              JOIN cdc.change_tables ct ON cc.object_id = ct.object_id \
              LEFT JOIN sys.columns c \
@@ -635,6 +620,7 @@ async fn load_captured_columns_for_instance(
 
     let mut columns = Vec::with_capacity(rows.len());
     let mut large = Vec::new();
+    let mut projection = Vec::with_capacity(rows.len());
     for row in rows {
         let Some(name) = row.get::<&str, _>(0).map(ToString::to_string) else {
             continue;
@@ -666,6 +652,11 @@ async fn load_captured_columns_for_instance(
             ),
             None => CatalogColumn::UNKNOWN_TYPE.to_string(),
         };
+        // The change table's own type: the source column may be an alias, or gone.
+        projection.push(ProjectedColumn::new(
+            &name,
+            row.get::<&str, _>(8).unwrap_or_default(),
+        ));
         columns.push(CatalogColumn {
             name,
             data_type,
@@ -675,7 +666,7 @@ async fn load_captured_columns_for_instance(
             nullable: row.get::<bool, _>(5).unwrap_or(true),
         });
     }
-    Ok((columns, large))
+    Ok((columns, large, projection))
 }
 
 async fn load_primary_key_columns_for_instance(
@@ -859,7 +850,7 @@ impl SqlServerConnection {
     /// Establish the session and verify the CDC prerequisites.
     ///
     /// Requires database CDC by default. When enabled, the reader must have SELECT
-    /// on the CDC metadata tables. Access to individual change functions is checked
+    /// on the CDC metadata tables. Access to individual change tables is checked
     /// only when reading changes.
     pub async fn connect(&self) -> Result<()> {
         crate::source::warn_on_schema_agnostic_include_entries(
@@ -869,14 +860,11 @@ impl SqlServerConnection {
         connect_sqlserver_with_probe(self).await
     }
 
-    /// Close the session and stop the heartbeat task.
+    /// Close the session.
     ///
     /// Idempotent: closing an already-closed connection is a no-op.
     pub async fn close(&self) {
         let mut state = self.state.lock().await;
-        if let Some(task) = state.heartbeat_task.take() {
-            task.abort();
-        }
         if state.connected {
             self.logger.source_disconnected();
         }
@@ -923,13 +911,9 @@ impl SqlServerConnection {
 
         for entry in tables {
             let (schema, table) = parse_schema_table(entry)?;
-            let catalog_columns =
+            let (catalog_columns, projection) =
                 load_table_catalog_columns(client, schema.as_str(), table.as_str()).await?;
-            let column_names: Vec<String> = catalog_columns
-                .iter()
-                .map(|column| column.name.clone())
-                .collect();
-            if column_names.is_empty() {
+            if catalog_columns.is_empty() {
                 return Err(Error::SourceError(format!(
                     "sqlserver snapshot table '{}.{}' has no columns",
                     schema, table
@@ -966,7 +950,7 @@ impl SqlServerConnection {
                 table,
                 primary_key_columns,
                 keys,
-                column_names,
+                projection,
                 catalog_columns,
                 shape: None,
             });
@@ -1114,17 +1098,6 @@ impl SqlServerConnection {
     }
 }
 
-impl Drop for SqlServerConnection {
-    fn drop(&mut self) {
-        if let Ok(mut state) = self.state.try_lock() {
-            if let Some(task) = state.heartbeat_task.take() {
-                task.abort();
-            }
-            state.connected = false;
-        }
-    }
-}
-
 #[async_trait]
 impl Source for SqlServerConnection {
     // The trait's defaults are no-ops, so without these a connector held as
@@ -1215,7 +1188,7 @@ impl Source for SqlServerConnection {
             snapshot_checkpoint_resume: true,
             handoff: true,
             ddl_capture: true,
-            heartbeat: true,
+            heartbeat: false,
             tls: cfg!(feature = "tls"),
             schema_introspection: true,
             truncate: false,
@@ -1230,16 +1203,16 @@ impl Source for SqlServerConnection {
 /// `DATA_TYPE` plus the three length columns rather than a single field, because
 /// `INFORMATION_SCHEMA.COLUMNS` has no assembled type string the way MySQL's does. A `(max)` column
 /// reports `NULL` for `CHARACTER_MAXIMUM_LENGTH`, which is why the field is read as an `Option`.
-pub(super) async fn load_table_catalog_columns(
+async fn load_table_catalog_columns(
     client: &mut SqlClient,
     schema: &str,
     table: &str,
-) -> Result<Vec<CatalogColumn>> {
+) -> Result<(Vec<CatalogColumn>, Vec<ProjectedColumn>)> {
     let rows = client
         .query(
             "SELECT COLUMN_NAME, COALESCE(DOMAIN_NAME, DATA_TYPE), \
                     CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, DATETIME_PRECISION, \
-                    NUMERIC_SCALE, IS_NULLABLE \
+                    NUMERIC_SCALE, IS_NULLABLE, DATA_TYPE \
              FROM INFORMATION_SCHEMA.COLUMNS \
              WHERE TABLE_SCHEMA = @P1 AND TABLE_NAME = @P2 \
                AND ISNULL(COLUMNPROPERTY(OBJECT_ID(QUOTENAME(TABLE_SCHEMA) + '.' + \
@@ -1302,16 +1275,18 @@ pub(super) async fn load_table_catalog_columns(
                 .and_then(|v| u8::try_from(v).ok())
                 .or_else(|| row.get::<i16, _>(4).and_then(|v| u8::try_from(v).ok()))
                 .unwrap_or(0);
-            Some(CatalogColumn {
+            let projected = ProjectedColumn::new(&name, row.get::<&str, _>(7).unwrap_or_default());
+            let column = CatalogColumn {
                 name,
                 data_type: format_sqlserver_type(base, max_length, precision, scale),
                 nullable: row
                     .get::<&str, _>(6)
                     .map(|value| value.eq_ignore_ascii_case("YES"))
                     .unwrap_or(true),
-            })
+            };
+            Some((column, projected))
         })
-        .collect())
+        .unzip())
 }
 
 #[cfg(test)]
@@ -1376,10 +1351,7 @@ mod tests {
     }
 
     use crate::core::Operation;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::Arc;
 
     use crate::checkpoint::{Checkpoint, InMemoryCheckpoint};
     use crate::{SecretProvider, SecretString};
@@ -1391,7 +1363,6 @@ mod tests {
     struct MockProbe {
         snapshot: Option<SqlServerDatabaseStatus>,
         error_message: Option<String>,
-        heartbeat_calls: Arc<AtomicUsize>,
     }
 
     #[async_trait]
@@ -1403,11 +1374,6 @@ mod tests {
             self.snapshot.ok_or_else(|| {
                 Error::SourceError("mock probe missing prerequisite snapshot".into())
             })
-        }
-
-        async fn heartbeat(&self, _config: &SqlServerSourceConfig) -> Result<()> {
-            self.heartbeat_calls.fetch_add(1, Ordering::Relaxed);
-            Ok(())
         }
     }
 
@@ -1586,7 +1552,6 @@ mod tests {
                     major_version: 16,
                 }),
                 error_message: None,
-                heartbeat_calls: Arc::new(AtomicUsize::new(0)),
             }),
         );
 
@@ -1594,7 +1559,10 @@ mod tests {
         let capabilities = connection.capabilities();
         assert!(capabilities.snapshot);
         assert!(capabilities.handoff);
-        assert!(capabilities.heartbeat);
+        assert!(
+            !capabilities.heartbeat,
+            "every poll opens its own connection"
+        );
         assert!(capabilities.ddl_capture);
     }
 
@@ -1608,7 +1576,6 @@ mod tests {
                 major_version: 16,
             }),
             error_message: None,
-            heartbeat_calls: Arc::new(AtomicUsize::new(0)),
         });
         let connection = SqlServerConnection::with_probe(config(), probe);
         connection.connect().await.unwrap();
@@ -1622,7 +1589,6 @@ mod tests {
         let probe = Arc::new(MockProbe {
             snapshot: None,
             error_message: Some("authentication failed".into()),
-            heartbeat_calls: Arc::new(AtomicUsize::new(0)),
         });
         let connection = SqlServerConnection::with_probe(config(), probe);
         let error = connection.connect().await.unwrap_err();
@@ -1639,7 +1605,6 @@ mod tests {
                 major_version: 16,
             }),
             error_message: None,
-            heartbeat_calls: Arc::new(AtomicUsize::new(0)),
         });
         let connection = SqlServerConnection::with_probe(config(), probe);
         let error = connection.connect().await.unwrap_err();
@@ -1656,7 +1621,6 @@ mod tests {
                 major_version: 16,
             }),
             error_message: None,
-            heartbeat_calls: Arc::new(AtomicUsize::new(0)),
         });
         let reader = SqlServerConnection::with_probe(config(), probe.clone());
         reader.connect().await.unwrap();
@@ -1668,7 +1632,6 @@ mod tests {
                     ..probe.snapshot.unwrap()
                 }),
                 error_message: None,
-                heartbeat_calls: Arc::new(AtomicUsize::new(0)),
             };
             let connection = SqlServerConnection::with_probe(config(), Arc::new(denied));
             assert!(connection.connect().await.is_err());
@@ -1685,7 +1648,6 @@ mod tests {
                 major_version: 12,
             }),
             error_message: None,
-            heartbeat_calls: Arc::new(AtomicUsize::new(0)),
         });
         let connection = SqlServerConnection::with_probe(config(), probe);
         let error = connection.connect().await.unwrap_err();
@@ -1736,6 +1698,7 @@ mod tests {
             primary_key: vec!["id".into()],
             captured_columns: vec!["id".into(), "name".into()],
             large_columns: large,
+            projection: Vec::new(),
             capture_floor: [0u8; 10],
             created_at: String::new(),
             shape: None,
@@ -1757,6 +1720,7 @@ mod tests {
     fn position(lsn: u8, seqval: u8, operation: i32) -> SqlServerCdcCursor {
         SqlServerCdcCursor {
             lsn: [lsn; 10],
+            command: i32::from(seqval),
             seqval: [seqval; 10],
             operation,
         }
@@ -2060,6 +2024,7 @@ mod tests {
                 },
             ],
             large_columns: Vec::new(),
+            projection: Vec::new(),
             capture_floor: [0u8; 10],
             created_at: String::new(),
             shape: None,
@@ -2132,6 +2097,7 @@ mod tests {
                 primary_key: vec!["id".into()],
                 captured_columns: vec!["id".into(), "name".into()],
                 large_columns: Vec::new(),
+                projection: Vec::new(),
                 capture_floor: [0u8; 10],
                 created_at: String::new(),
                 shape: None,
@@ -2151,6 +2117,7 @@ mod tests {
                 primary_key: vec!["id".into()],
                 captured_columns: vec!["id".into(), "name".into(), "email".into()],
                 large_columns: Vec::new(),
+                projection: Vec::new(),
                 capture_floor: [0u8; 10],
                 created_at: String::new(),
                 shape: None,
@@ -2162,6 +2129,7 @@ mod tests {
                 primary_key: vec!["order_id".into()],
                 captured_columns: vec!["order_id".into(), "total".into()],
                 large_columns: Vec::new(),
+                projection: Vec::new(),
                 capture_floor: [0u8; 10],
                 created_at: String::new(),
                 shape: None,
@@ -2217,6 +2185,7 @@ mod tests {
                 primary_key: vec!["id".into()],
                 captured_columns: vec!["id".into(), "name".into()],
                 large_columns: Vec::new(),
+                projection: Vec::new(),
                 capture_floor: [0u8; 10],
                 created_at: String::new(),
                 shape: None,
@@ -2259,34 +2228,34 @@ mod tests {
         assert!(parse_schema_table("[dbo].[users").is_err());
     }
 
-    #[test]
-    fn cdc_poll_sql_builder_quotes_columns_and_orders_consistently() {
-        let sql = parser::build_cdc_poll_sql(
+    fn poll_sql(cursor: Option<&SqlServerCdcCursor>, before: Option<&[u8; 10]>) -> String {
+        parser::build_cdc_poll_sql(
             "dbo_users",
-            &["id".to_string(), "name".to_string()],
+            &[
+                ProjectedColumn::new("id", "int"),
+                ProjectedColumn::new("name", "varchar"),
+            ],
             &[LargeColumn {
                 name: "name".into(),
                 ordinal: 2,
                 legacy: false,
             }],
             128,
-            ("0x01", "0x02"),
-            None,
-            None,
-        );
+            (&[1; 10], &[9; 10]),
+            cursor,
+            before,
+        )
+    }
 
-        assert!(sql.contains("SELECT TOP (128)"));
-        assert!(sql.contains("c.[id] AS [0]"), "{sql}");
-        assert!(sql.contains("c.[name] AS [1]"), "{sql}");
-        assert!(sql.contains("fn_cdc_get_all_changes_dbo_users"));
-        assert!(
-            sql.contains("ORDER BY c.__$start_lsn, c.__$seqval, c.__$operation"),
-            "{sql}"
-        );
-        // Values must be serialized server-side, not decoded through a client-side
-        // type ladder that silently nulls anything it does not recognise.
-        assert!(
-            sql.contains("FOR JSON PATH, WITHOUT_ARRAY_WRAPPER"),
+    #[test]
+    fn a_poll_reads_the_change_table_in_command_order() {
+        let sql = poll_sql(None, None);
+        assert!(sql.contains("FROM cdc.[dbo_users_CT]"), "{sql}");
+        assert!(sql.contains("c.[id] AS [0], c.[name] AS [1]"), "{sql}");
+        assert_eq!(
+            sql.matches("ORDER BY c.__$start_lsn, c.__$command_id, c.__$seqval, c.__$operation")
+                .count(),
+            2,
             "{sql}"
         );
         // Commit time must come from the LSN→time mapping, not the poll wall-clock.
@@ -2295,51 +2264,96 @@ mod tests {
             sql.contains("sys.fn_cdc_is_bit_set(2, c.__$update_mask)"),
             "{sql}"
         );
-        // With no cursor there must be no WHERE clause narrowing the window.
-        assert!(!sql.contains("WHERE"), "{sql}");
+        // Cleanup moves the endpoint before it deletes, so only a later look sees both.
+        let rows = sql.find("cdc.[dbo_users_CT]").unwrap();
+        assert!(sql.find("fn_cdc_get_min_lsn('dbo_users')").unwrap() > rows);
     }
 
     #[test]
-    fn cdc_poll_sql_builder_resumes_from_a_within_window_cursor() {
+    fn a_poll_goes_on_behind_its_cursor_with_one_seek_per_range() {
         let cursor = SqlServerCdcCursor {
-            lsn: [1; 10],
-            seqval: [2; 10],
+            lsn: [2; 10],
+            command: 7,
+            seqval: [3; 10],
             operation: 3,
         };
-        let sql = parser::build_cdc_poll_sql(
-            "dbo_users",
-            &["id".to_string()],
-            &[],
-            128,
-            ("0x01", "0x02"),
-            Some(&cursor),
-            None,
+        let sql = poll_sql(Some(&cursor), Some(&[8; 10]));
+        assert_eq!(sql.matches("UNION ALL").count(), 3, "{sql}");
+        assert!(!sql.contains(" OR "), "{sql}");
+        for range in [
+            "c.__$command_id = 7 AND c.__$seqval = CONVERT(binary(10), \
+             '0x03030303030303030303', 1) AND c.__$operation > 3",
+            "c.__$command_id = 7 AND c.__$seqval > CONVERT",
+            "c.__$command_id > 7",
+            "c.__$start_lsn > CONVERT(binary(10), '0x02020202020202020202', 1)",
+        ] {
+            assert!(sql.contains(range), "{range}: {sql}");
+        }
+        assert_eq!(
+            sql.matches("c.__$start_lsn < CONVERT(binary(10), '0x08080808080808080808', 1)")
+                .count(),
+            4,
+            "every range stops where the newer instance takes over: {sql}"
         );
 
-        // Strict lexicographic (lsn, seqval, operation) — `operation` must be part of
-        // the key, because op=3/op=4 share one (lsn, seqval) and a two-part cursor
-        // would skip the op=4 after-image when a batch boundary falls between them.
-        assert!(sql.contains("c.__$start_lsn > CONVERT"), "{sql}");
-        assert!(sql.contains("c.__$seqval > CONVERT"), "{sql}");
-        assert!(sql.contains("c.__$operation > 3"), "{sql}");
+        // An instance that begins after the cursor has nothing to skip.
+        let earlier = SqlServerCdcCursor {
+            lsn: [0; 10],
+            ..cursor
+        };
+        assert_eq!(poll_sql(Some(&earlier), None), poll_sql(None, None));
     }
 
     #[test]
-    fn cdc_cursor_round_trips_through_the_checkpoint_offset() {
+    fn a_cursor_round_trips_through_the_checkpoint_offset() {
         let cursor = SqlServerCdcCursor {
             lsn: lsn_hex_to_bytes("0x0000002a0000015a0002").unwrap(),
+            command: 12,
             seqval: lsn_hex_to_bytes("0x0000002a0000015a0003").unwrap(),
             operation: 4,
         };
-        let encoded = cursor.to_string();
         assert_eq!(
-            SqlServerCdcCursor::decode(&encoded),
-            Some(cursor),
-            "cursor must survive a checkpoint round trip"
+            cursor.to_string(),
+            "0x0000002a0000015a0002:12:0x0000002a0000015a0003:4"
         );
-
+        assert_eq!(
+            SqlServerCdcCursor::decode(&cursor.to_string()),
+            Some(cursor)
+        );
         // A bare LSN is the window-boundary form and carries no cursor.
         assert_eq!(SqlServerCdcCursor::decode("0x0000002a0000015a0002"), None);
+    }
+
+    /// `UPDATE t SET id = id + 1` under a nonclustered key, as SQL Server records it: the log
+    /// record of a row holds the delete of its old key and the insert of its new one.
+    #[test]
+    fn an_update_that_moves_keys_deletes_before_it_inserts() {
+        let row = |command, record: u8, operation, id: &str| {
+            let mut change = change(2, record, operation, "x");
+            change.position.command = command;
+            change.row["id"] = id.into();
+            change
+        };
+        let (changes, _) = assemble_page(
+            vec![vec![
+                row(1, 1, 1, "1"),
+                row(4, 1, 2, "2"),
+                row(2, 2, 1, "2"),
+                row(5, 2, 2, "3"),
+            ]],
+            10,
+        );
+        let events = two_table_handle().number_changes(changes, None).unwrap();
+        let ops: Vec<Operation> = events.iter().map(|event| event.op).collect();
+        assert_eq!(
+            ops,
+            [
+                Operation::Delete,
+                Operation::Delete,
+                Operation::Insert,
+                Operation::Insert
+            ]
+        );
     }
 
     #[test]
@@ -2368,7 +2382,10 @@ mod tests {
             table: "users".into(),
             primary_key_columns: vec!["id".into()],
             keys: vec![KeyColumn::new("id", "bigint").unwrap()],
-            column_names: vec!["id".into(), "name".into()],
+            projection: vec![
+                ProjectedColumn::new("id", "int"),
+                ProjectedColumn::new("name", "int"),
+            ],
             catalog_columns: Vec::new(),
             shape: None,
         };
@@ -2401,7 +2418,10 @@ mod tests {
                 table: "users".into(),
                 primary_key_columns: vec!["id".into()],
                 keys: vec![KeyColumn::new("id", "bigint").unwrap()],
-                column_names: vec!["id".into(), "name".into()],
+                projection: vec![
+                    ProjectedColumn::new("id", "int"),
+                    ProjectedColumn::new("name", "int"),
+                ],
                 catalog_columns: Vec::new(),
                 shape: None,
             }],
@@ -2449,7 +2469,7 @@ mod tests {
                 table: "users".into(),
                 primary_key_columns: vec!["id".into()],
                 keys: vec![KeyColumn::new("id", "bigint").unwrap()],
-                column_names: vec!["id".into()],
+                projection: vec![ProjectedColumn::new("id", "int")],
                 catalog_columns: Vec::new(),
                 shape: None,
             };
@@ -2507,7 +2527,10 @@ mod tests {
             table: "users".into(),
             primary_key_columns: vec!["id".into()],
             keys: vec![KeyColumn::new("id", "bigint").unwrap()],
-            column_names: vec!["id".into(), "name".into()],
+            projection: vec![
+                ProjectedColumn::new("id", "int"),
+                ProjectedColumn::new("name", "int"),
+            ],
             catalog_columns: Vec::new(),
             shape: None,
         };
@@ -2578,7 +2601,10 @@ mod tests {
             table: "users".into(),
             primary_key_columns: vec!["id".into()],
             keys: vec![KeyColumn::new("id", "bigint").unwrap()],
-            column_names: vec!["id".into(), "name".into()],
+            projection: vec![
+                ProjectedColumn::new("id", "int"),
+                ProjectedColumn::new("name", "int"),
+            ],
             catalog_columns: Vec::new(),
             shape: None,
         };
@@ -2659,7 +2685,7 @@ mod tests {
             table: "users".into(),
             primary_key_columns: vec!["id".into()],
             keys: vec![KeyColumn::new("id", "bigint").unwrap()],
-            column_names: vec!["id".into()],
+            projection: vec![ProjectedColumn::new("id", "int")],
             catalog_columns: Vec::new(),
             shape: None,
         };

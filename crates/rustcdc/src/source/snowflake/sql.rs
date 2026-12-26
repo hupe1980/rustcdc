@@ -143,12 +143,25 @@ pub(super) fn snapshot_chunk_statement(
     )
 }
 
+/// The declared types of every column of `tables`, from the catalog.
+pub(super) fn column_types_statement(database: &str, schema: &str, tables: &[String]) -> String {
+    let names: Vec<String> = tables.iter().map(|table| quote_literal(table)).collect();
+    format!(
+        "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM {}.INFORMATION_SCHEMA.COLUMNS \
+         WHERE TABLE_SCHEMA = {} AND TABLE_NAME IN ({})",
+        quote_identifier(database),
+        quote_literal(schema),
+        names.join(", "),
+    )
+}
+
 /// Quote a key value as a string literal, doubling any embedded apostrophe.
 ///
 /// Keyset cursor values come back from a previous chunk as text and go into the next
 /// chunk's predicate. Comparing them as strings is deliberate: Snowflake compares a string
 /// literal against a numeric column by coercing the literal, so a numeric key still orders
-/// numerically, while a text key is compared with the collation the column declares.
+/// numerically, while a text key is compared with the collation the column declares. Other
+/// types do not survive the round trip, so `ensure_key_types` refuses them.
 pub(super) fn quote_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }

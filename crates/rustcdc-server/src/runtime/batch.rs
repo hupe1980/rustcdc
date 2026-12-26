@@ -1,8 +1,6 @@
 use futures::{StreamExt, TryStreamExt};
 
-use crate::cli::CheckpointParityMode;
-use crate::config::schema::DeliveryContract;
-use crate::error::{AppError, ConfigError};
+use crate::error::AppError;
 use crate::pipeline::transform;
 use rustcdc::sink::SinkAdapter;
 
@@ -62,67 +60,6 @@ pub struct BatchProcessingStats {
     pub(crate) committed_correctness_samples: Vec<CorrectnessSample>,
     /// Where the delivered rows came from and went; folded into lineage after the commit.
     pub(crate) lineage_flows: crate::lineage::BatchFlows,
-    pub(crate) checkpoint_parity_requested: bool,
-    pub(crate) checkpoint_parity_effective: bool,
-    pub(crate) runtime_ack_commit_executed: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CheckpointParityPlan {
-    pub(crate) requested: bool,
-    pub(crate) effective: bool,
-}
-
-pub(crate) fn checkpoint_parity_plan(
-    mode: CheckpointParityMode,
-    sink: &crate::pipeline::router::TableRouter,
-) -> CheckpointParityPlan {
-    let sink_supports_barrier = sink.transactional_checkpoint_barrier_capable();
-    match mode {
-        CheckpointParityMode::Auto => CheckpointParityPlan {
-            requested: sink_supports_barrier,
-            effective: sink_supports_barrier,
-        },
-        CheckpointParityMode::Enabled => CheckpointParityPlan {
-            requested: true,
-            effective: sink_supports_barrier,
-        },
-        CheckpointParityMode::Disabled => CheckpointParityPlan {
-            requested: false,
-            effective: false,
-        },
-    }
-}
-
-/// Validate that `checkpoint_parity_mode` is compatible with `delivery_contract`
-/// and the sink's capabilities.  Must be called once at startup, before the
-/// batch loop begins.
-///
-/// # Errors
-///
-/// Returns `Err` when `delivery_contract = effectively_once`,
-/// `checkpoint_parity_mode = enabled`, and the sink does not support
-/// transactional checkpoint barriers.  Silently degrading in this scenario
-/// would violate the operator's expressed delivery guarantee.
-pub(crate) fn validate_parity_contract(
-    mode: CheckpointParityMode,
-    sink: &crate::pipeline::router::TableRouter,
-    delivery_contract: DeliveryContract,
-) -> Result<(), AppError> {
-    if mode == CheckpointParityMode::Enabled
-        && !sink.transactional_checkpoint_barrier_capable()
-        && delivery_contract == DeliveryContract::EffectivelyOnce
-    {
-        return Err(AppError::Config(Box::new(ConfigError::Invalid(
-            "checkpoint_parity_mode = enabled requires a sink that supports \
-             transactional checkpoint barriers for effectively_once delivery, \
-             but the configured sink does not.  Either use a Kafka sink, \
-             set checkpoint_parity_mode = auto, or downgrade the delivery \
-             contract."
-                .to_string(),
-        ))));
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // internal wiring of long-lived pipeline components
@@ -371,9 +308,6 @@ pub async fn process_batch_events(
         delivery: delivery_stats,
         committed_correctness_samples,
         lineage_flows,
-        checkpoint_parity_requested: false,
-        checkpoint_parity_effective: false,
-        runtime_ack_commit_executed: false,
     })
 }
 
@@ -404,107 +338,43 @@ async fn dead_letter_transform_failure(
     dlq.lock().await.write(&record).await
 }
 
-#[allow(clippy::too_many_arguments)] // internal wiring of long-lived pipeline components
-pub(crate) async fn process_batch_events_with_optional_checkpoint_barrier(
+/// Deliver one batch of a command that keeps no checkpoint, in a transaction of its own when
+/// the sink has them. Nothing is quarantined: whoever runs the command should see the failure.
+pub(crate) async fn process_batch_without_checkpoint(
     sink: &mut crate::pipeline::router::TableRouter,
     events: impl IntoIterator<Item = rustcdc::core::Event>,
     transform_pipeline: &transform::TransformPipeline,
-    prepare_parallelism: usize,
-    flush_interval: usize,
-    sink_delivery_queue_capacity: usize,
-    sink_send_timeout_ms: u64,
-    sink_flush_timeout_ms: u64,
-    checkpoint_parity_mode: CheckpointParityMode,
-    dlq: Option<&tokio::sync::Mutex<crate::dlq::DeadLetterQueue>>,
+    runtime: &crate::config::schema::RuntimeTuningConfig,
 ) -> Result<BatchProcessingStats, AppError> {
-    let plan = checkpoint_parity_plan(checkpoint_parity_mode, sink);
-
-    if !plan.requested {
-        let mut stats = process_batch_events(
-            sink,
-            events,
-            transform_pipeline,
-            prepare_parallelism,
-            flush_interval,
-            sink_delivery_queue_capacity,
-            sink_send_timeout_ms,
-            sink_flush_timeout_ms,
-            dlq,
-        )
-        .await?;
-        stats.checkpoint_parity_requested = false;
-        stats.checkpoint_parity_effective = false;
-        stats.runtime_ack_commit_executed = false;
-        return Ok(stats);
+    let transactional = sink.transactional_checkpoint_barrier_capable();
+    if transactional {
+        sink.begin_checkpoint_barrier().await?;
     }
-
-    if !plan.effective {
-        tracing::warn!(
-            sink = sink.name(),
-            "checkpoint parity requested, but sink does not support transactional checkpoint barriers"
-        );
-        let mut stats = process_batch_events(
-            sink,
-            events,
-            transform_pipeline,
-            prepare_parallelism,
-            flush_interval,
-            sink_delivery_queue_capacity,
-            sink_send_timeout_ms,
-            sink_flush_timeout_ms,
-            dlq,
-        )
-        .await?;
-        stats.checkpoint_parity_requested = true;
-        stats.checkpoint_parity_effective = false;
-        stats.runtime_ack_commit_executed = false;
-        return Ok(stats);
-    }
-
-    sink.begin_checkpoint_barrier()
-        .await
-        .map_err(AppError::from)?;
-
-    match process_batch_events(
+    let mut delivered = process_batch_events(
         sink,
         events,
         transform_pipeline,
-        prepare_parallelism,
-        flush_interval,
-        sink_delivery_queue_capacity,
-        sink_send_timeout_ms,
-        sink_flush_timeout_ms,
-        dlq,
+        runtime.prepare_parallelism,
+        runtime.sink_flush_interval_events,
+        runtime.sink_delivery_queue_capacity,
+        runtime.sink_send_timeout_ms,
+        runtime.sink_flush_timeout_ms,
+        None,
     )
-    .await
-    {
-        Ok(mut stats) => match sink.commit_checkpoint_barrier().await {
-            Ok(()) => {
-                stats.checkpoint_parity_requested = true;
-                stats.checkpoint_parity_effective = true;
-                stats.runtime_ack_commit_executed = false;
-                Ok(stats)
-            }
-            Err(commit_err) => {
-                if let Err(abort_err) = sink.abort_checkpoint_barrier().await {
-                    tracing::warn!(
-                        error = %abort_err,
-                        "transactional checkpoint barrier abort failed after commit failure"
-                    );
-                }
-                Err(AppError::from(commit_err))
-            }
-        },
-        Err(err) => {
-            if let Err(abort_err) = sink.abort_checkpoint_barrier().await {
-                tracing::warn!(
-                    error = %abort_err,
-                    "transactional checkpoint barrier abort failed after batch delivery error"
-                );
-            }
-            Err(err)
+    .await;
+    if transactional {
+        if delivered.is_ok()
+            && let Err(error) = sink.commit_checkpoint_barrier().await
+        {
+            delivered = Err(error.into());
+        }
+        if delivered.is_err()
+            && let Err(error) = sink.abort_checkpoint_barrier().await
+        {
+            tracing::warn!(error = %error, "could not abort the sink's transaction");
         }
     }
+    delivered
 }
 
 async fn send_event_with_timeout(

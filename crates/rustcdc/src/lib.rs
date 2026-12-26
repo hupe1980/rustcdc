@@ -117,10 +117,7 @@ pub use crate::core::{ROW_SHAPE_DIGEST_VERSION, RowShape, ShapeColumn};
 #[cfg(feature = "tls")]
 pub use crate::core::{RustlsClientConfig, rustls_client_config};
 pub use crate::ddl_capture::{
-    CapturedDdl, DdlDialect, DdlExtractor, DdlOperation, MysqlDdlExtractor, ParsedDdlStatement,
-    PostgresDdlExtractor, SchemaDiff, SchemaDiffOperation, SqlServerDdlExtractor,
-    extract_columns_from_create, extract_primary_keys, extract_qualified_name,
-    extract_qualified_name_with_default, normalize_identifier,
+    CapturedDdl, DdlDialect, DdlOperation, ParsedDdlStatement, SchemaDiff, SchemaDiffOperation,
 };
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver"))]
 pub use crate::source::IncrementalSnapshotConfig;
@@ -138,10 +135,8 @@ pub use crate::source::snowflake::{
 pub use crate::source::{
     BracketPosition, ChunkRow, ConnectorCapabilities, DatabaseAuthMode, HandoffResult,
     IncrementalSnapshotBackend, IncrementalSnapshotDriver, IncrementalSnapshotState,
-    IncrementalSnapshotTableState, SnapshotCheckpointHelper, SnapshotEnd, SnapshotOffsetKey,
-    SnapshotProgress, SnapshotProgressTracker, SnapshotRequest, SnapshotTable,
-    SnapshotTrackerConfig, SnapshotTrackerReport, SnapshotValidationResult, SnapshotValidator,
-    TableProgress, incremental_snapshot_state_from_offset,
+    IncrementalSnapshotTableState, SnapshotEnd, SnapshotOffsetKey, SnapshotRequest, SnapshotTable,
+    incremental_snapshot_state_from_offset,
 };
 #[cfg(feature = "mariadb")]
 pub use crate::source::{

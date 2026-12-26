@@ -283,6 +283,10 @@ impl StreamHandle for FaultInjectingStreamHandle {
     async fn confirm_lsn(&mut self, lsn: u64) -> Result<()> {
         self.inner.confirm_lsn(lsn).await
     }
+
+    fn confirms_at_once(&self) -> bool {
+        self.inner.confirms_at_once()
+    }
 }
 
 #[async_trait]

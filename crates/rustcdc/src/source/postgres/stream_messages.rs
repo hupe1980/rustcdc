@@ -13,8 +13,8 @@ use crate::{
 };
 
 use super::decoder::{
-    PgDelete, PgInsert, PgLogicalMessage, PgOutputMessage, PgOutputXLogData, PgRelation,
-    PgTruncate, PgUpdate, PgValue, decode_pgoutput_message,
+    PgDelete, PgInsert, PgLogicalMessage, PgOutputMessage, PgOutputXLogData, PgRelation, PgUpdate,
+    PgValue, decode_pgoutput_message,
 };
 use super::{PostgresStreamHandle, format_pg_lsn, pg_timestamp_to_millis};
 
@@ -96,126 +96,91 @@ fn wire_type_name(oid: u32) -> String {
     }
 }
 
+/// A relation as its latest `RELATION` message describes it, with what every row of it needs.
+///
+/// Replaced whole on each new or changed message, so nothing here outlives the definition it was
+/// derived from.
+pub(super) struct Relation {
+    message: PgRelation,
+    /// Shared by the relation's rows.
+    shape: Option<std::sync::Arc<crate::RowShape>>,
+    /// See [`PostgresStreamHandle::resolve_primary_key`].
+    primary_key: Option<Vec<String>>,
+    /// Whether the include and exclude lists let its rows through.
+    captured: bool,
+}
+
+/// Decode a pgoutput tuple into a JSON object.
+///
+/// Also returns the names of the columns the source could not supply (an unchanged TOASTed
+/// value). They are absent from the row, and the caller must surface them on the event so a
+/// consumer does not mistake "unavailable" for NULL and overwrite a value that never changed.
+fn tuple_to_json(
+    relation: &PgRelation,
+    values: Vec<PgValue>,
+) -> Result<(serde_json::Value, Vec<String>)> {
+    // More columns than the cached RELATION means our schema view is stale. Any placeholder
+    // name would collapse the extra columns onto one JSON key and emit a row that looks
+    // complete while it has lost values.
+    if values.len() > relation.columns.len() {
+        return Err(Error::SourceError(format!(
+            "postgres tuple for relation '{}.{}' (oid {}) has {} values but the \
+             cached schema has only {} columns. The table's schema changed and \
+             this connector's RELATION cache is stale. Emitting the row would \
+             silently drop the extra columns. Restart the connector to re-read \
+             the relation metadata.",
+            relation.namespace,
+            relation.name,
+            relation.oid,
+            values.len(),
+            relation.columns.len()
+        )));
+    }
+    let mut map = serde_json::Map::new();
+    let mut unavailable = Vec::new();
+    for (column, value) in relation.columns.iter().zip(values) {
+        let value = match value {
+            PgValue::Null => serde_json::Value::Null,
+            PgValue::Text(text) => serde_json::Value::String(text),
+            PgValue::Unchanged => {
+                unavailable.push(column.name.clone());
+                continue;
+            }
+        };
+        map.insert(column.name.clone(), value);
+    }
+    Ok((serde_json::Value::Object(map), unavailable))
+}
+
+/// The row a `K` old tuple carries: the replica identity's columns and nothing else.
+///
+/// The tuple has a slot for every column and sends NULL in the ones it does not log, so a NULL
+/// there is not the column's value.
+fn key_tuple_to_json(relation: &PgRelation, values: Vec<PgValue>) -> Result<serde_json::Value> {
+    let (mut row, _) = tuple_to_json(relation, values)?;
+    if let Some(row) = row.as_object_mut() {
+        for column in relation.columns.iter().filter(|column| !column.is_key()) {
+            row.remove(&column.name);
+        }
+    }
+    Ok(row)
+}
+
 impl PostgresStreamHandle {
-    /// Decode a pgoutput tuple into a JSON object.
+    /// The relation a row or `TRUNCATE` names.
     ///
-    /// Returns `Err` rather than `None` for both failure modes, because neither may be
-    /// silent: an unknown relation OID would make the caller discard the whole event with
-    /// no warning and no counter, and a column-count overflow would collapse every extra
-    /// column onto one key. A missing RELATION is a protocol violation, not a filterable
-    /// condition — pgoutput is required to send RELATION before any row referencing it —
-    /// so the only safe response to either is to stop.
-    ///
-    /// Returns the decoded row plus the names of any columns the source could not
-    /// supply (PostgreSQL unchanged-TOAST). Those columns are absent from the row, and
-    /// the caller must surface them on the event so a consumer does not mistake
-    /// "unavailable" for NULL and overwrite a value that never changed.
-    fn tuple_to_json(
-        &self,
-        relation_oid: u32,
-        values: &[PgValue],
-    ) -> Result<(serde_json::Value, Vec<String>)> {
-        let relation = self.relation_map.get(&relation_oid).ok_or_else(|| {
+    /// Its absence is a protocol violation, not a filterable condition: pgoutput sends RELATION
+    /// before anything referencing it, so the only safe response is to stop.
+    fn relation(&self, oid: u32) -> Result<&Relation> {
+        self.relation_map.get(&oid).ok_or_else(|| {
             Error::SourceError(format!(
-                "postgres row event references relation oid {relation_oid} for which no \
+                "postgres row event references relation oid {oid} for which no \
                  RELATION message has been seen. pgoutput guarantees RELATION precedes \
                  any row referencing it, so the decoder state is inconsistent and the row \
                  cannot be attributed to a table. Dropping it would lose data silently. \
                  Restart the connector to rebuild the relation cache."
             ))
-        })?;
-        let mut map = serde_json::Map::new();
-        let mut unavailable = Vec::new();
-        for (i, value) in values.iter().enumerate() {
-            // More columns than the cached RELATION means our schema view is stale. Fail:
-            // any placeholder name would collapse the extra columns onto one JSON key and
-            // emit a row that looks complete while it has lost values.
-            let Some(column) = relation.columns.get(i) else {
-                return Err(Error::SourceError(format!(
-                    "postgres tuple for relation '{}.{}' (oid {}) has {} values but the \
-                     cached schema has only {} columns. The table's schema changed and \
-                     this connector's RELATION cache is stale. Emitting the row would \
-                     silently drop the extra columns. Restart the connector to re-read \
-                     the relation metadata.",
-                    relation.namespace,
-                    relation.name,
-                    relation.oid,
-                    values.len(),
-                    relation.columns.len()
-                )));
-            };
-            let col_name = column.name.as_str();
-            match value {
-                PgValue::Null => {
-                    map.insert(col_name.to_string(), serde_json::Value::Null);
-                }
-                PgValue::Text(text) => {
-                    map.insert(
-                        col_name.to_string(),
-                        serde_json::Value::String(text.clone()),
-                    );
-                }
-                PgValue::Unchanged => {
-                    // Unchanged TOASTed value: PostgreSQL did not put it in the WAL, so
-                    // we do not have it and cannot get it. Omit the key and record the
-                    // column so the consumer can tell "absent because unavailable" from
-                    // "absent because NULL".
-                    unavailable.push(col_name.to_string());
-                }
-            }
-        }
-        Ok((serde_json::Value::Object(map), unavailable))
-    }
-
-    /// The row a `K` old tuple carries: the replica identity's columns and nothing else.
-    ///
-    /// The tuple has a slot for every column and sends NULL in the ones it does not log, so a
-    /// NULL there is not the column's value.
-    fn key_tuple_to_json(
-        &self,
-        relation_oid: u32,
-        values: &[PgValue],
-    ) -> Result<serde_json::Value> {
-        let (mut row, _) = self.tuple_to_json(relation_oid, values)?;
-        if let (Some(row), Some(relation)) =
-            (row.as_object_mut(), self.relation_map.get(&relation_oid))
-        {
-            for column in relation.columns.iter().filter(|column| !column.is_key()) {
-                row.remove(&column.name);
-            }
-        }
-        Ok(row)
-    }
-
-    /// The **bare** table name, never schema-qualified.
-    ///
-    /// `Event::schema` carries the namespace separately and
-    /// `Event::qualified_table_name()` joins the two. Embedding the namespace here as
-    /// well produced `tenant2.tenant2.users` for any non-`public` schema — a name no
-    /// route pattern an operator would write can ever match, so every event from a
-    /// non-public schema fell through to the default sink or was dropped.
-    fn relation_table_name(&self, relation_oid: u32) -> String {
-        self.relation_map
-            .get(&relation_oid)
-            .map(|r| r.name.clone())
-            .unwrap_or_else(|| format!("unknown_{relation_oid}"))
-    }
-
-    fn relation_schema(&self, relation_oid: u32) -> Option<String> {
-        self.relation_map
-            .get(&relation_oid)
-            .map(|r| r.namespace.clone())
-    }
-
-    /// The shape of the relation's latest `RELATION` message, built once when it arrived and
-    /// shared by its rows.
-    fn relation_shape(&self, relation_oid: u32) -> Option<std::sync::Arc<crate::RowShape>> {
-        self.relation_shapes.get(&relation_oid).cloned()
-    }
-
-    fn relation_primary_key(&self, relation_oid: u32) -> Option<Vec<String>> {
-        let relation = self.relation_map.get(&relation_oid)?;
-        self.resolve_primary_key(relation)
+        })
     }
 
     /// The table's primary key, never merely its replica identity.
@@ -274,143 +239,99 @@ impl PostgresStreamHandle {
         }
     }
 
-    fn build_insert_event(&self, insert: &PgInsert, lsn: u64) -> Result<Event> {
-        let (after, unavailable_columns) =
-            self.tuple_to_json(insert.relation_oid, &insert.new_tuple)?;
-        Ok(Event {
+    /// An event of `relation` without its images.
+    fn row_event(&self, relation: &Relation, op: Operation, lsn: u64) -> Event {
+        Event {
             before: BeforeImage::Unavailable,
-            after: Some(after),
-            op: Operation::Insert,
+            after: None,
+            op,
             source: self.source_meta(lsn),
             ts: self.current_commit_ts,
-            schema: self.relation_schema(insert.relation_oid),
-            table: self.relation_table_name(insert.relation_oid),
-            primary_key: self.relation_primary_key(insert.relation_oid),
+            schema: Some(relation.message.namespace.clone()),
+            table: relation.message.name.clone(),
+            primary_key: relation.primary_key.clone(),
             snapshot: None,
             transaction: self.tx_meta(),
             envelope_version: EVENT_ENVELOPE_VERSION,
-            shape: self.relation_shape(insert.relation_oid),
+            shape: relation.shape.clone(),
+            unavailable_columns: Vec::new(),
+        }
+    }
+
+    fn build_insert_event(&self, relation: &Relation, insert: PgInsert, lsn: u64) -> Result<Event> {
+        let (after, unavailable_columns) = tuple_to_json(&relation.message, insert.new_tuple)?;
+        Ok(Event {
+            after: Some(after),
             unavailable_columns,
+            ..self.row_event(relation, Operation::Insert, lsn)
         })
     }
 
-    fn build_update_event(&self, update: &PgUpdate, lsn: u64) -> Result<Event> {
+    fn build_update_event(&self, relation: &Relation, update: PgUpdate, lsn: u64) -> Result<Event> {
         let (mut after, mut unavailable_columns) =
-            self.tuple_to_json(update.relation_oid, &update.new_tuple)?;
+            tuple_to_json(&relation.message, update.new_tuple)?;
 
         // The three shapes pgoutput can send map one-to-one onto `BeforeImage`, so the
         // replica identity of the table is read straight off the message rather than
         // inferred downstream from a nullable row plus a flag.
-        let before = match update.old_tuple.as_deref() {
+        //
+        // A column `'u'` in the new tuple was not modified, so its new value *is* its old value,
+        // and an old tuple that carries it completes `after` with a copy, not a guess. What is
+        // in neither stays reported.
+        let before = match (update.old_tuple, update.key_tuple) {
             // `O`: REPLICA IDENTITY FULL — a complete pre-image.
             //
-            // It has TOAST holes of its own, and they are NOT the same set as the
-            // after-image's. A TOASTed column that *was* modified arrives present in
-            // `after` and `'u'` in `before`. Merging the two lists would mark that column
-            // unavailable, and a correct sink would then skip writing a value that
-            // genuinely changed — silent data loss. `BeforeImage` keeps them separate by
-            // construction: only `Full` carries a hole list at all.
-            //
-            // A column `'u'` in the new tuple was not modified, so its new value *is* its old
-            // value — and under FULL the old tuple carries that value, from the same WAL
-            // record. Completing `after` from it is a copy, not a guess, so a consumer
-            // upserting `after` writes the row as it is. A column that is a hole in both
-            // images stays reported: there is no value anywhere in the record.
-            Some(tuple) => {
-                let (row, unavailable) = self.tuple_to_json(update.relation_oid, tuple)?;
+            // Its own TOAST holes are NOT the after-image's: a TOASTed column that *was*
+            // modified arrives present in `after` and `'u'` in `before`. Merging the two lists
+            // would mark that column unavailable, and a sink would skip writing a value that
+            // changed. `BeforeImage` keeps them separate: only `Full` carries a hole list.
+            (Some(tuple), _) => {
+                let (row, unavailable) = tuple_to_json(&relation.message, tuple)?;
                 fill_unchanged_from_old_tuple(&mut after, &mut unavailable_columns, &row);
                 BeforeImage::full_with_holes(row, unavailable)
             }
-            None => match update.key_tuple.as_deref() {
-                // `K`: REPLICA IDENTITY DEFAULT and the statement changed a key column.
-                // A key-only pre-image omits non-key columns by design, so it carries no
-                // hole list — reporting them as TOAST holes would conflate two different
-                // kinds of absence.
-                Some(tuple) => {
-                    BeforeImage::key_only(self.key_tuple_to_json(update.relation_oid, tuple)?)
-                }
-                // Neither: REPLICA IDENTITY DEFAULT with no key column in the SET list.
-                // There is genuinely no pre-image. This is the ordinary shape of an UPDATE
-                // on a stock PostgreSQL table, not a defect — the envelope must be able to
-                // say so without the runtime rejecting it.
-                None => BeforeImage::Unavailable,
-            },
+            // `K`: the statement changed a key column, or a key value is stored out of line —
+            // and then this is where the row's key is. It omits the other columns by design,
+            // which is no hole to report.
+            (None, Some(tuple)) => {
+                let row = key_tuple_to_json(&relation.message, tuple)?;
+                fill_unchanged_from_old_tuple(&mut after, &mut unavailable_columns, &row);
+                BeforeImage::key_only(row)
+            }
+            // Neither: the ordinary UPDATE of a table without REPLICA IDENTITY FULL. There is
+            // no pre-image, and the envelope says so.
+            (None, None) => BeforeImage::Unavailable,
         };
 
         Ok(Event {
             before,
             after: Some(after),
-            op: Operation::Update,
             unavailable_columns,
-            source: self.source_meta(lsn),
-            ts: self.current_commit_ts,
-            schema: self.relation_schema(update.relation_oid),
-            table: self.relation_table_name(update.relation_oid),
-            primary_key: self.relation_primary_key(update.relation_oid),
-            snapshot: None,
-            transaction: self.tx_meta(),
-            envelope_version: EVENT_ENVELOPE_VERSION,
-            shape: self.relation_shape(update.relation_oid),
+            ..self.row_event(relation, Operation::Update, lsn)
         })
     }
 
-    fn build_delete_event(&self, delete: &PgDelete, lsn: u64) -> Result<Event> {
+    fn build_delete_event(&self, relation: &Relation, delete: PgDelete, lsn: u64) -> Result<Event> {
         // A DELETE carries no after-image, so every TOAST hole here belongs to `before`.
         // Reporting them in `unavailable_columns` would describe a payload that does not
         // exist, and hide the gap from the consumers that actually read the pre-image.
-        let before = match delete.old_tuple.as_deref() {
-            Some(tuple) => {
-                let (row, unavailable) = self.tuple_to_json(delete.relation_oid, tuple)?;
+        let before = match (delete.old_tuple, delete.key_tuple) {
+            (Some(tuple), _) => {
+                let (row, unavailable) = tuple_to_json(&relation.message, tuple)?;
                 BeforeImage::full_with_holes(row, unavailable)
             }
-            None => match delete.key_tuple.as_deref() {
-                Some(tuple) => {
-                    BeforeImage::key_only(self.key_tuple_to_json(delete.relation_oid, tuple)?)
-                }
-                // PostgreSQL refuses UPDATE and DELETE on a published table with
-                // REPLICA IDENTITY NOTHING, so this arm is unreachable in practice —
-                // but the envelope models it rather than inventing a pre-image.
-                None => BeforeImage::Unavailable,
-            },
+            (None, Some(tuple)) => {
+                BeforeImage::key_only(key_tuple_to_json(&relation.message, tuple)?)
+            }
+            // PostgreSQL refuses UPDATE and DELETE on a published table with REPLICA IDENTITY
+            // NOTHING, so this arm is unreachable in practice — but the envelope models it
+            // rather than inventing a pre-image.
+            (None, None) => BeforeImage::Unavailable,
         };
         Ok(Event {
             before,
-            after: None,
-            op: Operation::Delete,
-            unavailable_columns: Vec::new(),
-            source: self.source_meta(lsn),
-            ts: self.current_commit_ts,
-            schema: self.relation_schema(delete.relation_oid),
-            table: self.relation_table_name(delete.relation_oid),
-            primary_key: self.relation_primary_key(delete.relation_oid),
-            snapshot: None,
-            transaction: self.tx_meta(),
-            envelope_version: EVENT_ENVELOPE_VERSION,
-            shape: self.relation_shape(delete.relation_oid),
+            ..self.row_event(relation, Operation::Delete, lsn)
         })
-    }
-
-    fn build_truncate_events(&self, truncate: &PgTruncate, lsn: u64) -> Vec<Event> {
-        truncate
-            .relation_oids
-            .iter()
-            .map(|&oid| Event {
-                before: BeforeImage::Unavailable,
-                after: None,
-                op: Operation::Truncate,
-                source: self.source_meta(lsn),
-                ts: self.current_commit_ts,
-                schema: self.relation_schema(oid),
-                table: self.relation_table_name(oid),
-                primary_key: None,
-                snapshot: None,
-                transaction: self.tx_meta(),
-                envelope_version: EVENT_ENVELOPE_VERSION,
-                // A truncate carries no row, so it names no shape — the rule on every connector.
-                shape: None,
-                unavailable_columns: Vec::new(),
-            })
-            .collect()
     }
 
     /// Fill what `relation_to_table_schema` reads from the server: the declared type of each
@@ -604,15 +525,15 @@ impl PostgresStreamHandle {
             let msg = decode_pgoutput_message(&item.data)?;
             match msg {
                 PgOutputMessage::Begin(begin) => {
-                    if self.current_xid.is_some() {
-                        tracing::warn!(
-                            target: "rustcdc::source::postgres",
-                            prev_xid = ?self.current_xid,
-                            new_xid = begin.xid,
-                            partial_events_discarded = self.tx_buffer.len(),
-                            "received BEGIN while a transaction was already in-flight; \
-                             discarding partial events — possible stream reset or protocol edge case",
-                        );
+                    if let Some(open) = self.current_xid {
+                        return Err(Error::SourceError(format!(
+                            "postgres began transaction {} before transaction {open} was \
+                             committed, so {} of its changes are neither committed nor rolled \
+                             back. Restart the stream from the last checkpoint: the slot sends \
+                             them again",
+                            begin.xid,
+                            self.tx_buffer.len(),
+                        )));
                     }
                     self.current_xid = Some(begin.xid);
                     self.current_commit_ts = pg_timestamp_to_millis(begin.commit_timestamp_us);
@@ -669,7 +590,7 @@ impl PostgresStreamHandle {
                 PgOutputMessage::Relation(rel) => {
                     let previous = self.relation_map.get(&rel.oid);
                     let first_sight = previous.is_none();
-                    let changed = previous.is_some_and(|existing| existing != &rel);
+                    let changed = previous.is_some_and(|existing| existing.message != rel);
 
                     // Warn once per relation about a REPLICA IDENTITY that cannot
                     // identify a row.
@@ -728,7 +649,6 @@ impl PostgresStreamHandle {
                         }
                     }
 
-                    self.relation_map.insert(rel.oid, rel.clone());
                     // pgoutput re-sends an unchanged RELATION every session; only a new or
                     // changed one can change the shape its rows are captured under.
                     if !(first_sight || changed) {
@@ -739,35 +659,24 @@ impl PostgresStreamHandle {
                             .remove(&(rel.namespace.clone(), rel.name.clone()));
                     }
                     self.resolve_relation_catalog(&rel, changed).await?;
-                    let table_schema = self
-                        .relation_to_table_schema(&rel, self.resolve_primary_key(&rel).as_ref());
-                    match crate::RowShape::from_table_schema(
+                    let primary_key = self.resolve_primary_key(&rel);
+                    let table_schema = self.relation_to_table_schema(&rel, primary_key.as_ref());
+                    let shape = crate::RowShape::from_table_schema(
                         &rel.namespace,
                         &rel.name,
                         &table_schema,
-                    ) {
-                        Some(shape) => {
-                            self.relation_shapes
-                                .insert(rel.oid, std::sync::Arc::new(shape));
-                        }
-                        None => {
-                            self.relation_shapes.remove(&rel.oid);
-                        }
-                    }
+                    )
+                    .map(std::sync::Arc::new);
+                    let captured = table_is_allowed(
+                        Some(rel.namespace.as_str()),
+                        &rel.name,
+                        &self.table_include_list,
+                        &self.table_exclude_list,
+                    );
 
-                    // The caches above hold *every* relation, filtered or not: the decoder
-                    // needs them to attribute any row it later sees. The schema-change event
-                    // carries the table's column list to the sink, so an excluded table must
-                    // not produce one.
-                    let emit_schema_event = changed
-                        && table_is_allowed(
-                            Some(rel.namespace.as_str()),
-                            &rel.name,
-                            &self.table_include_list,
-                            &self.table_exclude_list,
-                        );
-
-                    if emit_schema_event {
+                    // The schema-change event carries the table's column list to the sink, so an
+                    // excluded table must not produce one.
+                    if changed && captured {
                         let mut schema_event =
                             self.build_relation_schema_change_event(&rel, table_schema, item.lsn);
                         if self.current_xid.is_some() {
@@ -779,6 +688,16 @@ impl PostgresStreamHandle {
                             committed.push(schema_event);
                         }
                     }
+                    // *Every* relation, filtered or not: a row of one never seen is an error.
+                    self.relation_map.insert(
+                        rel.oid,
+                        Relation {
+                            message: rel,
+                            shape,
+                            primary_key,
+                            captured,
+                        },
+                    );
                 }
                 PgOutputMessage::LogicalMessage(message) => {
                     // Filtered by prefix through the same include/exclude lists the row
@@ -808,59 +727,37 @@ impl PostgresStreamHandle {
                     }
                 }
                 PgOutputMessage::Insert(insert) => {
-                    let schema = self.relation_schema(insert.relation_oid);
-                    let table = self.relation_table_name(insert.relation_oid);
-                    if table_is_allowed(
-                        schema.as_deref(),
-                        &table,
-                        &self.table_include_list,
-                        &self.table_exclude_list,
-                    ) {
-                        {
-                            let event = self.build_insert_event(&insert, item.lsn)?;
-                            self.hold(event, &mut committed);
-                        }
+                    let relation = self.relation(insert.relation_oid)?;
+                    if relation.captured {
+                        let event = self.build_insert_event(relation, insert, item.lsn)?;
+                        self.hold(event, &mut committed);
                     }
                 }
                 PgOutputMessage::Update(update) => {
-                    let schema = self.relation_schema(update.relation_oid);
-                    let table = self.relation_table_name(update.relation_oid);
-                    if table_is_allowed(
-                        schema.as_deref(),
-                        &table,
-                        &self.table_include_list,
-                        &self.table_exclude_list,
-                    ) {
-                        {
-                            let event = self.build_update_event(&update, item.lsn)?;
-                            self.hold(event, &mut committed);
-                        }
+                    let relation = self.relation(update.relation_oid)?;
+                    if relation.captured {
+                        let event = self.build_update_event(relation, update, item.lsn)?;
+                        self.hold(event, &mut committed);
                     }
                 }
                 PgOutputMessage::Delete(delete) => {
-                    let schema = self.relation_schema(delete.relation_oid);
-                    let table = self.relation_table_name(delete.relation_oid);
-                    if table_is_allowed(
-                        schema.as_deref(),
-                        &table,
-                        &self.table_include_list,
-                        &self.table_exclude_list,
-                    ) {
-                        {
-                            let event = self.build_delete_event(&delete, item.lsn)?;
-                            self.hold(event, &mut committed);
-                        }
+                    let relation = self.relation(delete.relation_oid)?;
+                    if relation.captured {
+                        let event = self.build_delete_event(relation, delete, item.lsn)?;
+                        self.hold(event, &mut committed);
                     }
                 }
                 PgOutputMessage::Truncate(truncate) => {
-                    let events = self.build_truncate_events(&truncate, item.lsn);
-                    for event in events {
-                        if table_is_allowed(
-                            event.schema.as_deref(),
-                            &event.table,
-                            &self.table_include_list,
-                            &self.table_exclude_list,
-                        ) {
+                    for oid in truncate.relation_oids {
+                        let relation = self.relation(oid)?;
+                        if relation.captured {
+                            // A truncate carries no row, so it names no key and no shape — the
+                            // rule on every connector.
+                            let event = Event {
+                                primary_key: None,
+                                shape: None,
+                                ..self.row_event(relation, Operation::Truncate, item.lsn)
+                            };
                             self.hold(event, &mut committed);
                         }
                     }
@@ -922,10 +819,7 @@ impl PostgresStreamHandle {
     }
 }
 
-/// Move each after-image hole that the full old tuple carries into `after`.
-///
-/// Only for `REPLICA IDENTITY FULL`. A key-only pre-image omits non-key columns by design,
-/// so it cannot be used: absence there means "not logged", not "unchanged".
+/// Fill each after-image hole whose value the old tuple carries.
 fn fill_unchanged_from_old_tuple(
     after: &mut serde_json::Value,
     unavailable_columns: &mut Vec<String>,

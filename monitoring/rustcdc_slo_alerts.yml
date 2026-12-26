@@ -82,23 +82,6 @@ groups:
         annotations:
           summary: Revoked token use detected on CDC admin API
 
-      # Recovery happens once, at startup, before the first scrape: `increase()` on its
-      # counter sees no change. The timestamp is -1 when there was none.
-      - alert: RUSTCDCReconciliationRecoveryDetected
-        expr: time() - rustcdc_admin_reconciliation_recovery_last_unix_seconds < 3600
-        labels:
-          severity: warning
-        annotations:
-          summary: CDC reconciliation recovery was triggered at startup in the last hour
-
-      - alert: RUSTCDCReconciliationRecoveryProofFailed
-        expr: rustcdc_admin_reconciliation_recovery_proof_last_ok == 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: CDC reconciliation recovery proof failed
-
       - alert: RUSTCDCAdminRateLimited
         expr: increase(rustcdc_admin_rate_limited_metrics_total[5m])
           + increase(rustcdc_admin_rate_limited_status_total[5m])

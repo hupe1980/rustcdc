@@ -1,34 +1,20 @@
 use super::*;
-#[test]
-fn extract_qualified_name_handles_simple_names() {
-    let (schema, table) = extract_qualified_name("users").unwrap();
-    assert_eq!(table, "users");
-    assert_eq!(schema, "public");
+fn parse_schema_table_for_dialect(
+    dialect: DdlDialect,
+    statement: &str,
+) -> Option<(String, String)> {
+    parse_ddl_statement(dialect, statement).map(|parsed| (parsed.schema, parsed.table))
 }
 
-#[test]
-fn extract_qualified_name_handles_qualified_names() {
-    let (schema, table) = extract_qualified_name("myschema.users").unwrap();
-    assert_eq!(schema, "myschema");
-    assert_eq!(table, "users");
+fn parse_create_table_schema_for_dialect(
+    dialect: DdlDialect,
+    statement: &str,
+) -> Option<TableSchema> {
+    parse_ddl_statement(dialect, statement)?.result_schema
 }
 
-#[test]
-fn extract_qualified_name_decodes_escaped_quoted_schema_and_table() {
-    let (schema, table) =
-        extract_qualified_name_with_default("\"odd\"\"schema\".\"na\"\"me\"", "public").unwrap();
-    assert_eq!(schema, "odd\"schema");
-    assert_eq!(table, "na\"me");
-
-    let (schema, table) =
-        extract_qualified_name_with_default("`odd``schema`.`na``me`", "default").unwrap();
-    assert_eq!(schema, "odd`schema");
-    assert_eq!(table, "na`me");
-
-    let (schema, table) =
-        extract_qualified_name_with_default("[odd]]schema].[na]]me]", "dbo").unwrap();
-    assert_eq!(schema, "odd]schema");
-    assert_eq!(table, "na]me");
+fn parse_alter_table_diff_for_dialect(dialect: DdlDialect, statement: &str) -> Option<SchemaDiff> {
+    parse_ddl_statement(dialect, statement)?.schema_diff
 }
 
 #[test]
@@ -53,27 +39,6 @@ fn parse_schema_table_for_dialect_handles_escaped_schema_qualified_names() {
     )
     .unwrap();
     assert_eq!(sqlserver, ("odd]schema".to_string(), "na]me".to_string()));
-}
-
-#[test]
-fn extract_qualified_name_handles_quoted_identifiers_with_literal_dots() {
-    // Postgres: identifier contains a literal dot inside quotes
-    let (schema, table) =
-        extract_qualified_name_with_default("\"my.schema\".\"table.v2\"", "public").unwrap();
-    assert_eq!(schema, "my.schema");
-    assert_eq!(table, "table.v2");
-
-    // MySQL: backtick identifiers with dots
-    let (schema, table) =
-        extract_qualified_name_with_default("`my.db`.`table.name`", "default").unwrap();
-    assert_eq!(schema, "my.db");
-    assert_eq!(table, "table.name");
-
-    // SQL Server: bracket identifiers with dots
-    let (schema, table) =
-        extract_qualified_name_with_default("[my.schema].[table.v2]", "dbo").unwrap();
-    assert_eq!(schema, "my.schema");
-    assert_eq!(table, "table.v2");
 }
 
 #[test]
@@ -132,19 +97,28 @@ fn parse_schema_table_for_dialect_handles_sqlserver_three_part_names() {
 #[test]
 fn extract_columns_handles_quoted_identifiers_with_dots() {
     // PostgreSQL quoted column name with dot
-    let cols = extract_columns_from_create("CREATE TABLE t (\"created.at\" TIMESTAMP, id INT)");
+    let cols = extract_columns_from_create(
+        DdlDialect::Postgres,
+        "CREATE TABLE t (\"created.at\" TIMESTAMP, id INT)",
+    );
     assert_eq!(cols.len(), 2);
     assert_eq!(cols[0].name, "created.at");
     assert_eq!(cols[0].data_type, "TIMESTAMP");
 
     // MySQL backtick column with dot
-    let cols = extract_columns_from_create("CREATE TABLE t (`updated.ts` DATETIME, id INT)");
+    let cols = extract_columns_from_create(
+        DdlDialect::Mysql,
+        "CREATE TABLE t (`updated.ts` DATETIME, id INT)",
+    );
     assert_eq!(cols.len(), 2);
     assert_eq!(cols[0].name, "updated.ts");
     assert_eq!(cols[0].data_type, "DATETIME");
 
     // SQL Server bracket column with dot
-    let cols = extract_columns_from_create("CREATE TABLE t ([event.time] DATETIME2, id INT)");
+    let cols = extract_columns_from_create(
+        DdlDialect::SqlServer,
+        "CREATE TABLE t ([event.time] DATETIME2, id INT)",
+    );
     assert_eq!(cols.len(), 2);
     assert_eq!(cols[0].name, "event.time");
     assert_eq!(cols[0].data_type, "DATETIME2");
@@ -153,6 +127,7 @@ fn extract_columns_handles_quoted_identifiers_with_dots() {
 #[test]
 fn extract_columns_handles_column_types_with_parentheses() {
     let cols = extract_columns_from_create(
+        DdlDialect::Mysql,
         "CREATE TABLE t (name VARCHAR(255), id INT PRIMARY KEY, email VARCHAR(512))",
     );
     assert_eq!(cols.len(), 3);
@@ -166,6 +141,7 @@ fn extract_columns_handles_column_types_with_parentheses() {
 #[test]
 fn extract_columns_handles_not_null_constraint() {
     let cols = extract_columns_from_create(
+        DdlDialect::Mysql,
         "CREATE TABLE t (id INT NOT NULL, name VARCHAR(100), archived BOOL NOT NULL)",
     );
     assert_eq!(cols.len(), 3);
@@ -177,6 +153,7 @@ fn extract_columns_handles_not_null_constraint() {
 #[test]
 fn extract_columns_handles_mysql_generated_columns() {
     let cols = extract_columns_from_create(
+        DdlDialect::Mysql,
         "CREATE TABLE t (id INT, age INT GENERATED ALWAYS AS (YEAR(now()) - birth_year) STORED, birth_year INT)",
     );
     assert!(
@@ -188,6 +165,7 @@ fn extract_columns_handles_mysql_generated_columns() {
 #[test]
 fn extract_columns_handles_sqlserver_persisted_computed() {
     let cols = extract_columns_from_create(
+        DdlDialect::Mysql,
         "CREATE TABLE t (id INT, full_name AS first_name + ' ' + last_name PERSISTED, first_name VARCHAR(50), last_name VARCHAR(50))",
     );
     assert!(
@@ -196,14 +174,23 @@ fn extract_columns_handles_sqlserver_persisted_computed() {
     );
 }
 
+/// A change event names a table as the database does, so a statement must too, or a rule for
+/// one never matches the other.
 #[test]
-fn normalize_identifier_removes_quotes() {
-    assert_eq!(normalize_identifier("\"MyTable\""), "mytable");
-    assert_eq!(normalize_identifier("`my_table`"), "my_table");
-    assert_eq!(normalize_identifier("[My Table]"), "my table");
-    assert_eq!(normalize_identifier("\"na\"\"me\""), "na\"me");
-    assert_eq!(normalize_identifier("`na``me`"), "na`me");
-    assert_eq!(normalize_identifier("[na]]me]"), "na]me");
+fn a_name_keeps_the_case_the_database_keeps() {
+    use DdlDialect::{Mysql, Postgres, SqlServer};
+    for (dialect, written, name) in [
+        (Postgres, "MyTable", "mytable"),
+        (Postgres, "\"MyTable\"", "MyTable"),
+        (Postgres, "\"na\"\"me\"", "na\"me"),
+        (Mysql, "MyTable", "MyTable"),
+        (Mysql, "`MyTable`", "MyTable"),
+        (Mysql, "`na``me`", "na`me"),
+        (SqlServer, "[My Table]", "My Table"),
+        (SqlServer, "[na]]me]", "na]me"),
+    ] {
+        assert_eq!(normalize_identifier(dialect, written), name, "{written}");
+    }
 }
 
 #[test]
@@ -220,10 +207,16 @@ fn parse_ddl_statement_uses_dialect_default_schema() {
 
 #[test]
 fn extract_primary_keys_handles_constraint_and_inline_forms() {
-    let constraint = extract_primary_keys("CREATE TABLE users (id INT, PRIMARY KEY (id))");
+    let constraint = extract_primary_keys(
+        DdlDialect::Mysql,
+        "CREATE TABLE users (id INT, PRIMARY KEY (id))",
+    );
     assert_eq!(constraint, vec!["id"]);
 
-    let inline = extract_primary_keys("CREATE TABLE users (id INT PRIMARY KEY, name TEXT)");
+    let inline = extract_primary_keys(
+        DdlDialect::Mysql,
+        "CREATE TABLE users (id INT PRIMARY KEY, name TEXT)",
+    );
     assert_eq!(inline, vec!["id"]);
 }
 
@@ -324,7 +317,7 @@ fn parse_alter_table_diff_handles_add_if_not_exists_and_trailing_semicolon() {
     assert!(matches!(
         &diff.operations[0],
         SchemaDiffOperation::AddColumn { column }
-            if column.name == "email" && column.data_type == "VARCHAR(255)"
+            if column.name == "Email" && column.data_type == "VARCHAR(255)"
     ));
 }
 
@@ -340,11 +333,11 @@ fn parse_alter_table_diff_handles_quoted_rename_and_drop_if_exists() {
     assert!(matches!(
         &diff.operations[0],
         SchemaDiffOperation::RenameColumn { from, to }
-            if from == "username" && to == "displayname"
+            if from == "UserName" && to == "DisplayName"
     ));
     assert!(matches!(
         &diff.operations[1],
-        SchemaDiffOperation::DropColumn { name } if name == "legacy"
+        SchemaDiffOperation::DropColumn { name } if name == "Legacy"
     ));
 }
 
@@ -837,6 +830,7 @@ fn a_renamed_column_with_a_length_changing_character_resolves_both_names() {
 #[test]
 fn a_primary_key_is_found_past_length_changing_identifiers() {
     let keys = crate::ddl_capture::extract_primary_keys(
+        DdlDialect::Mysql,
         "CREATE TABLE kullanicilar (ı INT, ıd INT, PRIMARY KEY (ıd))",
     );
     assert_eq!(
@@ -926,7 +920,7 @@ fn a_mysql_statement_names_its_table_however_it_is_spelled() {
             "DROP TABLE `a`,`B`, x.c /* generated by server */",
             vec![
                 ("app".into(), "a".into(), "DROP_TABLE"),
-                ("app".into(), "b".into(), "DROP_TABLE"),
+                ("app".into(), "B".into(), "DROP_TABLE"),
                 ("x".into(), "c".into(), "DROP_TABLE"),
             ],
         ),
@@ -1004,7 +998,9 @@ fn a_create_without_a_column_list_has_no_result_schema() {
         "CREATE TABLE t (LIKE s)",
         "CREATE TABLE t AS SELECT max(id) FROM s",
     ] {
-        let captured = extract_captured_ddl(DdlDialect::Mysql, statement).unwrap();
+        let captured = parse_ddl_statement(DdlDialect::Mysql, statement)
+            .unwrap()
+            .into_captured();
         assert_eq!(captured.result_schema, None, "{statement}");
         assert_eq!(captured.to_schema_event(), None, "{statement}");
     }

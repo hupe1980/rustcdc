@@ -304,7 +304,7 @@ The state backend holds two things:
 
 A new Kafka, PostgreSQL or Redis checkpoint needs `rustcdc init-state` once.
 
-`rustcdc migrate-state` copies file or Kafka state into a new directory
+`rustcdc migrate-state` copies remote state into a local directory
 ([procedure](@/docs/operations.md#6-migrate-state)).
 
 ## 6. When does rustcdc stop retrying? {#6-circuit-breaker}

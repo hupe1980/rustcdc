@@ -2,23 +2,32 @@ use std::path::Path;
 
 use crate::config::schema::StateBackend;
 use crate::error::AppError;
+use crate::state::offset::kafka::KafkaStateTopic;
 
-mod kafka;
 mod local_fs;
 mod opendal;
 
 /// Build the schema-history backend from configuration.
+///
+/// `checkpoint_topic` is the topic the checkpoint is in, when it is in one.
 pub(super) async fn build(
     backend: &StateBackend,
     dir: &Path,
+    checkpoint_topic: Option<&KafkaStateTopic>,
 ) -> Result<Box<dyn rustcdc::schema_history::SchemaHistory>, AppError> {
     match backend {
         StateBackend::LocalFs => {
             let schema_history = local_fs::build_schema_history(dir).await?;
             Ok(Box::new(schema_history))
         }
-        StateBackend::KafkaTopic(kafka_config) => {
-            let schema_history = kafka::build_schema_history(dir, kafka_config).await?;
+        StateBackend::KafkaTopic(kafka) => {
+            let schema_history = match checkpoint_topic.filter(|topic| topic.serves(kafka)) {
+                Some(topic) => topic.schema_history(dir).await?,
+                None => {
+                    let topic = KafkaStateTopic::open(kafka, None).await?;
+                    topic.schema_history(dir).await?
+                }
+            };
             Ok(Box::new(schema_history))
         }
         StateBackend::Redis(redis_config) => {

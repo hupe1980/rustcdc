@@ -8,7 +8,7 @@ use crate::{
 
 use super::{
     MysqlBinlogMessage, MysqlRowChange, MysqlStreamHandle, ServerFlavor, gtid::GtidSet,
-    parser::format_mysql_source_offset,
+    mariadb_types, parser::format_mysql_source_offset,
 };
 
 impl MysqlStreamHandle {
@@ -67,7 +67,8 @@ impl MysqlStreamHandle {
             ts: self.current_commit_ts,
             schema: change.schema,
             table: change.table,
-            primary_key: change.primary_key,
+            primary_key: (!change.table_map.primary_key.is_empty())
+                .then(|| change.table_map.primary_key.clone()),
             snapshot: None,
             transaction: self.tx_meta(),
             envelope_version: EVENT_ENVELOPE_VERSION,
@@ -165,6 +166,7 @@ impl MysqlStreamHandle {
                 MysqlBinlogMessage::Begin {
                     tx_id,
                     timestamp_ms,
+                    binlog_pos,
                 } => {
                     if self.tx_buffer.next_index() > 0 {
                         return Err(Error::Unrecoverable(format!(
@@ -178,12 +180,12 @@ impl MysqlStreamHandle {
                     self.current_commit_ts = timestamp_ms;
                     self.tx_start = format_mysql_source_offset(
                         &self.stream.binlog_file,
-                        self.stream.binlog_pos,
+                        binlog_pos,
                         &self.stream.executed.to_string(),
                     );
                     self.tx_event_offset = format_mysql_source_offset(
                         &self.stream.binlog_file,
-                        self.stream.binlog_pos,
+                        binlog_pos,
                         self.tx_gtid.as_deref().unwrap_or(""),
                     );
                     // The checkpoint's in-transaction position belongs to the first
@@ -204,15 +206,15 @@ impl MysqlStreamHandle {
                 }
                 MysqlBinlogMessage::WriteRows(change) => {
                     self.hold_row(Operation::Insert, change, &mut committed)
-                        .await;
+                        .await?;
                 }
                 MysqlBinlogMessage::UpdateRows(change) => {
                     self.hold_row(Operation::Update, change, &mut committed)
-                        .await;
+                        .await?;
                 }
                 MysqlBinlogMessage::DeleteRows(change) => {
                     self.hold_row(Operation::Delete, change, &mut committed)
-                        .await;
+                        .await?;
                 }
                 MysqlBinlogMessage::Commit {
                     tx_id,
@@ -266,9 +268,12 @@ impl MysqlStreamHandle {
                     self.stream.binlog_pos = binlog_pos;
                 }
                 MysqlBinlogMessage::Gtid { gtid } => {
-                    // Whatever the previous GTID named has ended, even if nothing said so.
-                    if self.tx_buffer.next_index() == 0 {
-                        self.merge_announced_gtid()?;
+                    if let Some(open) = &self.tx_gtid {
+                        return Err(Error::Unrecoverable(format!(
+                            "the binlog announced {gtid} before anything ended {open}. This \
+                             connector did not recognise what {open} did, and will not record \
+                             it as delivered"
+                        )));
                     }
                     self.tx_gtid = Some(gtid);
                 }
@@ -309,17 +314,56 @@ impl MysqlStreamHandle {
                         self.hold(event, &mut committed);
                     }
                 }
-                MysqlBinlogMessage::Heartbeat => {}
             }
         }
         Ok(committed)
     }
 
-    async fn hold_row(&mut self, op: Operation, change: MysqlRowChange, released: &mut Vec<Event>) {
-        if self.is_allowed(change.schema.as_deref(), &change.table) {
-            let shape = self.row_shape(&change).await;
-            let event = self.build_event(op, change, shape);
-            self.hold(event, released);
+    /// Hold a row of a captured table: the provider decodes no other.
+    async fn hold_row(
+        &mut self,
+        op: Operation,
+        mut change: MysqlRowChange,
+        released: &mut Vec<Event>,
+    ) -> Result<()> {
+        let shape = self.row_shape(&change).await;
+        if self.source_name == ServerFlavor::MariaDb.source_name() {
+            self.name_mariadb_values(&mut change)?;
         }
+        let event = self.build_event(op, change, shape);
+        self.hold(event, released);
+        Ok(())
+    }
+
+    /// Write `uuid`, `inet4` and `inet6` values as the server does.
+    ///
+    /// By column, not by row shape: a catalogue ahead of the row differs in some other column
+    /// and still says what this one is.
+    fn name_mariadb_values(&self, change: &mut MysqlRowChange) -> Result<()> {
+        let mut candidates = change.table_map.may_be_mariadb_types().peekable();
+        if candidates.peek().is_none() {
+            return Ok(());
+        }
+        let schema = change.schema.as_deref().unwrap_or_default();
+        let declared = self.shapes.declared(schema, &change.table)?;
+        let columns = declared.as_deref().and_then(crate::RowShape::columns);
+        for name in candidates {
+            let Some(column) = columns
+                .unwrap_or_default()
+                .iter()
+                .find(|column| column.name == name)
+            else {
+                continue;
+            };
+            for row in [&mut change.before, &mut change.after] {
+                if let Some(value) = row.as_mut().and_then(|row| row.get_mut(name))
+                    && let Some(hex) = value.as_str()
+                    && let Some(text) = mariadb_types::text(&column.data_type, hex)
+                {
+                    *value = text.into();
+                }
+            }
+        }
+        Ok(())
     }
 }

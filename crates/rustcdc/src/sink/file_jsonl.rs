@@ -83,8 +83,9 @@ pub enum JsonlPathStatus {
 /// its current size.
 ///
 /// Use one writer per path in a trusted directory. A failed or cancelled flush
-/// leaves delivery uncertain. Discard the handle, inspect the last line for partial
-/// output, and replay from the durable checkpoint. Duplicates are possible.
+/// leaves delivery uncertain. Discard the handle and replay from the durable checkpoint.
+/// Duplicates are possible, and so is a line that was cut off: opening the file again ends it,
+/// so what follows is whole.
 ///
 /// ## Rotation
 ///
@@ -220,7 +221,7 @@ impl FileJsonlSink {
                 ));
             }
         };
-        let std_file = crate::core::durability::create_durably(&path, || {
+        let mut std_file = crate::core::durability::create_durably(&path, || {
             if create
                 && let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
@@ -234,6 +235,7 @@ impl FileJsonlSink {
             }
             std::fs::OpenOptions::new()
                 .create_new(create)
+                .read(true)
                 .append(true)
                 .open(&path)
                 .map_err(|e| {
@@ -243,6 +245,8 @@ impl FileJsonlSink {
                     ))
                 })
         })?;
+
+        crate::core::durability::end_last_line(&mut std_file)?;
 
         // Seed bytes_written from the existing file size so rotation accounts
         // for content written in a previous process lifetime.
@@ -518,6 +522,25 @@ mod tests {
     fn count_lines(path: &std::path::Path) -> usize {
         let f = std::fs::File::open(path).unwrap();
         std::io::BufReader::new(f).lines().count()
+    }
+
+    /// A crash can leave the last line cut off. What is written next is a line of its own.
+    #[tokio::test]
+    async fn a_line_after_a_torn_one_is_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        std::fs::write(&path, b"{\"complete\":1}\n{\"torn").unwrap();
+        for _ in 0..2 {
+            let mut sink = FileJsonlSink::open(&path).unwrap();
+            sink.send(&make_event("next")).await.unwrap();
+            sink.close().await.unwrap();
+        }
+        let written = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = written.lines().collect();
+        assert_eq!(lines.len(), 4, "{written}");
+        for line in &lines[2..] {
+            serde_json::from_str::<Event>(line).unwrap();
+        }
     }
 
     #[tokio::test]

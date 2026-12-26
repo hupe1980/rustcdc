@@ -428,10 +428,8 @@ jobs:
           - postgres_handoff_integration
           - checkpoint_file_integration
           - runtime_postgres_process_crash_integration
-          - parallel_snapshot_stress_integration
           - otel_metrics_integration
           - otel_tracing_integration
-          - snapshot_resumable_integration
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -496,7 +494,6 @@ jobs:
           - crash_recovery_model
           # A third-party connector through `register_source`, end to end.
           - custom_source_end_to_end
-          - snapshot_validator_integration
           - logging_structured
           - wasm_runtime_integration
           - wasm_conformance_contract

@@ -118,6 +118,48 @@ fn device_of(_: &File) -> Option<u64> {
     None
 }
 
+/// Refuses a second rustcdc process on one state directory on this host, whatever store the
+/// checkpoint is in.
+pub(crate) struct StateDirLock {
+    _lock: Option<HeldLock>,
+}
+
+impl StateDirLock {
+    const LOCK_FILE: &'static str = ".cdc-server.lock";
+
+    pub(crate) fn acquire(state_dir: &Path) -> Result<Self, AppError> {
+        use std::io::Write as _;
+
+        let lock_path = state_dir.join(Self::LOCK_FILE);
+        match try_lock(&lock_path)? {
+            TryLock::Held(mut lock) => {
+                // For an operator reading the file; nothing decides on it. The file is not
+                // removed on exit: the lock dies with the process, and deleting a lock file
+                // races a successor that opened the old one.
+                let _ = lock.file().set_len(0);
+                let _ = writeln!(lock.file(), "{}", std::process::id());
+                tracing::debug!(path = %lock_path.display(), "acquired state-dir lock");
+                Ok(Self { _lock: Some(lock) })
+            }
+            TryLock::Busy => Err(AppError::Other(format!(
+                "another rustcdc process is using state directory '{}' (it holds the lock on \
+                 '{}'). Stop it first.",
+                state_dir.display(),
+                lock_path.display(),
+            ))),
+            TryLock::Unsupported(error) => {
+                tracing::warn!(
+                    error = %error,
+                    path = %lock_path.display(),
+                    "the filesystem refused an advisory lock on the state directory; a \
+                     second process on this host is not refused by it"
+                );
+                Ok(Self { _lock: None })
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

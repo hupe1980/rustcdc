@@ -206,6 +206,10 @@ impl CdcRuntime {
     fn checkpoint_due(&self, accepting: u64) -> bool {
         let options = &self.config.options;
         options.checkpoint_interval.is_zero()
+            || self
+                .stream
+                .as_ref()
+                .is_some_and(|stream| stream.confirms_at_once())
             || self.deferred.last_durable_at.elapsed() >= options.checkpoint_interval
             || self.deferred.events.saturating_add(accepting) >= options.checkpoint_max_events
     }

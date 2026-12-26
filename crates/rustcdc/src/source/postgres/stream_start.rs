@@ -140,6 +140,7 @@ pub(super) async fn start_postgres_stream(
                     slot_name: stream.slot_name.clone(),
                     publication_name: stream.publication_name.clone(),
                     confirmed_lsn: stream.lsn_position,
+                    delivered_end: 0,
                     capture_logical_messages: connection.config.capture_logical_messages,
                     local_origin_only: connection.config.origin == super::PostgresOrigin::None,
                     transaction_buffer_bytes: connection.config.transaction_buffer_bytes,

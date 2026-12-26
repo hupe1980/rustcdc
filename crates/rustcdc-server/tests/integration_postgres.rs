@@ -1230,6 +1230,28 @@ dir = "{}"
     assert!(init.status.success(), "{init:?}");
     assert!(!command(&["init-state", "--force"]).status.success());
     doctor("checkpoint_available", true);
+
+    // A start the source refuses must give the checkpoint back: the next start would otherwise
+    // wait for the lease to run out.
+    let mut refused = Command::new(env!("CARGO_BIN_EXE_rustcdc"))
+        .args(["run", "--config-file"])
+        .arg(&a.config)
+        .env("RUSTCDC_IT_PG_PASSWORD", "wrong")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while refused.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(60) {
+            shutdown(refused);
+            panic!("the start with a wrong password did not end");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!refused.wait().unwrap().success());
+    doctor("checkpoint_available", true);
+
     let first = a.spawn();
     wait_for_slot_ready(
         &a,

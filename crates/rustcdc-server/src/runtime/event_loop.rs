@@ -12,7 +12,6 @@ use super::batch_commit::handle_polled_batch;
 use super::lifecycle::{RuntimeLoopOutcome, RuntimeTerminalReasonCode};
 use super::metrics::RuntimeLoopMetricsAccumulator;
 use super::park::{is_lost_source_position, park_on_lost_source_position};
-use super::reconciliation::CheckpointTxnReconciler;
 use super::recovery::{RecoverableErrorState, RecoveryAction, RecoveryPolicyConfig, jitter_seed};
 
 pub(crate) struct RuntimeLoopConfig {
@@ -46,7 +45,6 @@ pub(crate) async fn execute_event_loop(
     admin_state: &AdminState,
     admin_exit_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
     checkpoint_age_source: &CheckpointAgeSource,
-    checkpoint_txn_reconciler: &mut CheckpointTxnReconciler,
     sink_metrics: &crate::sink::SinkMetricsRegistry,
     dlq: Option<&tokio::sync::Mutex<crate::dlq::DeadLetterQueue>>,
     config: RuntimeLoopConfig,
@@ -120,14 +118,13 @@ pub(crate) async fn execute_event_loop(
                             transform_pipeline,
                             admin_state,
                             checkpoint_age_source,
-                            checkpoint_txn_reconciler,
                             &config,
                             &recovery_policy,
                             &mut recoverable,
                             &mut metrics_accumulator,
                             sink_metrics,
                             dlq,
-                            Some(&mut shutdown_signals),
+                            &mut shutdown_signals,
                             batch,
                         )
                         .await {
@@ -147,18 +144,17 @@ pub(crate) async fn execute_event_loop(
                         .await;
                     }
                     Err(e) => {
-                        if let Some(outcome) =
-                            handle_poll_error(e, &mut recoverable, &recovery_policy).await
+                        if let Some(outcome) = handle_poll_error(
+                            e,
+                            &mut recoverable,
+                            &recovery_policy,
+                            admin_state,
+                            &mut shutdown_signals,
+                        )
+                        .await
                         {
                             break 'event_loop outcome;
                         }
-                        // Update the admin consecutive-error counter so /readyz
-                        // can signal source degradation before the circuit-breaker
-                        // escalates.
-                        let consecutive = recoverable.snapshot().consecutive;
-                        admin_state
-                            .record_source_consecutive_errors(consecutive)
-                            .await;
                     }
                 }
             }
@@ -284,10 +280,35 @@ impl ShutdownSignals {
 
 // ── Poll-error recovery ───────────────────────────────────────────────────────
 
+/// Wait out a backoff, or end the run when a shutdown is asked for during it: the event loop's
+/// own signal arm cannot run while a retry waits.
+pub(super) async fn back_off(
+    wait_ms: u64,
+    admin_state: &AdminState,
+    shutdown_signals: &mut ShutdownSignals,
+) -> Option<RuntimeLoopOutcome> {
+    tokio::select! {
+        () = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => None,
+        () = shutdown_signals.recv() => {
+            tracing::info!(
+                "shutdown signal received during a retry backoff - stopping pipeline; what was \
+                 not committed redelivers from the checkpoint"
+            );
+            admin_state.record_shutdown_request_os_signal().await;
+            admin_state.set_state(InstanceState::Stopping).await;
+            Some(RuntimeLoopOutcome::Clean(
+                RuntimeTerminalReasonCode::ShutdownSignal,
+            ))
+        }
+    }
+}
+
 pub(crate) async fn handle_poll_error(
     error: rustcdc::core::Error,
     recoverable: &mut RecoverableErrorState,
     recovery_policy: &RecoveryPolicyConfig,
+    admin_state: &AdminState,
+    shutdown_signals: &mut ShutdownSignals,
 ) -> Option<RuntimeLoopOutcome> {
     tracing::error!(error = %error, "event stream error");
     if !error.is_recoverable() {
@@ -297,7 +318,7 @@ pub(crate) async fn handle_poll_error(
         ));
     }
 
-    match recoverable.on_recoverable_error(recovery_policy, jitter_seed()) {
+    let wait_ms = match recoverable.on_recoverable_error(recovery_policy, jitter_seed()) {
         RecoveryAction::Retry {
             consecutive,
             backoff_base_ms,
@@ -309,8 +330,7 @@ pub(crate) async fn handle_poll_error(
                 backoff_ms,
                 "recoverable stream error; backing off before retry"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-            None
+            backoff_ms
         }
         RecoveryAction::BreakerCooldown {
             consecutive,
@@ -323,21 +343,70 @@ pub(crate) async fn handle_poll_error(
                 cooldown_ms,
                 "recoverable error circuit-breaker opened; applying cooldown"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(cooldown_ms)).await;
-            None
+            cooldown_ms
         }
-        RecoveryAction::Escalate { message } => Some(RuntimeLoopOutcome::error(
-            RuntimeTerminalReasonCode::RecoverableBreakerEscalation,
-            AppError::Other(message),
-        )),
-    }
+        RecoveryAction::Escalate { message } => {
+            return Some(RuntimeLoopOutcome::error(
+                RuntimeTerminalReasonCode::RecoverableBreakerEscalation,
+                AppError::Other(message),
+            ));
+        }
+    };
+    // Before the wait, so `/readyz` tells of the failing source while it lasts.
+    admin_state
+        .record_source_consecutive_errors(recoverable.snapshot().consecutive)
+        .await;
+    back_off(wait_ms, admin_state, shutdown_signals).await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::handle_poll_error;
+    use super::{ShutdownSignals, handle_poll_error};
+    use crate::admin::AdminState;
     use crate::runtime::lifecycle::{RuntimeLoopOutcome, RuntimeTerminalReasonCode};
     use crate::runtime::recovery::{RecoverableErrorState, RecoveryPolicyConfig};
+
+    async fn admin() -> AdminState {
+        AdminState::new(&crate::commands::minimal_config_for_tests(
+            std::path::PathBuf::from("unused"),
+            crate::config::schema::StateBackend::LocalFs,
+        ))
+        .await
+        .expect("admin state")
+    }
+
+    /// A stop asked for while the source is away is not held up by the backoff.
+    #[tokio::test]
+    async fn a_shutdown_request_interrupts_the_backoff_after_a_source_error() {
+        let mut recoverable = RecoverableErrorState::new(60_000);
+        let admin = admin().await;
+        let (stop, mut signals) = ShutdownSignals::for_tests();
+        let policy = RecoveryPolicyConfig {
+            initial_backoff_ms: 60_000,
+            max_backoff_ms: 60_000,
+            ..deterministic_policy()
+        };
+        stop.send(()).expect("signal");
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_poll_error(
+                rustcdc::core::Error::SourceError("connection refused".to_string()),
+                &mut recoverable,
+                &policy,
+                &admin,
+                &mut signals,
+            ),
+        )
+        .await
+        .expect("the backoff ends with the signal");
+        assert!(matches!(
+            outcome,
+            Some(RuntimeLoopOutcome::Clean(
+                RuntimeTerminalReasonCode::ShutdownSignal
+            ))
+        ));
+    }
 
     fn deterministic_policy() -> RecoveryPolicyConfig {
         RecoveryPolicyConfig {
@@ -355,12 +424,16 @@ mod tests {
     #[tokio::test]
     async fn non_recoverable_poll_error_maps_to_runtime_poll_terminal_reason() {
         let mut recoverable = RecoverableErrorState::new(0);
+        let admin = admin().await;
+        let (_running, mut signals) = ShutdownSignals::for_tests();
         let policy = deterministic_policy();
 
         let outcome = handle_poll_error(
             rustcdc::core::Error::ConfigError("bad runtime config".to_string()),
             &mut recoverable,
             &policy,
+            &admin,
+            &mut signals,
         )
         .await;
 
@@ -373,12 +446,16 @@ mod tests {
     #[tokio::test]
     async fn recoverable_poll_error_retry_path_returns_none_and_updates_state() {
         let mut recoverable = RecoverableErrorState::new(0);
+        let admin = admin().await;
+        let (_running, mut signals) = ShutdownSignals::for_tests();
         let policy = deterministic_policy();
 
         let outcome = handle_poll_error(
             rustcdc::core::Error::SourceError("temporary source glitch".to_string()),
             &mut recoverable,
             &policy,
+            &admin,
+            &mut signals,
         )
         .await;
 
@@ -395,6 +472,8 @@ mod tests {
     #[tokio::test]
     async fn recoverable_poll_error_breaker_cooldown_path_resets_consecutive() {
         let mut recoverable = RecoverableErrorState::new(0);
+        let admin = admin().await;
+        let (_running, mut signals) = ShutdownSignals::for_tests();
         let policy = RecoveryPolicyConfig {
             initial_backoff_ms: 0,
             max_backoff_ms: 0,
@@ -410,6 +489,8 @@ mod tests {
             rustcdc::core::Error::TimeoutError("transient timeout".to_string()),
             &mut recoverable,
             &policy,
+            &admin,
+            &mut signals,
         )
         .await;
 
@@ -427,6 +508,8 @@ mod tests {
     #[tokio::test]
     async fn recoverable_poll_error_escalation_maps_to_typed_terminal_reason() {
         let mut recoverable = RecoverableErrorState::new(0);
+        let admin = admin().await;
+        let (_running, mut signals) = ShutdownSignals::for_tests();
         let policy = RecoveryPolicyConfig {
             initial_backoff_ms: 0,
             max_backoff_ms: 0,
@@ -442,6 +525,8 @@ mod tests {
             rustcdc::core::Error::SourceError("persistent source outage".to_string()),
             &mut recoverable,
             &policy,
+            &admin,
+            &mut signals,
         )
         .await;
 

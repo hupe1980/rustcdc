@@ -258,6 +258,7 @@ impl SnapshotHandle for SnowflakeSnapshotHandle {
     fn stream_start(&self) -> Option<Box<dyn Offset>> {
         Some(Box::new(SnowflakeOffset::new(
             self.at_nanos(),
+            self.config.window_nanos(),
             self.progress.database.clone(),
             self.progress.schema.clone(),
         )))

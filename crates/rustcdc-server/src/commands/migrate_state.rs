@@ -1,533 +1,233 @@
-use jiff::Timestamp;
-use rustcdc::checkpoint::{Checkpoint, FileCheckpoint};
+use std::path::{Path, PathBuf};
+
+use rustcdc::checkpoint::{Checkpoint, FileCheckpoint, StoredCheckpointRecord};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{fs, io::Write, path::Path, path::PathBuf};
 
-use crate::config::schema::KafkaTopicStateConfig;
-use crate::state::offset::kafka as kafka_backend;
-use crate::{cli::MigrateStateArgs, error::AppError};
+use crate::cli::MigrateStateArgs;
+use crate::config::{self, schema::StateBackend, schema::StateConfig};
+use crate::error::{AppError, ConfigError};
+use crate::state::file_lock::StateDirLock;
+use crate::state::offset;
 
+/// What was written, printed as JSON.
 #[derive(Debug, Serialize)]
-struct ArtifactReport {
-    kind: String,
-    source_path: String,
-    target_path: String,
-    bytes: u64,
+struct Artifact {
+    kind: &'static str,
+    path: PathBuf,
     sha256: String,
 }
 
-#[derive(Debug, Serialize)]
-struct MigrationReport {
-    generated_at: String,
-    source_backend: String,
-    target_backend: String,
-    source_dir: String,
-    target_dir: String,
+pub async fn execute(args: MigrateStateArgs, config_path: Option<&Path>) -> Result<(), AppError> {
+    let config_path = config_path.ok_or(ConfigError::NoConfigFile)?;
+    let state = config::load(config_path)?.state;
+    let written = migrate(&state, &args.target_dir, args.overwrite).await?;
+    let report = serde_json::to_string_pretty(&written)
+        .map_err(|e| AppError::Other(format!("could not print the report: {e}")))?;
+    println!("{report}");
+    Ok(())
+}
+
+async fn migrate(
+    state: &StateConfig,
+    target: &Path,
     overwrite: bool,
-    verified: bool,
-    artifacts: Vec<ArtifactReport>,
-    evidence: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum ArtifactKind {
-    Checkpoint,
-    SchemaHistory,
-}
-
-impl ArtifactKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Checkpoint => "checkpoint",
-            Self::SchemaHistory => "schema_history",
+) -> Result<Vec<Artifact>, AppError> {
+    let checkpoint = match &state.offset.backend {
+        StateBackend::LocalFs => None,
+        StateBackend::KafkaTopic(kafka) => offset::kafka::inspect(kafka).await?,
+        backend @ (StateBackend::Postgresql(_) | StateBackend::Redis(_)) => {
+            offset::remote::inspect(backend).await?
         }
+    };
+    let schema_history = match &state.schema_history.backend {
+        StateBackend::KafkaTopic(kafka) => Some(offset::kafka::read_state(kafka).await?.1),
+        _ => None,
     }
-}
-
-#[derive(serde::Deserialize)]
-struct CheckpointEnvelope {
-    source_type: String,
-}
-
-pub async fn execute(args: MigrateStateArgs, _config_path: Option<&Path>) -> Result<(), AppError> {
-    run(args).await
-}
-
-async fn run(args: MigrateStateArgs) -> Result<(), AppError> {
-    match args.source_backend.as_str() {
-        "local_fs" | "" => run_local_fs(args).await,
-        "kafka" => run_kafka_to_local_fs(args).await,
-        other => Err(AppError::Other(format!(
-            "--source-backend '{}' is not supported; choose one of: local_fs, kafka",
-            other
-        ))),
-    }
-}
-
-async fn run_local_fs(args: MigrateStateArgs) -> Result<(), AppError> {
-    let source_dir = args.source_dir.as_ref().ok_or_else(|| {
-        AppError::Other("--source-dir is required when --source-backend=local_fs".to_string())
-    })?;
-
-    if *source_dir == args.target_dir {
+    .filter(|history| !history.is_empty());
+    if checkpoint.is_none() && schema_history.is_none() {
         return Err(AppError::Other(
-            "source and target backend locations must differ".to_string(),
+            "[state] names no Kafka, PostgreSQL or Redis store that holds a checkpoint or a \
+             schema history: there is nothing to copy. To move local state, stop the pipeline \
+             and copy its directory."
+                .into(),
         ));
     }
 
-    if !source_dir.exists() {
+    std::fs::create_dir_all(target)?;
+    // The locks a pipeline on this directory holds, on this host and on another one.
+    let _process = StateDirLock::acquire(target)?;
+    let _owner = offset::local_fs::acquire_state_dir(target)?;
+
+    let checkpoint_dir = target.join("checkpoint");
+    let history_path = target.join("schema_history");
+    let mut existing = checkpoint_files(&checkpoint_dir)?;
+    if schema_history.is_some() && history_path.exists() {
+        existing.push(history_path.clone());
+    }
+    if let Some(path) = existing.first()
+        && !overwrite
+    {
         return Err(AppError::Other(format!(
-            "source state directory does not exist: {}",
-            source_dir.display()
+            "the target already holds state: '{}'. Name another --target-dir, or pass \
+             --overwrite to replace it.",
+            path.display()
         )));
     }
 
-    fs::create_dir_all(&args.target_dir).map_err(AppError::from)?;
+    let mut written = Vec::new();
+    if let Some(history) = schema_history {
+        write_private(&history_path, &history)?;
+        written.push(artifact("schema_history", history_path)?);
+    }
+    // Last: a directory with a checkpoint and no schema history would start.
+    if let Some(record) = checkpoint {
+        // The newest file is the one that loads, so none of another source may stay.
+        for path in checkpoint_files(&checkpoint_dir)? {
+            std::fs::remove_file(path)?;
+        }
+        write_checkpoint(&checkpoint_dir, &record).await?;
+        for path in checkpoint_files(&checkpoint_dir)? {
+            written.push(artifact("checkpoint", path)?);
+        }
+    }
+    Ok(written)
+}
 
-    let mut artifacts = Vec::new();
-
-    copy_artifact(
-        ArtifactKind::Checkpoint,
-        source_dir,
-        &args.target_dir,
-        args.overwrite,
-        &mut artifacts,
+/// Write `record` as a checkpoint file, and read it back the way a start does.
+async fn write_checkpoint(dir: &Path, record: &StoredCheckpointRecord) -> Result<(), AppError> {
+    std::fs::create_dir_all(dir)?;
+    let offset = record.decode_offset()?.encode()?;
+    FileCheckpoint::restore_from_record(
+        dir,
+        &record.source_type,
+        offset.clone(),
+        record.committed_event_count,
     )?;
 
-    copy_artifact(
-        ArtifactKind::SchemaHistory,
-        source_dir,
-        &args.target_dir,
-        args.overwrite,
-        &mut artifacts,
-    )?;
-
-    // A byte-identical copy preserves the 0.7.0 content_checksum, but the copy
-    // is only as good as the source file — prove the target loads through the
-    // runtime's own gates before reporting the migration as verified.
-    if artifacts
-        .iter()
-        .any(|artifact| artifact.kind == "checkpoint")
-    {
-        verify_checkpoint_loads(&args.target_dir.join("checkpoint"), None).await?;
-    }
-
-    let report = MigrationReport {
-        generated_at: crate::rfc3339::auto_si_offset(Timestamp::now()),
-        source_backend: "local_fs".to_string(),
-        target_backend: "local_fs".to_string(),
-        source_dir: source_dir.display().to_string(),
-        target_dir: args.target_dir.display().to_string(),
-        overwrite: args.overwrite,
-        verified: true,
-        evidence: vec![
-            format!("source={}", source_dir.display()),
-            format!("target={}", args.target_dir.display()),
-            format!("artifacts={}", artifacts.len()),
-        ],
-        artifacts,
-    };
-
-    emit_report(report, args.output)
-}
-
-async fn run_kafka_to_local_fs(args: MigrateStateArgs) -> Result<(), AppError> {
-    let brokers = args.kafka_brokers.as_deref().ok_or_else(|| {
-        AppError::Other("--kafka-brokers is required when --source-backend=kafka".to_string())
-    })?;
-    let topic = args.kafka_topic.as_deref().ok_or_else(|| {
-        AppError::Other("--kafka-topic is required when --source-backend=kafka".to_string())
-    })?;
-
-    let config = KafkaTopicStateConfig {
-        brokers: brokers.to_string(),
-        topic: topic.to_string(),
-        client_id: args.kafka_client_id.clone(),
-        request_timeout_ms: args.kafka_request_timeout_ms,
-        readback_poll_timeout_ms: args.kafka_readback_poll_timeout_ms,
-        // Use relaxed durability defaults for migration reads — we do not write
-        // to the topic so replication-factor constraints are irrelevant.
-        min_replication_factor: 1,
-        min_insync_replicas: 1,
-        durability_profile: crate::config::schema::KafkaStateDurabilityProfile::Development,
-        security: Default::default(),
-    };
-
-    tracing::info!(
-        brokers,
-        topic,
-        "migrate-state: scanning Kafka compacted topic"
-    );
-
-    let (checkpoint_bytes_opt, schema_history_bytes_opt) =
-        kafka_backend::load_raw_bytes_for_migration(&config).await?;
-
-    fs::create_dir_all(&args.target_dir).map_err(AppError::from)?;
-
-    let mut artifacts = Vec::new();
-
-    // ── Checkpoint ──────────────────────────────────────────────────────────
-    //
-    // The Kafka record is the server's own wire format (`offset_hex` + counters),
-    // NOT a rustcdc checkpoint file. It must be re-materialized through
-    // `FileCheckpoint::restore_from_record`, which parses the offset, computes the
-    // mandatory `content_checksum`, and writes the file 0600 + fsynced. Writing the
-    // raw Kafka bytes to disk (the pre-0.7.0 behaviour) produced a file the runtime
-    // rejected on load.
-    if let Some(checkpoint_bytes) = checkpoint_bytes_opt {
-        let record: kafka_backend::KafkaTopicCheckpointRecord =
-            serde_json::from_slice(&checkpoint_bytes).map_err(|e| {
-                AppError::Other(format!(
-                    "failed to parse Kafka checkpoint record for migration: {e}"
-                ))
-            })?;
-
-        if kafka_backend::is_bootstrap_checkpoint_record(&record) {
-            tracing::info!(
-                "migrate-state: Kafka topic holds only the bootstrap checkpoint sentinel — \
-                 nothing to migrate for the checkpoint artifact"
-            );
-        } else {
-            let offset_bytes = hex::decode(&record.offset_hex).map_err(|e| {
-                AppError::Other(format!(
-                    "Kafka checkpoint record has invalid offset_hex: {e}"
-                ))
-            })?;
-
-            let checkpoint_dir = args.target_dir.join("checkpoint");
-            fs::create_dir_all(&checkpoint_dir).map_err(AppError::from)?;
-            let checkpoint_name = format!("checkpoint_{}.json", record.source_type);
-            let target_path = checkpoint_dir.join(&checkpoint_name);
-
-            if target_path.exists() && !args.overwrite {
-                return Err(AppError::Other(format!(
-                    "destination already exists: {} (use --overwrite to replace it)",
-                    target_path.display()
-                )));
-            }
-
-            FileCheckpoint::restore_from_record(
-                &checkpoint_dir,
-                &record.source_type,
-                offset_bytes,
-                record.committed_event_count,
-            )
-            .map_err(|e| {
-                AppError::Other(format!(
-                    "failed to materialize checkpoint at {}: {e}",
-                    target_path.display()
-                ))
-            })?;
-
-            // Verify by loading through the same code path the runtime uses —
-            // this exercises the checksum, permission, and offset-decoding gates,
-            // which a byte-compare cannot.
-            verify_checkpoint_loads(&checkpoint_dir, Some(record.committed_event_count)).await?;
-
-            let persisted = fs::read(&target_path).map_err(AppError::from)?;
-            artifacts.push(ArtifactReport {
-                kind: "checkpoint".to_string(),
-                source_path: format!("kafka://{}#{}", topic, "checkpoint"),
-                target_path: target_path.display().to_string(),
-                bytes: persisted.len() as u64,
-                sha256: hex::encode(Sha256::digest(&persisted)),
-            });
-        }
-    }
-
-    // ── Schema history ──────────────────────────────────────────────────────
-    if let Some(schema_history_bytes) = schema_history_bytes_opt {
-        let target_path = args.target_dir.join("schema_history");
-
-        if target_path.exists() && !args.overwrite {
-            return Err(AppError::Other(format!(
-                "destination already exists: {} (use --overwrite to replace it)",
-                target_path.display()
-            )));
-        }
-
-        write_local_file(&target_path, &schema_history_bytes)?;
-
-        let persisted = fs::read(&target_path).map_err(AppError::from)?;
-        let sha = hex::encode(Sha256::digest(&schema_history_bytes));
-        let persisted_sha = hex::encode(Sha256::digest(&persisted));
-        if persisted_sha != sha {
-            return Err(AppError::Other(format!(
-                "destination verification failed for schema_history at {}",
-                target_path.display()
-            )));
-        }
-
-        artifacts.push(ArtifactReport {
-            kind: "schema_history".to_string(),
-            source_path: format!("kafka://{}#{}", topic, "schema_history"),
-            target_path: target_path.display().to_string(),
-            bytes: schema_history_bytes.len() as u64,
-            sha256: sha,
-        });
-    }
-
-    if artifacts.is_empty() {
-        tracing::warn!(
-            "migrate-state: no state artifacts found in Kafka topic '{}'. \
-             The topic may be empty or not yet initialized.",
-            topic
-        );
-    }
-
-    let report = MigrationReport {
-        generated_at: crate::rfc3339::auto_si_offset(Timestamp::now()),
-        source_backend: "kafka".to_string(),
-        target_backend: "local_fs".to_string(),
-        source_dir: format!("kafka://{topic}"),
-        target_dir: args.target_dir.display().to_string(),
-        overwrite: args.overwrite,
-        verified: true,
-        evidence: vec![
-            format!("brokers={brokers}"),
-            format!("topic={topic}"),
-            format!("artifacts={}", artifacts.len()),
-        ],
-        artifacts,
-    };
-
-    emit_report(report, args.output)
-}
-
-fn emit_report(report: MigrationReport, output: Option<PathBuf>) -> Result<(), AppError> {
-    let report_json = serde_json::to_string_pretty(&report)
-        .map_err(|e| AppError::Other(format!("failed to serialise migration report: {e}")))?;
-
-    if let Some(path) = output {
-        fs::write(&path, &report_json).map_err(|e| {
-            AppError::Other(format!(
-                "failed to write migration report {}: {e}",
-                path.display()
-            ))
-        })?;
-    }
-
-    println!("{report_json}");
-    Ok(())
-}
-
-fn copy_artifact(
-    kind: ArtifactKind,
-    source_root: &Path,
-    target_root: &Path,
-    overwrite: bool,
-    artifacts: &mut Vec<ArtifactReport>,
-) -> Result<(), AppError> {
-    let source_path = match kind {
-        ArtifactKind::Checkpoint => discover_local_checkpoint(source_root)?,
-        ArtifactKind::SchemaHistory => {
-            let path = source_root.join("schema_history");
-            if path.exists() { Some(path) } else { None }
-        }
-    };
-
-    let Some(source_path) = source_path else {
-        return Ok(());
-    };
-
-    let bytes = fs::read(&source_path).map_err(AppError::from)?;
-    let target_path = match kind {
-        ArtifactKind::Checkpoint => {
-            let source_type = checkpoint_source_type(&bytes)?;
-            let checkpoint_name = format!("checkpoint_{source_type}.json");
-            target_root.join("checkpoint").join(checkpoint_name)
-        }
-        ArtifactKind::SchemaHistory => target_root.join("schema_history"),
-    };
-
-    if target_path.exists() && !overwrite {
-        return Err(AppError::Other(format!(
-            "destination already exists: {} (use --overwrite to replace it)",
-            target_path.display()
-        )));
-    }
-
-    write_local_file(&target_path, &bytes)?;
-
-    let source_sha = hex::encode(Sha256::digest(&bytes));
-    let persisted = fs::read(&target_path).map_err(AppError::from)?;
-    let persisted_sha = hex::encode(Sha256::digest(&persisted));
-    if persisted_sha != source_sha || persisted.len() != bytes.len() {
-        return Err(AppError::Other(format!(
-            "destination verification failed for {} at {}",
-            kind.as_str(),
-            target_path.display()
-        )));
-    }
-
-    artifacts.push(ArtifactReport {
-        kind: kind.as_str().to_string(),
-        source_path: source_path.display().to_string(),
-        target_path: target_path.display().to_string(),
-        bytes: bytes.len() as u64,
-        sha256: source_sha,
-    });
-
-    Ok(())
-}
-
-fn discover_local_checkpoint(root: &Path) -> Result<Option<PathBuf>, AppError> {
-    let checkpoint_dir = root.join("checkpoint");
-    if !checkpoint_dir.exists() {
-        return Ok(None);
-    }
-
-    let mut matches = Vec::new();
-    for entry in fs::read_dir(&checkpoint_dir).map_err(AppError::from)? {
-        let entry = entry.map_err(AppError::from)?;
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
-            continue;
-        };
-
-        if name.starts_with("checkpoint_") && name.ends_with(".json") {
-            matches.push(path);
-        }
-    }
-
-    if matches.len() > 1 {
-        return Err(AppError::Other(format!(
-            "source has multiple checkpoint files in {}. migrate-state currently supports exactly one",
-            checkpoint_dir.display()
-        )));
-    }
-
-    Ok(matches.pop())
-}
-
-fn checkpoint_source_type(bytes: &[u8]) -> Result<String, AppError> {
-    let envelope: CheckpointEnvelope = serde_json::from_slice(bytes).map_err(|e| {
-        AppError::Other(format!(
-            "failed to parse checkpoint artifact while determining target file name: {e}"
-        ))
-    })?;
-    Ok(envelope.source_type)
-}
-
-/// Verify a freshly materialized checkpoint through the exact code path the
-/// runtime will use at startup: checksum, permission, and offset-decoding gates
-/// included. A byte-compare cannot exercise any of those.
-async fn verify_checkpoint_loads(
-    checkpoint_dir: &Path,
-    expected_committed_count: Option<u64>,
-) -> Result<(), AppError> {
-    let verifier = FileCheckpoint::new(checkpoint_dir);
-    let loaded = verifier.load().await.map_err(|e| {
-        AppError::Other(format!(
-            "migrated checkpoint failed runtime load verification: {e}"
-        ))
-    })?;
-    if loaded.is_none() {
-        return Err(AppError::Other(
-            "migrated checkpoint verification found no loadable record".to_string(),
-        ));
-    }
-    let count = verifier.get_committed_count().await.map_err(|e| {
-        AppError::Other(format!(
-            "migrated checkpoint failed committed-count verification: {e}"
-        ))
-    })?;
-    if let Some(expected) = expected_committed_count
-        && count != expected
+    let file = FileCheckpoint::read_only(dir);
+    let position = file
+        .load()
+        .await?
+        .map(|loaded| loaded.encode())
+        .transpose()?;
+    if position != Some(offset) || file.get_committed_count().await? != record.committed_event_count
     {
         return Err(AppError::Other(format!(
-            "migrated checkpoint committed_event_count mismatch: expected {expected}, loaded {count}"
+            "the checkpoint written to '{}' does not read back as the one copied; do not start \
+             a pipeline on it",
+            dir.display()
         )));
     }
     Ok(())
 }
 
-fn write_local_file(target_path: &Path, bytes: &[u8]) -> Result<(), AppError> {
-    if let Some(parent) = target_path.parent() {
-        fs::create_dir_all(parent).map_err(AppError::from)?;
+fn checkpoint_files(dir: &Path) -> Result<Vec<PathBuf>, AppError> {
+    if !dir.exists() {
+        return Ok(Vec::new());
     }
-
-    let tmp_path = temp_path(target_path);
-    {
-        let mut file = fs::File::create(&tmp_path).map_err(AppError::from)?;
-        // State artifacts are trust anchors: checkpoint files readable by group/other are
-        // rejected upstream, and schema history deserves the same posture. Restrict
-        // before writing any bytes.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(AppError::from)?;
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| name.starts_with("checkpoint_") && name.ends_with(".json")) {
+            files.push(path);
         }
-        file.write_all(bytes).map_err(AppError::from)?;
-        file.sync_all().map_err(AppError::from)?;
     }
-
-    fs::rename(&tmp_path, target_path).map_err(AppError::from)?;
-
-    if let Some(parent) = target_path.parent() {
-        fs::File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .map_err(AppError::from)?;
-    }
-
-    Ok(())
+    Ok(files)
 }
 
-fn temp_path(target_path: &Path) -> PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
+fn artifact(kind: &'static str, path: PathBuf) -> Result<Artifact, AppError> {
+    let sha256 = hex::encode(Sha256::digest(std::fs::read(&path)?));
+    Ok(Artifact { kind, path, sha256 })
+}
 
-    let mut tmp_path = target_path.to_path_buf();
-    let ext = target_path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("tmp");
-    tmp_path.set_extension(format!("{ext}.{stamp}.tmp"));
-    tmp_path
+/// Replace `path` durably, readable by its owner only.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    use std::io::Write as _;
+
+    let temp = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&temp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temp, path)?;
+    // The rename is durable once the directory is. Windows cannot open one.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{discover_local_checkpoint, temp_path, write_local_file};
+    use super::*;
+    use crate::state::DurableCheckpoint;
+    use crate::state::kafka_state_tests::{config, topic};
+    use rustcdc::checkpoint::PostgresOffset;
+    use rustcdc::core::Offset as _;
 
-    #[test]
-    fn temp_path_has_unique_extension() {
-        let path = std::path::Path::new("/tmp/schema_history");
-        let tmp = temp_path(path);
-        assert!(tmp.to_string_lossy().contains("schema_history"));
-        assert!(tmp.to_string_lossy().contains(".tmp"));
-    }
+    /// The copy resumes where the topic left off, and a directory in use or one that holds
+    /// state is not written.
+    #[tokio::test]
+    async fn kafka_state_becomes_local_state() {
+        let broker = krafka::testing::FakeBroker::start().await.expect("broker");
+        let kafka = StateBackend::KafkaTopic(topic(&broker, "state"));
+        let StateBackend::KafkaTopic(topic) = &kafka else {
+            unreachable!()
+        };
+        offset::kafka::initialize(topic, false).await.expect("init");
+        let source_dir = tempfile::tempdir().expect("tempdir");
+        let source = config(source_dir.path(), kafka.clone(), kafka.clone());
 
-    #[test]
-    fn copy_file_can_write_reported_artifact() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let source = dir.path().join("source.json");
-        let target = dir.path().join("target.json");
-        std::fs::write(&source, b"hello world").expect("write source");
-        let bytes = std::fs::read(&source).expect("source bytes");
-        write_local_file(&target, &bytes).expect("write");
+        let target = tempfile::tempdir().expect("tempdir");
+        let empty = migrate(&source, target.path(), false).await;
+        assert!(empty.unwrap_err().to_string().contains("nothing to copy"));
+
+        let mut state = crate::state::build(&source, None, DurableCheckpoint::default())
+            .await
+            .expect("state");
+        state
+            .checkpoint
+            .save(&PostgresOffset::new(9, "slot"), 4)
+            .await
+            .expect("save");
+        drop(state);
+
+        let running = StateDirLock::acquire(target.path()).expect("lock");
+        let refused = migrate(&source, target.path(), true).await.unwrap_err();
+        assert!(refused.to_string().contains("Stop it first"), "{refused}");
+        drop(running);
+
+        let written = migrate(&source, target.path(), false).await.expect("copy");
+        assert_eq!(written.len(), 1);
+        let refused = migrate(&source, target.path(), false).await.unwrap_err();
+        assert!(refused.to_string().contains("--overwrite"), "{refused}");
+        migrate(&source, target.path(), true)
+            .await
+            .expect("replace");
+
+        let local = config(target.path(), StateBackend::LocalFs, StateBackend::LocalFs);
+        let state = crate::state::build(&local, None, DurableCheckpoint::default())
+            .await
+            .expect("local state");
+        assert_eq!(state.checkpoint.get_committed_count().await.unwrap(), 4);
         assert_eq!(
-            std::fs::read(&target).expect("target bytes"),
-            b"hello world"
-        );
-    }
-
-    #[test]
-    fn discover_local_checkpoint_rejects_multiple_checkpoint_files() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let checkpoint_dir = dir.path().join("checkpoint");
-        std::fs::create_dir_all(&checkpoint_dir).expect("checkpoint dir");
-        std::fs::write(checkpoint_dir.join("checkpoint_postgres.json"), b"{}").expect("write");
-        std::fs::write(checkpoint_dir.join("checkpoint_mysql.json"), b"{}").expect("write");
-
-        let err = discover_local_checkpoint(dir.path()).expect_err("must reject multiple files");
-        assert!(
-            err.to_string().contains("currently supports exactly one"),
-            "unexpected error: {err}"
+            state
+                .checkpoint
+                .load()
+                .await
+                .unwrap()
+                .unwrap()
+                .encode()
+                .unwrap(),
+            PostgresOffset::new(9, "slot").encode().unwrap()
         );
     }
 }

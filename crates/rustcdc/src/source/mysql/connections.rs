@@ -21,8 +21,7 @@
 //!
 //! Pooling pays for itself under many small request/response round trips. A CDC connector's
 //! shape is the opposite: one long-lived binlog connection, a handful of metadata queries at
-//! startup, one query per snapshot chunk (ten thousand rows by default), and one heartbeat
-//! per interval. The handshake cost lands on a request rate low enough that it does not
+//! startup, and one query per snapshot chunk (ten thousand rows by default). The handshake cost lands on a request rate low enough that it does not
 //! matter — and it only lands at all on the path an operator explicitly opted into.
 
 use std::sync::Arc;

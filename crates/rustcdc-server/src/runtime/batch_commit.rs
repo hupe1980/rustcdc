@@ -7,7 +7,6 @@ use super::batch;
 use super::event_loop::RuntimeLoopConfig;
 use super::lifecycle::{RuntimeLoopOutcome, RuntimeTerminalReasonCode};
 use super::metrics::RuntimeLoopMetricsAccumulator;
-use super::reconciliation::CheckpointTxnReconciler;
 use super::recovery::{RecoverableErrorState, RecoveryAction, RecoveryPolicyConfig};
 
 #[allow(clippy::too_many_arguments)] // internal wiring of long-lived pipeline components
@@ -17,14 +16,13 @@ pub(crate) async fn handle_polled_batch(
     transform_pipeline: &transform::TransformPipeline,
     admin_state: &AdminState,
     checkpoint_age_source: &CheckpointAgeSource,
-    checkpoint_txn_reconciler: &mut CheckpointTxnReconciler,
     config: &RuntimeLoopConfig,
     recovery_policy: &RecoveryPolicyConfig,
     recoverable: &mut RecoverableErrorState,
     metrics_accumulator: &mut RuntimeLoopMetricsAccumulator,
     sink_metrics: &crate::sink::SinkMetricsRegistry,
     dlq: Option<&tokio::sync::Mutex<crate::dlq::DeadLetterQueue>>,
-    mut shutdown: Option<&mut super::event_loop::ShutdownSignals>,
+    shutdown_signals: &mut super::event_loop::ShutdownSignals,
     batch: rustcdc::core::EventBatch,
 ) -> Option<RuntimeLoopOutcome> {
     tracing::trace!(batch_len = batch.len(), "handle_polled_batch: enter");
@@ -32,7 +30,6 @@ pub(crate) async fn handle_polled_batch(
     let event_count = batch.len() as u64;
     let delivery_before = sink_metrics.snapshot();
     let ack_mode = batch.ack_mode();
-    let token_present = ack_mode.is_required();
     // Deliver the batch, retrying the **same events** under the recovery policy.
     //
     // Sink failures get the same backoff and circuit breaker as source failures; were they
@@ -45,56 +42,35 @@ pub(crate) async fn handle_polled_batch(
     // Re-sending events that a partial failure already delivered is duplication, which
     // `at_least_once` permits by definition. Under `effectively_once` the aborted
     // barrier discards them, so a `read_committed` consumer sees only the retry.
-    let (transactional_barrier_active, mut batch_processing_stats) = loop {
-        let transactional_barrier_active = match begin_transactional_barrier_if_needed(sink).await {
-            Ok(active) => active,
-            Err(outcome) => return Some(outcome),
-        };
-
-        if transactional_barrier_active
-            && token_present
-            && let Err(err) = checkpoint_txn_reconciler.arm(event_count)
-        {
-            // The barrier was opened two statements ago. Returning without aborting
-            // leaves a Kafka transaction that nothing will ever commit or roll back,
-            // and a `read_committed` consumer's last-stable-offset sits behind it
-            // until the broker's `transaction.timeout.ms` elapses — the partition
-            // stops advancing for every consumer, not just this pipeline's.
-            if let Err(abort_err) = sink.abort_checkpoint_barrier().await {
+    let transactional_barrier_active = sink.transactional_checkpoint_barrier_capable();
+    // Whether an earlier attempt's transaction is still open because its abort failed.
+    let mut abort_owed = false;
+    let mut batch_processing_stats = loop {
+        let attempt = async {
+            if abort_owed {
+                sink.abort_checkpoint_barrier().await?;
+                abort_owed = false;
+            }
+            if transactional_barrier_active {
+                sink.begin_checkpoint_barrier().await?;
+            }
+            let events = batch.events().iter().cloned();
+            let delivered = deliver(sink, transform_pipeline, config, events, dlq).await;
+            if delivered.is_err()
+                && transactional_barrier_active
+                && let Err(abort_err) = sink.abort_checkpoint_barrier().await
+            {
+                abort_owed = true;
                 tracing::warn!(
                     error = %abort_err,
-                    "transactional checkpoint barrier abort failed after a \
-                     reconciliation-marker arm error"
+                    "could not abort the sink's transaction; it is aborted before the next attempt"
                 );
             }
-            return Some(RuntimeLoopOutcome::error(
-                RuntimeTerminalReasonCode::CheckpointReconciliationError,
-                err,
-            ));
-        }
-
-        match process_batch_events_with_barrier_abort(
-            sink,
-            transform_pipeline,
-            config,
-            batch.events().iter().cloned(),
-            transactional_barrier_active,
-            dlq,
-        )
-        .await
-        {
-            Ok(stats) => break (transactional_barrier_active, stats),
+            delivered
+        };
+        match attempt.await {
+            Ok(stats) => break stats,
             Err(err) => {
-                if transactional_barrier_active
-                    && token_present
-                    && let Err(clear_err) = checkpoint_txn_reconciler.clear()
-                {
-                    tracing::warn!(
-                        error = %clear_err,
-                        "failed to clear checkpoint-transaction reconciliation marker after batch delivery error"
-                    );
-                }
-
                 if !err.is_recoverable() {
                     tracing::error!(error = %err, "unrecoverable sink delivery error");
                     return Some(RuntimeLoopOutcome::error(
@@ -148,31 +124,12 @@ pub(crate) async fn handle_polled_batch(
                     }
                 };
 
-                // The wait is where a shutdown request lands: the event loop's own signal
-                // arm cannot run while this batch is held. Stopping here leaves the batch
-                // uncommitted, so it is redelivered from the checkpoint on the next start —
-                // the same outcome as a crash, without the forced stop.
-                let wait = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
-                match shutdown.as_deref_mut() {
-                    Some(signals) => {
-                        tokio::select! {
-                            () = wait => {}
-                            () = signals.recv() => {
-                                tracing::info!(
-                                    "shutdown signal received while retrying a batch - stopping \
-                                     pipeline; the batch redelivers from the checkpoint"
-                                );
-                                admin_state.record_shutdown_request_os_signal().await;
-                                admin_state
-                                    .set_state(crate::admin::InstanceState::Stopping)
-                                    .await;
-                                return Some(RuntimeLoopOutcome::Clean(
-                                    RuntimeTerminalReasonCode::ShutdownSignal,
-                                ));
-                            }
-                        }
-                    }
-                    None => wait.await,
+                // Stopping here leaves the batch uncommitted, so it is redelivered from the
+                // checkpoint on the next start: the outcome of a crash, without the forced stop.
+                if let Some(outcome) =
+                    super::event_loop::back_off(wait_ms, admin_state, shutdown_signals).await
+                {
+                    return Some(outcome);
                 }
             }
         }
@@ -221,23 +178,6 @@ pub(crate) async fn handle_polled_batch(
         return Some(outcome);
     }
 
-    if transactional_barrier_active
-        && token_present
-        && let Err(err) = checkpoint_txn_reconciler.validate_armed_event_count(event_count)
-    {
-        return Some(RuntimeLoopOutcome::error(
-            RuntimeTerminalReasonCode::CheckpointReconciliationError,
-            err,
-        ));
-    }
-
-    if transactional_barrier_active && let Err(err) = checkpoint_txn_reconciler.clear() {
-        return Some(RuntimeLoopOutcome::error(
-            RuntimeTerminalReasonCode::CheckpointReconciliationError,
-            err,
-        ));
-    }
-
     // `mark_success` belongs *here*, not at batch entry. Called on entry it meant
     // "a batch was attempted", so a failing batch reset the very counters the circuit
     // breaker uses to decide whether failures are persistent.
@@ -274,30 +214,14 @@ pub(crate) async fn handle_polled_batch(
     None
 }
 
-async fn begin_transactional_barrier_if_needed(
-    sink: &mut crate::pipeline::router::TableRouter,
-) -> Result<bool, RuntimeLoopOutcome> {
-    let transactional_barrier_active = sink.transactional_checkpoint_barrier_capable();
-    if transactional_barrier_active {
-        sink.begin_checkpoint_barrier().await.map_err(|e| {
-            RuntimeLoopOutcome::runtime_error(
-                RuntimeTerminalReasonCode::CheckpointBarrierBeginError,
-                e,
-            )
-        })?;
-    }
-    Ok(transactional_barrier_active)
-}
-
-async fn process_batch_events_with_barrier_abort(
+async fn deliver(
     sink: &mut crate::pipeline::router::TableRouter,
     transform_pipeline: &transform::TransformPipeline,
     config: &RuntimeLoopConfig,
     events: impl IntoIterator<Item = rustcdc::core::Event>,
-    transactional_barrier_active: bool,
     dlq: Option<&tokio::sync::Mutex<crate::dlq::DeadLetterQueue>>,
 ) -> Result<batch::BatchProcessingStats, crate::error::AppError> {
-    match batch::process_batch_events(
+    batch::process_batch_events(
         sink,
         events,
         transform_pipeline,
@@ -309,20 +233,6 @@ async fn process_batch_events_with_barrier_abort(
         dlq,
     )
     .await
-    {
-        Ok(stats) => Ok(stats),
-        Err(err) => {
-            if transactional_barrier_active
-                && let Err(abort_err) = sink.abort_checkpoint_barrier().await
-            {
-                tracing::warn!(
-                    error = %abort_err,
-                    "transactional checkpoint barrier abort failed after delivery error"
-                );
-            }
-            Err(err)
-        }
-    }
 }
 
 async fn commit_transactional_barrier_if_needed(

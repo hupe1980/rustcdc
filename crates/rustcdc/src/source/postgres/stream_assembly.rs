@@ -46,21 +46,23 @@ impl Store {
         }
     }
 
-    fn append(&mut self, lsn: u64, message: &[u8]) -> std::io::Result<()> {
-        let length = u32::try_from(message.len()).map_err(|_| {
+    fn append(&mut self, lsn: u64, tag: u8, body: &[u8]) -> std::io::Result<()> {
+        let length = u32::try_from(1 + body.len()).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "message over 4 GiB")
         })?;
         match self {
             Self::Memory(bytes) => {
                 bytes.extend_from_slice(&length.to_be_bytes());
                 bytes.extend_from_slice(&lsn.to_be_bytes());
-                bytes.extend_from_slice(message);
+                bytes.push(tag);
+                bytes.extend_from_slice(body);
             }
             Self::File { writer, len } => {
                 writer.write_all(&length.to_be_bytes())?;
                 writer.write_all(&lsn.to_be_bytes())?;
-                writer.write_all(message)?;
-                *len += (RECORD_HEADER + message.len()) as u64;
+                writer.write_all(&[tag])?;
+                writer.write_all(body)?;
+                *len += (RECORD_HEADER + 1 + body.len()) as u64;
             }
         }
         Ok(())
@@ -121,7 +123,7 @@ impl CommittedStream {
         data.extend_from_slice(&self.xid.to_be_bytes());
         PgOutputXLogData {
             lsn: self.lsn,
-            data,
+            data: data.into(),
         }
     }
 
@@ -135,7 +137,7 @@ impl CommittedStream {
         data.extend_from_slice(&self.commit_ts.to_be_bytes());
         PgOutputXLogData {
             lsn: self.lsn,
-            data,
+            data: data.into(),
         }
     }
 
@@ -166,7 +168,10 @@ impl Iterator for HeldMessages {
         Some(
             self.reader
                 .read_exact(&mut data)
-                .map(|()| PgOutputXLogData { lsn, data })
+                .map(|()| PgOutputXLogData {
+                    lsn,
+                    data: data.into(),
+                })
                 .map_err(spill_error),
         )
     }
@@ -220,14 +225,11 @@ impl StreamAssembler {
                     b'E' => self.in_block = None,
                     b'R' | b'Y' | b'I' | b'U' | b'D' | b'T' | b'M' => {
                         let subxid = read_u32(&item.data, 1, "streamed change")?;
-                        let mut v1 = Vec::with_capacity(item.data.len() - 4);
-                        v1.push(tag);
-                        v1.extend_from_slice(&item.data[5..]);
-                        self.hold(xid, subxid, item.lsn, &v1, tag)?;
+                        self.hold(xid, subxid, item.lsn, tag, &item.data[5..])?;
                     }
                     // Sent once after the first Stream Start of a replicated transaction; v1
                     // sends it after BEGIN and the decoder already skips it.
-                    b'O' => self.hold(xid, xid, item.lsn, &item.data, tag)?,
+                    b'O' => self.hold(xid, xid, item.lsn, tag, &item.data[1..])?,
                     other => {
                         return Err(protocol_error(format!(
                             "message '{}' inside the stream block of transaction {xid}",
@@ -330,8 +332,10 @@ impl StreamAssembler {
         }
     }
 
-    fn hold(&mut self, xid: u32, subxid: u32, lsn: u64, message: &[u8], tag: u8) -> Result<()> {
-        let record = (RECORD_HEADER + message.len()) as u64;
+    /// Copy a message, `tag` and `body`, into the transaction's store. The copy is what lets go
+    /// of the read buffer the message came in.
+    fn hold(&mut self, xid: u32, subxid: u32, lsn: u64, tag: u8, body: &[u8]) -> Result<()> {
+        let record = (RECORD_HEADER + 1 + body.len()) as u64;
         let over_budget = self.memory_bytes + record > self.memory_limit;
         let stream = self
             .open
@@ -349,7 +353,7 @@ impl StreamAssembler {
             self.memory_bytes -= held.len() as u64;
             stream.store = spill(&self.spill_directory, &held).map_err(spill_error)?;
         }
-        stream.store.append(lsn, message).map_err(spill_error)?;
+        stream.store.append(lsn, tag, body).map_err(spill_error)?;
         if let Store::Memory(_) = stream.store {
             self.memory_bytes += record;
         }
@@ -449,7 +453,10 @@ mod tests {
     const TOP: u32 = 700;
 
     fn msg(data: Vec<u8>) -> PgOutputXLogData {
-        PgOutputXLogData { lsn: 1, data }
+        PgOutputXLogData {
+            lsn: 1,
+            data: data.into(),
+        }
     }
 
     fn start(xid: u32, first: bool) -> PgOutputXLogData {
@@ -584,7 +591,7 @@ mod tests {
         }
         match decode_pgoutput_message(&stream.commit().data).unwrap() {
             PgOutputMessage::Commit(commit) => {
-                assert_eq!((commit.commit_lsn, commit.end_lsn), (0x500, 0x528));
+                assert_eq!(commit.end_lsn, 0x528);
             }
             other => panic!("unexpected {other:?}"),
         }

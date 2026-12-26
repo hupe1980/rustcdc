@@ -59,6 +59,7 @@ impl CdcRuntime {
         self.recorded_shapes.clear();
         self.pending_confirmation_lsn = None;
         self.awaiting_external_commit = None;
+        self.deferred = DeferredCheckpoint::new();
         self.unconfirmed_stall_polls = 0;
 
         if matches!(self.source, RuntimeSource::Disabled) {

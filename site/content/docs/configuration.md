@@ -138,8 +138,8 @@ mode = "tls"                         # tls | plaintext
 # ca_cert_path = "/etc/ssl/ca.pem"   # default: the system trust store
 ```
 
-`wal_transport = "sql_peek"` is the fallback for a role without `REPLICATION` or a connection
-that must pass a transaction-pooling proxy. It is slower and logs a warning; see
+`wal_transport = "sql_peek"` is the fallback for a connection that must pass a transaction-pooling
+proxy. It needs `REPLICATION` too, is slower and logs a warning; see
 [WAL transport](@/docs/connectors/postgres.md#wal-transport-how-the-stream-is-read). Every field
 is described in the [PostgreSQL connector guide](@/docs/connectors/postgres.md#7-configuration-reference).
 
@@ -857,7 +857,7 @@ again. If the commit is absent, its files are logged and counted in
 references a logged file before deleting it. An unreachable catalog or object store is retried
 under the `[runtime]` recovery policy.
 
-**Replay.** `rustcdc replay` writes under `<writer_id>#replay-<uuid>`, so it never skips rows, and
+**Replay.** `rustcdc replay` writes under `<writer_id>-replay-<uuid>`, so it never skips rows, and
 replaying one file twice delivers it twice.
 
 ### Routing tables to named sinks
@@ -1150,7 +1150,7 @@ dir = "/var/lib/rustcdc/state"
 
 ```toml
 [state]
-dir = "/var/lib/rustcdc/state"        # local mirror for crash recovery
+dir = "/var/lib/rustcdc/state"        # local copy of the schema history, rewritten at each start
 
 [state.backend.kafka_topic]
 brokers = "broker1:9092,broker2:9092"
@@ -1241,7 +1241,9 @@ Exactly one process may own a pipeline's state. A second one refuses to start.
 | `kafka_topic` | Kafka transactional id; the broker fences the previous producer | Replaced at once |
 | `redis`, `postgresql` | A token per acquisition, checked on every write | When the lease expires |
 
-Leases last 60 seconds and are renewed every 10, also when idle. See
+Leases last 60 seconds and are renewed every 10, also when idle. A store that does not answer is
+asked again until 50 seconds have passed since the last renewal; only then does the pipeline stop.
+A start that fails gives the lease back. See
 [recovery](@/docs/operations.md#remote-checkpoint-recovery).
 
 *Limits:*
@@ -1525,7 +1527,7 @@ transforms again:
 
 ```bash
 jq -c 'select(.stage == "sink") | .event' /var/lib/rustcdc/dlq.jsonl > replay.jsonl
-rustcdc replay replay.jsonl --config-file cdc.toml --sink kafka
+rustcdc replay replay.jsonl --config-file cdc.toml
 ```
 
 For a transform failure, fix the rule and re-read the table with an

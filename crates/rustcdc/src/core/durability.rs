@@ -51,6 +51,24 @@ pub fn create_durably<T>(file_path: &Path, create: impl FnOnce() -> Result<T>) -
     Ok(created)
 }
 
+/// End the last line of `file` if a crash cut it off, so what is appended next is a line of its
+/// own. The cut line stays, for whoever wants to see it. `file` must be open for reading and
+/// appending.
+pub fn end_last_line(file: &mut std::fs::File) -> Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+    if file.metadata()?.len() == 0 {
+        return Ok(());
+    }
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    if last != *b"\n" {
+        file.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{create_durably, fsync_parent_directory};

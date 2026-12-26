@@ -146,6 +146,14 @@ fn finalize_mysql_identifier_segment(raw: &str, quoted: bool, full_input: &str) 
     Ok(segment)
 }
 
+/// A select list naming every column. `*` leaves out `INVISIBLE` columns, which the binlog holds.
+pub(super) fn column_list<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    names
+        .map(quoted_mysql_identifier)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub(super) fn quoted_mysql_identifier(identifier: &str) -> String {
     format!("`{}`", identifier.replace('`', "``"))
 }

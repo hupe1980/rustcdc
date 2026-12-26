@@ -1,12 +1,6 @@
-use std::time::Duration;
+use crate::core::{Error, Result};
 
-use tokio::task::JoinHandle;
-
-use crate::core::{Error, Result, StructuredLogger};
-
-use super::{
-    HEARTBEAT_SECS, SqlServerConnection, SqlServerPrereqProbe, SqlServerSourceConfig, query,
-};
+use super::{SqlServerConnection, query};
 
 pub(super) async fn connect_sqlserver_with_probe(connection: &SqlServerConnection) -> Result<()> {
     connection.config.validate()?;
@@ -32,35 +26,9 @@ pub(super) async fn connect_sqlserver_with_probe(connection: &SqlServerConnectio
         let snapshot = connection.prereq_probe.probe(&connection.config).await?;
         query::validate_prereq_snapshot(&connection.config, &snapshot)?;
 
-        let heartbeat_task = start_sqlserver_heartbeat(
-            &connection.prereq_probe,
-            &connection.config,
-            connection.logger.clone(),
-        );
         let mut state = connection.state.lock().await;
         state.connected = true;
-        state.heartbeat_task = Some(heartbeat_task);
         connection.logger.source_connected();
         Ok(())
     }
-}
-
-pub(super) fn start_sqlserver_heartbeat(
-    probe: &std::sync::Arc<dyn SqlServerPrereqProbe>,
-    config: &SqlServerSourceConfig,
-    logger: StructuredLogger,
-) -> JoinHandle<()> {
-    let probe = probe.clone();
-    let config = config.clone();
-
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
-        loop {
-            interval.tick().await;
-            if let Err(error) = probe.heartbeat(&config).await {
-                logger.connection_error(&format!("sqlserver heartbeat failed: {error}"));
-                break;
-            }
-        }
-    })
 }

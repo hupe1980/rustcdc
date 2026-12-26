@@ -445,3 +445,244 @@ async fn a_snapshot_and_its_stream_end_in_the_table() -> rustcdc::Result<()> {
     }
     Ok(())
 }
+
+/// An `UPDATE` that moves keys onto each other is recorded as deletes and inserts of the same
+/// keys. Applied in any order but the one they were made in, they leave another table behind.
+/// How the server logs them depends on the indexes, so each kind has its table.
+#[tokio::test]
+async fn an_update_that_shifts_keys_ends_in_the_table() -> rustcdc::Result<()> {
+    const TABLES: [(&str, &str); 3] = [
+        ("clustered", "id INT NOT NULL PRIMARY KEY, n INT NOT NULL"),
+        (
+            "heap",
+            "id INT NOT NULL PRIMARY KEY NONCLUSTERED, n INT NOT NULL",
+        ),
+        (
+            "two_keys",
+            "id INT NOT NULL PRIMARY KEY, n INT NOT NULL UNIQUE",
+        ),
+    ];
+    let Some(mut server) = Server::start(&TABLES).await? else {
+        return Ok(());
+    };
+    let runs = TABLES.iter().flat_map(|(name, _)| {
+        [(1_000, false), (1, false), (1, true), (3, true)]
+            .map(|(page, restart)| (*name, page, restart))
+    });
+    let mut problems = Vec::new();
+    for (name, page, restart) in runs {
+        server.config.max_events_per_poll = page;
+        server.config.table_include_list = vec![format!("dbo.{name}")];
+        server.run(&format!("DELETE FROM dbo.{name}")).await?;
+        let mut connection = server.connect().await?;
+        let mut stream = connection.start_stream(None).await?;
+        server
+            .run(&format!(
+                "INSERT INTO dbo.{name} VALUES (1, 1), (2, 2), (3, 3)"
+            ))
+            .await?;
+        server
+            .run(&format!("UPDATE dbo.{name} SET id = id + 1, n = n + 1"))
+            .await?;
+        server
+            .run(&format!("INSERT INTO dbo.{name} VALUES (9, 9)"))
+            .await?;
+
+        let mut events: Vec<Event> = Vec::new();
+        while !events
+            .iter()
+            .any(|event| event.op == Operation::Insert && text(event, "id") == "9")
+        {
+            let more = server.changes(stream.as_mut(), 1).await?;
+            assert!(!more.is_empty(), "the last change never arrived");
+            if restart {
+                let position = stream
+                    .resume_offset_for(more.last().expect("a change"))
+                    .expect("a position");
+                drop(stream);
+                stream = connection
+                    .start_stream(Some(&SqlServerOffset::new(position)))
+                    .await?;
+            }
+            events.extend(more);
+        }
+        let changes: Vec<String> = events
+            .iter()
+            .map(|event| {
+                let row = event.after.as_ref().or(event.before.row()).expect("a row");
+                format!("{:?} {}", event.op, row["id"])
+            })
+            .collect();
+        let mut table = BTreeMap::new();
+        for event in &events {
+            if event.op == Operation::Delete {
+                let before = event.before.row().expect("a deleted row");
+                table.remove(before["id"].to_string().trim_matches('"'));
+            } else {
+                table.insert(text(event, "id"), text(event, "n"));
+            }
+        }
+        let want = [("2", "2"), ("3", "3"), ("4", "4"), ("9", "9")]
+            .map(|(id, n)| (id.to_string(), n.to_string()));
+        let mut offsets: Vec<_> = events.iter().map(|event| &event.source.offset).collect();
+        offsets.sort();
+        offsets.dedup();
+        if table != BTreeMap::from(want) || offsets.len() != events.len() {
+            problems.push(format!(
+                "{name}, page {page}, restart {restart}: {table:?} from {changes:?}"
+            ));
+        }
+        drop(stream);
+        connection.close().await;
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+    Ok(())
+}
+
+/// The grants of the connector's page, and nothing else.
+#[tokio::test]
+async fn the_documented_grants_are_enough() -> rustcdc::Result<()> {
+    let Some(mut server) =
+        Server::start(&[("orders", "id INT NOT NULL PRIMARY KEY, note VARCHAR(MAX)")]).await?
+    else {
+        return Ok(());
+    };
+    let password = "Reader-Passw0rd!";
+    server
+        .run(&format!(
+            "CREATE LOGIN cdc_user WITH PASSWORD = '{password}'; \
+             CREATE USER cdc_user FOR LOGIN cdc_user; \
+             GRANT SELECT ON cdc.change_tables TO cdc_user; \
+             GRANT SELECT ON cdc.captured_columns TO cdc_user; \
+             GRANT SELECT ON cdc.index_columns TO cdc_user; \
+             GRANT SELECT ON dbo.orders TO cdc_user; \
+             GRANT SELECT ON cdc.dbo_orders_CT TO cdc_user"
+        ))
+        .await?;
+    server.config.user = "cdc_user".into();
+    server.config.password = password.into();
+    let mut connection = server.connect().await?;
+    let mut stream = connection.start_stream(None).await?;
+    server
+        .run("INSERT INTO dbo.orders VALUES (1, 'a'); UPDATE dbo.orders SET note = 'b'")
+        .await?;
+    let changes = server.changes(stream.as_mut(), 2).await?;
+    let ops: Vec<_> = changes.iter().map(|event| event.op).collect();
+    assert_eq!(ops, [Operation::Insert, Operation::Update]);
+    drop(stream);
+    connection.close().await;
+    Ok(())
+}
+
+/// `FOR JSON` writes a float with 16 digits, one too few for every value to survive.
+#[tokio::test]
+async fn a_float_survives_the_snapshot_and_the_stream() -> rustcdc::Result<()> {
+    let Some(mut server) =
+        Server::start(&[("floats", "id INT NOT NULL PRIMARY KEY, f FLOAT, r REAL")]).await?
+    else {
+        return Ok(());
+    };
+    let doubles = [0.1 + 0.2, 1.0 / 3.0, 1e300, -1.7976931348623157e308, 0.0];
+    let singles = [0.1f32, 1.0 / 3.0, -3.4e38, 16_777_217.0, 0.0];
+    let rows: Vec<String> = doubles
+        .iter()
+        .zip(singles)
+        .enumerate()
+        .map(|(id, (double, single))| format!("({id}, {double:e}, {single:e})"))
+        .collect();
+    server
+        .run(&format!(
+            "INSERT INTO dbo.floats VALUES {}",
+            rows.join(", ")
+        ))
+        .await?;
+    let mut connection = server.connect().await?;
+    let mut snapshot = connection.start_snapshot(&["dbo.floats"]).await?;
+    let mut paths = vec![("snapshot", snapshot.next_chunk(100).await?)];
+    drop(snapshot);
+    let mut stream = connection.start_stream(None).await?;
+    server
+        .run("DELETE FROM dbo.floats WHERE id < 0; UPDATE dbo.floats SET id = id + 100")
+        .await?;
+    let moved = server.changes(stream.as_mut(), 10).await?;
+    paths.push((
+        "stream",
+        moved
+            .into_iter()
+            .filter(|event| event.op == Operation::Insert && text(event, "id").len() == 3)
+            .collect(),
+    ));
+
+    let mut problems = Vec::new();
+    for (path, events) in paths {
+        assert_eq!(events.len(), 5, "{path}");
+        for event in &events {
+            let n = text(event, "id").parse::<usize>().unwrap() % 100;
+            let (f, r) = (text(event, "f"), text(event, "r"));
+            if f.parse() != Ok(doubles[n]) || r.parse() != Ok(singles[n]) {
+                problems.push(format!(
+                    "{path}: {f} for {:e}, {r} for {:e}",
+                    doubles[n], singles[n]
+                ));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+    connection.close().await;
+    Ok(())
+}
+
+/// Cleanup removed a change a running stream had not read: an error, never a gap.
+#[tokio::test]
+async fn a_change_removed_before_it_was_read_stops_the_stream() -> rustcdc::Result<()> {
+    let Some(mut server) =
+        Server::start(&[("orders", "id INT NOT NULL PRIMARY KEY, n INT NOT NULL")]).await?
+    else {
+        return Ok(());
+    };
+    let mut connection = server.connect().await?;
+    let mut stream = connection.start_stream(None).await?;
+    server.run("INSERT INTO dbo.orders VALUES (1, 1)").await?;
+    assert_eq!(server.changes(stream.as_mut(), 1).await?.len(), 1);
+
+    // Two changes nobody reads; cleanup keeps the second.
+    server.run("INSERT INTO dbo.orders VALUES (2, 2)").await?;
+    server.run("INSERT INTO dbo.orders VALUES (3, 3)").await?;
+    for _ in 0..60 {
+        let _ = server.run("EXEC sys.sp_cdc_scan").await;
+        let harvested = server
+            .run(
+                "IF (SELECT COUNT(*) FROM cdc.dbo_orders_CT) < 3 \
+                 THROW 50000, 'not harvested', 1",
+            )
+            .await;
+        if harvested.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    server
+        .run(
+            "DECLARE @low binary(10) = (SELECT MAX(__$start_lsn) FROM cdc.dbo_orders_CT); \
+             EXEC sys.sp_cdc_cleanup_change_table 'dbo_orders', @low, 5000",
+        )
+        .await?;
+
+    let ended = loop {
+        match stream.next_events(500).await {
+            Ok(events) => assert!(
+                events.iter().all(|event| event.op.is_schema_change()),
+                "a change was passed over: {events:?}"
+            ),
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        matches!(ended, rustcdc::Error::Unrecoverable(_)),
+        "{ended:?}"
+    );
+    assert!(ended.to_string().contains("dbo_orders"), "{ended}");
+    drop(stream);
+    connection.close().await;
+    Ok(())
+}

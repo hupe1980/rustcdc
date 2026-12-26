@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::pipeline::{binding::build_router, transform};
 use crate::{
-    cli::{CheckpointParityMode, DryRunArgs},
+    cli::DryRunArgs,
     config::{self, AppConfig},
     error::AppError,
 };
@@ -15,22 +15,15 @@ use crate::runtime::batch;
 pub async fn execute(args: DryRunArgs, config_path: Option<&Path>) -> Result<(), AppError> {
     let config_path = config_path.ok_or(crate::error::ConfigError::NoConfigFile)?;
 
-    let app_config = config::load(config_path)?;
-    dry_run_pipeline(app_config, args.event_count, args.checkpoint_parity_mode).await
+    dry_run_pipeline(config::load(config_path)?, args.event_count).await
 }
 
-async fn dry_run_pipeline(
-    app_config: AppConfig,
-    event_limit: usize,
-    checkpoint_parity_mode: CheckpointParityMode,
-) -> Result<(), AppError> {
+async fn dry_run_pipeline(mut app_config: AppConfig, event_limit: usize) -> Result<(), AppError> {
+    let named = app_config.sinks.iter_mut().map(|named| &mut named.sink);
+    for sink in std::iter::once(&mut app_config.sink).chain(named) {
+        super::use_own_writer(sink, "dry-run");
+    }
     let mut sink = build_router(&app_config).await?.router;
-
-    // Fail fast if the requested parity mode is incompatible with the delivery
-    // contract and this sink's capabilities.
-    batch::validate_parity_contract(checkpoint_parity_mode, &sink, app_config.delivery_contract)?;
-
-    let checkpoint_parity_plan = batch::checkpoint_parity_plan(checkpoint_parity_mode, &sink);
     let transform_pipeline = transform::TransformPipeline::from_config(
         app_config.pipeline.transform_runtime.clone(),
         app_config.pipeline.transforms.clone(),
@@ -38,31 +31,17 @@ async fn dry_run_pipeline(
 
     tracing::info!(event_limit, "dry-run starting (synthetic events)");
 
-    let stats = batch::process_batch_events_with_optional_checkpoint_barrier(
+    let stats = batch::process_batch_without_checkpoint(
         &mut sink,
         (0..event_limit).map(synthetic_event),
         &transform_pipeline,
-        app_config.runtime.prepare_parallelism,
-        app_config.runtime.sink_flush_interval_events,
-        app_config.runtime.sink_delivery_queue_capacity,
-        app_config.runtime.sink_send_timeout_ms,
-        app_config.runtime.sink_flush_timeout_ms,
-        checkpoint_parity_mode,
-        // No quarantine for a one-shot diagnostic: a failure here should be seen.
-        None,
+        &app_config.runtime,
     )
     .await?;
 
-    let events_seen = stats.delivery.send.count as usize;
+    let events_seen = stats.delivery.send.count;
     sink.close().await?;
-    tracing::info!(
-        events_seen,
-        checkpoint_parity_mode = ?checkpoint_parity_mode,
-        checkpoint_parity_requested = checkpoint_parity_plan.requested,
-        checkpoint_parity_effective = checkpoint_parity_plan.effective,
-        runtime_ack_commit_executed = false,
-        "dry-run complete"
-    );
+    tracing::info!(events_seen, "dry-run complete");
     Ok(())
 }
 
@@ -89,7 +68,7 @@ fn synthetic_event(idx: usize) -> Event {
 #[cfg(test)]
 mod tests {
     use super::execute;
-    use crate::cli::{CheckpointParityMode, DryRunArgs};
+    use crate::cli::DryRunArgs;
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -147,19 +126,75 @@ max_event_bytes = {}
 
         write_file_jsonl_dry_run_config(&config_path, &state_dir, &output_path, 16);
 
-        let err = execute(
-            DryRunArgs {
-                event_count: 1,
-                checkpoint_parity_mode: CheckpointParityMode::Enabled,
-            },
-            Some(&config_path),
-        )
-        .await
-        .expect_err("oversized dry-run event must fail closed");
+        let err = execute(DryRunArgs { event_count: 1 }, Some(&config_path))
+            .await
+            .expect_err("oversized dry-run event must fail closed");
 
         assert!(
             err.to_string().contains("runtime.max_event_bytes"),
             "unexpected error: {err}"
         );
+    }
+
+    /// The pipeline of this configuration may be running while the command is used.
+    #[tokio::test]
+    async fn a_running_pipeline_keeps_its_transactional_id() {
+        use rustcdc::sink::SinkAdapter as _;
+
+        let broker = krafka::testing::FakeBroker::start().await.expect("broker");
+        broker.create_topic("data", 1);
+        let dir = tempdir().expect("tempdir");
+        let config_path = dir.path().join("cdc.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"api_version = "v1"
+delivery_contract = "effectively_once"
+
+[source.postgres]
+host = "localhost"
+user = "cdc"
+password = {{ env = "CDC_TEST_SOURCE_PASSWORD" }}
+database = "cdc"
+replication_slot_name = "slot"
+publication_name = "pub"
+
+[source.postgres.transport]
+mode = "plaintext"
+
+[sink]
+type = "kafka"
+brokers = "{brokers}"
+topic = "data"
+delivery_mode = "transactional"
+transactional_id = "cdc-live"
+
+[state.offset]
+dir = "{state}"
+[state.offset.backend.kafka_topic]
+brokers = "{brokers}"
+topic = "state"
+"#,
+                brokers = broker.bootstrap_servers(),
+                state = dir.path().join("state").display(),
+            ),
+        )
+        .expect("config");
+        let config = crate::config::load(&config_path).expect("config loads");
+        let mut live = crate::pipeline::binding::build_router(&config)
+            .await
+            .expect("the live sink")
+            .router;
+
+        execute(DryRunArgs { event_count: 1 }, Some(&config_path))
+            .await
+            .expect("dry-run");
+
+        live.begin_checkpoint_barrier().await.expect("begin");
+        live.send(&super::synthetic_event(1))
+            .await
+            .expect("the live pipeline is not fenced");
+        live.commit_checkpoint_barrier().await.expect("commit");
+        live.close().await.expect("close");
     }
 }

@@ -27,6 +27,7 @@ default = ["postgres", "tls"]
 # (`source::postgres::wire`) for the WAL stream, because `tokio-postgres` exposes no
 # replication-mode API. `hmac`/`base64` are for its SCRAM-SHA-256, `md-5` for MD5 auth.
 postgres = [
+    "dep:bytes",
     "dep:tokio-postgres",
     "dep:tokio-postgres-rustls",
     "dep:hmac",
@@ -36,7 +37,7 @@ postgres = [
     "tls",
 ]
 # MySQL source.
-mysql = ["dep:mysql_async", "dep:mysql_common", "dep:encoding_rs", "mysql_async/rustls-tls", "mysql_async/aws-lc-rs", "tls"]
+mysql = ["dep:mysql_async", "dep:mysql_common", "dep:encoding_rs", "dep:base64", "mysql_async/rustls-tls", "mysql_async/aws-lc-rs", "tls"]
 # MariaDB source, on the MySQL binlog connector.
 mariadb = ["mysql"]
 # SQL Server source, through its CDC tables.

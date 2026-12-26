@@ -448,7 +448,7 @@ impl Checkpoint for LeasedFileCheckpoint {
     }
 }
 
-pub(super) async fn build_checkpoint(
+pub(crate) async fn build_checkpoint(
     state_dir: &Path,
 ) -> Result<
     (

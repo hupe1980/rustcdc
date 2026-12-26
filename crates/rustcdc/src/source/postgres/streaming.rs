@@ -26,6 +26,10 @@ use super::wire::{
     OpenError, PgOutputProtocol, ReplicationParams, ReplicationStream, SharedStream, WalMessage,
 };
 
+/// Payload bytes after which a poll hands over what it has. The message that passes it is still
+/// taken, so a row of any size goes through.
+const POLL_BYTES: usize = 4 * 1024 * 1024;
+
 /// A committed streamed transaction being handed on, a poll's worth at a time.
 type Replay = Box<dyn Iterator<Item = Result<PgOutputXLogData>> + Send + Sync>;
 
@@ -50,6 +54,8 @@ pub(super) struct StreamingPgOutputProvider {
     assembler: Option<StreamAssembler>,
     /// What the assembler released, not yet handed on.
     ready: VecDeque<Ready>,
+    /// What a poll has read so far. Kept here, so a poll dropped between two reads loses nothing.
+    read: Vec<PgOutputXLogData>,
 }
 
 impl StreamingPgOutputProvider {
@@ -123,20 +129,16 @@ impl StreamingPgOutputProvider {
             state_client,
             assembler,
             ready: VecDeque::new(),
+            read: Vec::new(),
         })
     }
 
-    fn observe_wal_end(&mut self, wal_end: u64) {
-        // `wal_end` is zero on a mid-transaction record, and must never drag the high-water
-        // mark backwards — that would make lag reporting oscillate and let idle-advance
-        // confirm a position behind one already confirmed.
-        self.server_wal_end = self.server_wal_end.max(wal_end);
-    }
-
-    /// Up to `max` released messages, expanding a committed stream lazily.
+    /// Up to `max` released messages and about [`POLL_BYTES`], expanding a committed stream lazily.
     fn take_ready(&mut self, max: usize) -> Result<Vec<PgOutputXLogData>> {
-        let mut out = Vec::new();
-        while out.len() < max {
+        let mut out: Vec<PgOutputXLogData> = Vec::new();
+        let mut bytes = 0;
+        while out.len() < max && bytes < POLL_BYTES {
+            let taken = out.len();
             match self.ready.front_mut() {
                 None => break,
                 Some(Ready::Message(_)) => {
@@ -152,32 +154,36 @@ impl StreamingPgOutputProvider {
                     }
                 },
             }
+            bytes += out[taken..]
+                .iter()
+                .map(|item| item.data.len())
+                .sum::<usize>();
         }
         Ok(out)
     }
 
-    /// Read what the socket has within the budget: block for the first record, then take
-    /// only what is already buffered.
+    /// Wait up to the budget for the first record, then take what has already arrived, up to
+    /// `max_messages` and about [`POLL_BYTES`].
+    ///
+    /// Both limits matter: the message count bounds how long the batch takes to deliver, the
+    /// bytes what a batch of large rows holds in memory.
     async fn read_wal(
         &mut self,
         max_messages: usize,
         deadline: tokio::time::Instant,
     ) -> Result<Vec<PgOutputXLogData>> {
-        let mut messages = Vec::new();
-        while messages.len() < max_messages.max(1) {
+        let mut bytes: usize = self.read.iter().map(|item| item.data.len()).sum();
+        let mut stream = self.stream.lock().await;
+        while self.read.len() < max_messages && bytes < POLL_BYTES {
             // Waiting the full budget once data has arrived would make every record wait for
             // the last one, turning a push transport back into a polling one.
-            let remaining = if messages.is_empty() {
+            let remaining = if self.read.is_empty() {
                 deadline.saturating_duration_since(tokio::time::Instant::now())
             } else {
                 Duration::ZERO
             };
-            if remaining.is_zero() && messages.is_empty() {
-                break;
-            }
-
-            let message = self.stream.lock().await.recv(remaining).await?;
-            match message {
+            // `max`, because `wal_end` is zero on a mid-transaction record.
+            match stream.recv(remaining).await? {
                 // Nothing more without blocking. On an empty batch the budget is simply
                 // spent — unlike a peek timeout this is never backlog pressure, so it cannot
                 // be mistaken for an idle slot.
@@ -187,20 +193,21 @@ impl StreamingPgOutputProvider {
                     wal_end,
                     data,
                 }) => {
-                    self.observe_wal_end(wal_end);
-                    messages.push(PgOutputXLogData {
+                    self.server_wal_end = self.server_wal_end.max(wal_end);
+                    bytes += data.len();
+                    self.read.push(PgOutputXLogData {
                         lsn: wal_start,
                         data,
                     });
                 }
+                // A keepalive is not data: returning on one would make every heartbeat look
+                // like a completed poll. Keep waiting out the budget.
                 Some(WalMessage::Keepalive { wal_end }) => {
-                    self.observe_wal_end(wal_end);
-                    // A keepalive is not data: returning on one would make every heartbeat
-                    // look like a completed poll. Keep waiting out the budget.
+                    self.server_wal_end = self.server_wal_end.max(wal_end);
                 }
             }
         }
-        Ok(messages)
+        Ok(std::mem::take(&mut self.read))
     }
 }
 

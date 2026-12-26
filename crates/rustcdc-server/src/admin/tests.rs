@@ -820,8 +820,6 @@ pub(super) fn alert_rules_file_contains_expected_slo_gates() {
     assert!(rules.contains("CDCAdminControlPlaneDown"));
     assert!(rules.contains("CDCAdminManifestStaleBlocked"));
     assert!(rules.contains("CDCAdminRevokedTokenUseDetected"));
-    assert!(rules.contains("CDCReconciliationRecoveryDetected"));
-    assert!(rules.contains("CDCReconciliationRecoveryProofFailed"));
     assert!(rules.contains("CDCAdminRateLimited"));
     assert!(rules.contains("CDCDataCorrectnessDegradation"));
     assert!(rules.contains("CDCHttpBatchOldestEventAgeHigh"));
@@ -1362,9 +1360,6 @@ async fn shutdown_lifecycle_counters_surface_in_slo_snapshot_and_metrics() {
     admin.set_state(InstanceState::Stopped).await;
     admin.set_state(InstanceState::Stopping).await;
     admin.set_state(InstanceState::Error).await;
-    admin
-        .record_reconciliation_recovery_proof(true, "checkpoint age observed")
-        .await;
 
     let data = admin.data.read().await;
     let slo = slo_json(&data);
@@ -1393,8 +1388,6 @@ async fn shutdown_lifecycle_counters_surface_in_slo_snapshot_and_metrics() {
     assert!(
         metrics.contains("rustcdc_admin_rate_limiter_metrics_decision_latency_seconds_avg 0.002")
     );
-    assert!(metrics.contains("rustcdc_admin_reconciliation_recoveries_total 0"));
-    assert!(metrics.contains("rustcdc_admin_reconciliation_recovery_proof_last_ok 1"));
 }
 
 #[tokio::test]

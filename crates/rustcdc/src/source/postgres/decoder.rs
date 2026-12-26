@@ -8,6 +8,7 @@ use super::pg_error::PgError;
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use tokio_postgres::Client;
 
 use crate::core::{Error, Result};
@@ -60,10 +61,6 @@ pub(super) struct PgBegin {
 /// COMMIT message — marks the end of a successfully committed transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PgCommit {
-    /// Unused flags byte (reserved for future use).
-    pub(super) flags: u8,
-    /// LSN of the commit WAL record.
-    pub(super) commit_lsn: u64,
     /// LSN immediately after the commit record (next WAL position).
     pub(super) end_lsn: u64,
     /// Commit timestamp in microseconds since the PostgreSQL epoch.
@@ -101,8 +98,6 @@ pub(super) struct PgDelete {
 /// TRUNCATE message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PgTruncate {
-    /// Bit 0 = CASCADE, bit 1 = RESTART SEQS.
-    pub(super) option_bits: u8,
     pub(super) relation_oids: Vec<u32>,
 }
 
@@ -312,13 +307,11 @@ fn decode_begin(cur: &mut BytesCursor) -> Result<PgBegin> {
 }
 
 fn decode_commit(cur: &mut BytesCursor) -> Result<PgCommit> {
-    let flags = cur.read_u8()?;
-    let commit_lsn = cur.read_u64_be()?;
+    // Flags, which are unused, and the commit record's own LSN, which `BEGIN` carried.
+    cur.read_n_bytes(9)?;
     let end_lsn = cur.read_u64_be()?;
     let commit_timestamp_us = cur.read_i64_be()?;
     Ok(PgCommit {
-        flags,
-        commit_lsn,
         end_lsn,
         commit_timestamp_us,
     })
@@ -432,7 +425,8 @@ fn decode_delete(cur: &mut BytesCursor) -> Result<PgDelete> {
 
 fn decode_truncate(cur: &mut BytesCursor) -> Result<PgTruncate> {
     let num_rels = usize::try_from(cur.read_u32_be()?).unwrap_or(0);
-    let option_bits = cur.read_u8()?;
+    // CASCADE and RESTART IDENTITY: every truncated table is listed either way.
+    cur.read_u8()?;
     // Reserve against what the frame can actually contain, not against the declared
     // count. The count is a `u32` read off the wire, and every relation costs four
     // bytes, so a desynchronised or corrupt frame declaring 4 billion relations asked
@@ -442,10 +436,7 @@ fn decode_truncate(cur: &mut BytesCursor) -> Result<PgTruncate> {
     for _ in 0..num_rels {
         relation_oids.push(cur.read_u32_be()?);
     }
-    Ok(PgTruncate {
-        option_bits,
-        relation_oids,
-    })
+    Ok(PgTruncate { relation_oids })
 }
 
 pub(super) fn decode_tuple_data(cur: &mut BytesCursor) -> Result<Vec<PgValue>> {
@@ -501,7 +492,7 @@ pub(super) fn decode_tuple_data(cur: &mut BytesCursor) -> Result<Vec<PgValue>> {
 #[derive(Debug)]
 pub(super) struct PgOutputXLogData {
     pub(super) lsn: u64,
-    pub(super) data: Vec<u8>,
+    pub(super) data: Bytes,
 }
 
 /// Result of a single WAL poll.
@@ -518,6 +509,9 @@ pub(super) enum PollOutcome {
     /// The poll exceeded its time budget before the server finished decoding.
     /// The slot must **not** be treated as idle.
     TimedOut,
+    /// The slot answered with nothing but what it was asked to confirm already. It holds
+    /// unconfirmed changes, so it must **not** be treated as idle either.
+    Unconfirmed,
 }
 
 impl PollOutcome {
@@ -530,7 +524,7 @@ impl PollOutcome {
     pub(super) fn into_rows(self) -> Vec<PgOutputXLogData> {
         match self {
             Self::Data(rows) => rows,
-            Self::TimedOut => Vec::new(),
+            Self::TimedOut | Self::Unconfirmed => Vec::new(),
         }
     }
 }
@@ -620,6 +614,9 @@ pub(super) struct LivePgOutputMessageProvider {
     pub(super) slot_name: String,
     pub(super) publication_name: String,
     pub(super) confirmed_lsn: u64,
+    /// The end of what has been handed over. A peek does not consume, so it returns everything
+    /// past the confirmed position again, and a checkpoint may confirm later than the next poll.
+    pub(super) delivered_end: u64,
     /// Ask the slot for `pg_logical_emit_message()` output as well as row changes.
     pub(super) capture_logical_messages: bool,
     /// Only changes written on this server (`origin = none`).
@@ -640,6 +637,48 @@ impl From<tokio_postgres::Error> for PeekStop {
     fn from(error: tokio_postgres::Error) -> Self {
         Self::Failed(error)
     }
+}
+
+/// Drop the transactions and standalone messages below `delivered_end`, and move it past the rest.
+///
+/// A transaction goes whole, its `RELATION` messages included: the decoder took them in with the
+/// first copy.
+fn drop_delivered(
+    messages: Vec<PgOutputXLogData>,
+    delivered_end: &mut u64,
+) -> Result<Vec<PgOutputXLogData>> {
+    let before = *delivered_end;
+    let mut in_transaction = false;
+    let mut delivered = false;
+    let mut fresh = Vec::with_capacity(messages.len());
+    for message in messages {
+        match message.data.first() {
+            Some(b'B' | b'C') => match decode_pgoutput_message(&message.data)? {
+                PgOutputMessage::Begin(begin) => {
+                    in_transaction = true;
+                    delivered = begin.final_lsn < before;
+                }
+                PgOutputMessage::Commit(commit) => {
+                    in_transaction = false;
+                    *delivered_end = (*delivered_end).max(commit.end_lsn);
+                }
+                _ => {}
+            },
+            Some(b'M') if !in_transaction => {
+                if let PgOutputMessage::LogicalMessage(standalone) =
+                    decode_pgoutput_message(&message.data)?
+                {
+                    delivered = standalone.lsn < before;
+                    *delivered_end = (*delivered_end).max(standalone.lsn + 1);
+                }
+            }
+            _ => {}
+        }
+        if !delivered {
+            fresh.push(message);
+        }
+    }
+    Ok(fresh)
 }
 
 impl LivePgOutputMessageProvider {
@@ -877,10 +916,15 @@ impl PgOutputMessageProvider for LivePgOutputMessageProvider {
             let data: Vec<u8> = row.get(1);
             messages.push(PgOutputXLogData {
                 lsn: parser::parse_pg_lsn(&lsn_text)?,
-                data,
+                data: data.into(),
             });
         }
 
+        let answered = !messages.is_empty();
+        let messages = drop_delivered(messages, &mut self.delivered_end)?;
+        if answered && messages.is_empty() {
+            return Ok(PollOutcome::Unconfirmed);
+        }
         Ok(PollOutcome::Data(messages))
     }
 
@@ -1046,62 +1090,62 @@ mod tests {
         assert!(cur.read_cstring().is_err());
     }
 
-    /// `confirm_lsn(X)` must call `pg_replication_slot_advance` even when `X == confirmed_lsn`, as
-    /// set by an earlier `idle_advance`: skipping it would leave the checkpoint unconfirmed.
-    #[tokio::test]
-    async fn confirm_lsn_calls_advance_when_lsn_equals_confirmed() {
-        use std::sync::{Arc, Mutex};
+    fn transaction(commit_lsn: u64, tag: u8) -> Vec<PgOutputXLogData> {
+        let mut begin = vec![b'B'];
+        begin.extend_from_slice(&commit_lsn.to_be_bytes());
+        begin.extend_from_slice(&[0; 12]);
+        let mut commit = vec![b'C', 0];
+        commit.extend_from_slice(&commit_lsn.to_be_bytes());
+        commit.extend_from_slice(&(commit_lsn + 10).to_be_bytes());
+        commit.extend_from_slice(&[0; 8]);
+        [begin, vec![b'I', tag], commit]
+            .map(|data| PgOutputXLogData {
+                lsn: commit_lsn,
+                data: data.into(),
+            })
+            .into()
+    }
 
-        // Track how many times advance is called and at what LSN.
-        let advance_calls: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
-        let calls = Arc::clone(&advance_calls);
-
-        struct SpyProvider {
-            confirmed_lsn: u64,
-            advance_calls: Arc<Mutex<Vec<u64>>>,
+    fn standalone_message(lsn: u64, prefix: u8) -> PgOutputXLogData {
+        let mut data = vec![b'M', 0];
+        data.extend_from_slice(&lsn.to_be_bytes());
+        data.extend_from_slice(&[prefix, 0, 0, 0, 0, 0]);
+        PgOutputXLogData {
+            lsn,
+            data: data.into(),
         }
+    }
 
-        #[async_trait::async_trait]
-        impl PgOutputMessageProvider for SpyProvider {
-            async fn poll_xlog_data(
-                &mut self,
-                _max: usize,
-                _timeout: std::time::Duration,
-            ) -> crate::core::Result<PollOutcome> {
-                Ok(PollOutcome::Data(vec![]))
-            }
-
-            async fn confirm_lsn(&mut self, lsn: u64) -> crate::core::Result<()> {
-                if lsn < self.confirmed_lsn {
-                    return Ok(());
-                }
-                self.advance_calls.lock().unwrap().push(lsn);
-                self.confirmed_lsn = lsn;
-                Ok(())
-            }
-        }
-
-        let provider = SpyProvider {
-            confirmed_lsn: 200, // simulates state after idle_advance to LSN 200
-            advance_calls: Arc::clone(&calls),
+    /// Every peek starts at the confirmed position. What went out before is dropped by position,
+    /// wherever it sits in the answer; what follows it directly is not.
+    #[test]
+    fn a_peek_hands_over_only_what_is_new() {
+        let rows = |peek: Vec<PgOutputXLogData>, end: &mut u64| -> Vec<u8> {
+            drop_delivered(peek, end)
+                .unwrap()
+                .iter()
+                .filter_map(|item| match item.data[0] {
+                    b'I' => Some(item.data[1]),
+                    b'M' => Some(item.data[10]),
+                    _ => None,
+                })
+                .collect()
         };
+        let mut end = 0;
+        let first = || {
+            let mut peek = transaction(100, 1);
+            peek.push(standalone_message(110, 2));
+            peek
+        };
+        assert_eq!(rows(first(), &mut end), [1, 2]);
+        assert!(rows(first(), &mut end).is_empty());
 
-        // confirm_lsn(200) — same as idle-advance LSN — must NOT be skipped.
-        let mut p = provider;
-        p.confirm_lsn(200).await.unwrap();
-        assert_eq!(
-            *calls.lock().unwrap(),
-            vec![200],
-            "confirm_lsn must call advance when lsn == confirmed_lsn (idle-advance stall regression)"
-        );
-
-        // confirm_lsn(150) — strictly below — must be skipped.
-        calls.lock().unwrap().clear();
-        p.confirm_lsn(150).await.unwrap();
-        assert!(
-            calls.lock().unwrap().is_empty(),
-            "confirm_lsn must skip advance when lsn < confirmed_lsn"
-        );
+        let mut grown = first();
+        grown.push(standalone_message(150, 3));
+        grown.extend(transaction(200, 4));
+        grown.extend(transaction(210, 5));
+        assert_eq!(rows(grown, &mut end), [3, 4, 5]);
+        assert_eq!(end, 220);
     }
 
     /// A log whose writer commits a change between any two of the advance's own steps.
