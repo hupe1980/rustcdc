@@ -34,7 +34,7 @@ MySQL Innovation releases (26.x) and MariaDB rolling releases (13.x) are not tes
 | SQL Server 2016 | Accepted | no |
 | SQL Server 2014 and earlier, Azure SQL Database | Refused | no |
 | A newer major than listed | Accepted | no |
-| Kafka 3.9 and later | Supported by the [Krafka](https://github.com/hupe1980/krafka/blob/v0.43.0/README.md) client | 4.4.0 only |
+| Kafka 3.9 and later | Supported by the [Krafka](https://github.com/hupe1980/krafka/blob/v0.43.1/README.md) client | 4.4.0 only |
 
 ## How to test another version
 

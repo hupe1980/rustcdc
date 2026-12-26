@@ -7,8 +7,8 @@ weight = 135
 seo_title = "PostgreSQL to Kafka CDC throughput and latency"
 +++
 
-From PostgreSQL to one Kafka partition, rustcdc delivered a burst of 200,000 inserts at a median of **44,197 rows/s**
-under `at_least_once` and **37,870 rows/s** under `effectively_once`, with the default settings on a laptop.
+From PostgreSQL to one Kafka partition, rustcdc delivered a burst of 200,000 inserts at a median of **110,980 rows/s**
+under `at_least_once` and **56,384 rows/s** under `effectively_once`, with the default settings on a laptop.
 The [conditions](#results) are below. For continuous writes use the [sustained load test](#sustained-load), and measure
 on your own machine:
 
@@ -25,21 +25,22 @@ Median rows/s, with the slowest and the fastest run:
 
 | Broker | `compression` | At least once | Effectively once |
 |---|---|---:|---:|
-| Same machine | `lz4` (default) | **44,197** (27,448–69,473) | **37,870** (24,905–44,566) |
-| Same machine | `none` | 37,530 (24,349–46,147) | 34,177 (24,397–37,812) |
-| Same machine | `zstd` | 43,290 (15,957–57,140) | 29,259 (10,332–40,777) |
-| 3 ms away | `lz4` (default) | **49,981** (49,280–50,310) | **24,135** (19,791–27,661) |
-| 3 ms away | `none` | 15,186 (8,951–18,197) | 13,050 (12,083–14,076) |
+| Same machine | `lz4` (default) | **110,980** (90,270–117,782) | **56,384** (44,171–60,320) |
+| Same machine | `none` | 51,701 (45,181–59,750) | 41,708 (39,767–44,619) |
+| Same machine | `zstd` | 85,257 (60,336–110,505) | 52,683 (52,179–57,013) |
+| 3 ms away | `lz4` (default) | **53,540** (51,286–54,770) | **28,799** (27,647–29,469) |
+| 3 ms away | `none` | 19,576 (5,405–20,517) | 12,964 (5,147–15,583) |
 
 `pipeline_bench` on 26 December 2026: rustcdc 0.30.0, Apple M4 Pro with Docker Desktop, PostgreSQL 19, one Apache Kafka
 4.4.0 broker, 200,000 inserts in transactions of 1,000. Each row has 200 random hexadecimal characters and is about
-1.2 KB of JSON. Four runs each, alternating between the variants. Other builds ran on the machine, so **compare the
-columns, not the absolute numbers**. No run had a duplicate.
+1.2 KB of JSON. Four runs each, eight for LZ4 on the same machine, alternating between the variants. Other builds ran on
+the machine at times, which widens the ranges. No run had a duplicate.
 
 - **Waiting limits it, not the processor.** rustcdc sends a batch and waits once for the broker's confirmation. The delay
   to the broker therefore matters more than the number of cores.
 - **Compression costs almost nothing.** LZ4, the default, stored these rows in 49 MB instead of 245 MB, and Zstandard in
-  27 MB. Your rows repeat more than random characters do, so they shrink further. With the broker 3 ms away, LZ4 is the difference between 15,186 and 49,981 rows/s.
+  27 MB. Your rows repeat more than random characters do, so they shrink further. With the broker 3 ms away, LZ4 raises
+  the rate from 19,576 to 53,540 rows/s.
 - **A single change is not held back.** Nothing waits for a batch to fill.
 
 ## What does the benchmark measure? {#measured}

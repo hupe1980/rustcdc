@@ -137,15 +137,15 @@ snapshot or a changed key. Delivery to Kafka now costs one round trip per batch,
 
 ### Performance
 
-- **Kafka**: a batch costs one round trip, and its bytes are compressed. Median of four alternating runs
+- **Kafka**: a batch costs one round trip, and its bytes are compressed. Medians
   against 0.29.0, 200,000 rows of 1.2 KB from PostgreSQL to one partition, both with default settings:
 
   | Broker | Contract | 0.29.0 | 0.30.0 | |
   |---|---|---:|---:|---:|
-  | 3 ms away | `at_least_once` | 9,435 rows/s | 49,981 | 5.3× |
-  | 3 ms away | `effectively_once` | 7,170 | 24,135 | 3.4× |
-  | Same machine | `at_least_once` | 39,658 | 44,197 | 1.1× |
-  | Same machine | `effectively_once` | 11,720 | 37,870 | 3.2× |
+  | 3 ms away | `at_least_once` | 10,169 rows/s | 53,540 | 5.3× |
+  | 3 ms away | `effectively_once` | 8,569 | 28,799 | 3.4× |
+  | Same machine | `at_least_once` | 42,077 | 110,980 | 2.6× |
+  | Same machine | `effectively_once` | 27,767 | 56,384 | 2.0× |
 
   The broker stores a fifth of the bytes. [Conditions](site/content/docs/performance.md#results)
 - **MySQL**: a lone change arrives after 8 to 17 ms instead of 55 ms (median), because a read returns as

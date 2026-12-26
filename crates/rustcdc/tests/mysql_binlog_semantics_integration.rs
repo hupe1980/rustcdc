@@ -1141,11 +1141,19 @@ async fn a_backlog_arrives_in_large_batches() -> rustcdc::Result<()> {
 
     let started = Instant::now();
     let mut sizes = Vec::new();
+    let mut filled = 0;
     while sizes.iter().sum::<usize>() < 5000 {
-        sizes.push(stream.next_events(1_000).await?.len());
+        let poll = Instant::now();
+        let rows = stream.next_events(1_000).await?.len();
+        // A batch collects for 10 ms at most, which a slow machine spends on fewer rows.
+        filled += usize::from(rows > 300 || poll.elapsed() >= Duration::from_millis(10));
+        sizes.push(rows);
     }
     eprintln!("rows per poll: {sizes:?} in {:?}", started.elapsed());
-    assert!(sizes.iter().max() > Some(&300), "rows per poll: {sizes:?}");
+    assert!(
+        filled * 2 >= sizes.len(),
+        "{filled} batches were filled, rows per poll: {sizes:?}"
+    );
 
     let mut waits = Vec::new();
     for id in 5001..=5020 {

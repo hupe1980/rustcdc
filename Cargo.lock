@@ -3996,9 +3996,9 @@ dependencies = [
 
 [[package]]
 name = "krafka"
-version = "0.43.0"
+version = "0.43.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf77bba119d97ea9d1bfd52fafa550913bcb20a1ac32f7eb502e72af1e2fe03e"
+checksum = "95d491bcd71d9ef7a34d1bb0776bbdfe0ac0dc8609c20380c0aaf6ccf5716031"
 dependencies = [
  "ahash",
  "arc-swap",

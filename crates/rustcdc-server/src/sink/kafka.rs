@@ -1402,6 +1402,8 @@ fn repeats_after_abort(error: &KrafkaError) -> bool {
 /// break that: it answers a batch before recording it for duplicate detection, and does not look
 /// at the epoch when it records it. After the producer moved to a new epoch, a new batch with the
 /// sequence numbers of such an old one is then acknowledged with the old offset and not written.
+/// The client avoids that sequence of requests. This check is the reason a row is not lost if a
+/// broker does it anyway.
 #[derive(Default)]
 pub(crate) struct AcknowledgedOffsets(HashMap<(Arc<str>, i32), i64>);
 

@@ -1219,10 +1219,10 @@ mod tests {
         let url = spawn_http_server(statuses, captures.clone()).await;
 
         let mut cfg = signed_cfg(url, crate::webhook::WebhookSignatureScheme::HmacSha256);
-        // Long enough that the two attempts land in different seconds, so the timestamp
-        // genuinely differs rather than passing by accident.
-        cfg.backoff_initial_ms = 1_100;
-        cfg.backoff_max_ms = 1_100;
+        // More than a second even after the jitter takes a fifth, so the two attempts land in
+        // different seconds.
+        cfg.backoff_initial_ms = 1_400;
+        cfg.backoff_max_ms = 1_400;
 
         let mut sink = HttpSink::new(&cfg).expect("sink");
         sink.send(&sample_event()).await.expect("send");

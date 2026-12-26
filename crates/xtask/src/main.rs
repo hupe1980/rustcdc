@@ -356,6 +356,9 @@ fn bench(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// macOS 27 refuses to load a stripped procedural macro ("mis-aligned LINKEDIT string pool").
+const UNSTRIPPED_MACROS: (&str, &str) = ("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP", "none");
+
 /// The pipeline bench, measuring the binary the image ships rather than the one cargo
 /// builds for integration tests: that one carries `test-harnesses`, and the release
 /// settings below are the Dockerfile's. Its own target directory keeps those settings from
@@ -395,6 +398,7 @@ fn pipeline_bench(args: &[String]) -> Result<(), String> {
         .arg(&target)
         .env("CARGO_PROFILE_RELEASE_LTO", "thin")
         .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1")
+        .env(UNSTRIPPED_MACROS.0, UNSTRIPPED_MACROS.1)
         .current_dir(&root))?;
 
     let rustflags = match std::env::var("RUSTFLAGS") {
@@ -414,6 +418,7 @@ fn pipeline_bench(args: &[String]) -> Result<(), String> {
         .args(["--", "--ignored", "--nocapture"])
         .args(["--exact", "pipeline_bench"])
         .env("RUSTFLAGS", rustflags)
+        .env(UNSTRIPPED_MACROS.0, UNSTRIPPED_MACROS.1)
         .env(
             "PIPELINE_BENCH_BINARY",
             target.join("release").join("rustcdc"),
