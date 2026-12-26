@@ -420,9 +420,6 @@ fn kafka_sink_config(topic: &str) -> rustcdc_server::config::schema::SinkConfig 
         "type": "kafka",
         "brokers": bootstrap(),
         "topic": topic,
-        // Flush per event so an assertion failure points at delivery rather than at
-        // buffering, and so the test does not depend on a linger timer.
-        "linger_ms": 0,
     }))
     .expect("kafka sink config")
 }
@@ -581,7 +578,7 @@ fn the_kafka_sink_delivers_events_in_order_through_the_router() {
     });
 }
 
-/// Force a window wait, abort with outstanding responses, then commit a marker
+/// Abort with outstanding responses, then commit a marker
 /// on the same partition. The marker proves the reader crossed the aborted range.
 #[test]
 fn an_aborted_window_cannot_leak_into_the_next_commit() {
@@ -594,7 +591,8 @@ fn an_aborted_window_cannot_leak_into_the_next_commit() {
             "topic": topic,
             "delivery_mode": "transactional",
             "transactional_id": topic,
-            "max_pipelined_sends": 2
+            // One record a request, so some of the window has reached the log.
+            "batch_size": 1
         }))
         .unwrap();
         tokio::runtime::Runtime::new().unwrap().block_on(async {

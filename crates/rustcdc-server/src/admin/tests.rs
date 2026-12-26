@@ -330,7 +330,7 @@ pub(super) async fn raise_test_signal(admin: &AdminState, signal_id: &str, corre
     );
 
     let response = post_signal(
-        &admin,
+        admin,
         write_headers,
         SignalActionRequest {
             signal_id: Some(signal_id.to_string()),
@@ -569,7 +569,6 @@ pub(super) async fn admin_state_stores_redacted_config_json() {
         url: "https://example.invalid/ingest".to_string(),
         timeout_ms: 5_000,
         batch_max_events: 64,
-        batch_max_delay_ms: 250,
         max_pending_bytes: 1024 * 1024,
         max_retries: 3,
         batch_retry_time_budget_ms: 30_000,
@@ -654,7 +653,6 @@ pub(super) fn alert_rules_file_contains_expected_slo_gates() {
     assert!(rules.contains("CDCRestartRecoverySlow"));
     assert!(rules.contains("CDCAdminControlPlaneDown"));
     assert!(rules.contains("CDCAdminRateLimited"));
-    assert!(rules.contains("CDCDataCorrectnessDegradation"));
     assert!(rules.contains("CDCHttpBatchOldestEventAgeHigh"));
     assert!(rules.contains("CDCRuntimeRecoverableBreakerOpen"));
     assert!(rules.contains("CDCRuntimeRecoverableBreakerEscalationRisk"));

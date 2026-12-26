@@ -685,8 +685,7 @@ fn no_tool_generated_fixme_survives_in_the_tree() {
 
 /// Every place that restates the release version must agree with `Cargo.toml`.
 ///
-/// `site/config.toml` carries `version`, shown in the site header and the page's structured
-/// data and bumped by hand: it is the number a reader trusts to say what they are looking at.
+/// They are bumped by hand, and a reader copies them.
 ///
 /// The OpenAPI document is deliberately **not** checked here: it reads
 /// `env!("CARGO_PKG_VERSION")` at compile time, so it cannot drift, and its tests pass an
@@ -695,13 +694,28 @@ fn no_tool_generated_fixme_survives_in_the_tree() {
 fn every_statement_of_the_release_version_matches_cargo_toml() {
     let version = workspace_package_key("version");
 
-    let site_config = read_repo("site/config.toml");
-    assert!(
-        site_config.contains(&format!(r#"version = "{version}""#)),
-        "site/config.toml: expected `version = \"{version}\"` to match Cargo.toml. It is \
-         rendered in the site header and structured data, so a stale value misreports which \
-         release the documentation describes."
-    );
+    let (minor, _patch) = version.rsplit_once('.').expect("a version has three parts");
+
+    for (file, statement) in [
+        ("site/config.toml", format!(r#"version = "{version}""#)),
+        (
+            "crates/rustcdc-server/README.md",
+            format!("rustcdc-server:{version}`"),
+        ),
+        (
+            "site/content/docs/source-sdk.md",
+            format!(r#"rustcdc = "{minor}""#),
+        ),
+        (
+            "site/content/docs/source-sdk.md",
+            format!(r#"rustcdc = {{ version = "{minor}""#),
+        ),
+    ] {
+        assert!(
+            read_repo(file).contains(&statement),
+            "{file}: expected `{statement}` to match Cargo.toml"
+        );
+    }
 }
 
 /// Read a string key from the workspace manifest's `[workspace.package]` table.
@@ -1247,7 +1261,6 @@ fn every_configuration_setting_is_read_by_something() {
         ("cdc_enabled", "source.rs: to_runtime_config"),
         ("instance_name", "source.rs: to_runtime_config"),
         ("max_events_per_poll", "source.rs: to_runtime_config"),
-        ("prereq_pool_size", "source.rs: to_runtime_config"),
         ("stream_poll_interval_ms", "source.rs: to_runtime_config"),
         ("table_exclude_list", "source.rs: to_runtime_config"),
         ("table_include_list", "source.rs: to_runtime_config"),

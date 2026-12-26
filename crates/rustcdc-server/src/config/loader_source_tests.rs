@@ -183,7 +183,6 @@ database = "mydb"
 instance_name = "REPORTING"
 conn_timeout_secs = 45
 cdc_enabled = false
-prereq_pool_size = 8
 stream_poll_interval_ms = 250
 max_events_per_poll = 500
 table_include_list = ["dbo.orders"]
@@ -201,7 +200,6 @@ table_exclude_list = ["dbo.audit"]
         transport: rustcdc::TransportConfig::default(),
         conn_timeout_secs: 45,
         cdc_enabled: false,
-        prereq_pool_size: 8,
         stream_poll_interval_ms: 250,
         max_events_per_poll: 500,
         table_include_list: vec!["dbo.orders".into()],

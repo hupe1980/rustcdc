@@ -250,7 +250,6 @@ cdc_enabled = true                 # verify CDC is enabled on the database at co
 # Polling
 stream_poll_interval_ms = 500
 max_events_per_poll     = 1000
-prereq_pool_size        = 4        # metadata connection pool size
 
 # Table filtering ("schema.table" names or globs; include takes precedence)
 table_include_list = ["dbo.orders", "dbo.customers"]
@@ -274,7 +273,6 @@ mode = "tls"
 | `cdc_enabled` | `true` | Check when connecting that CDC is enabled on the database |
 | `stream_poll_interval_ms` | `5000` | Time between polls |
 | `max_events_per_poll` | `10000` | Rows per poll and capture instance |
-| `prereq_pool_size` | `4` | Concurrent metadata connections |
 | `table_include_list` | empty (all CDC-enabled) | `schema.table` names or [patterns](@/docs/config-reference.md#table-filter-patterns); takes precedence over the exclude list |
 | `table_exclude_list` | empty | Ignored when the include list is set |
 

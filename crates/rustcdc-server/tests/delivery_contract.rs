@@ -86,11 +86,8 @@ async fn deliver(router: &mut TableRouter, events: &[Event]) -> (Result<(), AppE
     for _ in 0..2 {
         outcome = rustcdc_server::runtime::batch::process_batch_events(
             router,
-            events.to_vec(),
+            events,
             &transforms,
-            1,
-            1,
-            16,
             5_000,
             5_000,
             dlq.as_ref(),

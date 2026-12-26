@@ -67,7 +67,6 @@ use self::state::{
     ConnectionState, SqlServerHandoff, SqlServerSnapshotCheckpointState, TableSnapshotState,
 };
 
-const DEFAULT_POOL_SIZE: usize = 4;
 const DEFAULT_STREAM_POLL_INTERVAL_MS: u64 = 5000;
 // Keep this high enough to avoid dropping or starving busy CDC windows when
 // a poll covers a large LSN span (for example, bursty insert workloads).
@@ -99,11 +98,6 @@ pub struct SqlServerSourceConfig {
     /// Disabling this check does not make capture work against a non-CDC database; it
     /// only removes the diagnosis, so the failure surfaces later as missing tables.
     pub cdc_enabled: bool,
-    /// Maximum concurrent SQL Server connections used by prerequisite checks.
-    ///
-    /// This does not change stream snapshot semantics directly, but it bounds
-    /// probe pressure under multi-runtime deployments.
-    pub prereq_pool_size: usize,
     /// Stream poll interval in milliseconds.
     ///
     /// # Latency characteristic
@@ -822,14 +816,13 @@ impl SqlServerConnection {
     /// Nothing is dialled here; call [`connect`](Self::connect) to establish the
     /// session and run the CDC prerequisite probes.
     pub fn new(config: SqlServerSourceConfig) -> Self {
-        let prereq_pool_size = config.prereq_pool_size.max(1);
         let stream_poll_interval_ms = config.stream_poll_interval_ms.max(1);
         let max_events_per_poll = config.max_events_per_poll.max(1);
         Self {
             config,
             logger: StructuredLogger::new("sqlserver"),
             state: Arc::new(Mutex::new(ConnectionState::default())),
-            prereq_probe: Arc::new(LiveSqlServerPrereqProbe::new(prereq_pool_size)),
+            prereq_probe: Arc::new(LiveSqlServerPrereqProbe),
             stream_poll_interval_ms,
             max_events_per_poll,
         }
@@ -1417,7 +1410,6 @@ mod tests {
             transport: TransportConfig::tls(),
             conn_timeout_secs: 30,
             cdc_enabled: true,
-            prereq_pool_size: DEFAULT_POOL_SIZE,
             stream_poll_interval_ms: DEFAULT_STREAM_POLL_INTERVAL_MS,
             max_events_per_poll: MAX_EVENTS_PER_POLL,
             ..Default::default()
@@ -1459,10 +1451,6 @@ mod tests {
         assert!(cfg.validate().is_err());
 
         cfg = config();
-        cfg.prereq_pool_size = 0;
-        assert!(cfg.validate().is_err());
-
-        cfg = config();
         cfg.stream_poll_interval_ms = 0;
         assert!(cfg.validate().is_err());
 
@@ -1472,10 +1460,6 @@ mod tests {
 
         cfg = config();
         cfg.conn_timeout_secs = 301;
-        assert!(cfg.validate().is_err());
-
-        cfg = config();
-        cfg.prereq_pool_size = 65;
         assert!(cfg.validate().is_err());
 
         cfg = config();

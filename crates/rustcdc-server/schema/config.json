@@ -939,12 +939,6 @@
               "format": "double",
               "type": "number"
             },
-            "batch_max_delay_ms": {
-              "description": "Maximum enqueue delay in milliseconds before a pending batch is flushed.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
             "batch_max_events": {
               "description": "Maximum events per HTTP batch request payload.",
               "format": "uint",
@@ -1078,7 +1072,7 @@
               "type": "integer"
             },
             "batch_size": {
-              "description": "Kafka producer batch target in bytes per partition (default 256 KiB).\n\nLarger batches can reduce requests during bursts and use more memory.\nA flush or the linger deadline can send a smaller batch.",
+              "description": "The most a produce batch holds, in bytes per partition (default 1,000,000).\n\nThe flush at the end of each pipeline batch sends what is there, so this decides how\nmany requests a large pipeline batch takes. Keep it below the topic's\n`max.message.bytes`, whose default is 1,048,588: a batch above it is split and sent\nagain.",
               "format": "uint",
               "maximum": 33554432,
               "minimum": 1,
@@ -1126,18 +1120,6 @@
                 }
               ],
               "description": "Kafka delivery mode contract."
-            },
-            "linger_ms": {
-              "description": "How long a partially-filled batch waits for more events (default: `0`).\n\nThis is standard Kafka linger: the trade of a bounded latency increase for larger,\nbetter-compressed batches and fewer round-trips. Up to `max_pipelined_sends`\nrecords are in flight at once, so a batch fills from concurrent sends and the\nlinger is amortised across all of them.\n\nThe default remains `0` because it is the lowest-latency setting and CDC consumers\nare usually latency-sensitive; raise it if you have measured that your workload\nprefers throughput.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "max_pipelined_sends": {
-              "description": "Maximum queued Kafka records awaiting confirmation per sink (default 128).\nAt the limit the next send waits for the oldest acknowledgement. A flush\ndrains all responses. A delete and its tombstone count separately.\nThe preparation queue has its own limit. Neither limit bounds bytes.",
-              "format": "uint",
-              "minimum": 0,
-              "type": "integer"
             },
             "record_headers": {
               "anyOf": [
@@ -1360,12 +1342,6 @@
               "minimum": 0,
               "type": "integer"
             },
-            "batch_max_delay_ms": {
-              "description": "Flush after this long even if neither size threshold is reached.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
             "batch_max_rows": {
               "description": "Flush when this many rows have buffered.",
               "format": "uint",
@@ -1459,12 +1435,6 @@
             "endpoint": {
               "description": "Zerobus ingest endpoint, e.g.\n`https://<workspace-id>.zerobus.<region>.cloud.databricks.com`.",
               "type": "string"
-            },
-            "flush_interval_ms": {
-              "description": "Flush after this long even if nothing else forces one.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
             },
             "max_inflight_records": {
               "description": "Records the SDK may have in flight before `ingest` applies back-pressure.",
@@ -1681,12 +1651,6 @@
           "description": "Multiplier applied to each retry backoff step.",
           "format": "double",
           "type": "number"
-        },
-        "batch_max_delay_ms": {
-          "description": "Maximum enqueue delay in milliseconds before a pending batch is flushed.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
         },
         "batch_max_events": {
           "description": "Maximum events per HTTP batch request payload.",
@@ -2381,7 +2345,7 @@
           "type": "integer"
         },
         "batch_size": {
-          "description": "Kafka producer batch target in bytes per partition (default 256 KiB).\n\nLarger batches can reduce requests during bursts and use more memory.\nA flush or the linger deadline can send a smaller batch.",
+          "description": "The most a produce batch holds, in bytes per partition (default 1,000,000).\n\nThe flush at the end of each pipeline batch sends what is there, so this decides how\nmany requests a large pipeline batch takes. Keep it below the topic's\n`max.message.bytes`, whose default is 1,048,588: a batch above it is split and sent\nagain.",
           "format": "uint",
           "maximum": 33554432,
           "minimum": 1,
@@ -2429,18 +2393,6 @@
             }
           ],
           "description": "Kafka delivery mode contract."
-        },
-        "linger_ms": {
-          "description": "How long a partially-filled batch waits for more events (default: `0`).\n\nThis is standard Kafka linger: the trade of a bounded latency increase for larger,\nbetter-compressed batches and fewer round-trips. Up to `max_pipelined_sends`\nrecords are in flight at once, so a batch fills from concurrent sends and the\nlinger is amortised across all of them.\n\nThe default remains `0` because it is the lowest-latency setting and CDC consumers\nare usually latency-sensitive; raise it if you have measured that your workload\nprefers throughput.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "max_pipelined_sends": {
-          "description": "Maximum queued Kafka records awaiting confirmation per sink (default 128).\nAt the limit the next send waits for the oldest acknowledgement. A flush\ndrains all responses. A delete and its tombstone count separately.\nThe preparation queue has its own limit. Neither limit bounds bytes.",
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
         },
         "record_headers": {
           "anyOf": [
@@ -3135,12 +3087,6 @@
               "format": "double",
               "type": "number"
             },
-            "batch_max_delay_ms": {
-              "description": "Maximum enqueue delay in milliseconds before a pending batch is flushed.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
             "batch_max_events": {
               "description": "Maximum events per HTTP batch request payload.",
               "format": "uint",
@@ -3272,7 +3218,7 @@
               "type": "integer"
             },
             "batch_size": {
-              "description": "Kafka producer batch target in bytes per partition (default 256 KiB).\n\nLarger batches can reduce requests during bursts and use more memory.\nA flush or the linger deadline can send a smaller batch.",
+              "description": "The most a produce batch holds, in bytes per partition (default 1,000,000).\n\nThe flush at the end of each pipeline batch sends what is there, so this decides how\nmany requests a large pipeline batch takes. Keep it below the topic's\n`max.message.bytes`, whose default is 1,048,588: a batch above it is split and sent\nagain.",
               "format": "uint",
               "maximum": 33554432,
               "minimum": 1,
@@ -3320,18 +3266,6 @@
                 }
               ],
               "description": "Kafka delivery mode contract."
-            },
-            "linger_ms": {
-              "description": "How long a partially-filled batch waits for more events (default: `0`).\n\nThis is standard Kafka linger: the trade of a bounded latency increase for larger,\nbetter-compressed batches and fewer round-trips. Up to `max_pipelined_sends`\nrecords are in flight at once, so a batch fills from concurrent sends and the\nlinger is amortised across all of them.\n\nThe default remains `0` because it is the lowest-latency setting and CDC consumers\nare usually latency-sensitive; raise it if you have measured that your workload\nprefers throughput.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "max_pipelined_sends": {
-              "description": "Maximum queued Kafka records awaiting confirmation per sink (default 128).\nAt the limit the next send waits for the oldest acknowledgement. A flush\ndrains all responses. A delete and its tombstone count separately.\nThe preparation queue has its own limit. Neither limit bounds bytes.",
-              "format": "uint",
-              "minimum": 0,
-              "type": "integer"
             },
             "name": {
               "description": "Unique name referenced by `[[pipeline.routes]]`.",
@@ -3550,12 +3484,6 @@
               "minimum": 0,
               "type": "integer"
             },
-            "batch_max_delay_ms": {
-              "description": "Flush after this long even if neither size threshold is reached.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
             "batch_max_rows": {
               "description": "Flush when this many rows have buffered.",
               "format": "uint",
@@ -3647,12 +3575,6 @@
             "endpoint": {
               "description": "Zerobus ingest endpoint, e.g.\n`https://<workspace-id>.zerobus.<region>.cloud.databricks.com`.",
               "type": "string"
-            },
-            "flush_interval_ms": {
-              "description": "Flush after this long even if nothing else forces one.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
             },
             "max_inflight_records": {
               "description": "Records the SDK may have in flight before `ingest` applies back-pressure.",
@@ -4330,11 +4252,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "correctness_dedup_window_size": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
         "health_stall_threshold_ms": {
           "description": "Explicit stall threshold for the runtime health verdict, in milliseconds.\n\nOmit to derive it from the poll budget (`max_poll_wait_ms × 6`, floor 30 s). The\nderived value scales *up* with the poll budget and has no ceiling: at\n`max_poll_wait_ms = 60000` it is six minutes, so a wedged pipeline could go\nunreported for six minutes with no way to shorten the window. Set this to state\nthe detection window directly.\n\nMust exceed `max_poll_wait_ms` — a threshold inside the poll budget reports a poll\nthat is merely slow as a stalled pipeline, and `stalled` is the verdict that pages\nsomeone. Rejected at load rather than at 3am.",
           "format": "uint64",
@@ -4373,11 +4290,6 @@
               "$ref": "#/definitions/RuntimePostCommitSourceConfirmPolicy"
             }
           ]
-        },
-        "prepare_parallelism": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
         },
         "recoverable_error_backoff_initial_ms": {
           "format": "uint64",
@@ -4429,16 +4341,6 @@
         "sink_close_timeout_ms": {
           "description": "Deadline for the sink's `close()` during shutdown, in milliseconds.\n\n`0` waits indefinitely. A sink wedged on an unreachable broker otherwise\nhangs the process past whatever grace period the supervisor allows, which\nturns an orderly drain into a SIGKILL.",
           "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "sink_delivery_queue_capacity": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "sink_flush_interval_events": {
-          "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
@@ -4620,12 +4522,6 @@
               "format": "double",
               "type": "number"
             },
-            "batch_max_delay_ms": {
-              "description": "Maximum enqueue delay in milliseconds before a pending batch is flushed.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
             "batch_max_events": {
               "description": "Maximum events per HTTP batch request payload.",
               "format": "uint",
@@ -4752,7 +4648,7 @@
               "type": "integer"
             },
             "batch_size": {
-              "description": "Kafka producer batch target in bytes per partition (default 256 KiB).\n\nLarger batches can reduce requests during bursts and use more memory.\nA flush or the linger deadline can send a smaller batch.",
+              "description": "The most a produce batch holds, in bytes per partition (default 1,000,000).\n\nThe flush at the end of each pipeline batch sends what is there, so this decides how\nmany requests a large pipeline batch takes. Keep it below the topic's\n`max.message.bytes`, whose default is 1,048,588: a batch above it is split and sent\nagain.",
               "format": "uint",
               "maximum": 33554432,
               "minimum": 1,
@@ -4800,18 +4696,6 @@
                 }
               ],
               "description": "Kafka delivery mode contract."
-            },
-            "linger_ms": {
-              "description": "How long a partially-filled batch waits for more events (default: `0`).\n\nThis is standard Kafka linger: the trade of a bounded latency increase for larger,\nbetter-compressed batches and fewer round-trips. Up to `max_pipelined_sends`\nrecords are in flight at once, so a batch fills from concurrent sends and the\nlinger is amortised across all of them.\n\nThe default remains `0` because it is the lowest-latency setting and CDC consumers\nare usually latency-sensitive; raise it if you have measured that your workload\nprefers throughput.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "max_pipelined_sends": {
-              "description": "Maximum queued Kafka records awaiting confirmation per sink (default 128).\nAt the limit the next send waits for the oldest acknowledgement. A flush\ndrains all responses. A delete and its tombstone count separately.\nThe preparation queue has its own limit. Neither limit bounds bytes.",
-              "format": "uint",
-              "minimum": 0,
-              "type": "integer"
             },
             "record_headers": {
               "anyOf": [
@@ -5020,12 +4904,6 @@
               "minimum": 0,
               "type": "integer"
             },
-            "batch_max_delay_ms": {
-              "description": "Flush after this long even if neither size threshold is reached.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
             "batch_max_rows": {
               "description": "Flush when this many rows have buffered.",
               "format": "uint",
@@ -5112,12 +4990,6 @@
             "endpoint": {
               "description": "Zerobus ingest endpoint, e.g.\n`https://<workspace-id>.zerobus.<region>.cloud.databricks.com`.",
               "type": "string"
-            },
-            "flush_interval_ms": {
-              "description": "Flush after this long even if nothing else forces one.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
             },
             "max_inflight_records": {
               "description": "Records the SDK may have in flight before `ingest` applies back-pressure.",
@@ -5732,11 +5604,6 @@
               "minimum": 0,
               "type": "integer"
             },
-            "prereq_pool_size": {
-              "format": "uint",
-              "minimum": 0,
-              "type": "integer"
-            },
             "require_primary": {
               "description": "When `true` (default), cdc-server validates at startup that the\nconfigured source database is a primary/writable node.\n\nSet to `false` only when you have explicitly validated replica-safety\nfor your deployment topology.",
               "type": "boolean"
@@ -6312,11 +6179,6 @@
                   "minimum": 0,
                   "type": "integer"
                 },
-                "prereq_pool_size": {
-                  "format": "uint",
-                  "minimum": 0,
-                  "type": "integer"
-                },
                 "require_primary": {
                   "description": "When `true` (default), cdc-server validates at startup that the\nconfigured source database is a primary/writable node.\n\nSet to `false` only when you have explicitly validated replica-safety\nfor your deployment topology.",
                   "type": "boolean"
@@ -6413,11 +6275,6 @@
                 "port": {
                   "format": "uint16",
                   "maximum": 65535,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "prereq_pool_size": {
-                  "format": "uint",
                   "minimum": 0,
                   "type": "integer"
                 },

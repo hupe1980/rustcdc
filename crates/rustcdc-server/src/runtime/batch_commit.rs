@@ -54,8 +54,15 @@ pub(crate) async fn handle_polled_batch(
             if transactional_barrier_active {
                 sink.begin_checkpoint_barrier().await?;
             }
-            let events = batch.events().iter().cloned();
-            let delivered = deliver(sink, transform_pipeline, config, events, dlq).await;
+            let delivered = batch::process_batch_events(
+                sink,
+                batch.events(),
+                transform_pipeline,
+                config.sink_send_timeout_ms,
+                config.sink_flush_timeout_ms,
+                dlq,
+            )
+            .await;
             if delivered.is_err()
                 && transactional_barrier_active
                 && let Err(abort_err) = sink.abort_checkpoint_barrier().await
@@ -183,11 +190,7 @@ pub(crate) async fn handle_polled_batch(
     // breaker uses to decide whether failures are persistent.
     recoverable.mark_success(recovery_policy.initial_backoff_ms, recovery_policy);
 
-    // Correctness KPIs are now post-durable: only record after the batch has
-    // successfully reached sink durability and checkpoint commit.
-    for sample in &batch_processing_stats.committed_correctness_samples {
-        metrics_accumulator.record_correctness_sample(sample);
-    }
+    metrics_accumulator.record_delivered_events(&batch_processing_stats.delivered);
     // Lineage reads only what is now committed, and cannot fail or wait.
     if let Some(lineage) = transform_pipeline.lineage() {
         lineage.observe(std::mem::take(&mut batch_processing_stats.lineage_flows));
@@ -212,27 +215,6 @@ pub(crate) async fn handle_polled_batch(
     tracing::trace!("handle_polled_batch: done");
 
     None
-}
-
-async fn deliver(
-    sink: &mut crate::pipeline::router::TableRouter,
-    transform_pipeline: &transform::TransformPipeline,
-    config: &RuntimeLoopConfig,
-    events: impl IntoIterator<Item = rustcdc::core::Event>,
-    dlq: Option<&tokio::sync::Mutex<crate::dlq::DeadLetterQueue>>,
-) -> Result<batch::BatchProcessingStats, crate::error::AppError> {
-    batch::process_batch_events(
-        sink,
-        events,
-        transform_pipeline,
-        config.prepare_parallelism,
-        config.sink_flush_interval_events,
-        config.sink_delivery_queue_capacity,
-        config.sink_send_timeout_ms,
-        config.sink_flush_timeout_ms,
-        dlq,
-    )
-    .await
 }
 
 async fn commit_transactional_barrier_if_needed(

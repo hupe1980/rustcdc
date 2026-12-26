@@ -174,7 +174,6 @@ type = "http"
 url = "https://ingest.example.com/cdc"
 timeout_ms = 5000
 batch_max_events = 100
-batch_max_delay_ms = 250
 max_pending_bytes = 10485760
 max_retries = 5
 batch_retry_time_budget_ms = 60000
@@ -317,7 +316,6 @@ type = "http"
 url = "http://remote-host.example.com/ingest"
 timeout_ms = 5000
 batch_max_events = 100
-batch_max_delay_ms = 250
 max_pending_bytes = 10485760
 max_retries = 3
 batch_retry_time_budget_ms = 30000
@@ -365,7 +363,6 @@ type = "http"
 url = "http://127.0.0.1:8080/ingest"
 timeout_ms = 5000
 batch_max_events = 100
-batch_max_delay_ms = 250
 max_pending_bytes = 10485760
 max_retries = 3
 batch_retry_time_budget_ms = 30000
@@ -1240,7 +1237,6 @@ password = { env = "CDC_TEST_SOURCE_PASSWORD" }
 database = "mydb"
 conn_timeout_secs = 10
 cdc_enabled = true
-prereq_pool_size = 2
 stream_poll_interval_ms = 200
 max_events_per_poll = 1000
 
@@ -1287,7 +1283,6 @@ password = { env = "CDC_TEST_SOURCE_PASSWORD" }
 database = "mydb"
 conn_timeout_secs = 10
 cdc_enabled = true
-prereq_pool_size = 2
 stream_poll_interval_ms = 200
 max_events_per_poll = 1000
 

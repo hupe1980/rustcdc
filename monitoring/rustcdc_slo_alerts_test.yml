@@ -78,23 +78,6 @@ tests:
           - labels: 'ALERTS{alertname="RUSTCDCAdminControlPlaneDown",alertstate="firing",instance="a",job="cdc",severity="critical"}'
             value: 1
 
-  - name: duplicates alert once per sink and clear after a replay
-    interval: 1m
-    input_series:
-      - series: rustcdc_data_duplicates_total{sink="kafka"}
-        values: 0+5x15 75x60
-      - series: rustcdc_data_duplicates_total{sink="kafka",stream="public.orders"}
-        values: 0+5x15 75x60
-    promql_expr_test:
-      - expr: ALERTS{alertname="RUSTCDCDataCorrectnessDegradation",alertstate="firing"}
-        eval_time: 15m
-        exp_samples:
-          - labels: 'ALERTS{alertname="RUSTCDCDataCorrectnessDegradation",alertstate="firing",severity="warning",sink="kafka"}'
-            value: 1
-      - expr: ALERTS{alertname="RUSTCDCDataCorrectnessDegradation",alertstate="firing"}
-        eval_time: 60m
-        exp_samples: []
-
   - name: orphaned files alert when they appear and clear
     interval: 1m
     input_series:

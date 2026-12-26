@@ -31,7 +31,7 @@ docker compose -f demo/compose.yml up --build
 ```
 
 For your own database, install the binary (macOS on Apple Silicon, Linux on x86_64 or arm64), or use
-`ghcr.io/hupe1980/rustcdc-server:0.29.0` (linux/amd64, linux/arm64):
+`ghcr.io/hupe1980/rustcdc-server:0.30.0` (linux/amd64, linux/arm64):
 
 ```bash
 brew install hupe1980/tap/rustcdc

@@ -70,19 +70,6 @@ groups:
             The admin API is refusing requests over its rate limit. Look for a scraper
             that polls too often, or a client guessing tokens in the audit log.
 
-      # `stream=""` is the per-sink total; the per-stream series would add one alert each.
-      - alert: RUSTCDCDataCorrectnessDegradation
-        expr: >
-          increase(rustcdc_data_duplicates_total{stream=""}[10m]) > 0
-          or increase(rustcdc_data_reorders_total{stream=""}[10m]) > 0
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: >
-            The source is redelivering or reordering events. A short burst after a restart
-            is the at-least-once replay; one that persists is not.
-
       - alert: RUSTCDCHttpBatchOldestEventAgeHigh
         expr: rustcdc_sink_http_batch_oldest_event_age_ms > 300000
         for: 5m

@@ -345,7 +345,6 @@ impl Pipeline {
     ) -> Self {
         let mut app_config = config_for(state_dir, output_path);
         app_config.runtime.max_event_bytes = max_event_bytes;
-        app_config.runtime.sink_flush_interval_events = 1;
 
         let built = crate::pipeline::binding::build_router(&app_config)
             .await
@@ -410,7 +409,7 @@ impl Pipeline {
             checkpoint_age_source: state.checkpoint_age_source,
             _running: running,
             signals,
-            loop_config: loop_config_for(&app_config),
+            loop_config: loop_config(),
             recoverable: RecoverableErrorState::new(recovery_policy.initial_backoff_ms),
             recovery_policy,
             sink_metrics,
@@ -422,7 +421,6 @@ impl Pipeline {
                 false,
                 false,
                 16,
-                1024,
             ),
             runtime,
             read_through,
@@ -494,11 +492,8 @@ fn config_for(state_dir: &Path, output_path: &Path) -> AppConfig {
     config
 }
 
-fn loop_config_for(app_config: &AppConfig) -> RuntimeLoopConfig {
+fn loop_config() -> RuntimeLoopConfig {
     RuntimeLoopConfig {
-        prepare_parallelism: app_config.runtime.prepare_parallelism,
-        sink_flush_interval_events: 1,
-        sink_delivery_queue_capacity: app_config.runtime.sink_delivery_queue_capacity,
         sink_send_timeout_ms: 5_000,
         sink_flush_timeout_ms: 5_000,
         recoverable_error_backoff_initial_ms: 1,
@@ -515,7 +510,6 @@ fn loop_config_for(app_config: &AppConfig) -> RuntimeLoopConfig {
         sink_idempotent_delivery_capable: false,
         sink_transactional_checkpoint_barrier_capable: false,
         queue_depth_p95_window_samples: 16,
-        correctness_dedup_window_size: 1024,
     }
 }
 
@@ -731,7 +725,7 @@ async fn a_blocked_batch_neither_reads_a_successor_nor_advances_the_checkpoint()
     p.router = crate::pipeline::router::single(binding);
     let (_trigger, signals) = super::event_loop::ShutdownSignals::for_tests();
     let mut exit = None;
-    let loop_config = loop_config_for(&config_for(dir.path(), &output));
+    let loop_config = loop_config();
     let _peer = tokio::select! {
         _ = super::event_loop::execute_event_loop(
             &mut p.runtime, &mut p.router, &p.transform_pipeline, &p.admin_state,
@@ -768,8 +762,8 @@ async fn file_dlq(dlq_path: &Path) -> tokio::sync::Mutex<crate::dlq::DeadLetterQ
     )
 }
 
-/// A rejection of row one can surface while row two tries to enter a full window.
-/// Only a failure attributable to row two could justify quarantining it.
+/// A rejection of row one surfaces when the batch is flushed, after row two was accepted.
+/// Only a failure attributable to one row could justify quarantining it.
 #[tokio::test]
 async fn a_deferred_kafka_rejection_cannot_quarantine_the_next_row() {
     use krafka::testing::{ApiKey, Control, FakeBroker};
@@ -781,15 +775,13 @@ async fn a_deferred_kafka_rejection_cannot_quarantine_the_next_row() {
     let dlq_path = dir.path().join("dlq.jsonl");
     let mut pipeline = Pipeline::start(dir.path(), &output, 2, 2, &[]).await;
     let config = serde_json::from_value(serde_json::json!({
-        "type":"kafka", "brokers":broker.bootstrap_servers(), "topic":topic,
-        "max_pipelined_sends":1
+        "type":"kafka", "brokers":broker.bootstrap_servers(), "topic":topic
     }))
     .unwrap();
     let binding = crate::sink::build_binding(&config, &crate::sink::SinkBuildContext::new(1 << 20))
         .await
         .unwrap();
     pipeline.router = crate::pipeline::router::single(binding);
-    pipeline.loop_config.sink_flush_interval_events = 2;
     broker.on_once(ApiKey::Produce, |_| {
         Control::Error(krafka::error::ErrorCode::InvalidRecord)
     });
@@ -1279,7 +1271,7 @@ async fn the_server_parks_rather_than_exits_on_a_lost_slot() {
         &pipeline.checkpoint_age_source,
         &pipeline.sink_metrics,
         None,
-        loop_config_for(&config_for(dir.path(), &output)),
+        loop_config(),
         signals,
     );
     let (outcome, released) = returns_only_when_released(parked, |released| async move {
@@ -1328,7 +1320,6 @@ async fn a_lost_slot_at_startup_parks() {
         false,
         false,
         16,
-        1024,
     );
 
     let parked = crate::commands::run::start_or_park(

@@ -314,7 +314,7 @@ fn the_config_loader_rejects_rather_than_panics() {
         "brokers = \"\"\n",
         "max_event_bytes = -1\n",
         "max_event_bytes = 99999999999999999999\n",
-        "linger_ms = 1e400\n",
+        "batch_size = 1e400\n",
         "password = \"literal\"\n",
         "url = \"postgres://a:b@c/d\"\n",
         "[[",

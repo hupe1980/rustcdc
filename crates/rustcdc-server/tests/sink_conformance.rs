@@ -298,7 +298,6 @@ async fn memory_sink_adapter_full_conformance_suite() {
 #[tokio::test]
 async fn sink_adapter_optional_methods_are_correctly_implemented() {
     use rustcdc::sink::{SinkAdapter, SinkDeliveryGuarantee};
-    use std::time::Duration;
 
     // FileJsonlSink: queue_depth (via trait) and delivery_guarantee.
     let dir = tempdir().expect("tempdir");
@@ -335,13 +334,4 @@ async fn sink_adapter_optional_methods_are_correctly_implemented() {
         stdout_sink.delivery_guarantee(),
         SinkDeliveryGuarantee::AtLeastOnce
     );
-
-    // Verify flush_tick_interval via SinkAdapter trait on FileJsonlSink (should be None).
-    assert_eq!(
-        <FileJsonlSink as SinkAdapter>::flush_tick_interval(&sink),
-        None,
-        "FileJsonlSink has no tick-based flush interval"
-    );
-    // Verify duration is positive (sanity check via inherent batch_max_delay field test below).
-    let _ = Duration::from_millis(250); // stand-in; real HttpSink tested in unit tests
 }

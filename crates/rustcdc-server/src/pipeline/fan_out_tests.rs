@@ -75,18 +75,9 @@ impl Run {
             .await
             .expect("dlq")
             .map(tokio::sync::Mutex::new);
-        let stats = process_batch_events(
-            &mut router,
-            events,
-            &pipeline,
-            1,
-            100,
-            16,
-            5_000,
-            5_000,
-            dlq.as_ref(),
-        )
-        .await?;
+        let stats =
+            process_batch_events(&mut router, &events, &pipeline, 5_000, 5_000, dlq.as_ref())
+                .await?;
         Ok(stats.prepare.dlq_events_total + stats.delivery.dlq_events_total)
     }
 }
@@ -366,11 +357,8 @@ path = "{domain}"
     let pipeline = TransformPipeline::for_run(&run.config, built.child_chains).expect("pipeline");
     process_batch_events(
         &mut router,
-        vec![event("users", "0/1", json!({"id": 1, "email": "a@b.c"}))],
+        &[event("users", "0/1", json!({"id": 1, "email": "a@b.c"}))],
         &pipeline,
-        1,
-        100,
-        16,
         5_000,
         5_000,
         None,
@@ -512,14 +500,11 @@ url = "https://lineage.example.com"
     );
     let stats = process_batch_events(
         &mut router,
-        vec![
+        &[
             event("orders", "0/1", json!({"id": 1})),
             event("customers", "0/2", json!({"id": 2})),
         ],
         &pipeline,
-        1,
-        100,
-        16,
         5_000,
         5_000,
         None,

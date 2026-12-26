@@ -803,7 +803,6 @@ are not MySQL GTID sets. Verify binlog continuity before switching servers.
 | `table_exclude_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to leave out |
 | `transport` | `TransportConfig` | TLS | |
 | `conn_timeout_secs` | `u64` | 30 | 1–300 |
-| `prereq_pool_size` | `usize` | 4 | Connections for prerequisite checks, 1–64 |
 | `stream_poll_interval_ms` | `u64` | 5 000 | 1–60 000. Bounds the latency, see below |
 | `max_events_per_poll` | `usize` | 10 000 | 1–100 000, per **capture instance** |
 

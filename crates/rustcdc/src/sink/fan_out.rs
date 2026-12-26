@@ -368,14 +368,6 @@ impl SinkAdapter for FanOutSinkAdapter {
         if any { Some(total) } else { None }
     }
 
-    /// Minimum flush tick interval across all children.
-    fn flush_tick_interval(&self) -> Option<std::time::Duration> {
-        self.sinks
-            .iter()
-            .filter_map(|s| s.flush_tick_interval())
-            .min()
-    }
-
     // ── Batches ───────────────────────────────────────────────────────────────
 
     /// Tell every child **concurrently**: a retry re-sends to all of them, not only to the
@@ -741,6 +733,9 @@ mod tests {
         fn end_batch(&mut self) {
             self.0.lock().expect("lock").push("end_batch");
         }
+        fn reshapes_events(&self) -> bool {
+            true
+        }
         async fn begin_checkpoint_barrier(&mut self) -> crate::core::Result<()> {
             self.log("begin_checkpoint_barrier").await
         }
@@ -764,9 +759,6 @@ mod tests {
         }
         fn queue_depth(&self) -> Option<usize> {
             Some(7)
-        }
-        fn flush_tick_interval(&self) -> Option<std::time::Duration> {
-            Some(std::time::Duration::from_secs(7))
         }
         fn delivery_metrics(&self) -> Option<crate::sink::SinkDeliveryMetrics> {
             Some(crate::sink::SinkDeliveryMetrics {
@@ -807,17 +799,13 @@ mod tests {
                     .boxed(),
             };
             assert_eq!(sink.queue_depth(), Some(7), "{wrapper}");
-            assert_eq!(
-                sink.flush_tick_interval(),
-                Some(std::time::Duration::from_secs(7)),
-                "{wrapper}"
-            );
             assert_eq!(sink.delivery_metrics().expect(wrapper).events_sent, 7);
             assert_eq!(
                 sink.delivery_guarantee(),
                 crate::sink::SinkDeliveryGuarantee::EffectivelyOnce
             );
             assert!(sink.idempotent_delivery_capable(), "{wrapper}");
+            assert!(sink.reshapes_events(), "{wrapper}");
             assert!(sink.transactional_checkpoint_barrier_capable(), "{wrapper}");
 
             sink.preflight_check().await.expect("hook");

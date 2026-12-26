@@ -9,6 +9,7 @@ use rustcdc::{
     MaskHashConfig, MaskHashTransform, MaskRule, Operation, Result, fingerprint_event_stable,
 };
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -646,13 +647,30 @@ impl TransformPipeline {
         }
     }
 
-    pub async fn apply(&self, event: Event) -> Result<Option<Event>> {
-        let Some(event) = self.rules.apply(event)? else {
-            return Ok(None);
+    /// How many events are worth transforming at once: one per WASM instance. The native
+    /// rules never wait, so more than one would only add bookkeeping.
+    pub(crate) fn concurrency(&self) -> usize {
+        match &self.runtime {
+            TransformRuntime::Native => 1,
+            TransformRuntime::Wasm(runtime) => runtime.metrics().instance_pool_size.max(1),
+        }
+    }
+
+    /// Transform `arrived`, which stays the caller's: a retry of the batch starts from it, and
+    /// a dead letter names it. Copied only when something may change it.
+    pub async fn apply<'e>(&self, arrived: &'e Event) -> Result<Option<Cow<'e, Event>>> {
+        let event = if self.rules.is_empty() {
+            Cow::Borrowed(arrived)
+        } else {
+            match self.rules.apply(arrived.clone())? {
+                Some(event) => Cow::Owned(event),
+                None => return Ok(None),
+            }
         };
         let TransformRuntime::Wasm(runtime) = &self.runtime else {
             return Ok(Some(event));
         };
+        let event = event.into_owned();
         let key = KeyGuard::capture(&event);
         // A guest call occupies its thread, and the prepare stage polls every event from one
         // task: only a task per call lets the pool's instances run at the same time.
@@ -676,7 +694,7 @@ impl TransformPipeline {
                 // column names can see; and whatever shape it returns is its own claim,
                 // not one a connector made.
                 transformed.shape = None;
-                Ok(Some(transformed))
+                Ok(Some(Cow::Owned(transformed)))
             }
             TransformResult::Filtered => Ok(None),
         }
@@ -1822,11 +1840,7 @@ mod tests {
 
         let pipeline = TransformPipeline::from_config(runtime_cfg, Vec::new()).expect("pipeline");
         let event = sample_event();
-        let transformed = pipeline
-            .apply(event.clone())
-            .await
-            .expect("apply")
-            .expect("kept");
+        let transformed = pipeline.apply(&event).await.expect("apply").expect("kept");
 
         assert_eq!(transformed.table, event.table);
         assert_eq!(transformed.after, event.after);
@@ -1864,10 +1878,11 @@ mod tests {
         }];
         TransformPipeline::from_config(TransformRuntimeConfig::default(), rules)
             .expect("pipeline")
-            .apply(event)
+            .apply(&event)
             .await
             .expect("apply")
             .expect("kept")
+            .into_owned()
     }
 
     /// With nothing to apply the event leaves exactly as it came, shape included.
@@ -1876,12 +1891,13 @@ mod tests {
         let event = shaped_nested_event();
         let out = TransformPipeline::from_config(TransformRuntimeConfig::default(), Vec::new())
             .expect("pipeline")
-            .apply(event.clone())
+            .apply(&event)
             .await
             .expect("apply")
             .expect("kept");
         assert!(out.shape.is_some());
-        assert_eq!(out, event);
+        assert_eq!(*out, event);
+        assert!(matches!(out, Cow::Borrowed(_)), "nothing to copy it for");
     }
 
     #[tokio::test]
@@ -1929,11 +1945,7 @@ mod tests {
         };
         let pipeline = TransformPipeline::from_config(runtime_cfg, Vec::new()).expect("pipeline");
         let event = shaped_nested_event();
-        let transformed = pipeline
-            .apply(event.clone())
-            .await
-            .expect("apply")
-            .expect("kept");
+        let transformed = pipeline.apply(&event).await.expect("apply").expect("kept");
         assert_eq!(
             transformed.after, event.after,
             "the module passed the row through"
@@ -1975,7 +1987,8 @@ mod tests {
         };
 
         let pipeline = TransformPipeline::from_config(runtime_cfg, Vec::new()).expect("pipeline");
-        let dropped = pipeline.apply(sample_event()).await.expect("apply");
+        let arrived = sample_event();
+        let dropped = pipeline.apply(&arrived).await.expect("apply");
 
         assert!(dropped.is_none());
     }
@@ -2032,7 +2045,7 @@ mod tests {
             let mut event = sample_event();
             event.ts += i;
             let transformed = pipeline
-                .apply(event.clone())
+                .apply(&event)
                 .await
                 .expect("apply")
                 .expect("kept event");
@@ -2093,7 +2106,7 @@ mod tests {
             let mut event = sample_event();
             event.ts += i;
             let transformed = pipeline
-                .apply(event.clone())
+                .apply(&event)
                 .await
                 .expect("apply")
                 .expect("kept event");

@@ -220,7 +220,6 @@ dir = "{state}"
 
 [runtime]
 max_poll_wait_ms = 100
-sink_flush_interval_events = 1
 
 [admin]
 enabled = false

@@ -5,12 +5,9 @@ use std::path::Path;
 
 use crate::core::{Error, Result, SecretString, TransportConfig};
 
-use super::{
-    DEFAULT_POOL_SIZE, DEFAULT_STREAM_POLL_INTERVAL_MS, MAX_EVENTS_PER_POLL, SqlServerSourceConfig,
-};
+use super::{DEFAULT_STREAM_POLL_INTERVAL_MS, MAX_EVENTS_PER_POLL, SqlServerSourceConfig};
 
 const MAX_CONN_TIMEOUT_SECS: u64 = 300;
-const MAX_PREREQ_POOL_SIZE: usize = 64;
 const MAX_STREAM_POLL_INTERVAL_MS: u64 = 60_000;
 const MAX_MAX_EVENTS_PER_POLL: usize = 100_000;
 
@@ -26,7 +23,6 @@ impl fmt::Debug for SqlServerSourceConfig {
             .field("instance_name", &self.instance_name)
             .field("conn_timeout_secs", &self.conn_timeout_secs)
             .field("cdc_enabled", &self.cdc_enabled)
-            .field("prereq_pool_size", &self.prereq_pool_size)
             .field("stream_poll_interval_ms", &self.stream_poll_interval_ms)
             .field("max_events_per_poll", &self.max_events_per_poll);
         debug.field("transport", &self.transport);
@@ -46,7 +42,6 @@ impl Default for SqlServerSourceConfig {
             transport: TransportConfig::default(),
             conn_timeout_secs: Self::default_conn_timeout_secs(),
             cdc_enabled: Self::default_cdc_enabled(),
-            prereq_pool_size: Self::default_prereq_pool_size(),
             stream_poll_interval_ms: Self::default_stream_poll_interval_ms(),
             max_events_per_poll: Self::default_max_events_per_poll(),
             table_include_list: Vec::new(),
@@ -76,11 +71,6 @@ impl SqlServerSourceConfig {
     /// Default for `cdc_enabled`: require CDC on the database.
     pub const fn default_cdc_enabled() -> bool {
         true
-    }
-
-    /// Default size of the prerequisite-check connection pool.
-    pub const fn default_prereq_pool_size() -> usize {
-        DEFAULT_POOL_SIZE
     }
 
     /// Default stream poll interval.
@@ -147,16 +137,6 @@ impl SqlServerSourceConfig {
         if self.conn_timeout_secs > MAX_CONN_TIMEOUT_SECS {
             return Err(Error::ConfigError(format!(
                 "sqlserver conn_timeout_secs must be less than or equal to {MAX_CONN_TIMEOUT_SECS}"
-            )));
-        }
-        if self.prereq_pool_size == 0 {
-            return Err(Error::ConfigError(
-                "sqlserver prereq_pool_size must be greater than zero".into(),
-            ));
-        }
-        if self.prereq_pool_size > MAX_PREREQ_POOL_SIZE {
-            return Err(Error::ConfigError(format!(
-                "sqlserver prereq_pool_size must be less than or equal to {MAX_PREREQ_POOL_SIZE}"
             )));
         }
         if self.stream_poll_interval_ms == 0 {

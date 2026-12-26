@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use async_trait::async_trait;
 
 use crate::core::{Error, Result};
@@ -75,24 +73,11 @@ pub(super) trait SqlServerPrereqProbe: Send + Sync {
     async fn probe(&self, config: &SqlServerSourceConfig) -> Result<SqlServerDatabaseStatus>;
 }
 
-pub(super) struct LiveSqlServerPrereqProbe {
-    connection_slots: Arc<tokio::sync::Semaphore>,
-}
-
-impl LiveSqlServerPrereqProbe {
-    pub(super) fn new(pool_size: usize) -> Self {
-        Self {
-            connection_slots: Arc::new(tokio::sync::Semaphore::new(pool_size.max(1))),
-        }
-    }
-}
+pub(super) struct LiveSqlServerPrereqProbe;
 
 #[async_trait]
 impl SqlServerPrereqProbe for LiveSqlServerPrereqProbe {
     async fn probe(&self, config: &SqlServerSourceConfig) -> Result<SqlServerDatabaseStatus> {
-        let _permit = self.connection_slots.acquire().await.map_err(|_| {
-            Error::StateError("sqlserver connection pool semaphore was closed".into())
-        })?;
         let mut client = query::connect_client(config).await?;
 
         database_status(&mut client).await

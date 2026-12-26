@@ -87,6 +87,14 @@ fn cfg() -> IcebergSinkConfig {
     }
 }
 
+/// Two rows a commit.
+fn small_flushes() -> IcebergSinkConfig {
+    IcebergSinkConfig {
+        max_pending_events: 2,
+        ..cfg()
+    }
+}
+
 fn typed_cfg() -> IcebergSinkConfig {
     IcebergSinkConfig {
         max_commit_retries: 10,
@@ -235,7 +243,6 @@ impl FlakyCatalog {
 async fn deliver(
     router: &mut crate::pipeline::router::TableRouter,
     events: &[Event],
-    flush_interval: usize,
     flush_timeout_ms: u64,
 ) -> Result<(), crate::error::AppError> {
     let transforms =
@@ -243,11 +250,8 @@ async fn deliver(
             .expect("pipeline");
     crate::runtime::batch::process_batch_events(
         router,
-        events.to_vec(),
+        events,
         &transforms,
-        1,
-        flush_interval,
-        16,
         5_000,
         flush_timeout_ms,
         None,
@@ -291,7 +295,7 @@ fn users(ids: std::ops::RangeInclusive<i64>) -> Vec<Event> {
     stream(ids)
 }
 
-/// The first flush of the batch committed, the second's outcome is unknown and it did not
+/// `max_pending_events` split the batch. The first flush committed, the second's outcome is unknown and it did not
 /// land; the run loop re-sends the whole batch. Nothing lands twice, and the marker
 /// counts the events the source has, so the replay after a crash loses none.
 #[tokio::test]
@@ -301,20 +305,20 @@ async fn a_retried_batch_of_several_flushes_lands_once_and_a_replay_loses_nothin
     flaky.pass_first = AtomicU32::new(1);
     flaky.lost = AtomicU32::new(1);
     let catalog: Arc<dyn Catalog> = Arc::new(flaky);
-    let mut pipeline = router(&catalog, &cfg()).await;
+    let mut pipeline = router(&catalog, &small_flushes()).await;
 
-    let error = deliver(&mut pipeline, &users(1..=4), 2, 5_000)
+    let error = deliver(&mut pipeline, &users(1..=4), 5_000)
         .await
         .expect_err("the second flush fails");
     assert!(error.is_recoverable(), "{error}");
-    deliver(&mut pipeline, &users(1..=4), 2, 5_000)
+    deliver(&mut pipeline, &users(1..=4), 5_000)
         .await
         .expect("retry");
     assert_eq!(logged(catalog.as_ref()).await, offsets(1..=4));
 
     // Killed before the checkpoint moved.
-    let mut restarted = router(&catalog, &cfg()).await;
-    deliver(&mut restarted, &users(1..=6), 2, 5_000)
+    let mut restarted = router(&catalog, &small_flushes()).await;
+    deliver(&mut restarted, &users(1..=6), 5_000)
         .await
         .expect("replay");
     assert_eq!(logged(catalog.as_ref()).await, offsets(1..=6));
@@ -334,22 +338,22 @@ async fn a_commit_cancelled_by_the_flush_timeout_lands_once() {
             _ => flaky.late = AtomicU32::new(1),
         }
         let catalog: Arc<dyn Catalog> = Arc::new(flaky);
-        let mut pipeline = router(&catalog, &cfg()).await;
+        let mut pipeline = router(&catalog, &small_flushes()).await;
 
-        let error = deliver(&mut pipeline, &users(1..=4), 2, 1_000)
+        let error = deliver(&mut pipeline, &users(1..=4), 1_000)
             .await
             .expect_err("the second flush is cancelled");
         assert!(error.is_recoverable(), "{case}: {error}");
         // A commit that lands during the retry costs another retry, never a row.
         let mut attempts = 0;
-        while let Err(error) = deliver(&mut pipeline, &users(1..=4), 2, 5_000).await {
+        while let Err(error) = deliver(&mut pipeline, &users(1..=4), 5_000).await {
             attempts += 1;
             assert!(error.is_recoverable() && attempts < 3, "{case}: {error}");
         }
         assert_eq!(logged(catalog.as_ref()).await, offsets(1..=4), "{case}");
 
-        let mut restarted = router(&catalog, &cfg()).await;
-        deliver(&mut restarted, &users(1..=6), 2, 5_000)
+        let mut restarted = router(&catalog, &small_flushes()).await;
+        deliver(&mut restarted, &users(1..=6), 5_000)
             .await
             .expect("replay");
         assert_eq!(logged(catalog.as_ref()).await, offsets(1..=6), "{case}");
@@ -372,12 +376,10 @@ async fn a_flush_of_two_tables_cancelled_between_them_lands_each_row_once() {
         ordered(user(2), 4),
     ];
 
-    deliver(&mut pipeline, &batch, 100, 1_000)
+    deliver(&mut pipeline, &batch, 1_000)
         .await
         .expect_err("cancelled");
-    deliver(&mut pipeline, &batch, 100, 5_000)
-        .await
-        .expect("retry");
+    deliver(&mut pipeline, &batch, 5_000).await.expect("retry");
     assert_eq!(rows_in(catalog.as_ref(), "public_orders").await, 2);
     assert_eq!(rows_in(catalog.as_ref(), "public_users").await, 2);
 }
@@ -419,10 +421,10 @@ async fn a_batch_retried_for_another_childs_failure_lands_once() {
         metrics: Default::default(),
     };
     let mut pipeline = crate::pipeline::router::single(binding);
-    deliver(&mut pipeline, &users(1..=3), 1, 5_000)
+    deliver(&mut pipeline, &users(1..=3), 5_000)
         .await
         .expect_err("the other child fails");
-    deliver(&mut pipeline, &users(1..=3), 1, 5_000)
+    deliver(&mut pipeline, &users(1..=3), 5_000)
         .await
         .expect("retry");
     assert_eq!(logged(catalog.as_ref()).await, offsets(1..=3));
@@ -432,12 +434,12 @@ async fn a_batch_retried_for_another_childs_failure_lands_once() {
 /// is sent the batch again.
 #[tokio::test]
 async fn a_batch_retried_for_another_routes_failure_lands_once() {
-    for flush_interval in [1, 100] {
+    for cfg in [small_flushes(), cfg()] {
         let dir = tempfile::tempdir().expect("tempdir");
         let catalog = catalog(dir.path()).await;
         let mut pipeline = crate::pipeline::router::TableRouter::builder("test")
             .default(rustcdc::sink::BoxedSink::new(
-                open_typed(&catalog, &cfg()).await,
+                open_typed(&catalog, &cfg).await,
             ))
             .route(
                 "public.audit",
@@ -448,16 +450,15 @@ async fn a_batch_retried_for_another_routes_failure_lands_once() {
         batch.push(event(9, "audit", 1));
         batch.push(event(3, "users", 1));
 
-        deliver(&mut pipeline, &batch, flush_interval, 5_000)
+        deliver(&mut pipeline, &batch, 5_000)
             .await
             .expect_err("the audit route fails");
-        deliver(&mut pipeline, &batch, flush_interval, 5_000)
-            .await
-            .expect("retry");
+        deliver(&mut pipeline, &batch, 5_000).await.expect("retry");
         assert_eq!(
             logged(catalog.as_ref()).await,
             offsets(1..=3),
-            "flush interval {flush_interval}"
+            "{} rows a commit",
+            cfg.max_pending_events
         );
     }
 }
@@ -472,12 +473,12 @@ async fn an_unreachable_catalog_is_retried_and_loses_nothing() {
     flaky.unreachable.store(2, Ordering::SeqCst);
 
     for _ in 0..2 {
-        let error = deliver(&mut pipeline, &users(1..=2), 100, 5_000)
+        let error = deliver(&mut pipeline, &users(1..=2), 5_000)
             .await
             .expect_err("unreachable");
         assert!(error.is_recoverable(), "{error}");
     }
-    deliver(&mut pipeline, &users(1..=2), 100, 5_000)
+    deliver(&mut pipeline, &users(1..=2), 5_000)
         .await
         .expect("reachable again");
     assert_eq!(logged(catalog.as_ref()).await, offsets(1..=2));

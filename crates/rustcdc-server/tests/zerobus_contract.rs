@@ -198,7 +198,6 @@ fn sink_config(addr: SocketAddr) -> rustcdc_server::config::schema::SinkConfig {
         "table": "main.cdc.events",
         "auth": { "type": "no_auth" },
         "ack_timeout_ms": 5000,
-        "flush_interval_ms": 1000,
     }))
     .expect("zerobus sink config")
 }

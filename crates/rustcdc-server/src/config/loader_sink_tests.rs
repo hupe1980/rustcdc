@@ -68,9 +68,9 @@ dir = "{}"
 }
 
 #[test]
-fn kafka_batches_default_to_256_kib_and_respect_an_explicit_cap() {
+fn kafka_batches_default_below_the_broker_limit_and_respect_an_explicit_cap() {
     let dir = tempfile::tempdir().unwrap();
-    for (setting, expected) in [("", 256 * 1024), ("batch_size = 16384", 16384)] {
+    for (setting, expected) in [("", 1_000_000), ("batch_size = 16384", 16384)] {
         let path = topic_fixture(
             dir.path(),
             &format!(
@@ -88,8 +88,6 @@ topic = "cdc.events"
             panic!("expected Kafka");
         };
         assert_eq!(kafka.batch_size, expected);
-        assert_eq!(kafka.linger_ms, 0);
-        assert_eq!(kafka.max_pipelined_sends, 128);
     }
 }
 

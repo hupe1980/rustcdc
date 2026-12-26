@@ -216,7 +216,6 @@ database = "mydb"
 
 cdc_enabled             = true     # verify database-level CDC at connect time
 conn_timeout_secs       = 30       # 1-300
-prereq_pool_size        = 4        # 1-64; connections for prerequisite checks
 stream_poll_interval_ms = 5000     # 1-60000; bounds latency, lower it for fresher data
 max_events_per_poll     = 10000    # 1-100000, per capture instance
 
@@ -284,8 +283,7 @@ X-Tenant-Id = "acme"
 | `codec` | `json` | See [Codecs](#codecs-sink-codec) |
 | `ca_cert_file` | none | PEM file with a private CA, trusted beside the public ones. Read at startup |
 | `timeout_ms` | `5000` | Timeout of one request |
-| `batch_max_events` | `256` | Maximum events per request |
-| `batch_max_delay_ms` | `250` | Maximum wait before a partial batch is sent |
+| `batch_max_events` | `256` | Maximum events per request. The rest of a pipeline batch is sent when it ends |
 | `max_pending_bytes` | `67108864` (64 MiB) | Buffered bytes that force a flush. A single larger event is [quarantined](#what-gets-quarantined) |
 | `max_retries` | `5` | Retries after `429`, `5xx`, a timeout or a connection error |
 | `backoff_initial_ms` / `backoff_max_ms` / `backoff_multiplier` | `200` / `5000` / `2.0` | Exponential backoff, spread by ±20 %. A longer `Retry-After` is honoured |
@@ -371,9 +369,7 @@ password  = { env = "CONFLUENT_API_SECRET" }
 | `transaction_timeout_ms` | `60000` | Transaction timeout in `transactional` mode |
 | `compression` | `"none"` | `none` \| `gzip` \| `snappy` \| `lz4` \| `zstd` |
 | `compression_level` | codec default | Gzip `0`-`9`, Zstd `1`-`22`. Rejected for a codec without levels |
-| `batch_size` | `262144` | Batch target per partition, 1-33,554,432 bytes. Larger batches save requests in bursts and use more memory; broker and topic limits still apply. [Compare sizes](@/docs/performance.md#trying-a-setting) |
-| `linger_ms` | `0` | How long a partial batch waits for more records |
-| `max_pipelined_sends` | `128` | Records awaiting confirmation, 1-100,000. A delete and its tombstone use one slot each. It bounds records, not bytes |
+| `batch_size` | `1000000` | The most a produce batch holds per partition, 1-33,554,432 bytes. Every pipeline batch ends with a flush, so nothing waits for a batch to fill. Keep it below the topic's `max.message.bytes`: a larger batch is split and sent again |
 | `tombstones_on_delete` | `true` | See [Delete tombstones](#delete-tombstones) |
 | `record_headers` | `"cdc"` | `cdc` \| `none`. See [Record headers](#record-headers) |
 | `ack_timeout_ms` | `1000` | Producer request timeout. The connect timeout follows it, capped at 10 s |
@@ -1005,7 +1001,7 @@ passphrase  = { env = "SNOWFLAKE_KEY_PASSPHRASE" }   # only for an encrypted key
 | `database` / `schema` / `pipe` | required | The pipe the channel is opened on |
 | `auth` | required | See [Authentication](#authentication) |
 | `channel` | `"rustcdc"` | One ordered stream. Give each pipeline its own: two writers on one channel fence each other in a loop |
-| `batch_max_rows` / `batch_max_bytes` / `batch_max_delay_ms` | `10000` / `3145728` / `1000` | Flush when any is reached. The API's request limit is 4 MiB |
+| `batch_max_rows` / `batch_max_bytes` | `10000` / `3145728` | Most rows and bytes in one append. The API's request limit is 4 MiB |
 | `commit_timeout_ms` | `45000` | How long a flush waits for the commit. At least 5 s below `runtime.sink_flush_timeout_ms` |
 | `commit_poll_ms` | `250` | Interval between commit checks |
 | `request_timeout_ms` / `max_retries` | `30000` / `5` | HTTP timeout, and retries of a retryable append failure |
@@ -1116,7 +1112,6 @@ client_secret = { env = "DATABRICKS_CLIENT_SECRET" }
 | `auth` | required | `oauth` (service principal). `no_auth` is accepted only for a loopback endpoint |
 | `ack_timeout_ms` | `45000` | How long a flush waits for durability. At least 5 s below `runtime.sink_flush_timeout_ms` |
 | `max_inflight_records` | `10000` | Records in flight before back-pressure |
-| `flush_interval_ms` | `1000` | Flush after this long |
 | `recovery_enabled` | `true` | Re-establish a dropped stream and re-send unacknowledged records |
 
 **At least once.** After a crash the sink cannot ask what was committed, so a replayed batch is
@@ -1494,9 +1489,11 @@ queue_url        = "https://sqs.eu-central-1.amazonaws.com/123456789012/cdc-dlq"
 | `sqs` | `region` | inferred from the URL |
 | `sqs` | `message_group_id` | `"rustcdc-dlq"`. FIFO queues only |
 
-SQS uses the standard AWS credential chain. A record over its 256 KiB limit is kept without the
-payload and marked `payload_truncated: true`; use `file` or `kafka` when the payload matters. A
-failed dead-letter write stops the pipeline.
+SQS uses the standard AWS credential chain. It needs `sqs:SendMessage`,
+and `sqs:GetQueueAttributes` to read the queue's `MaximumMessageSize` (at most 1 MiB); without the
+second permission the limit is 256 KiB. A larger record is written without its row and marked
+`payload_truncated: true`; use `file` or `kafka` when the row matters. A failed dead-letter write
+stops the pipeline.
 
 > **Quarantined records contain row data.** A `"stage": "sink"` record is a copy of the event after
 > the transforms, so masking applies, but the target needs the same access control and retention as
@@ -1562,13 +1559,12 @@ Every field is optional. This block shows the defaults most deployments touch:
 
 ```toml
 [runtime]
-max_buffer_size            = 1000
-sink_flush_interval_events = 100
-max_poll_wait_ms           = 100
-checkpoint_interval_ms     = 1000
-sink_flush_timeout_ms      = 60000
-max_event_bytes            = 1048576
-transform_error_policy     = "halt"
+max_buffer_size        = 1000
+max_poll_wait_ms       = 100
+checkpoint_interval_ms = 1000
+sink_flush_timeout_ms  = 60000
+max_event_bytes        = 1048576
+transform_error_policy = "halt"
 
 [runtime.source_connection_retry]
 enabled          = true
@@ -1584,14 +1580,11 @@ ttl_ms   = 0
 
 | Field | Default | Description |
 |---|---|---|
-| `max_buffer_size` | `1000` | Events held in memory. Back-pressure starts here. `sink_flush_interval_events`, `sink_delivery_queue_capacity` and `prepare_parallelism` must be between 1 and this value |
-| `sink_flush_interval_events` | `100` | Flush after this many events |
+| `max_buffer_size` | `1000` | Events held in memory, and the most one batch holds. Back-pressure starts here. Each batch is one flush to the sink |
 | `max_poll_wait_ms` | `100` | Longest source poll before a partial batch is flushed |
 | `health_stall_threshold_ms` | 6 × `max_poll_wait_ms`, at least 30 s | How long the poll loop may be silent before the pipeline reports `stalled`. See [below](#when-to-set-health-stall-threshold-ms) |
 | `checkpoint_interval_ms` | `1000` | How long a delivered position may wait before it is written. A crash replays at most this much and loses nothing. `0` writes per batch, the only value `effectively_once` accepts |
 | `checkpoint_max_events` | `100000` | Write the position after this many events, whatever the interval |
-| `prepare_parallelism` | `8` | Concurrent event preparations per batch. See [below](#when-prepare-parallelism-actually-helps) |
-| `sink_delivery_queue_capacity` | `128` | Prepared events waiting for the sink |
 | `sink_send_timeout_ms` | `15000` | Timeout per sink request; at most `sink_flush_timeout_ms` |
 | `sink_flush_timeout_ms` | `60000` | Timeout per batch flush. Give Kubernetes `terminationGracePeriodSeconds` more |
 | `sink_close_timeout_ms` | `30000` | Timeout for closing the sink at shutdown. `0` waits indefinitely |
@@ -1602,7 +1595,6 @@ ttl_ms   = 0
 | `validate_events` | `true` | Check every event envelope for contradictions before a sink acts on it |
 | `row_shape` | `"inline"` | `inline` puts the [row's shape](@/docs/schema-evolution.md#every-row-carries-its-shape) in every event. `id` sends only its `id`, `schema` and `table`; resolve it with `GET /schemas/{id}`, which knows only shapes delivered since this process started. Refused with an Iceberg `table_per_source` sink |
 | `schema_history_max_versions_per_table` | `0` | Schema versions kept per table. `0` keeps all |
-| `correctness_dedup_window_size` | `50000` | Fingerprints used for the duplicate and reorder metrics |
 
 | `[runtime.idempotency]` | Default | Description |
 |---|---|---|
@@ -1638,13 +1630,6 @@ gives a six-minute threshold. Raise it when a slow source makes a working pipeli
 max_poll_wait_ms          = 60000
 health_stall_threshold_ms = 90000
 ```
-
-### When `prepare_parallelism` actually helps
-
-It helps only when preparation waits on asynchronous work, such as a pooled WASM instance; then
-raise `instance_pool_size` with it. It adds no CPU workers, and Kafka encoding and sending run in
-the ordered delivery loop. Compare prepare, send and flush timings first. If Kafka dominates,
-[compare producer settings](@/docs/performance.md#trying-a-setting).
 
 ## 6b. Snapshots
 

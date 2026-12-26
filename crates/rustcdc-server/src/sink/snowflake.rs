@@ -888,10 +888,6 @@ impl SnowflakeSink {
         Ok(())
     }
 
-    pub(crate) fn flush_tick_interval(&self) -> Duration {
-        Duration::from_millis(self.config.batch_max_delay_ms)
-    }
-
     pub(crate) fn pending_rows(&self) -> usize {
         self.pending_rows
     }
@@ -1040,7 +1036,6 @@ pub(crate) mod test_support {
             channel: "rustcdc".to_string(),
             batch_max_rows: 10_000,
             batch_max_bytes: 3 * 1024 * 1024,
-            batch_max_delay_ms: 1_000,
             commit_timeout_ms: 5_000,
             commit_poll_ms: 10,
             request_timeout_ms: 5_000,

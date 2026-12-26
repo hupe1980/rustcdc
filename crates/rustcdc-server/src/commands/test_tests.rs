@@ -459,11 +459,8 @@ path = "{rest}"
             .expect("pipeline");
     crate::runtime::batch::process_batch_events(
         &mut router,
-        events.clone(),
+        &events,
         &pipeline,
-        1,
-        100,
-        16,
         5_000,
         5_000,
         None,

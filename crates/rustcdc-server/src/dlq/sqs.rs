@@ -3,44 +3,40 @@
 //! See [`DlqTarget::Sqs`](crate::config::dlq::DlqTarget::Sqs) for why SQS is the right shape
 //! for a dead-letter queue and the wrong shape for a sink.
 //!
-//! # The one hard trade: 256 KB
+//! # Size limit
 //!
-//! SQS refuses a message body above 256 KiB, and "too large for the sink" is one of the
-//! commonest reasons an event is quarantined in the first place — so this limit will be met
-//! by exactly the records that most need to be recorded.
-//!
-//! Refusing the write is not the answer. A DLQ write failure is fatal by design (continuing
-//! would advance the checkpoint past an event that was neither delivered nor recorded), so
-//! refusing would turn one oversized event into a permanent crash loop — the failure the
-//! dead-letter queue exists to prevent.
-//!
-//! So an oversized record has its **payload** truncated while every field an operator acts
-//! on is kept: the source offset, the table, the sink, the error and the original size. The
-//! source offset is what makes a manual replay possible, and it is the field that matters;
-//! the payload is a convenience copy of a row that still exists upstream. The record says
-//! so explicitly — `payload_truncated: true` — and the truncation is logged at WARN and
-//! counted, because a silent truncation would be exactly the kind of quiet loss this whole
-//! subsystem is built to refuse.
+//! A queue refuses a body above its `MaximumMessageSize`, and "too large for the sink" is a common
+//! reason to be quarantined. A dead-letter write that fails stops the pipeline, so refusing the
+//! record would repeat the same crash forever. An oversized record is written without its row
+//! instead: it keeps the source offset, says `payload_truncated: true`, and is logged at WARN.
 
 use aws_sdk_sqs::Client;
 
-use crate::config::dlq::{SQS_MAX_MESSAGE_BYTES, SqsDlqConfig};
+use crate::config::dlq::SqsDlqConfig;
 use crate::dlq::DeadLetterRecord;
 use crate::error::AppError;
+
+/// The smallest default a queue was ever created with, for a role that may not read the queue's
+/// own setting. Too low drops a payload; too high stops the pipeline.
+const FALLBACK_MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
 pub struct SqsDlq {
     client: Client,
     queue_url: String,
     /// FIFO queues need a `MessageGroupId`; standard queues reject one.
     fifo: Option<String>,
-    truncated_records: u64,
+    max_message_bytes: usize,
 }
 
 impl SqsDlq {
     pub async fn new(config: &SqsDlqConfig) -> Result<Self, AppError> {
         let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
-        if let Some(region) = &config.region {
-            loader = loader.region(aws_config::Region::new(region.clone()));
+        let region = config
+            .region
+            .as_deref()
+            .or_else(|| region_of(&config.queue_url));
+        if let Some(region) = region {
+            loader = loader.region(aws_config::Region::new(region.to_string()));
         }
         let aws = loader.load().await;
 
@@ -59,21 +55,18 @@ impl SqsDlq {
             .ends_with(".fifo")
             .then(|| config.message_group_id.trim().to_string());
 
+        let client = Client::new(&aws);
+        let max_message_bytes = max_message_bytes(&client, &queue_url).await;
         Ok(Self {
-            client: Client::new(&aws),
+            client,
             queue_url,
             fifo,
-            truncated_records: 0,
+            max_message_bytes,
         })
     }
 
-    /// Records whose payload was dropped to fit SQS's message limit.
-    pub fn truncated_records(&self) -> u64 {
-        self.truncated_records
-    }
-
     pub async fn write(&mut self, record: &DeadLetterRecord) -> Result<(), AppError> {
-        let body = self.encode_within_limit(record)?;
+        let body = encode_within(record, self.max_message_bytes)?;
 
         let mut send = self
             .client
@@ -84,11 +77,6 @@ impl SqsDlq {
         if let Some(group) = &self.fifo {
             send = send
                 .message_group_id(group)
-                // The source offset is a natural idempotency key: it identifies the event
-                // exactly, and a retried DLQ write for the same event carries the same one.
-                // SQS's window is only five minutes, which is far longer than a retry loop
-                // and far shorter than anything else — so this deduplicates a retry without
-                // pretending to be a durable exactly-once mechanism.
                 .message_deduplication_id(deduplication_id(record));
         }
 
@@ -101,65 +89,106 @@ impl SqsDlq {
         })?;
         Ok(())
     }
-
-    /// Serialise the record, truncating the event payload if the result would be refused.
-    fn encode_within_limit(&mut self, record: &DeadLetterRecord) -> Result<String, AppError> {
-        let full = record.to_line()?;
-        if full.len() <= SQS_MAX_MESSAGE_BYTES {
-            return Ok(full);
-        }
-
-        let truncated = record.without_payload(full.len());
-        let line = truncated.to_line()?;
-
-        self.truncated_records += 1;
-        tracing::warn!(
-            target: "rustcdc_audit",
-            action = "dead_letter_truncated",
-            table = %record.table,
-            source_offset = %record.source_offset,
-            original_bytes = full.len(),
-            limit_bytes = SQS_MAX_MESSAGE_BYTES,
-            "a quarantined event exceeded SQS's message limit; its payload was dropped and \
-             the source offset kept. Replay from that offset — the row is still upstream. \
-             Use a file or Kafka dead-letter target if the payload copy matters."
-        );
-
-        // Even the metadata-only form can in principle exceed the limit, if the error string
-        // is enormous. Better to refuse loudly than to keep chopping fields off a record
-        // until it means nothing.
-        if line.len() > SQS_MAX_MESSAGE_BYTES {
-            return Err(AppError::Other(format!(
-                "a dead-letter record exceeds SQS's {SQS_MAX_MESSAGE_BYTES}-byte limit even \
-                 with its payload removed ({} bytes); the error text alone is too large. Use \
-                 a file or Kafka dead-letter target.",
-                line.len()
-            )));
-        }
-        Ok(line)
-    }
 }
 
-/// A stable identity for one quarantined event.
+/// The region in `https://sqs.<region>.amazonaws.com/…`.
+fn region_of(queue_url: &str) -> Option<&str> {
+    let host = queue_url.trim().split("://").nth(1)?.split('/').next()?;
+    let (region, domain) = host.strip_prefix("sqs.")?.split_once('.')?;
+    domain.starts_with("amazonaws.com").then_some(region)
+}
+
+async fn max_message_bytes(client: &Client, queue_url: &str) -> usize {
+    use aws_sdk_sqs::types::QueueAttributeName::MaximumMessageSize;
+
+    let answer = client
+        .get_queue_attributes()
+        .queue_url(queue_url)
+        .attribute_names(MaximumMessageSize)
+        .send()
+        .await;
+    let reason = match &answer {
+        Ok(attributes) => {
+            let limit = attributes
+                .attributes()
+                .and_then(|all| all.get(&MaximumMessageSize))
+                .and_then(|value| value.parse().ok());
+            if let Some(limit) = limit {
+                return limit;
+            }
+            "the answer holds no MaximumMessageSize".to_string()
+        }
+        Err(error) => aws_sdk_sqs::error::DisplayErrorContext(error).to_string(),
+    };
+    tracing::warn!(
+        queue_url,
+        reason,
+        limit_bytes = FALLBACK_MAX_MESSAGE_BYTES,
+        "cannot read the dead-letter queue's message limit; grant sqs:GetQueueAttributes to keep \
+         larger rows"
+    );
+    FALLBACK_MAX_MESSAGE_BYTES
+}
+
+/// The record as JSON, without its row when it would be above `limit`.
+fn encode_within(record: &DeadLetterRecord, limit: usize) -> Result<String, AppError> {
+    let full = record.to_line()?;
+    if full.len() <= limit {
+        return Ok(full);
+    }
+
+    let line = record.without_payload(full.len()).to_line()?;
+    tracing::warn!(
+        target: "rustcdc_audit",
+        action = "dead_letter_truncated",
+        table = %record.table,
+        source_offset = %record.source_offset,
+        original_bytes = full.len(),
+        limit_bytes = limit,
+        "a quarantined event is above the queue's message limit and was written without its row; \
+         read it again from the source offset, or use a file or Kafka dead-letter target"
+    );
+
+    if line.len() > limit {
+        return Err(AppError::Other(format!(
+            "a dead-letter record is above the queue's limit of {limit} bytes even without its row \
+             ({} bytes): the error text is too long. Use a file or Kafka dead-letter target.",
+            line.len()
+        )));
+    }
+    Ok(line)
+}
+
+/// The identity of one quarantined event.
 ///
-/// `MessageDeduplicationId` is limited to 128 characters, and a source offset plus a table
-/// name can exceed that — so it is hashed. Collisions would suppress a distinct record, so
-/// this is SHA-256 rather than anything cheaper.
+/// The offset alone is not one: the rows of a snapshot, or of one multi-row write, can share it, and
+/// SQS drops a record whose id it has seen. So the event is part of the id. A record without its
+/// event has a unique id, because a repeated record is better than a lost one.
+///
+/// Hashed because SQS allows 128 characters.
 fn deduplication_id(record: &DeadLetterRecord) -> String {
     use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static WITHOUT_EVENT: AtomicU64 = AtomicU64::new(0);
 
     let mut hasher = Sha256::new();
-    hasher.update(record.table.as_bytes());
-    hasher.update([0]);
-    hasher.update(record.source_offset.as_bytes());
-    hasher.update([0]);
-    hasher.update(record.sink.as_bytes());
+    for part in [&record.table, &record.source_offset, &record.sink] {
+        hasher.update(part.as_bytes());
+        hasher.update([0]);
+    }
+    if record.event.is_null() {
+        hasher.update(record.ts_ms.to_be_bytes());
+        hasher.update(WITHOUT_EVENT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    } else {
+        hasher.update(record.event.to_string().as_bytes());
+    }
     hex::encode(hasher.finalize())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::deduplication_id;
+    use super::{deduplication_id, encode_within, region_of};
     use crate::dlq::DeadLetterRecord;
     use crate::error::AppError;
     use rustcdc::core::{Event, Operation, SourceMetadata};
@@ -190,8 +219,48 @@ mod tests {
             deduplication_id(&first),
             deduplication_id(&record("0/200", 8))
         );
+        assert_ne!(
+            deduplication_id(&first),
+            deduplication_id(&record("0/100", 9)),
+            "two rows at one offset are two records"
+        );
+        let hidden = first.without_payload(1);
+        assert_ne!(
+            deduplication_id(&hidden),
+            deduplication_id(&hidden),
+            "records without a row cannot be told apart, so neither may be dropped"
+        );
         // SQS caps the id at 128 characters; a hex SHA-256 is 64.
         assert_eq!(deduplication_id(&first).len(), 64);
+    }
+
+    /// AWS allows 1 MiB, and a queue may be set to less.
+    #[test]
+    fn a_row_is_kept_up_to_the_limit_of_the_queue() {
+        let large = record("0/100", 300 * 1024);
+        assert!(encode_within(&large, 1024 * 1024).unwrap().contains("xxxx"));
+
+        let line = encode_within(&large, 256 * 1024).unwrap();
+        let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(line["payload_truncated"], true);
+        assert_eq!(line["source_offset"], "0/100");
+    }
+
+    #[test]
+    fn the_region_comes_from_the_queue_url() {
+        for (url, region) in [
+            (
+                "https://sqs.eu-central-1.amazonaws.com/123456789012/cdc-dlq",
+                Some("eu-central-1"),
+            ),
+            (
+                "https://sqs.cn-north-1.amazonaws.com.cn/123456789012/q",
+                Some("cn-north-1"),
+            ),
+            ("http://localhost:4566/000000000000/q", None),
+        ] {
+            assert_eq!(region_of(url), region, "{url}");
+        }
     }
 
     /// Truncation must keep everything an operator acts on.

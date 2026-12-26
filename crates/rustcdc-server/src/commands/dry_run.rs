@@ -31,9 +31,10 @@ async fn dry_run_pipeline(mut app_config: AppConfig, event_limit: usize) -> Resu
 
     tracing::info!(event_limit, "dry-run starting (synthetic events)");
 
+    let events: Vec<Event> = (0..event_limit).map(synthetic_event).collect();
     let stats = batch::process_batch_without_checkpoint(
         &mut sink,
-        (0..event_limit).map(synthetic_event),
+        &events,
         &transform_pipeline,
         &app_config.runtime,
     )

@@ -325,7 +325,6 @@ async fn run_with_runtime_state(
             sink_idempotent_delivery_capable,
             sink_transactional_checkpoint_barrier_capable,
             QUEUE_DEPTH_P95_WINDOW_SAMPLES,
-            app_config.runtime.correctness_dedup_window_size,
         );
         start_or_park(
             &mut runtime,
@@ -359,9 +358,6 @@ async fn run_with_runtime_state(
                 sink_metrics,
                 dlq,
                 RuntimeLoopConfig {
-                    prepare_parallelism: app_config.runtime.prepare_parallelism,
-                    sink_flush_interval_events: app_config.runtime.sink_flush_interval_events,
-                    sink_delivery_queue_capacity: app_config.runtime.sink_delivery_queue_capacity,
                     sink_send_timeout_ms: app_config.runtime.sink_send_timeout_ms,
                     sink_flush_timeout_ms: app_config.runtime.sink_flush_timeout_ms,
                     recoverable_error_backoff_initial_ms: app_config
@@ -394,7 +390,6 @@ async fn run_with_runtime_state(
                     sink_idempotent_delivery_capable,
                     sink_transactional_checkpoint_barrier_capable,
                     queue_depth_p95_window_samples: QUEUE_DEPTH_P95_WINDOW_SAMPLES,
-                    correctness_dedup_window_size: app_config.runtime.correctness_dedup_window_size,
                 },
                 shutdown_signals,
             )
@@ -483,7 +478,7 @@ pub(crate) mod tests {
         OffsetStoreConfig, SchemaHistoryStoreConfig, SinkConfig, StateBackend, StateConfig,
         StdoutSinkConfig,
     };
-    use crate::runtime::metrics::{recoverable_error_metrics_prometheus, sink_metrics_prometheus};
+    use crate::runtime::metrics::recoverable_error_metrics_prometheus;
     use crate::runtime::recovery::{
         RecoverableErrorState, RecoveryAction, RecoveryPolicyConfig,
         with_recoverable_error_jitter_ms,
@@ -644,240 +639,6 @@ dir = "{}"
             state.on_recoverable_error(&policy, 3),
             RecoveryAction::Escalate { .. }
         ));
-    }
-
-    #[test]
-    fn sink_metrics_include_send_and_flush_signals() {
-        let sink_send_latency_buckets = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-        let sink_flush_latency_buckets = [0, 0, 1, 0, 1, 0, 0, 0, 0, 0];
-        let transform_latency_buckets = [0, 1, 0, 1, 0, 0, 0, 0, 0, 0];
-        let prepare_latency_buckets = [0, 0, 1, 1, 0, 0, 0, 0, 0, 0];
-        let batch_latency_buckets = [0, 1, 0, 1, 0, 0, 1, 0, 0, 0];
-        let checkpoint_latency_buckets = [0, 0, 1, 0, 1, 0, 0, 0, 0, 0];
-        let metrics = sink_metrics_prometheus(
-            "stdout",
-            "at_least_once",
-            true,
-            "at_least_once",
-            false,
-            false,
-            10,
-            120,
-            7,
-            &sink_send_latency_buckets,
-            4,
-            80,
-            25,
-            &sink_flush_latency_buckets,
-            12,
-            48,
-            6,
-            &transform_latency_buckets,
-            14,
-            96,
-            8,
-            &prepare_latency_buckets,
-            3,
-            150,
-            70,
-            &batch_latency_buckets,
-            2,
-            14,
-            9,
-            &checkpoint_latency_buckets,
-            3,
-            2,
-            30,
-            0.2,
-            2,
-            1,
-            2,
-            3,
-            4,
-            5,
-            6,
-            7,
-            8,
-            12, // sink_iceberg_orphaned_data_files_total
-        );
-        assert!(metrics.contains("rustcdc_sink_send_ops_total{sink=\"stdout\"} 10"));
-        assert!(metrics.contains("rustcdc_iceberg_orphaned_data_files_total{sink=\"stdout\"} 12"));
-        assert!(metrics.contains(
-            "rustcdc_sink_delivery_contract_requested{sink=\"stdout\",contract=\"at_least_once\"} 1"
-        ));
-        assert!(metrics.contains(
-            "rustcdc_sink_delivery_contract_satisfied{sink=\"stdout\",contract=\"at_least_once\"} 1"
-        ));
-        assert!(
-            metrics.contains(
-                "rustcdc_sink_delivery_guarantee{sink=\"stdout\",mode=\"at_least_once\"} 1"
-            )
-        );
-        assert!(metrics.contains("rustcdc_sink_idempotent_delivery_capable{sink=\"stdout\"} 0"));
-        assert!(
-            metrics.contains(
-                "rustcdc_sink_transactional_checkpoint_barrier_capable{sink=\"stdout\"} 0"
-            )
-        );
-        assert!(metrics.contains("rustcdc_sink_flush_ops_total{sink=\"stdout\"} 4"));
-        assert!(
-            metrics.contains("rustcdc_sink_send_latency_seconds_last{sink=\"stdout\"} 0.000007")
-        );
-        assert!(
-            metrics.contains("rustcdc_sink_flush_latency_seconds_last{sink=\"stdout\"} 0.000025")
-        );
-        assert!(metrics.contains("rustcdc_runtime_transform_ops_total{sink=\"stdout\"} 12"));
-        assert!(
-            metrics.contains(
-                "rustcdc_runtime_transform_latency_seconds_last{sink=\"stdout\"} 0.000006"
-            )
-        );
-        assert!(
-            metrics
-                .contains("rustcdc_runtime_transform_wasm_instance_pool_size{sink=\"stdout\"} 0")
-        );
-        assert!(
-            metrics.contains("rustcdc_runtime_transform_wasm_invocations_total{sink=\"stdout\"} 0")
-        );
-        assert!(metrics.contains("rustcdc_runtime_transform_wasm_errors_total{sink=\"stdout\"} 0"));
-        assert!(
-            metrics.contains("rustcdc_runtime_transform_wasm_filtered_total{sink=\"stdout\"} 0")
-        );
-        assert!(
-            metrics.contains("rustcdc_runtime_transform_wasm_timeout_total{sink=\"stdout\"} 0")
-        );
-        assert!(metrics.contains("rustcdc_runtime_prepare_ops_total{sink=\"stdout\"} 14"));
-        assert!(
-            metrics
-                .contains("rustcdc_runtime_prepare_latency_seconds_last{sink=\"stdout\"} 0.000008")
-        );
-        assert!(metrics.contains(
-            "rustcdc_runtime_batch_delivery_latency_seconds_last{sink=\"stdout\"} 0.00007"
-        ));
-        assert!(metrics.contains(
-            "rustcdc_runtime_checkpoint_commit_latency_seconds_last{sink=\"stdout\"} 0.000009"
-        ));
-        assert!(
-            metrics.contains(
-                "rustcdc_sink_send_latency_seconds_bucket{sink=\"stdout\",le=\"0.0005\"}"
-            )
-        );
-        assert!(
-            metrics
-                .contains("rustcdc_sink_flush_latency_seconds_bucket{sink=\"stdout\",le=\"0.01\"}")
-        );
-        assert!(metrics.contains(
-            "rustcdc_runtime_transform_latency_seconds_bucket{sink=\"stdout\",le=\"0.005\"}"
-        ));
-        assert!(metrics.contains(
-            "rustcdc_runtime_prepare_latency_seconds_bucket{sink=\"stdout\",le=\"0.005\"}"
-        ));
-        assert!(metrics.contains(
-            "rustcdc_runtime_batch_delivery_latency_seconds_bucket{sink=\"stdout\",le=\"0.0005\"}"
-        ));
-        assert!(
-            metrics.contains(
-                "rustcdc_runtime_batch_delivery_latency_seconds_count{sink=\"stdout\"} 3"
-            )
-        );
-        assert!(metrics.contains(
-            "rustcdc_runtime_checkpoint_commit_latency_seconds_bucket{sink=\"stdout\",le=\"0.001\"}"
-        ));
-        assert!(metrics.contains(
-            "rustcdc_runtime_checkpoint_commit_latency_seconds_count{sink=\"stdout\"} 2"
-        ));
-        assert!(metrics.contains("rustcdc_sink_queue_depth{sink=\"stdout\"} 3"));
-        assert!(metrics.contains("rustcdc_sink_queue_depth_p95{sink=\"stdout\"} 2"));
-        assert!(metrics.contains("rustcdc_runtime_soak_duration_seconds{sink=\"stdout\"} 30"));
-        assert!(metrics.contains("rustcdc_sink_retries_total{sink=\"stdout\"} 2"));
-        assert!(metrics.contains("rustcdc_sink_retry_rate{sink=\"stdout\"} 0.2"));
-        assert!(metrics.contains("rustcdc_sink_http_requests_total{sink=\"stdout\"} 0"));
-        assert!(metrics.contains("rustcdc_sink_http_request_amplification{sink=\"stdout\"} 0"));
-        assert!(metrics.contains("rustcdc_sink_http_batch_size_p50{sink=\"stdout\"} 0"));
-        assert!(metrics.contains("rustcdc_sink_http_batch_size_p95{sink=\"stdout\"} 0"));
-        assert!(metrics.contains("rustcdc_sink_http_batch_oldest_event_age_ms{sink=\"stdout\"} 0"));
-        assert!(metrics.contains("rustcdc_sink_http_pending_events{sink=\"stdout\"} 0"));
-        assert!(metrics.contains("rustcdc_sink_http_retry_delay_seconds_p50{sink=\"stdout\"} 0"));
-        assert!(metrics.contains("rustcdc_sink_http_retry_delay_seconds_p95{sink=\"stdout\"} 0"));
-        assert!(metrics.contains("rustcdc_sink_retryable_status_429_total{sink=\"stdout\"} 1"));
-        assert!(metrics.contains("rustcdc_sink_retryable_status_5xx_total{sink=\"stdout\"} 2"));
-        assert!(metrics.contains("rustcdc_sink_retryable_error_timeout_total{sink=\"stdout\"} 3"));
-        assert!(metrics.contains("rustcdc_sink_retryable_error_other_total{sink=\"stdout\"} 4"));
-        assert!(metrics.contains("rustcdc_sink_terminal_status_4xx_total{sink=\"stdout\"} 5"));
-        assert!(metrics.contains("rustcdc_sink_terminal_status_other_total{sink=\"stdout\"} 6"));
-        assert!(metrics.contains("rustcdc_sink_terminal_error_timeout_total{sink=\"stdout\"} 7"));
-        assert!(metrics.contains("rustcdc_sink_terminal_error_other_total{sink=\"stdout\"} 8"));
-        assert!(metrics.contains("cdc_data_events_total{sink=\"stdout\"} 0"));
-        assert!(metrics.contains("cdc_data_duplicate_rate{sink=\"stdout\"} 0"));
-        assert!(metrics.contains("cdc_data_reorder_rate{sink=\"stdout\"} 0"));
-        assert!(metrics.contains("cdc_end_to_end_ack_lag_seconds_avg{sink=\"stdout\"} 0"));
-    }
-
-    #[test]
-    fn sink_metrics_include_idempotent_kafka_signals() {
-        let zeros = [0u64; 10];
-        let metrics = sink_metrics_prometheus(
-            "kafka",
-            "effectively_once",
-            false,
-            "at_least_once_idempotent",
-            true,
-            false,
-            1,
-            5,
-            5,
-            &zeros,
-            1,
-            4,
-            4,
-            &zeros,
-            1,
-            3,
-            3,
-            &zeros,
-            1,
-            2,
-            2,
-            &zeros,
-            1,
-            10,
-            10,
-            &zeros,
-            1,
-            1,
-            1,
-            &zeros,
-            0,
-            0,
-            15,
-            0.0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        );
-
-        assert!(metrics.contains(
-            "rustcdc_sink_delivery_contract_requested{sink=\"kafka\",contract=\"effectively_once\"} 1"
-        ));
-        assert!(metrics.contains(
-            "rustcdc_sink_delivery_contract_satisfied{sink=\"kafka\",contract=\"effectively_once\"} 0"
-        ));
-        assert!(metrics.contains(
-            "rustcdc_sink_delivery_guarantee{sink=\"kafka\",mode=\"at_least_once_idempotent\"} 1"
-        ));
-        assert!(metrics.contains("rustcdc_sink_idempotent_delivery_capable{sink=\"kafka\"} 1"));
-        assert!(
-            metrics.contains(
-                "rustcdc_sink_transactional_checkpoint_barrier_capable{sink=\"kafka\"} 0"
-            )
-        );
     }
 
     /// Also used by `delivery_contract_tests`, which needs a valid `AppConfig` to

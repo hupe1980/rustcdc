@@ -252,7 +252,6 @@ dir = "{state}"
 
 [runtime]
 max_poll_wait_ms = 100
-sink_flush_interval_events = 1
 
 {admin}
 {extra}
@@ -873,6 +872,94 @@ fn an_on_demand_snapshot_backfills_rows_the_stream_could_never_deliver() {
         vec!["backfill-a".to_string(), "backfill-b".to_string()],
         "the on-demand snapshot must deliver the pre-existing rows: {captured:#?}"
     );
+
+    drop(fixture);
+    stop_postgres();
+}
+
+/// Pause, resume and stop reach the running snapshot, and each ends in the state the API
+/// promised. A stopped snapshot ends `STOPPED` and leaves the rest of the table unread.
+#[test]
+fn snapshot_controls_act_on_the_running_snapshot_and_settle_in_their_own_state() {
+    const ROWS: usize = 200_000;
+    if !setup() {
+        return;
+    }
+    psql(&format!(
+        "INSERT INTO public.orders SELECT i, 'row' FROM generate_series(1000, {}) i;",
+        999 + ROWS
+    ));
+    let fixture = Fixture::with_extras(
+        "streaming_replication",
+        "it_snapshot_controls",
+        Extras {
+            admin_port: Some(18502),
+            toml: "\n[incremental_snapshot]\ntables = []\nchunk_size = 50\n".to_string(),
+        },
+    );
+    let child = fixture.spawn();
+    fixture.wait_for_admin(Duration::from_secs(60));
+    wait_for_slot_ready(
+        &fixture,
+        "it_snapshot_controls",
+        "streaming_replication",
+        Duration::from_secs(60),
+    );
+    let settle = |action: &str, expected: &str| {
+        let (status, body) = fixture.post_signal(serde_json::json!({
+            "signal_id": action,
+            "action_type": action,
+            "tables": (action == "execute_snapshot").then_some(["public.orders"]),
+        }));
+        assert!((200..300).contains(&status), "{action}: {status} {body}");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let log = std::fs::read_to_string(fixture.dir.path().join("notifications.jsonl"))
+                .unwrap_or_default();
+            let states: Vec<String> = log
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|entry| entry["signal_id"] == action)
+                .map(|entry| entry["state"].as_str().unwrap_or_default().to_string())
+                .collect();
+            if states.iter().any(|state| state == expected) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{action} never reached {expected}: {states:#?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    settle("execute_snapshot", "IN_PROGRESS");
+    fixture.wait_for(1, Duration::from_secs(60));
+    settle("pause_snapshot", "PAUSED");
+    std::thread::sleep(Duration::from_secs(1));
+    let paused_at = fixture.captured().len();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        fixture.captured().len(),
+        paused_at,
+        "a paused snapshot reads nothing"
+    );
+    settle("resume_snapshot", "RESUMED");
+    fixture.wait_for(paused_at + 1, Duration::from_secs(60));
+    settle("stop_snapshot", "STOPPED");
+    std::thread::sleep(Duration::from_secs(1));
+    let stopped_at = fixture.captured().len();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        fixture.captured().len(),
+        stopped_at,
+        "a stopped snapshot reads nothing"
+    );
+    assert!(
+        stopped_at < ROWS,
+        "the snapshot was over before it was stopped"
+    );
+    shutdown(child);
 
     drop(fixture);
     stop_postgres();

@@ -347,7 +347,7 @@ fn pipeline_bench(args: &[String]) -> Result<(), String> {
 \
         Use Docker to measure both delivery contracts. --smoke checks correctness only.
 \
-        Example: PIPELINE_BENCH_PARTITIONS=4 PIPELINE_BENCH_BATCH_BYTES=262144 cargo xtask pipeline-bench
+        Example: PIPELINE_BENCH_PARTITIONS=4 PIPELINE_BENCH_BATCH_BYTES=16384 cargo xtask pipeline-bench
 \
         See site/content/docs/performance.md for controls. Save target/pipeline-bench.json before the next run.";
     // Passing arbitrary arguments to libtest allows a filter to skip the only benchmark.

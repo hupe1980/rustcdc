@@ -94,7 +94,7 @@ pub async fn execute(args: ReplayArgs, config_path: Option<&Path>) -> Result<(),
             }
         }
         let stats =
-            batch::process_batch_without_checkpoint(&mut sink, events, &transforms, &runtime)
+            batch::process_batch_without_checkpoint(&mut sink, &events, &transforms, &runtime)
                 .await?;
         replayed = replayed.saturating_add(stats.delivery.send.count as usize);
     }

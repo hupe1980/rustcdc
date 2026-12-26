@@ -628,15 +628,6 @@ pub struct RuntimeTuningConfig {
     #[serde(default = "default_runtime_max_event_bytes")]
     pub max_event_bytes: usize,
 
-    #[serde(default = "default_runtime_sink_flush_interval_events")]
-    pub sink_flush_interval_events: usize,
-
-    #[serde(default = "default_runtime_sink_delivery_queue_capacity")]
-    pub sink_delivery_queue_capacity: usize,
-
-    #[serde(default = "default_runtime_prepare_parallelism")]
-    pub prepare_parallelism: usize,
-
     #[serde(default = "default_runtime_sink_send_timeout_ms")]
     pub sink_send_timeout_ms: u64,
 
@@ -672,9 +663,6 @@ pub struct RuntimeTuningConfig {
 
     #[serde(default = "default_runtime_recoverable_error_breaker_max_open_cycles")]
     pub recoverable_error_breaker_max_open_cycles: u32,
-
-    #[serde(default = "default_correctness_dedup_window_size")]
-    pub correctness_dedup_window_size: usize,
 
     /// Where a delivered batch is allowed to end.
     #[serde(default)]
@@ -842,9 +830,6 @@ impl Default for RuntimeTuningConfig {
             checkpoint_interval_ms: None,
             checkpoint_max_events: default_runtime_checkpoint_max_events(),
             max_event_bytes: default_runtime_max_event_bytes(),
-            sink_flush_interval_events: default_runtime_sink_flush_interval_events(),
-            sink_delivery_queue_capacity: default_runtime_sink_delivery_queue_capacity(),
-            prepare_parallelism: default_runtime_prepare_parallelism(),
             sink_send_timeout_ms: default_runtime_sink_send_timeout_ms(),
             sink_flush_timeout_ms: default_runtime_sink_flush_timeout_ms(),
             transform_error_policy: RuntimeTransformErrorPolicy::default(),
@@ -863,7 +848,6 @@ impl Default for RuntimeTuningConfig {
                 default_runtime_recoverable_error_breaker_cooldown_ms(),
             recoverable_error_breaker_max_open_cycles:
                 default_runtime_recoverable_error_breaker_max_open_cycles(),
-            correctness_dedup_window_size: default_correctness_dedup_window_size(),
             transaction_boundary: RuntimeTransactionBoundaryPolicy::default(),
             idempotency: RuntimeIdempotencyConfig::default(),
             validate_events: true,
@@ -909,37 +893,6 @@ impl RuntimeTuningConfig {
 
         if self.max_event_bytes == 0 {
             return Err("runtime.max_event_bytes must be > 0".to_string());
-        }
-
-        if self.sink_flush_interval_events == 0 {
-            return Err("runtime.sink_flush_interval_events must be > 0".to_string());
-        }
-
-        if self.sink_flush_interval_events > self.max_buffer_size {
-            return Err(
-                "runtime.sink_flush_interval_events must be <= runtime.max_buffer_size".to_string(),
-            );
-        }
-
-        if self.sink_delivery_queue_capacity == 0 {
-            return Err("runtime.sink_delivery_queue_capacity must be > 0".to_string());
-        }
-
-        if self.sink_delivery_queue_capacity > self.max_buffer_size {
-            return Err(
-                "runtime.sink_delivery_queue_capacity must be <= runtime.max_buffer_size"
-                    .to_string(),
-            );
-        }
-
-        if self.prepare_parallelism == 0 {
-            return Err("runtime.prepare_parallelism must be > 0".to_string());
-        }
-
-        if self.prepare_parallelism > self.max_buffer_size {
-            return Err(
-                "runtime.prepare_parallelism must be <= runtime.max_buffer_size".to_string(),
-            );
         }
 
         if self.sink_send_timeout_ms == 0 {
@@ -1001,10 +954,6 @@ impl RuntimeTuningConfig {
             );
         }
 
-        if self.correctness_dedup_window_size == 0 {
-            return Err("runtime.correctness_dedup_window_size must be > 0".to_string());
-        }
-
         if self.source_connection_retry.enabled {
             if self.source_connection_retry.initial_delay_ms == 0 {
                 return Err(
@@ -1056,18 +1005,6 @@ fn default_runtime_max_event_bytes() -> usize {
     1024 * 1024
 }
 
-fn default_runtime_sink_flush_interval_events() -> usize {
-    100
-}
-
-fn default_runtime_sink_delivery_queue_capacity() -> usize {
-    128
-}
-
-fn default_runtime_prepare_parallelism() -> usize {
-    8
-}
-
 fn default_runtime_sink_send_timeout_ms() -> u64 {
     15_000
 }
@@ -1116,10 +1053,6 @@ fn default_runtime_recoverable_error_breaker_max_open_cycles() -> u32 {
     3
 }
 
-fn default_correctness_dedup_window_size() -> usize {
-    50_000
-}
-
 fn default_runtime_idempotency_capacity() -> usize {
     100_000
 }
@@ -1159,8 +1092,6 @@ mod tests {
             compression: KafkaCompression::None,
             compression_level: None,
             batch_size: 16 * 1024,
-            linger_ms: 0,
-            max_pipelined_sends: 128,
             transport: Default::default(),
             delivery_mode: KafkaDeliveryMode::AtLeastOnceIdempotent,
             transactional_id: None,
@@ -1852,35 +1783,6 @@ topic = "cdc-checkpoint-state"
             .validate()
             .expect_err("expected invalid breaker max open cycles");
         assert!(err.contains("recoverable_error_breaker_max_open_cycles"));
-
-        let cfg = RuntimeTuningConfig {
-            prepare_parallelism: 0,
-            ..RuntimeTuningConfig::default()
-        };
-        let err = cfg
-            .validate()
-            .expect_err("expected invalid prepare parallelism");
-        assert!(err.contains("runtime.prepare_parallelism"));
-
-        let cfg = RuntimeTuningConfig {
-            sink_delivery_queue_capacity: 0,
-            ..RuntimeTuningConfig::default()
-        };
-        let err = cfg
-            .validate()
-            .expect_err("expected invalid sink delivery queue capacity");
-        assert!(err.contains("runtime.sink_delivery_queue_capacity"));
-
-        let cfg = RuntimeTuningConfig {
-            max_buffer_size: 32,
-            sink_flush_interval_events: 16,
-            sink_delivery_queue_capacity: 64,
-            ..RuntimeTuningConfig::default()
-        };
-        let err = cfg
-            .validate()
-            .expect_err("expected sink delivery queue capacity above max buffer");
-        assert!(err.contains("runtime.sink_delivery_queue_capacity"));
 
         let cfg = RuntimeTuningConfig {
             sink_send_timeout_ms: 0,

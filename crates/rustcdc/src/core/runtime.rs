@@ -5565,10 +5565,12 @@ mod tests {
         );
     }
 
+    type Written = Arc<std::sync::Mutex<Vec<(Vec<u8>, u64)>>>;
+
     /// A store whose every second write fails.
     struct EverySecondWriteFails {
         inner: InMemoryCheckpoint,
-        written: Arc<std::sync::Mutex<Vec<(Vec<u8>, u64)>>>,
+        written: Written,
         attempts: usize,
     }
 

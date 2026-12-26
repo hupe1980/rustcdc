@@ -155,7 +155,6 @@ dir = {state_dir}
 max_buffer_size = 1000
 max_poll_wait_ms = 100
 max_event_bytes = 1048576
-sink_flush_interval_events = 100
 transform_error_policy = "halt"
 post_commit_source_confirm_policy = "fail_fast"
 
@@ -230,7 +229,6 @@ dir = {state_dir}
 max_buffer_size = 1000
 max_poll_wait_ms = 100
 max_event_bytes = 1048576
-sink_flush_interval_events = 100
 transform_error_policy = "halt"
 post_commit_source_confirm_policy = "fail_fast"
 

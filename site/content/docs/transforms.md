@@ -15,8 +15,7 @@ file, network or clock access, within a time and memory limit per event.
 ## 1. How transforms work
 
 The module is compiled at startup and instantiated `instance_pool_size` times, which bounds how many events
-are transformed at once. `runtime.prepare_parallelism` sets how many the pipeline offers. More instances than
-CPU cores do not help.
+are transformed at once. More instances than CPU cores do not help.
 
 A module must not rely on state it kept from an earlier event: instances share nothing, and one is discarded
 when a call on it fails.

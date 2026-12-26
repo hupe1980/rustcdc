@@ -273,18 +273,6 @@ pub trait SinkAdapter: Send {
         None
     }
 
-    /// How often whoever drives this sink should call [`flush`](SinkAdapter::flush), for a
-    /// sink that batches by time.
-    ///
-    /// The rustcdc server honours it; [`CdcRuntime`](crate::CdcRuntime) does not drive sinks,
-    /// so an embedding application calls `flush` itself. `None` leaves flushing to the end of
-    /// each batch.
-    ///
-    /// Default: `None`.
-    fn flush_tick_interval(&self) -> Option<std::time::Duration> {
-        None
-    }
-
     // ── Batches ───────────────────────────────────────────────────────────────
 
     /// An attempt at a batch starts: the next [`send`](SinkAdapter::send) is the first event
@@ -450,7 +438,6 @@ trait ErasedSink: Send {
     fn erased_idempotent_delivery_capable(&self) -> bool;
     fn erased_transactional_checkpoint_barrier_capable(&self) -> bool;
     fn erased_queue_depth(&self) -> Option<usize>;
-    fn erased_flush_tick_interval(&self) -> Option<std::time::Duration>;
     fn erased_delivery_metrics(&self) -> Option<SinkDeliveryMetrics>;
     fn erased_is_closed(&self) -> bool;
     fn erased_exported_events(&self) -> Option<&[Event]>;
@@ -487,9 +474,6 @@ impl<T: SinkAdapter> ErasedSink for T {
     }
     fn erased_queue_depth(&self) -> Option<usize> {
         self.queue_depth()
-    }
-    fn erased_flush_tick_interval(&self) -> Option<std::time::Duration> {
-        self.flush_tick_interval()
     }
     fn erased_delivery_metrics(&self) -> Option<SinkDeliveryMetrics> {
         self.delivery_metrics()
@@ -592,10 +576,6 @@ impl SinkAdapter for BoxedSink {
 
     fn queue_depth(&self) -> Option<usize> {
         self.0.erased_queue_depth()
-    }
-
-    fn flush_tick_interval(&self) -> Option<std::time::Duration> {
-        self.0.erased_flush_tick_interval()
     }
 
     fn delivery_metrics(&self) -> Option<SinkDeliveryMetrics> {

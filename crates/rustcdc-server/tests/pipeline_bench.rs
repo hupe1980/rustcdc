@@ -327,10 +327,7 @@ struct Setup {
 }
 
 fn kafka_sink(topic: &str) -> String {
-    let tuning = SETTINGS.section(&[
-        ("BATCH_BYTES", "batch_size"),
-        ("WINDOW", "max_pipelined_sends"),
-    ]);
+    let tuning = SETTINGS.section(&[("BATCH_BYTES", "batch_size")]);
     format!(
         "type = \"kafka\"\nbrokers = \"{}\"\ntopic = \"{topic}\"\n{tuning}",
         broker()

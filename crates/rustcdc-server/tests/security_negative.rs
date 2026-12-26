@@ -138,13 +138,15 @@ async fn a_delivered_id_resolves_and_an_unknown_one_is_404() {
         rustcdc_server::config::schema::RowShapeDelivery::Id,
         state.delivered_shapes(),
     );
-    let mut event = rustcdc::Event::builder("users", rustcdc::Operation::Insert)
+    let event = rustcdc::Event::builder("users", rustcdc::Operation::Insert)
         .source(rustcdc::SourceMetadata::new("postgres", "0/1", 1))
         .after(serde_json::json!({"id": "1"}))
         .shape(std::sync::Arc::clone(&shape))
         .ts(1)
         .build();
-    let full = plan.prepare(&mut event).expect("a complete shape");
+    let full = plan
+        .prepare(&mut std::borrow::Cow::Owned(event))
+        .expect("a complete shape");
     plan.delivered(&full);
 
     let bearer = format!("Bearer {READ_TOKEN}");

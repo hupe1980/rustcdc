@@ -347,6 +347,18 @@ async fn build_router(addr: SocketAddr) -> rustcdc_server::pipeline::router::Tab
     build_router_at(addr, &DurableCheckpoint::default()).await
 }
 
+async fn build_router_of(
+    config: rustcdc_server::config::schema::SinkConfig,
+) -> rustcdc_server::pipeline::router::TableRouter {
+    let binding = rustcdc_server::sink::build_binding(
+        &config,
+        &rustcdc_server::sink::SinkBuildContext::new(1 << 20),
+    )
+    .await
+    .expect("snowflake binding");
+    rustcdc_server::pipeline::router::single(binding)
+}
+
 /// A router whose sink reads `durable` as the state backend's durable checkpoint.
 async fn build_router_at(
     addr: SocketAddr,
@@ -403,7 +415,6 @@ fn offsets(ids: std::ops::RangeInclusive<u64>) -> Vec<String> {
 async fn deliver(
     router: &mut rustcdc_server::pipeline::router::TableRouter,
     events: &[Event],
-    flush_interval: usize,
     flush_timeout_ms: u64,
 ) -> Result<(), rustcdc_server::error::AppError> {
     let transforms = rustcdc_server::pipeline::transform::TransformPipeline::from_config(
@@ -413,11 +424,8 @@ async fn deliver(
     .expect("pipeline");
     rustcdc_server::runtime::batch::process_batch_events(
         router,
-        events.to_vec(),
+        events,
         &transforms,
-        1,
-        flush_interval,
-        16,
         5_000,
         flush_timeout_ms,
         None,
@@ -742,28 +750,38 @@ async fn a_stale_append_of_a_batch_already_committed_is_not_repeated() {
     assert_eq!(rows_appended(&state), 0, "Snowflake already had the batch");
 }
 
-/// **A batch of several flushes, retried.**
+/// Two rows an append.
+fn small_batches(addr: SocketAddr) -> rustcdc_server::config::schema::SinkConfig {
+    let mut config = sink_config(addr);
+    let rustcdc_server::config::schema::SinkConfig::Snowflake(snowflake) = &mut config else {
+        unreachable!("a Snowflake configuration");
+    };
+    snowflake.batch_max_rows = 2;
+    config
+}
+
+/// **A batch of several appends, retried.**
 ///
-/// The first flush of the batch committed, the second was abandoned by the runtime's own
-/// `sink_flush_timeout_ms`, and the run loop re-sends the whole batch. No row may land twice,
+/// `batch_max_rows` split the batch. The first append committed, the wait for the second was
+/// abandoned by the runtime's own `sink_flush_timeout_ms`, and the run loop re-sends the whole batch. No row may land twice,
 /// and the replay after a crash must bring what Snowflake never got.
 #[tokio::test]
-async fn a_retried_batch_of_several_flushes_lands_once_and_a_replay_loses_nothing() {
+async fn a_retried_batch_of_several_appends_lands_once_and_a_replay_loses_nothing() {
     let state: Shared = Arc::new(Mutex::new(FakeState {
         withhold_after_appends: Some(1),
         ..Default::default()
     }));
     let addr = start_fake(Arc::clone(&state)).await;
-    let mut router = build_router(addr).await;
+    let mut router = build_router_of(small_batches(addr)).await;
     router.preflight_check().await.expect("preflight");
     let batch: Vec<Event> = (1..=4).map(event).collect();
 
-    let error = deliver(&mut router, &batch, 2, 200)
+    let error = deliver(&mut router, &batch, 200)
         .await
-        .expect_err("the second flush is abandoned");
+        .expect_err("the wait for the second append is abandoned");
     assert!(error.is_recoverable(), "{error}");
     lock(&state).withhold_after_appends = None;
-    deliver(&mut router, &batch, 2, 5_000).await.expect("retry");
+    deliver(&mut router, &batch, 5_000).await.expect("retry");
     assert_eq!(table_offsets(&state), offsets(1..=4));
     assert_eq!(
         named(lock(&state).committed_offset_token.as_ref()),
@@ -771,10 +789,10 @@ async fn a_retried_batch_of_several_flushes_lands_once_and_a_replay_loses_nothin
     );
 
     // Killed before the checkpoint moved: the replay starts at checkpoint 0 and brings more.
-    let mut restarted = build_router(addr).await;
+    let mut restarted = build_router_of(small_batches(addr)).await;
     restarted.preflight_check().await.expect("preflight");
     let replay: Vec<Event> = (1..=6).map(event).collect();
-    deliver(&mut restarted, &replay, 2, 5_000)
+    deliver(&mut restarted, &replay, 5_000)
         .await
         .expect("replay");
     assert_eq!(table_offsets(&state), offsets(1..=6));
@@ -793,14 +811,12 @@ async fn a_replay_without_the_schema_change_loses_no_row() {
     ddl.transaction = None;
     let mut batch = vec![ddl];
     batch.extend((1..=2).map(event));
-    deliver(&mut router, &batch, 100, 5_000)
-        .await
-        .expect("commit");
+    deliver(&mut router, &batch, 5_000).await.expect("commit");
 
     let mut restarted = build_router(addr).await;
     restarted.preflight_check().await.expect("preflight");
     let replay: Vec<Event> = (1..=3).map(event).collect();
-    deliver(&mut restarted, &replay, 100, 5_000)
+    deliver(&mut restarted, &replay, 5_000)
         .await
         .expect("replay");
     assert_eq!(table_offsets(&state), offsets(0..=3));
@@ -823,13 +839,11 @@ async fn a_commit_that_lands_after_the_retry_began_is_not_doubled() {
     router.preflight_check().await.expect("preflight");
     let batch: Vec<Event> = (1..=3).map(event).collect();
 
-    deliver(&mut router, &batch, 100, 200)
+    deliver(&mut router, &batch, 200)
         .await
         .expect_err("the commit wait is abandoned");
     lock(&state).withhold_after_appends = None;
-    deliver(&mut router, &batch, 100, 5_000)
-        .await
-        .expect("retry");
+    deliver(&mut router, &batch, 5_000).await.expect("retry");
     assert_eq!(table_offsets(&state), offsets(1..=3));
 }
 
@@ -859,11 +873,15 @@ impl rustcdc::sink::SinkAdapter for FailsOnce {
 /// The channel is healthy and hears of no error, committed rows and buffered rows alike.
 #[tokio::test]
 async fn a_batch_retried_because_another_route_failed_lands_once() {
-    for flush_interval in [1, 100] {
+    for batch_max_rows in [2, 1000] {
         let state: Shared = Arc::new(Mutex::new(FakeState::default()));
         let addr = start_fake(Arc::clone(&state)).await;
         let binding = rustcdc_server::sink::build_binding(
-            &sink_config(addr),
+            &if batch_max_rows == 2 {
+                small_batches(addr)
+            } else {
+                sink_config(addr)
+            },
             &rustcdc_server::sink::SinkBuildContext::new(1 << 20),
         )
         .await
@@ -881,21 +899,19 @@ async fn a_batch_retried_because_another_route_failed_lands_once() {
         audit.table = "audit".to_string();
         let batch = [event(1), event(2), audit, event(3)];
 
-        deliver(&mut router, &batch, flush_interval, 5_000)
+        deliver(&mut router, &batch, 5_000)
             .await
             .expect_err("the audit route fails");
-        deliver(&mut router, &batch, flush_interval, 5_000)
-            .await
-            .expect("retry");
+        deliver(&mut router, &batch, 5_000).await.expect("retry");
         assert_eq!(
             table_offsets(&state),
             offsets(1..=3),
-            "flush interval {flush_interval}"
+            "{batch_max_rows} rows an append"
         );
         assert_eq!(
             named(lock(&state).committed_offset_token.as_ref()),
             at(0, 3),
-            "flush interval {flush_interval}"
+            "{batch_max_rows} rows an append"
         );
     }
 }
@@ -916,7 +932,7 @@ async fn a_row_snowflake_rejected_stops_delivery_and_stays_stopped_after_a_resta
     let mut router = build_router_at(addr, &durable).await;
     router.preflight_check().await.expect("preflight");
 
-    let error = deliver(&mut router, &[event(1)], 100, 5_000)
+    let error = deliver(&mut router, &[event(1)], 5_000)
         .await
         .expect_err("a rejected row must not count as delivered");
     assert!(!error.is_recoverable(), "a retry would skip it: {error}");
@@ -924,7 +940,7 @@ async fn a_row_snowflake_rejected_stops_delivery_and_stays_stopped_after_a_resta
 
     let mut restarted = build_router_at(addr, &durable).await;
     restarted.preflight_check().await.expect("preflight");
-    let error = deliver(&mut restarted, &[event(1), event(2)], 100, 5_000)
+    let error = deliver(&mut restarted, &[event(1), event(2)], 5_000)
         .await
         .expect_err("the replay would skip the rejected row");
     assert!(error.to_string().contains("rejected"), "{error}");
@@ -933,7 +949,7 @@ async fn a_row_snowflake_rejected_stops_delivery_and_stays_stopped_after_a_resta
     durable.set(1);
     let mut later = build_router_at(addr, &durable).await;
     later.preflight_check().await.expect("preflight");
-    deliver(&mut later, &[event(2)], 100, 5_000)
+    deliver(&mut later, &[event(2)], 5_000)
         .await
         .expect("rows after the checkpoint");
 }
@@ -953,7 +969,7 @@ async fn an_oversized_event_is_dead_letterable() {
     let mut router = rustcdc_server::pipeline::router::single(binding);
     router.preflight_check().await.expect("preflight");
 
-    let error = deliver(&mut router, &[event(1)], 100, 5_000)
+    let error = deliver(&mut router, &[event(1)], 5_000)
         .await
         .expect_err("over the limit");
     assert!(error.is_dead_letterable(), "{error:?}");

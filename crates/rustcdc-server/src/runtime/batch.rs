@@ -1,11 +1,14 @@
-use futures::{StreamExt, TryStreamExt};
+use std::borrow::Cow;
+
+use futures::StreamExt;
 
 use crate::error::AppError;
 use crate::pipeline::transform;
+use rustcdc::core::Event;
 use rustcdc::sink::SinkAdapter;
 
 use super::metrics::{
-    CorrectnessSample, LATENCY_HISTOGRAM_BUCKETS_US, observe_latency_histogram_bucket,
+    DeliveredEvents, LATENCY_HISTOGRAM_BUCKETS_US, observe_latency_histogram_bucket,
 };
 
 /// Fast native transforms can finish in less than a microsecond. Preserve the
@@ -57,264 +60,187 @@ pub struct SinkDeliveryStats {
 pub struct BatchProcessingStats {
     pub(crate) prepare: BatchPrepareStats,
     pub(crate) delivery: SinkDeliveryStats,
-    pub(crate) committed_correctness_samples: Vec<CorrectnessSample>,
+    /// What the sink accepted; counted after the commit.
+    pub(crate) delivered: DeliveredEvents,
     /// Where the delivered rows came from and went; folded into lineage after the commit.
     pub(crate) lineage_flows: crate::lineage::BatchFlows,
 }
 
-#[allow(clippy::too_many_arguments)] // internal wiring of long-lived pipeline components
+/// One event after the transforms, ready for the sink.
+struct Prepared<'e> {
+    /// The event to send, or `None` when a transform dropped it or failed on it.
+    event: Option<Cow<'e, Event>>,
+    shape: Option<std::sync::Arc<rustcdc::RowShape>>,
+    origin: Option<crate::lineage::Origin>,
+    transform_failure: Option<rustcdc::core::Error>,
+    transform_latency: std::time::Duration,
+    prepare_latency: std::time::Duration,
+}
+
+async fn prepare<'e>(
+    transform_pipeline: &transform::TransformPipeline,
+    arrived: &'e Event,
+) -> Prepared<'e> {
+    let started = std::time::Instant::now();
+    // Before the transforms, which may rename the table or drop the shape.
+    let origin = transform_pipeline
+        .lineage()
+        .map(|_| crate::lineage::Origin::of(arrived));
+    let transform_started = std::time::Instant::now();
+    let transformed = transform_pipeline.apply(arrived).await;
+    let transform_latency = transform_started.elapsed();
+    let (mut event, transform_failure) = match transformed {
+        Ok(event) => (event, None),
+        Err(error) => (None, Some(error)),
+    };
+    let shape = event
+        .as_mut()
+        .and_then(|event| transform_pipeline.row_shapes().prepare(event));
+    Prepared {
+        event,
+        shape,
+        origin,
+        transform_failure,
+        transform_latency,
+        prepare_latency: started.elapsed(),
+    }
+}
+
+/// Transform and send every event of a batch in order, then flush once.
+///
+/// The flush is the round trip a batch pays, so there is one of it. The checkpoint that
+/// follows is per batch as well, and an earlier flush would make nothing safe to skip.
 pub async fn process_batch_events(
     sink: &mut crate::pipeline::router::TableRouter,
-    events: impl IntoIterator<Item = rustcdc::core::Event>,
+    events: &[Event],
     transform_pipeline: &transform::TransformPipeline,
-    prepare_parallelism: usize,
-    flush_interval: usize,
-    sink_delivery_queue_capacity: usize,
     sink_send_timeout_ms: u64,
     sink_flush_timeout_ms: u64,
     dlq: Option<&tokio::sync::Mutex<crate::dlq::DeadLetterQueue>>,
 ) -> Result<BatchProcessingStats, AppError> {
-    struct EventPrepareResult {
-        /// The transformed event and its correctness fingerprint, or `None` when a
-        /// transform dropped the event.
-        prepared: Option<Delivery>,
-        /// The event as it arrived and the error, when a transform failed on it under
-        /// `transform_error_policy = "dead_letter"`.
-        transform_failure: Option<(rustcdc::core::Event, rustcdc::core::Error)>,
-        transform_latency: std::time::Duration,
-        prepare_latency: std::time::Duration,
-    }
-
-    // The sample travels *with* the event and is collected only after a successful send,
-    // so `rustcdc_data_events_total` and the duplicate/reorder rates never count an event
-    // the consumer dead-lettered.
-    type Delivery = (
-        rustcdc::core::Event,
-        CorrectnessSample,
-        Option<std::sync::Arc<rustcdc::RowShape>>,
-        Option<crate::lineage::Origin>,
-    );
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Delivery>(sink_delivery_queue_capacity.max(1));
-
     // Before the first send: after an attempt that did not reach `end_batch` below, this is
     // what tells the sinks that the same events come again.
     within_flush_timeout(sink.begin_batch(), "begin", sink_flush_timeout_ms).await?;
 
-    let sink_name = sink.name().to_string();
     let dead_letter_transform_failures = transform_pipeline.dead_letters_failures();
-    let producer = async move {
-        let mut per_event_results = futures::stream::iter(events.into_iter().map(|event| async {
-            let prepare_started = std::time::Instant::now();
+    let mut stats = BatchProcessingStats::default();
+    let mut prepared = futures::stream::iter(events)
+        .map(|arrived| async move { (arrived, prepare(transform_pipeline, arrived).await) })
+        .buffered(transform_pipeline.concurrency());
 
-            // Before the transforms, which may rename the table or drop the shape.
-            let origin = transform_pipeline
-                .lineage()
-                .map(|_| crate::lineage::Origin::of(&event));
-            let transform_started = std::time::Instant::now();
-            // Under `dead_letter` the failing event has to be recorded after the rules
-            // consumed it, so a copy is kept while they run: the cost of the policy.
-            let arrived = dead_letter_transform_failures.then(|| event.clone());
-            let (transformed, transform_failure) = match transform_pipeline.apply(event).await {
-                Ok(transformed) => (transformed, None),
-                Err(error) => match arrived {
-                    // A rule that is wrong fails on every event of the table: recording them
-                    // one by one would empty the table into the dead-letter file.
-                    Some(arrived)
-                        if !matches!(error.root_cause(), rustcdc::core::Error::ConfigError(_)) =>
-                    {
-                        (None, Some((arrived, error)))
-                    }
-                    _ => return Err(error.into()),
-                },
-            };
-            let transform_latency = transform_started.elapsed();
-            let prepared = transformed.map(|mut event| {
-                let sample = CorrectnessSample::from_event(&event);
-                let shape = transform_pipeline.row_shapes().prepare(&mut event);
-                (event, sample, shape, origin)
-            });
-
-            Ok::<EventPrepareResult, AppError>(EventPrepareResult {
-                prepared,
-                transform_failure,
-                transform_latency,
-                prepare_latency: prepare_started.elapsed(),
-            })
-        }))
-        .buffered(prepare_parallelism.max(1));
-
-        let mut stats = BatchPrepareStats::default();
-        while let Some(event_result) = per_event_results.try_next().await? {
-            stats.transform.record(event_result.transform_latency);
-            stats.preparation.record(event_result.prepare_latency);
-
-            if let Some((event, error)) = event_result.transform_failure {
-                dead_letter_transform_failure(dlq, &sink_name, &event, error.into()).await?;
-                stats.dlq_events_total = stats.dlq_events_total.saturating_add(1);
+    while let Some((arrived, prepared)) = prepared.next().await {
+        let Prepared {
+            event,
+            shape,
+            origin,
+            transform_failure,
+            transform_latency,
+            prepare_latency,
+        } = prepared;
+        if let Some(error) = transform_failure {
+            // A rule that is wrong fails on every event of the table: recording them one by
+            // one would empty the table into the dead-letter file.
+            if !dead_letter_transform_failures
+                || matches!(error.root_cause(), rustcdc::core::Error::ConfigError(_))
+            {
+                return Err(error.into());
             }
-
-            if let Some(delivery) = event_result.prepared {
-                tx.send(delivery).await.map_err(|_| {
-                    AppError::Other("sink delivery queue closed unexpectedly".to_string())
-                })?;
-            }
+            dead_letter_transform_failure(dlq, sink.name(), arrived, error.into()).await?;
+            stats.prepare.dlq_events_total += 1;
         }
+        stats.prepare.transform.record(transform_latency);
+        stats.prepare.preparation.record(prepare_latency);
+        let Some(event) = event else {
+            continue;
+        };
 
-        // The consumer needs EOF to finish. Keeping a sender until try_join!
-        // returns would leave both sides waiting forever.
-        drop(tx);
-
-        Ok::<BatchPrepareStats, AppError>(stats)
-    };
-
-    let consumer = async {
-        let mut stats = SinkDeliveryStats::default();
-        let mut committed_correctness_samples = Vec::new();
-        let mut lineage_flows = crate::lineage::BatchFlows::default();
-        let mut buffered_since_flush = 0usize;
-        let flush_interval = flush_interval.max(1);
-        let mut flush_ticker = sink.flush_tick_interval().map(tokio::time::interval);
-        if let Some(ticker) = flush_ticker.as_mut() {
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        }
-
-        loop {
-            let maybe_event = if let Some(ticker) = flush_ticker.as_mut() {
-                tokio::select! {
-                    event = rx.recv() => event,
-                    _ = ticker.tick() => {
-                        if buffered_since_flush > 0 {
-                            let sink_flush_started = std::time::Instant::now();
-                            flush_sink_with_timeout(sink, sink_flush_timeout_ms).await?;
-                            stats.flush.record(sink_flush_started.elapsed());
-                            buffered_since_flush = 0;
-                        }
-                        continue;
-                    }
-                }
-            } else {
-                rx.recv().await
-            };
-
-            let Some((event, correctness_sample, shape, origin)) = maybe_event else {
-                break;
-            };
-
-            let sink_send_started = std::time::Instant::now();
-            // `event` is borrowed for the send and still owned here for the dead-letter
-            // path, so neither needs a copy: a clone would deep-walk the payload for every
-            // event to serve a branch that fires only for undeliverable records.
-            match send_event_with_timeout(sink, &event, sink_send_timeout_ms).await {
-                Ok(()) => {}
-                // A *recoverable* failure is the batch's problem, not the event's — the
-                // caller retries the whole batch under the recovery policy. Only a
-                // permanently undeliverable event is a candidate for quarantine;
-                // dead-lettering a transient failure would discard good data because a
-                // broker was briefly unavailable.
-                Err(err) if err.is_recoverable() => return Err(err),
-                // A fan-out child's own transforms failed. The fan-out runs every child's
-                // chain before sending to any, so no sink holds this event.
-                Err(err) if err.is_transform_error() => {
-                    if !dead_letter_transform_failures {
-                        return Err(err);
-                    }
-                    dead_letter_transform_failure(dlq, sink.name(), &event, err).await?;
-                    stats.dlq_events_total = stats.dlq_events_total.saturating_add(1);
-                    continue;
-                }
-                // Permanent, but *not* the record's fault — bad credentials, a missing
-                // topic, a revoked ACL. Quarantining these would drain the entire change
-                // stream into the DLQ one event at a time while reporting success. Halt
-                // instead, and let the operator see the real cause.
-                Err(err) if !err.is_dead_letterable() => {
-                    tracing::error!(
-                        error = %err,
-                        "sink failure is permanent but not attributable to this event; \
-                         halting rather than quarantining the stream"
-                    );
+        let send_started = std::time::Instant::now();
+        match send_event_with_timeout(sink, &event, sink_send_timeout_ms).await {
+            Ok(()) => {}
+            // A *recoverable* failure is the batch's problem, not the event's — the
+            // caller retries the whole batch under the recovery policy. Only a
+            // permanently undeliverable event is a candidate for quarantine;
+            // dead-lettering a transient failure would discard good data because a
+            // broker was briefly unavailable.
+            Err(err) if err.is_recoverable() => return Err(err),
+            // A fan-out child's own transforms failed. The fan-out runs every child's
+            // chain before sending to any, so no sink holds this event.
+            Err(err) if err.is_transform_error() => {
+                if !dead_letter_transform_failures {
                     return Err(err);
                 }
-                Err(err) => {
-                    let Some(dlq) = dlq else {
-                        // No dead-letter target configured: halt, which is the safe
-                        // default. Advancing past an undelivered event is data loss and
-                        // must be something the operator asked for.
-                        return Err(err);
-                    };
-
-                    let record = crate::dlq::DeadLetterRecord::for_sink(
-                        sink.name(),
-                        &event,
-                        &err,
-                        sink.route_for(&event)
-                            .is_some_and(SinkAdapter::reshapes_events),
-                    );
-                    tracing::warn!(
-                        target: "rustcdc_audit",
-                        action = "dead_letter",
-                        table = %record.table,
-                        source_offset = %record.source_offset,
-                        error = %err,
-                        "event is permanently undeliverable; quarantining and advancing"
-                    );
-                    // A DLQ write failure is fatal by design. Continuing would advance
-                    // the checkpoint past an event that was neither delivered nor
-                    // recorded — the silent loss this whole mechanism exists to prevent.
-                    dlq.lock().await.write(&record).await?;
-                    stats.dlq_events_total = stats.dlq_events_total.saturating_add(1);
-                    continue;
-                }
+                dead_letter_transform_failure(dlq, sink.name(), &event, err).await?;
+                stats.delivery.dlq_events_total += 1;
+                continue;
             }
-
-            // Reached only on a successful send, so a quarantined event contributes no
-            // correctness sample — it never became part of the stream the KPI describes.
-            committed_correctness_samples.push(correctness_sample);
-            if let Some(shape) = &shape {
-                transform_pipeline.row_shapes().delivered(shape);
+            // Permanent, but *not* the record's fault — bad credentials, a missing
+            // topic, a revoked ACL. Quarantining these would drain the entire change
+            // stream into the DLQ one event at a time while reporting success. Halt
+            // instead, and let the operator see the real cause.
+            Err(err) if !err.is_dead_letterable() => {
+                tracing::error!(
+                    error = %err,
+                    "sink failure is permanent but not attributable to this event; \
+                     halting rather than quarantining the stream"
+                );
+                return Err(err);
             }
-            // An unrouted row the router dropped has no target, and no flow.
-            if let Some(origin) = origin
-                && let Some(target) = sink.target_for(&event)
-            {
-                let children = transform_pipeline
-                    .lineage()
-                    .map(|lineage| lineage.child_outcomes(target, &event))
-                    .unwrap_or_default();
-                lineage_flows.record_through(origin, target, &event, shape.as_ref(), children);
-            }
-
-            stats.send.record(sink_send_started.elapsed());
-
-            buffered_since_flush += 1;
-            if buffered_since_flush >= flush_interval {
-                let sink_flush_started = std::time::Instant::now();
-                flush_sink_with_timeout(sink, sink_flush_timeout_ms).await?;
-
-                stats.flush.record(sink_flush_started.elapsed());
-                buffered_since_flush = 0;
+            Err(err) => {
+                // Without a dead-letter target: halt. Advancing past an undelivered event is
+                // data loss and must be something the operator asked for.
+                let Some(dlq) = dlq else {
+                    return Err(err);
+                };
+                let record = crate::dlq::DeadLetterRecord::for_sink(
+                    sink.name(),
+                    &event,
+                    &err,
+                    sink.route_for(&event)
+                        .is_some_and(SinkAdapter::reshapes_events),
+                );
+                tracing::warn!(
+                    target: "rustcdc_audit",
+                    action = "dead_letter",
+                    table = %record.table,
+                    source_offset = %record.source_offset,
+                    error = %err,
+                    "event is permanently undeliverable; quarantining and advancing"
+                );
+                // A DLQ write failure is fatal by design. Continuing would advance
+                // the checkpoint past an event that was neither delivered nor
+                // recorded — the silent loss this whole mechanism exists to prevent.
+                dlq.lock().await.write(&record).await?;
+                stats.delivery.dlq_events_total += 1;
+                continue;
             }
         }
 
-        if buffered_since_flush > 0 {
-            let sink_flush_started = std::time::Instant::now();
-            flush_sink_with_timeout(sink, sink_flush_timeout_ms).await?;
-
-            stats.flush.record(sink_flush_started.elapsed());
+        stats.delivered.record(&event);
+        if let Some(shape) = &shape {
+            transform_pipeline.row_shapes().delivered(shape);
         }
+        // An unrouted row the router dropped has no target, and no flow.
+        if let Some(origin) = origin
+            && let Some(target) = sink.target_for(&event)
+        {
+            let children = transform_pipeline
+                .lineage()
+                .map(|lineage| lineage.child_outcomes(target, &event))
+                .unwrap_or_default();
+            stats
+                .lineage_flows
+                .record_through(origin, target, &event, shape.as_ref(), children);
+        }
+        stats.delivery.send.record(send_started.elapsed());
+    }
 
-        Ok::<_, AppError>((stats, committed_correctness_samples, lineage_flows))
-    };
-
-    let (prepare_stats, (delivery_stats, committed_correctness_samples, lineage_flows)) =
-        tokio::try_join!(producer, consumer)?;
+    if stats.delivery.send.count > 0 {
+        let flush_started = std::time::Instant::now();
+        flush_sink_with_timeout(sink, sink_flush_timeout_ms).await?;
+        stats.delivery.flush.record(flush_started.elapsed());
+    }
     sink.end_batch();
-
-    Ok(BatchProcessingStats {
-        prepare: prepare_stats,
-        delivery: delivery_stats,
-        committed_correctness_samples,
-        lineage_flows,
-    })
+    Ok(stats)
 }
 
 /// Record a transform failure under `transform_error_policy = "dead_letter"`: position and
@@ -323,7 +249,7 @@ pub async fn process_batch_events(
 async fn dead_letter_transform_failure(
     dlq: Option<&tokio::sync::Mutex<crate::dlq::DeadLetterQueue>>,
     sink: &str,
-    event: &rustcdc::core::Event,
+    event: &Event,
     error: AppError,
 ) -> Result<(), AppError> {
     let Some(dlq) = dlq else {
@@ -348,7 +274,7 @@ async fn dead_letter_transform_failure(
 /// the sink has them. Nothing is quarantined: whoever runs the command should see the failure.
 pub(crate) async fn process_batch_without_checkpoint(
     sink: &mut crate::pipeline::router::TableRouter,
-    events: impl IntoIterator<Item = rustcdc::core::Event>,
+    events: &[Event],
     transform_pipeline: &transform::TransformPipeline,
     runtime: &crate::config::schema::RuntimeTuningConfig,
 ) -> Result<BatchProcessingStats, AppError> {
@@ -360,9 +286,6 @@ pub(crate) async fn process_batch_without_checkpoint(
         sink,
         events,
         transform_pipeline,
-        runtime.prepare_parallelism,
-        runtime.sink_flush_interval_events,
-        runtime.sink_delivery_queue_capacity,
         runtime.sink_send_timeout_ms,
         runtime.sink_flush_timeout_ms,
         None,
@@ -385,7 +308,7 @@ pub(crate) async fn process_batch_without_checkpoint(
 
 async fn send_event_with_timeout(
     sink: &mut crate::pipeline::router::TableRouter,
-    event: &rustcdc::core::Event,
+    event: &Event,
     sink_send_timeout_ms: u64,
 ) -> Result<(), AppError> {
     // The size limit is enforced by `SinkBinding` against the *encoded* payload — see
@@ -502,11 +425,9 @@ mod tests {
             .build()
     }
 
-    /// The consumer half of the prepare/deliver pipeline exits only when the delivery channel closes. If the
-    /// producer does not drop its sender on completion, `try_join!` waits on a
-    /// consumer that waits on `recv()` — forever, for every batch, empty or not.
+    /// A batch is flushed once however many events it holds, and not at all when it sent none.
     #[tokio::test]
-    async fn process_batch_events_completes_for_empty_and_nonempty_batches() {
+    async fn a_batch_is_flushed_once() {
         let binding = crate::sink::build_binding(
             &SinkConfig::Stdout(StdoutSinkConfig::default()),
             &crate::sink::SinkBuildContext::new(1 << 20),
@@ -518,25 +439,16 @@ mod tests {
             .expect("pipeline");
 
         for events in [Vec::new(), vec![sample_event(1), sample_event(2)]] {
-            let batch_len = events.len();
-            let stats = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                process_batch_events(
-                    &mut router,
-                    events,
-                    &pipeline,
-                    4,     // prepare_parallelism
-                    1,     // flush_interval (demo posture: flush every event)
-                    1024,  // sink_delivery_queue_capacity
-                    1_000, // sink_send_timeout_ms
-                    1_000, // sink_flush_timeout_ms
-                    None,  // no dead-letter quarantine in this test
-                ),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("process_batch_events deadlocked (batch_len={batch_len})"))
-            .expect("batch must succeed");
-            assert_eq!(stats.delivery.send.count, batch_len as u64);
+            let stats = process_batch_events(&mut router, &events, &pipeline, 1_000, 1_000, None)
+                .await
+                .expect("batch must succeed");
+            assert_eq!(stats.delivery.send.count, events.len() as u64);
+            assert_eq!(
+                stats.delivery.flush.count,
+                u64::from(!events.is_empty()),
+                "{} events",
+                events.len()
+            );
         }
     }
 
@@ -582,19 +494,9 @@ mod tests {
         let mut event = sample_event(1);
         event.shape = Some(std::sync::Arc::clone(&shape));
 
-        process_batch_events(
-            &mut router,
-            vec![event],
-            &pipeline,
-            1,
-            1,
-            16,
-            1_000,
-            1_000,
-            None,
-        )
-        .await
-        .expect("batch must succeed");
+        process_batch_events(&mut router, &[event], &pipeline, 1_000, 1_000, None)
+            .await
+            .expect("batch must succeed");
 
         let written = std::fs::read_to_string(&path).expect("sink output");
         let line: serde_json::Value =
@@ -672,10 +574,9 @@ remove = ["secret"]
             .map(std::sync::Arc::new);
             event
         });
-        let stats =
-            process_batch_events(&mut router, events, &pipeline, 1, 1, 16, 1_000, 1_000, None)
-                .await
-                .expect("batch");
+        let stats = process_batch_events(&mut router, &events, &pipeline, 1_000, 1_000, None)
+            .await
+            .expect("batch");
         lineage.observe(stats.lineage_flows);
 
         let snapshot = lineage.snapshot();

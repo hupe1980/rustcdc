@@ -95,10 +95,6 @@ impl ZerobusSink {
         self.pending_records
     }
 
-    pub(crate) fn flush_tick_interval(&self) -> Duration {
-        Duration::from_millis(self.config.flush_interval_ms)
-    }
-
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
     }

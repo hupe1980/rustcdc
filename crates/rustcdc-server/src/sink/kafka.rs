@@ -355,12 +355,11 @@ pub struct KafkaSink {
     barrier: Arc<Mutex<BarrierStateMachine>>,
     closed: bool,
     /// Enqueue fixes partition order. The producer drives delivery independently,
-    /// so only the oldest response needs a waiter.
+    /// so only the oldest response needs a waiter. A flush empties it, so it holds at most
+    /// one pipeline batch; the producer's buffer bounds the bytes.
     inflight: VecDeque<DeliveryHandle>,
     /// A timeout can drop a flush while later responses are still outstanding.
     drain_error: Option<RtError>,
-    /// Ceiling on `inflight`, from `sink.kafka.max_pipelined_sends`.
-    max_pipelined_sends: usize,
     /// The connection the producer was built from. Preflight's admin client shares its
     /// pool, so preflight exercises the same transport, TLS and SASL settings the producer
     /// uses rather than a second, separately configured connection.
@@ -598,7 +597,6 @@ impl KafkaSink {
             closed: false,
             inflight: VecDeque::new(),
             drain_error: None,
-            max_pipelined_sends: config.max_pipelined_sends.max(1),
             kafka,
             preflight_brokers: brokers.join(","),
             preflight_timeout: Duration::from_millis(config.ack_timeout_ms.max(5_000)),
@@ -881,8 +879,8 @@ impl KafkaSink {
         Some(match result {
             Ok(metadata) => enforce_durable_confirmation(&metadata, "sink"),
             Err(error) => {
-                // A full window surfaces an earlier rejection during a *different*
-                // row's send. Quarantining that row would lose the rejected one.
+                // This surfaces during another row's send, or during the flush.
+                // Quarantining that row would lose the rejected one.
                 let failure = classify_krafka_error(&error, "queued delivery failed");
                 Err(match failure {
                     AppError::SinkPoisonRecord(message) => RtError::Unrecoverable(message),
@@ -986,13 +984,6 @@ impl KafkaSink {
         if self.drain_error.is_some() {
             self.drain_inflight().await?;
         }
-        if self.inflight.len() >= self.max_pipelined_sends
-            && let Some(Err(error)) = self.collect_oldest().await
-        {
-            // The batch failed. At-least-once replay may duplicate queued records.
-            self.inflight.clear();
-            return Err(error);
-        }
 
         if let KafkaProducerClient::Transactional(producer) = &self.producer {
             let mut barrier = self.barrier.lock().await;
@@ -1018,19 +1009,15 @@ impl KafkaSink {
         if self.closed {
             return Err(RtError::StateError("sink is closed".to_string()));
         }
-        // A producer flush alone cannot report each record's delivery outcome.
+        // First the producer's flush, which sends open batches at once instead of after their
+        // linger; then the responses, because the flush cannot report each record's outcome.
+        // Only the checkpoint barrier makes records visible to read_committed consumers.
+        let flushed = match &self.producer {
+            KafkaProducerClient::Idempotent(producer) => producer.flush().await,
+            KafkaProducerClient::Transactional(producer) => producer.flush().await,
+        };
         self.drain_inflight().await?;
-        match &mut self.producer {
-            KafkaProducerClient::Idempotent(producer) => producer
-                .flush()
-                .await
-                .map_err(|e| RtError::SourceError(format!("Kafka sink flush failed: {e}"))),
-            // Bound broker waits by the flush timeout. Only the checkpoint
-            // barrier makes records visible to read_committed consumers.
-            KafkaProducerClient::Transactional(producer) => producer.flush().await.map_err(|e| {
-                RtError::SourceError(format!("Kafka transactional sink flush failed: {e}"))
-            }),
-        }
+        flushed.map_err(|e| RtError::SourceError(format!("Kafka sink flush failed: {e}")))
     }
 
     pub async fn close(&mut self) -> rustcdc::core::Result<()> {
@@ -1190,6 +1177,12 @@ pub(crate) fn kafka_connect_timeout(request_timeout: Duration) -> Duration {
     request_timeout.min(Duration::from_secs(10))
 }
 
+/// How long an open produce batch waits for more records before it is sent.
+///
+/// Nobody waits it out: the flush at the end of a pipeline batch sends what is open. Without
+/// it the first record of a batch would leave alone and the rest would queue behind it.
+const LINGER: Duration = Duration::from_millis(5);
+
 /// Every producer setting, for the running sink and for validation alike.
 fn producer_settings(
     config: &KafkaSinkConfig,
@@ -1201,7 +1194,7 @@ fn producer_settings(
         .compression_level(config.compression_level)
         .buffer_memory(crate::config::sink::KAFKA_PRODUCER_BUFFER_BYTES)
         .batch_size(config.batch_size)
-        .linger(Duration::from_millis(config.linger_ms))
+        .linger(LINGER)
         .retry_backoff(Duration::from_millis(config.retry_backoff_ms))
         .delivery_timeout(delivery_timeout(config))
         .idempotent(true);
@@ -1233,8 +1226,8 @@ pub(crate) fn validate_kafka_producer(config: &KafkaSinkConfig) -> Result<(), St
 }
 
 /// krafka retries until this budget is spent — it has no retry count — so this is
-/// where `retry_max_attempts` takes effect. `linger_ms` is in it because krafka
-/// rejects a `delivery_timeout` below `linger + request_timeout`.
+/// where `retry_max_attempts` takes effect. The five seconds on top cover [`LINGER`]:
+/// krafka rejects a `delivery_timeout` below `linger + request_timeout`.
 fn delivery_timeout(config: &KafkaSinkConfig) -> Duration {
     let retry_budget = config
         .retry_backoff_ms
@@ -1242,7 +1235,6 @@ fn delivery_timeout(config: &KafkaSinkConfig) -> Duration {
     Duration::from_millis(
         config
             .ack_timeout_ms
-            .saturating_add(config.linger_ms)
             .saturating_add(retry_budget)
             .saturating_add(5_000),
     )

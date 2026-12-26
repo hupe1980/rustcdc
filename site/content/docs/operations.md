@@ -588,13 +588,12 @@ rate(rustcdc_runtime_events_committed_total[1m])
 
 | Sink | Settings to try first |
 |---|---|
-| Kafka | `sink.max_pipelined_sends`, then [`linger_ms`](@/docs/performance.md#when-does-a-wider-send-window-help) |
-| HTTP | `sink.batch_max_events`, `sink.batch_max_delay_ms`, `sink.pool_max_idle_per_host` |
+| Kafka | [`sink.batch_size`](@/docs/performance.md#trying-a-setting), `sink.compression` |
+| HTTP | `sink.batch_max_events`, `sink.pool_max_idle_per_host` |
 | Iceberg | `sink.max_pending_events`, `sink.max_pending_bytes`: larger values give fewer, larger Parquet files |
-| All | `runtime.sink_flush_interval_events`; [`prepare_parallelism`](@/docs/configuration.md#when-prepare-parallelism-actually-helps) for CPU-heavy transforms |
+| All | `runtime.max_buffer_size`: a batch is one flush, so larger batches need fewer round trips. `instance_pool_size` for WebAssembly transforms |
 
-If the container runs out of memory, lower `runtime.max_buffer_size` and
-`runtime.sink_flush_interval_events`, then `sink.max_pending_bytes` for Iceberg, or
+If the container runs out of memory, lower `runtime.max_buffer_size`, then `sink.max_pending_bytes` for Iceberg, or
 `instance_pool_size` and `max_memory_bytes` for WebAssembly transforms. Event counts do not bound
 payload bytes.
 

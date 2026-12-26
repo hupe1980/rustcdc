@@ -5,8 +5,6 @@ mod resume;
 mod snowflake;
 mod zerobus;
 
-use std::time::Duration;
-
 use futures::future::BoxFuture;
 use rustcdc::sink::BoxedSink;
 
@@ -860,10 +858,6 @@ impl SinkAdapter for SinkBinding {
         self.transport.queue_depth()
     }
 
-    fn flush_tick_interval(&self) -> Option<std::time::Duration> {
-        self.transport.flush_tick_interval()
-    }
-
     fn transactional_checkpoint_barrier_capable(&self) -> bool {
         self.transport.transactional_checkpoint_barrier_capable()
     }
@@ -1142,16 +1136,6 @@ impl BuiltSink {
             BuiltSink::Snowflake(sink) => Some(sink.pending_rows()),
             BuiltSink::Zerobus(sink) => Some(sink.pending_records()),
             BuiltSink::Fan(sink, _) => sink.queue_depth(),
-            _ => None,
-        }
-    }
-
-    pub fn flush_tick_interval(&self) -> Option<Duration> {
-        match self {
-            BuiltSink::Http(sink) => Some(sink.flush_tick_interval()),
-            BuiltSink::Snowflake(sink) => Some(sink.flush_tick_interval()),
-            BuiltSink::Zerobus(sink) => Some(sink.flush_tick_interval()),
-            BuiltSink::Fan(sink, _) => sink.flush_tick_interval(),
             _ => None,
         }
     }

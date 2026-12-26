@@ -447,7 +447,7 @@ async fn a_snapshot_and_its_stream_end_in_the_table() -> rustcdc::Result<()> {
 #[tokio::test]
 async fn an_update_that_shifts_keys_ends_in_the_table() -> rustcdc::Result<()> {
     const TABLES: [(&str, &str); 3] = [
-        ("clustered", "id INT NOT NULL PRIMARY KEY, n INT NOT NULL"),
+        ("one_key", "id INT NOT NULL PRIMARY KEY, n INT NOT NULL"),
         (
             "heap",
             "id INT NOT NULL PRIMARY KEY NONCLUSTERED, n INT NOT NULL",

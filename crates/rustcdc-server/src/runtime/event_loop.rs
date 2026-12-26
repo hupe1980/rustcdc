@@ -15,9 +15,6 @@ use super::park::{is_lost_source_position, park_on_lost_source_position};
 use super::recovery::{RecoverableErrorState, RecoveryAction, RecoveryPolicyConfig, jitter_seed};
 
 pub(crate) struct RuntimeLoopConfig {
-    pub(crate) prepare_parallelism: usize,
-    pub(crate) sink_flush_interval_events: usize,
-    pub(crate) sink_delivery_queue_capacity: usize,
     pub(crate) sink_send_timeout_ms: u64,
     pub(crate) sink_flush_timeout_ms: u64,
     pub(crate) recoverable_error_backoff_initial_ms: u64,
@@ -34,7 +31,6 @@ pub(crate) struct RuntimeLoopConfig {
     pub(crate) sink_idempotent_delivery_capable: bool,
     pub(crate) sink_transactional_checkpoint_barrier_capable: bool,
     pub(crate) queue_depth_p95_window_samples: usize,
-    pub(crate) correctness_dedup_window_size: usize,
 }
 
 #[allow(clippy::too_many_arguments)] // internal wiring of long-lived pipeline components
@@ -72,7 +68,6 @@ pub(crate) async fn execute_event_loop(
         config.sink_idempotent_delivery_capable,
         config.sink_transactional_checkpoint_barrier_capable,
         config.queue_depth_p95_window_samples,
-        config.correctness_dedup_window_size,
     );
 
     let mut loop_iteration: u64 = 0;

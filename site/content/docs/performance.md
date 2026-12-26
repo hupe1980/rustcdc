@@ -103,33 +103,6 @@ cp target/pipeline-bench.json target/candidate.json
 With several partitions check `runs[].partition_rows` first, because one hot partition decides the result. Copy
 `target/pipeline-bench.json` after each run; the next one replaces it.
 
-### When does a wider send window help?
-
-`sink.max_pipelined_sends` (128 by default) limits the records waiting for confirmation. A flush waits for all of them, and
-by default comes after 100 events, before the window is full. So raise `runtime.sink_flush_interval_events` first, then
-the window:
-
-```bash
-export PIPELINE_BENCH_LONG_PASSES=0 PIPELINE_BENCH_SNAPSHOT_ROWS=0
-PIPELINE_BENCH_FLUSH_EVENTS=1000 PIPELINE_BENCH_WINDOW=128 cargo xtask pipeline-bench
-cp target/pipeline-bench.json target/flush.json
-PIPELINE_BENCH_FLUSH_EVENTS=1000 PIPELINE_BENCH_WINDOW=512 cargo xtask pipeline-bench
-cp target/pipeline-bench.json target/window.json
-unset PIPELINE_BENCH_LONG_PASSES PIPELINE_BENCH_SNAPSHOT_ROWS
-```
-
-On one partition, with 16 KiB batches and a 1,000-event flush, the wider window made no measurable difference:
-
-| Contract | Outstanding confirmations | Unique inserts/s | p99 arrival time |
-|---|---:|---:|---:|
-| At least once | 128 | 18,588–23,790 | 7.97–10.30 s |
-| At least once | 512 | 19,131–23,337 | 8.14–9.67 s |
-| Effectively once | 128 | 18,582–18,874 | 10.18–10.32 s |
-| Effectively once | 512 | 18,683–19,307 | 9.95–10.27 s |
-
-`pipeline_bench`, both orders, 18 December 2026, Apple M4 Pro, PostgreSQL 19 and Kafka 4.4.0 in Docker, with a debug test
-consumer. Compare values within this table only. Larger batches can delay events at low volume and use more memory.
-
 ### Controls
 
 Prefix each name with `PIPELINE_BENCH_`. Unknown names and values out of range fail before a container starts.
@@ -138,8 +111,6 @@ Prefix each name with `PIPELINE_BENCH_`. Unknown names and values out of range f
 |---|---|---|
 | `PARTITIONS` | 1–64 | Data partitions, default 1 |
 | `BATCH_BYTES` | 1–1,048,576 | Kafka `batch_size` |
-| `WINDOW` | 1–100,000 | Kafka `max_pipelined_sends` |
-| `QUEUE`, `FLUSH_EVENTS` | 1–1,000 | Delivery queue capacity and flush interval in events |
 | `POLL_EVENTS` | 1–1,000,000 | PostgreSQL events per poll |
 | `STREAM_TXNS` | 0 or 1 | Stream in-progress PostgreSQL transactions |
 | `CHECKPOINT_MS` | 0–3,600,000 | At-least-once checkpoint interval, 0 requests per batch. Transactional checkpoints always stay inside each transaction |

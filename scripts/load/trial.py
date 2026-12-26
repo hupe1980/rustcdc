@@ -108,7 +108,7 @@ mode="plaintext"
 type="kafka"
 brokers="{BROKER}"
 topic="{topic}"
-batch_size={262144 if profile == "large_batch" else 16384}
+batch_size={1000000 if profile == "large_batch" else 16384}
 {txn}
 [state]
 dir="state"

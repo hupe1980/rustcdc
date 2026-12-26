@@ -342,7 +342,6 @@ database = "mydb"
 instance_name = "SQLEXPRESS"
 conn_timeout_secs = 10
 cdc_enabled = true
-prereq_pool_size = 2
 stream_poll_interval_ms = 1000
 max_events_per_poll = 1000
 table_include_list = []
@@ -869,53 +868,6 @@ max_event_bytes = 0
 
     let err = load(&config_path).expect_err("expected invalid runtime max_event_bytes");
     assert!(err.to_string().contains("runtime.max_event_bytes"));
-}
-
-#[test]
-fn rejects_runtime_flush_interval_above_max_buffer_size() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let config_path: PathBuf = dir.path().join("cdc.toml");
-
-    std::fs::write(
-        &config_path,
-        r#"
-api_version = "v1"
-
-[source.postgres]
-host = "localhost"
-port = 5432
-user = "cdc_user"
-password = { env = "CDC_TEST_SOURCE_PASSWORD" }
-database = "mydb"
-replication_slot_name = "cdc_slot"
-publication_name = "cdc_pub"
-conn_timeout_secs = 10
-stream_poll_interval_ms = 100
-max_events_per_poll = 1000
-table_include_list = []
-table_exclude_list = []
-
-[source.postgres.transport]
-mode = "plaintext"
-
-[sink]
-type = "stdout"
-
-[state]
-dir = "/tmp/cdc-state"
-
-[runtime]
-max_buffer_size = 50
-sink_flush_interval_events = 100
-"#,
-    )
-    .expect("write config");
-
-    let err = load(&config_path).expect_err("expected invalid runtime flush interval");
-    assert!(
-        err.to_string()
-            .contains("runtime.sink_flush_interval_events must be <= runtime.max_buffer_size")
-    );
 }
 
 #[test]

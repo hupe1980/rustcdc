@@ -89,7 +89,6 @@ dir="$tmp/reader-state"
 [admin]
 enabled=false
 [runtime]
-sink_flush_interval_events=1
 TOML
 "$bin" run -c "$tmp/run.toml" >"$tmp/run" 2>&1 &
 reader=$!
