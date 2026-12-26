@@ -961,19 +961,25 @@ fn schema_change_probe(table: &QualifiedTable) -> Event {
 /// truncate has no after-image, and creating one would contradict its operation.
 fn apply_action(mut event: Event, action: &TransformActionConfig) -> Result<Event> {
     match action {
-        TransformActionConfig::Unwrap { field } => reshape(&mut event, field, |_, document| {
+        TransformActionConfig::Unwrap { field } => reshape(&mut event, field, |_, document, _| {
             // The columns the source could not supply were the old row's.
-            (document, Unavailable::Cleared)
+            Ok((document, Unavailable::Cleared))
         })?,
         TransformActionConfig::Flatten { field, prefix } => {
             let prefix = prefix.as_deref().unwrap_or_default();
-            reshape(&mut event, field, |mut row, document| {
-                row.extend(
-                    document
-                        .into_iter()
-                        .map(|(key, value)| (format!("{prefix}{key}"), value)),
-                );
-                (row, Unavailable::Kept)
+            reshape(&mut event, field, |mut row, document, withheld| {
+                for (key, value) in document {
+                    let column = format!("{prefix}{key}");
+                    if row.contains_key(&column) || withheld.contains(&column) {
+                        return Err(Error::TransformError(format!(
+                            "flatten: '{field}' holds a field that becomes column '{column}', \
+                             which the row already has. Set another prefix on the flatten action \
+                             so that the two differ"
+                        )));
+                    }
+                    row.insert(column, value);
+                }
+                Ok((row, Unavailable::Kept))
             })?;
         }
         TransformActionConfig::Route { table, schema } => {
@@ -1040,29 +1046,34 @@ enum Unavailable {
 fn reshape(
     event: &mut Event,
     field: &str,
-    rebuild: impl Fn(Map<String, Value>, Map<String, Value>) -> (Map<String, Value>, Unavailable),
+    rebuild: impl Fn(
+        Map<String, Value>,
+        Map<String, Value>,
+        &[String],
+    ) -> Result<(Map<String, Value>, Unavailable)>,
 ) -> Result<()> {
     let apply = |row: &mut Map<String, Value>, unavailable: &mut Vec<String>, document| {
         let mut rest = std::mem::take(row);
         rest.remove(field);
-        let (rebuilt, availability) = rebuild(rest, document);
+        let (rebuilt, availability) = rebuild(rest, document, unavailable.as_slice())?;
         *row = rebuilt;
         if matches!(availability, Unavailable::Cleared) {
             unavailable.clear();
         }
+        Ok::<(), Error>(())
     };
 
     let mut reshaped = false;
     if let Some((Value::Object(row), unavailable)) = event.before.full_parts_mut()
         && let Some(document) = row.get(field).and_then(json_object)
     {
-        apply(row, unavailable, document);
+        apply(row, unavailable, document)?;
         reshaped = true;
     }
 
     if let Some(Value::Object(row)) = event.after.as_mut() {
         if let Some(document) = row.get(field).and_then(json_object) {
-            apply(row, &mut event.unavailable_columns, document);
+            apply(row, &mut event.unavailable_columns, document)?;
             reshaped = true;
         } else if matches!(
             event.op,
@@ -1625,6 +1636,32 @@ mod tests {
 
         let passed = apply_rules(event, &rules).expect("apply").expect("kept");
         assert_eq!(passed.table, "outbox_events");
+    }
+
+    /// A document field named like a column would replace the row's own value: here its key.
+    #[test]
+    fn flatten_refuses_a_document_field_the_row_already_has() {
+        let rules = vec![TransformRuleConfig {
+            name: "flatten".to_string(),
+            when: TransformWhenConfig::default(),
+            actions: vec![TransformActionConfig::Flatten {
+                field: "doc".to_string(),
+                prefix: None,
+            }],
+        }];
+        let event = Event::builder("orders", Operation::Insert)
+            .after(json!({"id": "1", "doc": "{\"id\":\"9\"}"}))
+            .source(SourceMetadata::new("postgres", "0/1", 1))
+            .ts(1)
+            .primary_key(["id"])
+            .build();
+        let error = apply_rules(event, &rules)
+            .expect_err("the key must not be replaced")
+            .to_string();
+        assert!(
+            error.contains("'id'") && error.contains("prefix"),
+            "{error}"
+        );
     }
 
     #[test]

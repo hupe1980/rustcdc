@@ -286,11 +286,12 @@ Set `[sink.topic_naming] invalid_characters = "replace"`, exclude the table with
 
 ```text
 topic naming collision: public.my_table and public.my table both render to topic
-"cdc.public.my_table" ... because invalid_characters = "replace" rewrote an identifier.
+"cdc.public.my_table" under template "cdc.${schema}.${table}". ...
 ```
 
 Two tables would share one topic, where their keys can clash. Rename or exclude one, route it to its
 own `[[sinks]]` entry with a literal topic, or set `invalid_characters = "reject"` to quarantine it.
+With `${schema}_${table}`, the tables `a_b.c` and `a.b_c` collide too: separate the two with a dot.
 A template that merges tables on purpose, such as `cdc.${schema}`, is not a collision.
 
 ### Symptom: config rejected for `subject_name_strategy`

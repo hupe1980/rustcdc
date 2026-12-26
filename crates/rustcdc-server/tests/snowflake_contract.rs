@@ -21,10 +21,9 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use rustcdc::core::{Event, Operation, SourceMetadata};
+use rustcdc::core::{Event, LogOrder, Operation, SourceMetadata, TransactionMetadata};
 use rustcdc::sink::SinkAdapter as _;
 use rustcdc_server::state::DurableCheckpoint;
-use sha2::{Digest, Sha256};
 
 /// Everything the fake remembers, and the knobs a test uses to steer it.
 #[derive(Default)]
@@ -39,6 +38,8 @@ struct FakeState {
     continuation: String,
     /// Rejects the next N appends with `STALE_CONTINUATION_TOKEN_SEQUENCER`.
     stale_appends_remaining: u32,
+    /// Such an append is one whose first answer was lost: its rows are committed already.
+    stale_appends_committed: bool,
     /// Committed-status polls to serve before the commit "lands".
     commit_after_polls: u32,
     polls: u32,
@@ -158,6 +159,9 @@ async fn append_rows(
 
     if fake.stale_appends_remaining > 0 {
         fake.stale_appends_remaining -= 1;
+        if fake.stale_appends_committed {
+            fake.committed_offset_token = query.end_offset_token;
+        }
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -322,15 +326,22 @@ fn sink_config_with_auth(
     .expect("snowflake sink config")
 }
 
+/// The `id`th change of its log.
 fn event(id: u64) -> Event {
-    Event::builder("orders", Operation::Insert)
+    let mut event = Event::builder("orders", Operation::Insert)
         .after(serde_json::json!({ "id": id }))
         .source(SourceMetadata::new("postgres", format!("0/{id:04X}"), id))
         .ts(1_700_000_000_000 + id)
         .schema("public")
         .primary_key(["id"])
-        .build()
+        .build();
+    let mut transaction = TransactionMetadata::new(1, 0, None);
+    transaction.log_order = Some(LogOrder::new(SCOPE, [id, 0, 0]));
+    event.transaction = Some(transaction);
+    event
 }
+
+const SCOPE: u64 = 7;
 
 async fn build_router(addr: SocketAddr) -> rustcdc_server::pipeline::router::TableRouter {
     build_router_at(addr, &DurableCheckpoint::default()).await
@@ -351,12 +362,22 @@ async fn build_router_at(
     rustcdc_server::pipeline::router::single(binding)
 }
 
-/// The offset token the sink writes for the `index`th event after `checkpoint`, which is
-/// `event(id)`.
-fn token(checkpoint: u64, index: u64, id: u64) -> String {
-    let hash = Sha256::digest(format!("0/{id:04X}").as_bytes());
-    let digest: String = hash[..8].iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("{checkpoint}:{index}:{digest}")
+/// The offset token another process of this pipeline left after sending `event(id)` from
+/// `checkpoint`.
+fn token(checkpoint: u64, id: u64) -> String {
+    let scope = SCOPE.wrapping_mul(0x0000_0100_0000_01b3);
+    format!("{checkpoint}:{:016x}:3:{scope:016x}.{id:x}.0.0", 1)
+}
+
+/// The checkpoint and the last change `token` names.
+fn named(token: Option<&String>) -> (String, String) {
+    let fields: Vec<&str> = token.expect("a token").split(':').collect();
+    let order: Vec<&str> = fields[3].split('.').collect();
+    (fields[0].to_string(), order[1].to_string())
+}
+
+fn at(checkpoint: u64, id: u64) -> (String, String) {
+    (checkpoint.to_string(), format!("{id:x}"))
 }
 
 /// The source offsets of the rows the table holds, in commit order.
@@ -464,9 +485,9 @@ async fn flush_waits_for_the_committed_offset_token_to_reach_the_batch() {
         fake.polls
     );
     assert_eq!(
-        fake.committed_offset_token,
-        Some(token(0, 5, 4)),
-        "the committed token must name the batch's last event: the fifth after checkpoint 0"
+        named(fake.committed_offset_token.as_ref()),
+        at(0, 4),
+        "the committed token must name the batch's last change"
     );
 }
 
@@ -555,7 +576,7 @@ async fn a_stale_continuation_token_reopens_the_channel_and_retries() {
 #[tokio::test]
 async fn a_replayed_batch_is_skipped_up_to_the_committed_offset_token() {
     let state: Shared = Arc::new(Mutex::new(FakeState {
-        committed_offset_token: Some(token(10, 3, 2)),
+        committed_offset_token: Some(token(10, 2)),
         ..Default::default()
     }));
     let addr = start_fake(Arc::clone(&state)).await;
@@ -584,7 +605,7 @@ async fn a_replayed_batch_is_skipped_up_to_the_committed_offset_token() {
 #[tokio::test]
 async fn an_ordinary_restart_delivers_every_new_row() {
     let state: Shared = Arc::new(Mutex::new(FakeState {
-        committed_offset_token: Some(token(10, 3, 2)),
+        committed_offset_token: Some(token(10, 2)),
         ..Default::default()
     }));
     let addr = start_fake(Arc::clone(&state)).await;
@@ -607,9 +628,9 @@ async fn an_ordinary_restart_delivers_every_new_row() {
 /// multi-insert share a change LSN. Snowflake has the first three such rows; the replay
 /// skips those three and delivers the fourth, which it does not have.
 #[tokio::test]
-async fn rows_sharing_a_source_offset_are_counted_not_matched() {
+async fn rows_sharing_a_source_offset_are_told_apart() {
     let state: Shared = Arc::new(Mutex::new(FakeState {
-        committed_offset_token: Some(token(10, 3, 1)),
+        committed_offset_token: Some(token(10, 3)),
         ..Default::default()
     }));
     let addr = start_fake(Arc::clone(&state)).await;
@@ -618,8 +639,10 @@ async fn rows_sharing_a_source_offset_are_counted_not_matched() {
     let mut router = build_router_at(addr, &durable).await;
     router.preflight_check().await.expect("preflight");
 
-    for _ in 0..4 {
-        router.send(&event(1)).await.expect("send");
+    for id in 1..=4 {
+        let mut row = event(id);
+        row.source.offset = "0/0001".to_string();
+        router.send(&row).await.expect("send");
     }
     router.flush().await.expect("flush");
 
@@ -631,7 +654,7 @@ async fn rows_sharing_a_source_offset_are_counted_not_matched() {
 #[tokio::test]
 async fn a_channel_ahead_of_the_checkpoint_store_is_refused() {
     let state: Shared = Arc::new(Mutex::new(FakeState {
-        committed_offset_token: Some(token(50, 1, 1)),
+        committed_offset_token: Some(token(50, 1)),
         ..Default::default()
     }));
     let addr = start_fake(Arc::clone(&state)).await;
@@ -672,10 +695,9 @@ async fn a_token_this_sink_did_not_write_fails_preflight() {
     );
 }
 
-/// The count restarts at each durable checkpoint, so a token names the checkpoint a restart
-/// would resume from.
+/// A token names the checkpoint a restart would resume from.
 #[tokio::test]
-async fn each_durable_checkpoint_restarts_the_count() {
+async fn a_token_names_the_durable_checkpoint_it_was_written_after() {
     let state: Shared = Arc::new(Mutex::new(FakeState::default()));
     let addr = start_fake(Arc::clone(&state)).await;
     let durable = DurableCheckpoint::default();
@@ -691,8 +713,12 @@ async fn each_durable_checkpoint_restarts_the_count() {
     router.flush().await.expect("flush");
 
     assert_eq!(
-        lock(&state).append_end_offsets,
-        [token(0, 2, 2), token(2, 1, 3)]
+        lock(&state)
+            .append_end_offsets
+            .iter()
+            .map(|token| named(Some(token)))
+            .collect::<Vec<_>>(),
+        [at(0, 2), at(2, 3)]
     );
 }
 
@@ -709,7 +735,7 @@ async fn a_stale_append_of_a_batch_already_committed_is_not_repeated() {
     {
         let mut fake = lock(&state);
         fake.stale_appends_remaining = 1;
-        fake.committed_offset_token = Some(token(0, 1, 7));
+        fake.stale_appends_committed = true;
     }
     router.flush().await.expect("flush");
 
@@ -720,8 +746,7 @@ async fn a_stale_append_of_a_batch_already_committed_is_not_repeated() {
 ///
 /// The first flush of the batch committed, the second was abandoned by the runtime's own
 /// `sink_flush_timeout_ms`, and the run loop re-sends the whole batch. No row may land twice,
-/// and the channel's token must still count the events the source has: one that counts more
-/// makes the next replay skip events Snowflake never got.
+/// and the replay after a crash must bring what Snowflake never got.
 #[tokio::test]
 async fn a_retried_batch_of_several_flushes_lands_once_and_a_replay_loses_nothing() {
     let state: Shared = Arc::new(Mutex::new(FakeState {
@@ -741,9 +766,8 @@ async fn a_retried_batch_of_several_flushes_lands_once_and_a_replay_loses_nothin
     deliver(&mut router, &batch, 2, 5_000).await.expect("retry");
     assert_eq!(table_offsets(&state), offsets(1..=4));
     assert_eq!(
-        lock(&state).committed_offset_token,
-        Some(token(0, 4, 4)),
-        "four events after checkpoint 0, not more"
+        named(lock(&state).committed_offset_token.as_ref()),
+        at(0, 4)
     );
 
     // Killed before the checkpoint moved: the replay starts at checkpoint 0 and brings more.
@@ -754,6 +778,32 @@ async fn a_retried_batch_of_several_flushes_lands_once_and_a_replay_loses_nothin
         .await
         .expect("replay");
     assert_eq!(table_offsets(&state), offsets(1..=6));
+}
+
+/// The replay does not bring the schema change again: a new session meets the table in its new
+/// shape. Every change the table lacks must still arrive.
+#[tokio::test]
+async fn a_replay_without_the_schema_change_loses_no_row() {
+    let state: Shared = Arc::new(Mutex::new(FakeState::default()));
+    let addr = start_fake(Arc::clone(&state)).await;
+    let mut router = build_router(addr).await;
+    router.preflight_check().await.expect("preflight");
+    let mut ddl = event(0);
+    ddl.op = Operation::SchemaChange;
+    ddl.transaction = None;
+    let mut batch = vec![ddl];
+    batch.extend((1..=2).map(event));
+    deliver(&mut router, &batch, 100, 5_000)
+        .await
+        .expect("commit");
+
+    let mut restarted = build_router(addr).await;
+    restarted.preflight_check().await.expect("preflight");
+    let replay: Vec<Event> = (1..=3).map(event).collect();
+    deliver(&mut restarted, &replay, 100, 5_000)
+        .await
+        .expect("replay");
+    assert_eq!(table_offsets(&state), offsets(0..=3));
 }
 
 /// **An append whose commit is merely late.**
@@ -843,8 +893,8 @@ async fn a_batch_retried_because_another_route_failed_lands_once() {
             "flush interval {flush_interval}"
         );
         assert_eq!(
-            lock(&state).committed_offset_token,
-            Some(token(0, 3, 3)),
+            named(lock(&state).committed_offset_token.as_ref()),
+            at(0, 3),
             "flush interval {flush_interval}"
         );
     }
@@ -955,8 +1005,8 @@ async fn closing_flushes_but_leaves_the_channel_intact() {
     let fake = lock(&state);
     assert_eq!(fake.appends.len(), 1, "close must flush what was buffered");
     assert_eq!(
-        fake.committed_offset_token,
-        Some(token(0, 1, 1)),
+        named(fake.committed_offset_token.as_ref()),
+        at(0, 1),
         "and must wait for it to commit"
     );
 }

@@ -13,7 +13,7 @@
 //! the relation with another shape first, so a replay need not reproduce it.
 
 use crate::checkpoint::TransactionResume;
-use crate::core::{Error, Event, Result};
+use crate::core::{Error, Event, LogOrder, Result};
 
 /// The open transaction's events not yet released, with their estimated size.
 #[derive(Debug)]
@@ -27,6 +27,17 @@ pub(crate) struct TransactionBuffer {
     /// Data events still to drop, because a checkpoint says they were delivered.
     skip: u32,
     skipped: u32,
+    /// Where the open transaction stands in its log, when the source can say; see [`TxOrder`].
+    order: Option<TxOrder>,
+}
+
+/// A transaction's place in the log `scope` names: `position` grows with every transaction of the
+/// scope and is the same whenever the transaction is read again. Its changes are told apart by
+/// their number among the data events, which a replay reproduces; the event index it does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TxOrder {
+    pub(crate) scope: u64,
+    pub(crate) position: [u64; 2],
 }
 
 /// Which of a committed transaction's events were not data events: what turns an event's
@@ -54,18 +65,20 @@ impl TransactionBuffer {
             non_data: Vec::new(),
             skip: 0,
             skipped: 0,
+            order: None,
         }
     }
 
     /// Start a new transaction, dropping anything held for the previous one, and drop its
     /// first `skip` data events.
-    pub(crate) fn begin(&mut self, skip: u32) {
+    pub(crate) fn begin(&mut self, skip: u32, order: Option<TxOrder>) {
         self.events.clear();
         self.bytes = 0;
         self.next_index = 0;
         self.non_data.clear();
         self.skip = skip;
         self.skipped = 0;
+        self.order = order;
     }
 
     /// Drop the open transaction's events: it was rolled back.
@@ -81,7 +94,7 @@ impl TransactionBuffer {
                  transaction_buffer_bytes, then re-snapshot the tables it changed"
             )));
         }
-        self.begin(0);
+        self.begin(0, None);
         Ok(())
     }
 
@@ -127,6 +140,12 @@ impl TransactionBuffer {
         }
         if let Some(tx) = event.transaction.as_mut() {
             tx.event_index = index;
+            tx.log_order = self.order.filter(|_| data).map(|order| {
+                let [a, b] = order.position;
+                // Skipped data events count: they are part of the numbering.
+                let number = index - self.non_data.len() as u32;
+                LogOrder::new(order.scope, [a, b, u64::from(number), 0])
+            });
         }
         self.bytes = self
             .bytes
@@ -194,6 +213,11 @@ pub(crate) fn resume_within(
 /// `DefaultHasher`: its output is not promised to stay the same across Rust releases, and this
 /// one is stored.
 pub(crate) fn capture_filter_fingerprint(fields: &[&[String]]) -> String {
+    format!("{:016x}", stable_hash(fields))
+}
+
+/// See [`capture_filter_fingerprint`].
+pub(crate) fn stable_hash(fields: &[&[String]]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut feed = |bytes: &[u8]| {
         for &byte in bytes {
@@ -208,7 +232,7 @@ pub(crate) fn capture_filter_fingerprint(fields: &[&[String]]) -> String {
         }
         feed(&[0x1f]);
     }
-    format!("{hash:016x}")
+    hash
 }
 
 /// What a source does with a recorded in-transaction position at the first transaction it
@@ -265,6 +289,7 @@ mod tests {
             tx_id: 7,
             total_events: None,
             event_index: 0,
+            log_order: None,
         });
         event
     }
@@ -275,6 +300,7 @@ mod tests {
             tx_id: 7,
             total_events: None,
             event_index: 0,
+            log_order: None,
         });
         event
     }
@@ -286,12 +312,44 @@ mod tests {
             .collect()
     }
 
+    /// The order of a change is the same in a replay that brings no schema change and in one
+    /// resumed part-way, though its event index is not.
+    #[test]
+    fn a_replay_reproduces_every_changes_order() {
+        let orders = |skip: u32, events: Vec<Event>| {
+            let mut buffer = TransactionBuffer::new(u64::MAX);
+            let place = TxOrder {
+                scope: 9,
+                position: [100, 0],
+            };
+            buffer.begin(skip, Some(place));
+            for event in events {
+                buffer.push(event);
+            }
+            let (events, _) = buffer.commit("7").unwrap();
+            events
+                .iter()
+                .map(|event| event.transaction.as_ref().unwrap().log_order)
+                .collect::<Vec<_>>()
+        };
+        let at = |n| Some(LogOrder::new(9, [100, 0, n, 0]));
+        assert_eq!(
+            orders(0, vec![row(0), schema(), row(1), row(2)]),
+            [at(0), None, at(1), at(2)]
+        );
+        assert_eq!(
+            orders(0, vec![row(0), row(1), row(2)]),
+            [at(0), at(1), at(2)]
+        );
+        assert_eq!(orders(1, vec![row(0), row(1), row(2)]), [at(1), at(2)]);
+    }
+
     /// A resumed transaction drops exactly the delivered prefix and keeps the original
     /// numbering, so its total and the last event's index still agree.
     #[test]
     fn a_resume_drops_the_delivered_prefix_and_keeps_the_numbering() {
         let mut buffer = TransactionBuffer::new(u64::MAX);
-        buffer.begin(3);
+        buffer.begin(3, None);
         for id in 0..6 {
             assert!(buffer.push(row(id)).is_empty());
         }
@@ -314,7 +372,7 @@ mod tests {
     #[test]
     fn schema_change_events_are_not_counted_as_delivered() {
         let mut buffer = TransactionBuffer::new(u64::MAX);
-        buffer.begin(0);
+        buffer.begin(0, None);
         buffer.push(row(0));
         buffer.push(schema());
         buffer.push(row(1));
@@ -325,7 +383,7 @@ mod tests {
 
         // The replay of that transaction without the schema event drops exactly row 0.
         let mut replay = TransactionBuffer::new(u64::MAX);
-        replay.begin(layout.data_through(1));
+        replay.begin(layout.data_through(1), None);
         replay.push(row(0));
         replay.push(row(1));
         let (events, _) = replay.commit("7").unwrap();
@@ -337,7 +395,7 @@ mod tests {
     #[test]
     fn a_resume_past_the_end_of_the_transaction_fails() {
         let mut buffer = TransactionBuffer::new(u64::MAX);
-        buffer.begin(10);
+        buffer.begin(10, None);
         for id in 0..6 {
             buffer.push(row(id));
         }
@@ -350,7 +408,7 @@ mod tests {
     #[test]
     fn past_the_limit_all_but_the_newest_are_released() {
         let mut buffer = TransactionBuffer::new(1);
-        buffer.begin(0);
+        buffer.begin(0, None);
         assert!(buffer.push(row(0)).is_empty(), "one event is always held");
         let released = buffer.push(row(1));
         assert_eq!(ids(&released), ["0"]);
@@ -364,13 +422,13 @@ mod tests {
     #[test]
     fn a_rollback_drops_held_events_and_refuses_released_ones() {
         let mut buffer = TransactionBuffer::new(u64::MAX);
-        buffer.begin(0);
+        buffer.begin(0, None);
         buffer.push(row(0));
         buffer.roll_back("7").unwrap();
         assert!(buffer.commit("7").unwrap().0.is_empty());
 
         let mut buffer = TransactionBuffer::new(1);
-        buffer.begin(0);
+        buffer.begin(0, None);
         buffer.push(row(0));
         assert_eq!(buffer.push(row(1)).len(), 1, "one event is released early");
         let error = buffer.roll_back("7").unwrap_err();

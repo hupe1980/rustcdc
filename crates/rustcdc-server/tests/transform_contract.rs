@@ -308,9 +308,9 @@ async fn copying_an_unavailable_column_leaves_the_copy_unavailable() {
 
     assert_eq!(out.unavailable_columns, ["body_v2"]);
     assert!(
-        matches!(out.row_write(), RowWrite::Merge { .. }),
+        out.row_writes().unwrap().any(|write| write.is_partial()),
         "a sink told to replace the row would write NULL over body_v2: {:?}",
-        out.row_write()
+        out.after
     );
 }
 

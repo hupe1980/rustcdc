@@ -228,6 +228,7 @@ impl PostgresStreamHandle {
             tx_id: u64::from(xid),
             total_events: None,
             event_index: self.tx_buffer.next_index(),
+            log_order: None,
         })
     }
 
@@ -552,7 +553,15 @@ impl PostgresStreamHandle {
                         },
                         None => 0,
                     };
-                    self.tx_buffer.begin(skip);
+                    // Transactions arrive in the order of their commit positions, and no two
+                    // share one.
+                    let order = self
+                        .log_scope
+                        .map(|scope| crate::source::transaction::TxOrder {
+                            scope,
+                            position: [begin.final_lsn, 0],
+                        });
+                    self.tx_buffer.begin(skip, order);
                 }
                 PgOutputMessage::Commit(commit) => {
                     self.stream.lsn_position = commit.end_lsn;

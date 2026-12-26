@@ -435,6 +435,14 @@ impl TopicTemplate {
             .map(|rendered| rendered.name)
     }
 
+    /// Whether the template carries both `${schema}` and `${table}`, and so asks for a name of
+    /// its own per table.
+    pub(crate) fn names_every_part(&self) -> bool {
+        Placeholder::ALL
+            .iter()
+            .all(|part| self.segments.contains(&Segment::Placeholder(*part)))
+    }
+
     /// The literal text between placeholders.
     pub fn literals(&self) -> impl Iterator<Item = &str> {
         self.segments.iter().filter_map(|segment| match segment {
@@ -636,8 +644,9 @@ pub enum TopicResolveError {
     #[error(transparent)]
     Render(#[from] TopicRenderError),
 
-    /// Two distinct tables render to one topic name **because sanitisation rewrote at
-    /// least one of them**.
+    /// Two distinct tables render to one topic name that the template meant to be distinct:
+    /// sanitisation rewrote at least one of them, or the template names both schema and table
+    /// and they join alike (`${schema}_${table}` for `a_b`.`c` and `a`.`b_c`).
     ///
     /// Deliberate merges are not collisions. A literal topic maps every table onto one
     /// name; `topic = "cdc.${schema}"` maps a whole schema onto one. Both are legible in
@@ -652,11 +661,11 @@ pub enum TopicResolveError {
     /// table into the DLQ and leave the naming collision in place.
     #[error(
         "topic naming collision: {left} and {right} both render to topic {topic:?} under \
-         template {template:?}, because invalid_characters = \"replace\" rewrote an \
-         identifier. Two tables sharing one topic interleaves their change streams under \
-         keys that are only unique per table. Give the tables distinguishable names, \
-         route one of them to its own sink, or set invalid_characters = \"reject\" so \
-         the unrepresentable table is dead-lettered instead of merged."
+         template {template:?}. Two tables sharing one topic interleaves their change streams under \
+         keys that are only unique per table. Separate ${{schema}} and ${{table}} by a \
+         character neither name contains, such as \".\"; route one of the tables to its own \
+         sink; or, if invalid_characters = \"replace\" rewrote a name, set it to \"reject\" \
+         so that table is dead-lettered instead of merged."
     )]
     Collision {
         template: String,
@@ -748,7 +757,7 @@ pub struct TopicResolver {
     key_scratch: String,
     /// Which table first claimed each topic name, and whether sanitisation was involved
     /// in getting it there. See [`TopicResolveError::Collision`] for why the flag decides
-    /// whether a shared name is a merge or a mistake.
+    /// (with the template) whether a shared name is a merge or a mistake.
     origins: HashMap<Arc<str>, Origin>,
 }
 
@@ -833,11 +842,14 @@ impl TopicResolver {
         let qualified = qualified(schema, table);
 
         match self.origins.get(&topic) {
-            // A name two tables reach without either being rewritten is the template
-            // doing exactly what it says — a literal topic, or one that interpolates
-            // only `${schema}`. Merging there is the configuration, not an accident.
+            // A template that leaves out a part of the table's name merges by design. One
+            // that names both parts does not, whether a rewritten character made the names
+            // meet or `a_b`.`c` and `a`.`b_c` did.
             Some(origin)
-                if origin.table != qualified && (origin.sanitised || rendered.sanitised) =>
+                if origin.table != qualified
+                    && (origin.sanitised
+                        || rendered.sanitised
+                        || self.template.names_every_part()) =>
             {
                 return Err(TopicResolveError::Collision {
                     template: self.template.source.clone(),
@@ -1265,8 +1277,20 @@ mod tests {
         }
     }
 
-    /// A template that merges tables *by construction* is the operator saying so. Only
-    /// a merge that sanitisation caused is unasked-for.
+    /// `a_b`.`c` and `a`.`b_c`: neither name was rewritten, and the template names both parts,
+    /// so sharing a topic is nobody's intent.
+    #[test]
+    fn two_tables_a_two_part_template_renders_alike_are_refused() {
+        let template = TopicTemplate::parse("${schema}_${table}").expect("template");
+        let mut resolver = TopicResolver::new(template, reject());
+        resolver.resolve(Some("a_b"), "c").expect("the first");
+        assert!(matches!(
+            resolver.resolve(Some("a"), "b_c"),
+            Err(TopicResolveError::Collision { .. })
+        ));
+    }
+
+    /// A template that merges tables *by construction* is the operator saying so.
     #[test]
     fn a_template_that_deliberately_merges_a_schemas_tables_is_not_a_collision() {
         let mut resolver =

@@ -492,6 +492,14 @@ impl<S: SinkAdapter> SinkAdapter for TableRouter<S> {
         }
     }
 
+    fn reshapes_events(&self) -> bool {
+        self.routes
+            .iter()
+            .map(|route| &route.sink)
+            .chain(self.default.as_ref())
+            .any(SinkAdapter::reshapes_events)
+    }
+
     // ── Checkpoint barrier (2PC semantics) ────────────────────────────────────
     // begin: sequential with compensating aborts on failure (two-phase commit).
     // commit / abort / preflight: concurrent (mirror FanOutSinkAdapter).

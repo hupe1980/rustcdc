@@ -306,6 +306,18 @@ pub trait SinkAdapter: Send {
     /// Default: no-op.
     fn end_batch(&mut self) {}
 
+    /// Whether this adapter changes events on their way to a destination, as a
+    /// [`FanOutSinkAdapter`] whose children have transforms does.
+    ///
+    /// An event it rejects is then not what the destination was sent. A caller that keeps
+    /// rejected events must keep only where this one came from: a child's transform may be the
+    /// one that masks it.
+    ///
+    /// Default: `false`.
+    fn reshapes_events(&self) -> bool {
+        false
+    }
+
     // ── Checkpoint barrier ────────────────────────────────────────────────────
 
     /// Open a transaction for one batch, before its first [`send`](SinkAdapter::send).
@@ -444,6 +456,7 @@ trait ErasedSink: Send {
     fn erased_exported_events(&self) -> Option<&[Event]>;
     fn erased_begin_batch<'a>(&'a mut self) -> BoxFut<'a>;
     fn erased_end_batch(&mut self);
+    fn erased_reshapes_events(&self) -> bool;
     fn erased_begin_checkpoint_barrier<'a>(&'a mut self) -> BoxFut<'a>;
     fn erased_commit_checkpoint_barrier<'a>(&'a mut self) -> BoxFut<'a>;
     fn erased_abort_checkpoint_barrier<'a>(&'a mut self) -> BoxFut<'a>;
@@ -492,6 +505,9 @@ impl<T: SinkAdapter> ErasedSink for T {
     }
     fn erased_end_batch(&mut self) {
         self.end_batch();
+    }
+    fn erased_reshapes_events(&self) -> bool {
+        self.reshapes_events()
     }
     fn erased_begin_checkpoint_barrier<'a>(&'a mut self) -> BoxFut<'a> {
         Box::pin(self.begin_checkpoint_barrier())
@@ -600,6 +616,10 @@ impl SinkAdapter for BoxedSink {
 
     fn end_batch(&mut self) {
         self.0.erased_end_batch();
+    }
+
+    fn reshapes_events(&self) -> bool {
+        self.0.erased_reshapes_events()
     }
 
     async fn begin_checkpoint_barrier(&mut self) -> Result<()> {

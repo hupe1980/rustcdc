@@ -72,6 +72,7 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
     .split(&config.pipeline.routes);
     let durable_checkpoint = crate::state::DurableCheckpoint::default();
     let source_identity = crate::lineage::source_identity(config);
+    let pipeline = pipeline_fingerprint(config)?;
     let child_chains = sink::ChildChains::default();
     let context_for = |path: String, probes: crate::pipeline::transform::PreflightProbes| {
         sink::SinkBuildContext::new(config.runtime.max_event_bytes)
@@ -80,6 +81,7 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
             .with_child_chains(std::sync::Arc::clone(&child_chains))
             .with_durable_checkpoint(durable_checkpoint.clone())
             .with_source_identity(source_identity.clone())
+            .with_pipeline(pipeline)
     };
     let take_chains = || {
         std::mem::take(
@@ -138,6 +140,27 @@ pub async fn build_router(config: &AppConfig) -> Result<BuiltRouter, AppError> {
         sink_metrics,
         child_chains: take_chains(),
     })
+}
+
+/// See [`sink::SinkBuildContext::pipeline`]. The release is part of it: another one may send the
+/// same change elsewhere under the same configuration.
+fn pipeline_fingerprint(config: &AppConfig) -> Result<u64, AppError> {
+    use sha2::{Digest as _, Sha256};
+    // Through `Value`, whose maps are sorted.
+    let described =
+        serde_json::to_value((&config.sink, &config.sinks, &config.pipeline)).map_err(|e| {
+            AppError::Other(format!(
+                "failed to describe the pipeline configuration: {e}"
+            ))
+        })?;
+    let digest = Sha256::new()
+        .chain_update(env!("CARGO_PKG_VERSION"))
+        .chain_update(described.to_string())
+        .finalize();
+    Ok(digest
+        .iter()
+        .take(8)
+        .fold(0, |hash, byte| (hash << 8) | u64::from(*byte)))
 }
 
 #[cfg(test)]

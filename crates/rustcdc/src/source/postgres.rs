@@ -158,6 +158,8 @@ pub struct PostgresStreamHandle {
     /// Fingerprint of what this stream captures; see
     /// [`TransactionResume::filter`](crate::checkpoint::TransactionResume::filter).
     capture_filter: String,
+    /// The log its changes are ordered in; `None` when the server does not name its WAL.
+    log_scope: Option<u64>,
     events_polled: u64,
     max_events_per_poll: usize,
     /// Changes requested from the next peek.
@@ -324,6 +326,7 @@ impl PostgresStreamHandle {
             committed_tx_ends: std::collections::VecDeque::new(),
             pending_resume: None,
             capture_filter: String::new(),
+            log_scope: None,
             events_polled: 0,
             max_events_per_poll: max_events_per_poll.max(1),
             peek_window: max_events_per_poll.max(1),
@@ -356,6 +359,16 @@ impl PostgresStreamHandle {
     ) -> Self {
         self.pending_resume = resume;
         self.capture_filter = capture_filter;
+        self
+    }
+
+    /// Order changes in the WAL `identity` names; see
+    /// [`query_wal_identity`](query::query_wal_identity). After
+    /// [`with_resume_within`](Self::with_resume_within), whose filter is part of the scope.
+    fn with_wal_identity(mut self, identity: Option<String>) -> Self {
+        self.log_scope = identity.map(|identity| {
+            crate::source::transaction::stable_hash(&[&[identity, self.capture_filter.clone()]])
+        });
         self
     }
 
@@ -2890,10 +2903,13 @@ mod tests {
 
             assert_eq!(events[0].unavailable_columns, vec!["big".to_string()]);
             assert!(
-                matches!(events[0].row_write(), crate::core::RowWrite::Merge { .. }),
+                events[0]
+                    .row_writes()
+                    .unwrap()
+                    .all(|write| write.is_partial()),
                 "an unchanged-TOAST update must still merge; it wrote nothing when the \
                  unavailable column was treated as part of the key: {:?}",
-                events[0].row_write()
+                events[0].after
             );
         }
 
@@ -4080,7 +4096,10 @@ mod tests {
             "a filled column is not unavailable: {:?}",
             event.unavailable_columns
         );
-        assert!(matches!(event.row_write(), RowWrite::Replace { .. }));
+        assert!(matches!(
+            event.row_writes().unwrap().next(),
+            Some(RowWrite::Replace { .. })
+        ));
         event.validate().unwrap();
     }
 

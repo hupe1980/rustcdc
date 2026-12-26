@@ -146,6 +146,10 @@ pub(super) async fn start_sqlserver_stream(
         metas,
         events_polled: 0,
         max_events_per_poll: connection.max_events_per_poll,
+        database_identity: query::database_identity(
+            &mut query::connect_client(&connection.config).await?,
+        )
+        .await,
         pending_update_befores: ahash::AHashMap::new(),
         open_transaction: None,
         window_buffer: Vec::new(),

@@ -691,7 +691,6 @@ dir = "{}"
             0.2,
             2,
             1,
-            1,
             2,
             3,
             4,
@@ -792,7 +791,6 @@ dir = "{}"
         assert!(metrics.contains("rustcdc_runtime_soak_duration_seconds{sink=\"stdout\"} 30"));
         assert!(metrics.contains("rustcdc_sink_retries_total{sink=\"stdout\"} 2"));
         assert!(metrics.contains("rustcdc_sink_retry_rate{sink=\"stdout\"} 0.2"));
-        assert!(metrics.contains("rustcdc_sink_dlq_total{sink=\"stdout\"} 1"));
         assert!(metrics.contains("rustcdc_sink_http_requests_total{sink=\"stdout\"} 0"));
         assert!(metrics.contains("rustcdc_sink_http_request_amplification{sink=\"stdout\"} 0"));
         assert!(metrics.contains("rustcdc_sink_http_batch_size_p50{sink=\"stdout\"} 0"));

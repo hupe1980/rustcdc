@@ -61,6 +61,41 @@ pub(super) async fn max_lsn(client: &mut SqlClient) -> Result<[u8; 10]> {
         .map_or(Ok([0; 10]), super::parser::lsn_hex_to_bytes)
 }
 
+/// Which copy of the database this is: its server, creation and, where the login may see it, its
+/// recovery fork. A forced failover or a restore reuses LSNs for other changes.
+///
+/// `None` when the server does not say, and then changes carry no log order.
+pub(super) async fn database_identity(client: &mut SqlClient) -> Option<String> {
+    let answer = async {
+        client
+            .query(
+                "SELECT CONCAT(@@SERVERNAME, '/', d.name, '/', \
+                               CONVERT(nvarchar(33), d.create_date, 126), '/', \
+                               CONVERT(nvarchar(36), r.recovery_fork_guid)) \
+                 FROM sys.databases d \
+                 LEFT JOIN sys.database_recovery_status r ON r.database_id = d.database_id \
+                 WHERE d.database_id = DB_ID()",
+                &[],
+            )
+            .await?
+            .into_row()
+            .await
+    }
+    .await;
+    match answer {
+        Ok(row) => row.and_then(|row| row.get::<&str, _>(0).map(ToOwned::to_owned)),
+        Err(error) => {
+            tracing::warn!(
+                target: "rustcdc::source::sqlserver",
+                %error,
+                "the server does not identify its database, so changes carry no log order: after \
+                 a crash a sink that resumes by it repeats changes instead of skipping them",
+            );
+            None
+        }
+    }
+}
+
 /// The primary key of a table, in key order, as [`KeyColumn`](super::parser::KeyColumn) wants
 /// it: names, and types with their collation.
 pub(super) async fn load_key_columns(

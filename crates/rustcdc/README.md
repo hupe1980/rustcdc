@@ -74,8 +74,8 @@ Acknowledge only after the destination has stored the batch; earlier loses event
 ## Read this before writing a sink
 
 Not every event has a complete row. PostgreSQL leaves an unchanged large value out of its log, and
-writing such a row as if it were complete puts `NULL` over a value that never changed. `row_write()`
-says what may be written:
+writing such a row as if it were complete puts `NULL` over a value that never changed. `row_writes()`
+gives the writes that are correct, in order:
 
 ```rust
 use rustcdc::RowWrite;
@@ -88,18 +88,24 @@ use rustcdc::RowWrite;
 #     fn truncate(&self) {}
 # }
 # fn log_unwritable(_reason: rustcdc::NoRowWrite) {}
-# fn example(event: &Event, sink: &Sink) {
-match event.row_write() {
-    RowWrite::Replace { key, row } => sink.replace(key, row),  // complete row
-    RowWrite::Merge { key, columns, .. } => sink.update_only(key, columns), // partial: SET only these
-    RowWrite::Delete { key } => sink.delete(key),
-    RowWrite::Truncate => sink.truncate(),
-    RowWrite::None { reason } => log_unwritable(reason),       // DDL, or no addressable row
-    _ => {}
+# fn example(event: &Event, sink: &Sink) -> rustcdc::Result<()> {
+for write in event.row_writes()? {
+    match write {
+        RowWrite::Replace { key, row } => sink.replace(key, &row),  // complete row
+        RowWrite::Merge { key, columns, .. } => sink.update_only(key, columns), // partial: SET only these
+        RowWrite::Delete { key } => sink.delete(key),
+        RowWrite::Truncate => sink.truncate(),
+        RowWrite::None { reason } => log_unwritable(reason),       // DDL, or no addressable row
+        _ => {}
+    }
 }
+# Ok(())
 # }
 ```
 
+- **A changed key is two writes**: a delete under the old key, then the new row. When the source
+  did not send a value that only the old row has, `row_writes()` is an error instead, because the
+  delete would lose it. `REPLICA IDENTITY FULL` prevents that.
 - **Values are text.** Every scalar is a JSON string and SQL `NULL` is `null`, so a `bigint` or
   `numeric` keeps all its digits. `event.shape` has the column types.
 - **Binary values are encoded**, in a form that depends only on the connector

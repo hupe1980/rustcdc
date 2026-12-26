@@ -832,9 +832,10 @@ flush wrote. On start the sink reads its newest snapshot in each table and compa
 | The table's position is from | Result |
 |---|---|
 | an older checkpoint | Ordinary restart; nothing is skipped |
-| the same checkpoint | The events whose checkpoint write did not land are skipped, so each row is in the table once |
+| the same checkpoint | The replayed changes up to the marker are skipped, so each is in the table once |
 | a newer checkpoint | The checkpoint store was reset or restored: delivery stops, naming both. Restore the checkpoint, or set a new `writer_id` to deliver again |
 | a marker this sink did not write | Refused at start |
+| before a rollback of the table | Refused when a snapshot from before the checkpoint is gone from the table's history, naming both. No replay would bring its rows. Make that snapshot current again, or set a new `writer_id` and snapshot the source tables again |
 
 `writer_id` defaults to what only this pipeline reads, such as
 `postgres://db:5432/app/cdc_slot#sink`. Snapshots of other writers are passed over. Two pipelines
@@ -843,12 +844,15 @@ sink committing under the same id is refused at its commit.
 
 *Limits:*
 
-- The replay must reproduce the same events. A transform that drops events non-deterministically
-  can repeat or skip rows.
+- Snapshot rows, schema changes and dead-letter rows of the last unsaved batches can repeat after a
+  crash, and so can all of them if the pipeline changed in between; see
+  [the limits](@/docs/concepts.md#what-you-still-need-to-know).
+- A rollback is seen at start for the event log, and for a typed table when it is next written to.
+  It is not seen once the lost snapshot has expired, nor when the table was dropped and created
+  again or the catalog itself was restored from a backup.
 - If other writers' commits expire this writer's newest snapshot before a restart, that resume is
   at least once.
-- `rustcdc_sink_rows_skipped_on_resume_total` and
-  `rustcdc_sink_resume_boundary_mismatches_total` count skips and mismatches.
+- `rustcdc_sink_rows_skipped_on_resume_total` counts the skipped events.
 
 **Uncertain commits.** When a catalog answers 500, 502 or 504, or the wait is cut off, the commit
 may have been applied. The sink keeps the data files and checks the table when the batch is sent
@@ -1064,12 +1068,15 @@ restart the sink compares the two:
 | The token is from | Result |
 |---|---|
 | an older checkpoint | Ordinary restart; nothing is skipped |
-| the same checkpoint | The events whose checkpoint write did not land are skipped |
+| the same checkpoint | The replayed changes up to the token are skipped |
 | a newer checkpoint | The checkpoint store was reset, or another pipeline writes the channel: delivery stops. Restore the checkpoint or use a new `channel` |
 | another writer (unknown format) | Preflight fails. Use a new `channel`, or drop this one to deliver its rows again |
 
-*Limits:* as for [Iceberg](#iceberg-effectively-once), the replay must reproduce the same events. A
-transform that drops events non-deterministically can repeat or lose rows.
+*Limits:* snapshot rows and schema changes of the last unsaved batches can repeat after a crash, and
+so can all of them if the pipeline changed in between; see
+[the limits](@/docs/concepts.md#what-you-still-need-to-know). A table that was rolled back with Time
+Travel is not detected, because the channel keeps its token: after a rollback, use a new `channel`
+and snapshot the source tables again.
 
 **A row Snowflake rejects stops the pipeline**, and the sink refuses to resume from a checkpoint
 before it. Correct the table or the pipe, then set a new `channel`: the rows after the checkpoint
@@ -1081,7 +1088,6 @@ are delivered again, including those that did land.
 | `rustcdc_sink_snowflake_channel_reopens_total` | Climbing means a second writer uses the channel |
 | `rustcdc_sink_snowflake_commit_wait_ms_total` | Time spent waiting for commits |
 | `rustcdc_sink_rows_skipped_on_resume_total` | Rows skipped after a crash between commit and checkpoint |
-| `rustcdc_sink_resume_boundary_mismatches_total` | Alert on any increase |
 
 *Limit:* the sink is tested against a local fake of the API, not a live Snowflake account.
 
@@ -1114,7 +1120,8 @@ client_secret = { env = "DATABRICKS_CLIENT_SECRET" }
 | `recovery_enabled` | `true` | Re-establish a dropped stream and re-send unacknowledged records |
 
 **At least once.** After a crash the sink cannot ask what was committed, so a replayed batch is
-ingested again. Nothing is lost: `flush` returns only when the batch is durable. Deduplicate on
+ingested again. Nothing is lost: `flush` returns only when the batch is durable, and a
+retried batch is sent on a new stream. Deduplicate on
 the primary key plus `source.offset`, or use `MERGE INTO`. To write several tables, use one sink
 per table with `[[pipeline.routes]]`.
 
@@ -1318,7 +1325,7 @@ name = "redact_pii"
     [pipeline.transforms.actions.rules]
     email       = { type = "redact", placeholder = "***" }
     card_number = { type = "truncate", keep = 4 }
-    "emails.*"  = { type = "redact" }
+    "profile.emails.*" = { type = "redact" }   # every entry of a list in a json column
     ssn         = { type = "hmac_sha256", key = { env = "PII_HMAC_KEY" } }
     iban        = { type = "encrypt",     key = { env = "PII_AES_KEY" } }
 ```
@@ -1329,12 +1336,16 @@ name = "redact_pii"
 | `redact` | Replace with `placeholder` (default `"***"`) |
 | `null` | Replace with JSON `null`, which consumers cannot tell from a real `NULL` |
 | `truncate` | Keep the first `keep` characters. A number, object or array is shortened as its JSON text and becomes a string |
-| `hmac_sha256` | Keyed, deterministic pseudonym. Joins and deduplication on the field still work |
+| `hmac_sha256` | Keyed, deterministic pseudonym. Joins and deduplication on the field still work. `NULL` stays `NULL` |
 | `encrypt` / `decrypt` | AES-256-GCM as `enc:v1:<nonce>:<ciphertext>`, bound to its table and path. Swapping two rows' ciphertexts in one column is not detected. **Non-deterministic**: do not use it on a field consumers deduplicate on |
-| `unsalted_sha256` | Deterministic hash. Obfuscation only: values from a small set are easily guessed |
+| `unsalted_sha256` | Deterministic hash. Obfuscation only: values from a small set are easily guessed. `NULL` stays `NULL` |
 
 Paths are exact and dotted. A trailing `.*` matches every child one level down; use it for arrays.
 A rule on an object or array masks the whole subtree.
+
+A path below a `json` or `jsonb` column reaches into the document, and the column stays text. If the
+column holds text that is not a JSON document, the rule fails instead of letting the value through.
+This includes a PostgreSQL array column (`{a,b}`): name the column itself to mask all of it.
 
 `redact`, `null`, `truncate` and `encrypt` on a primary-key column are a transform error, because
 rows would share a key or change it on replay. Use `hmac_sha256` there.
@@ -1489,7 +1500,9 @@ failed dead-letter write stops the pipeline.
 
 > **Quarantined records contain row data.** A `"stage": "sink"` record is a copy of the event after
 > the transforms, so masking applies, but the target needs the same access control and retention as
-> the sink. A `"stage": "transform"` record holds no row.
+> the sink. A record holds no row (`"event": null`) when its `stage` is `"transform"`, or when the
+> event was sent to a fan-out whose children have transforms: the row at hand may contain a value
+> that a child masks. Read it again from `source_offset`.
 
 ### What gets quarantined
 

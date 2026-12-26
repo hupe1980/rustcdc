@@ -37,7 +37,6 @@ pub struct DeliveryAccounting {
     pub terminal_status_other: u64,
     pub terminal_error_timeout: u64,
     pub terminal_error_other: u64,
-    pub dlq_written: u64,
 }
 
 pub struct HttpSink {
@@ -657,13 +656,6 @@ impl HttpSink {
         let payload =
             serde_json::to_vec(event).map_err(|e| RtError::SerializationError(e.to_string()))?;
         self.enqueue_and_maybe_flush(payload).await
-    }
-
-    pub async fn send_json_bytes(&mut self, event_json: &[u8]) -> rustcdc::core::Result<()> {
-        if self.closed {
-            return Err(RtError::StateError("sink is closed".to_string()));
-        }
-        self.enqueue_and_maybe_flush(event_json.to_vec()).await
     }
 
     pub async fn send_json_vec(&mut self, event_json: Vec<u8>) -> rustcdc::core::Result<()> {

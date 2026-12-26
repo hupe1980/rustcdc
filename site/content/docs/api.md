@@ -153,7 +153,8 @@ fn as_i64(value: Option<&Value>) -> Option<i64> {
 ### Partial payloads — read this before writing a sink
 
 Some events do not carry a complete row. Writing one as if it were complete puts `NULL` into
-columns that never changed. Use `Event::row_write()` instead of reading `after`:
+columns that never changed. Use `Event::row_writes()` instead of reading `after`. It
+returns the writes to make, in order:
 
 ```rust
 use rustcdc::{Event, RowWrite};
@@ -165,28 +166,47 @@ use rustcdc::{Event, RowWrite};
 #     fn truncate(&self) {}
 # }
 # fn log_unwritable(_reason: rustcdc::NoRowWrite) {}
-# fn example(event: &Event, sink: &Sink) {
-match event.row_write() {
-    // Complete row: write every column.
-    RowWrite::Replace { key, row } => sink.replace(key, row),
-    // Incomplete row: `UPDATE ... SET <columns> WHERE <key>`, never a full upsert.
-    RowWrite::Merge { key, columns, .. } => sink.update_only(key, columns),
-    RowWrite::Delete { key } => sink.delete(key),
-    RowWrite::Truncate => sink.truncate(),
-    // DDL, a message, or no usable primary key.
-    RowWrite::None { reason } => log_unwritable(reason),
-    _ => {}
+# fn example(event: &Event, sink: &Sink) -> rustcdc::Result<()> {
+for write in event.row_writes()? {
+    match write {
+        // Complete row: write every column.
+        RowWrite::Replace { key, row } => sink.replace(key, &row),
+        // Incomplete row: `UPDATE ... SET <columns> WHERE <key>`, never a full upsert.
+        RowWrite::Merge { key, columns, .. } => sink.update_only(key, columns),
+        RowWrite::Delete { key } => sink.delete(key),
+        RowWrite::Truncate => sink.truncate(),
+        // DDL, a message, or no usable primary key.
+        RowWrite::None { reason } => log_unwritable(reason),
+        _ => {}
+    }
 }
+# Ok(())
 # }
 ```
 
 `RowWrite::is_partial()` is `true` for exactly `Merge`: branch on it if your sink cannot express a
 partial update.
 
+#### When does the key change?
+
+An update that changes the primary key yields two writes: `Delete` with the old key, then `Replace`
+with the new key and the complete row. Apply both in one transaction where the destination has them.
+
+The key counts as changed only when `before` and `after` both hold every key column and one differs.
+
+If a column is unavailable (see below) and `before` does not have it either, `row_writes()` returns
+a `ValidationError` that names the column. Only the destination's row under the old key still has
+the value, and that row must be deleted. Set `REPLICA IDENTITY FULL` on the table so that updates
+carry every value. The error is
+[about this record](https://docs.rs/rustcdc/latest/rustcdc/core/enum.Error.html#method.is_record_attributable),
+so a dead-letter policy applies to it.
+
+`codec::split_key_change` makes the same decision for a sink that sends encoded events.
+
 #### When is the key missing?
 
 `Event::primary_key_values()`, which also produces message keys, is all-or-nothing: if one key
-column is missing from the row image it returns `None`, and `row_write()` returns
+column is missing from the row image it returns `None`, and `row_writes()` yields
 `RowWrite::None { reason: NoRowWrite::MissingPrimaryKey }`. A truncated composite key would address
 other rows.
 

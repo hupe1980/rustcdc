@@ -70,7 +70,12 @@ impl AsyncTransform for WasmTransform {
     async fn apply(&self, event: &mut Event) -> Result<bool> {
         match self.runtime.transform(event).await? {
             TransformResult::Ok(transformed) => {
+                let order = event.transaction.as_ref().and_then(|tx| tx.log_order);
                 *event = *transformed;
+                // Not part of the event the module sees.
+                if let Some(transaction) = &mut event.transaction {
+                    transaction.log_order = order;
+                }
                 // A module can rewrite any value under any name; no name comparison sees it.
                 event.shape = None;
                 Ok(true)

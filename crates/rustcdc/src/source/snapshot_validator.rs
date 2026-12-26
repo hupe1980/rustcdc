@@ -269,9 +269,8 @@ fn hash_json_value(value: &Value, hasher: &mut AHasher) {
                 v.hash(hasher);
             } else if let Some(v) = number.as_u64() {
                 v.hash(hasher);
-            } else if let Some(v) = number.as_f64() {
-                v.to_bits().hash(hasher);
             } else {
+                // As written: two numbers may differ past the digits a double holds.
                 number.to_string().hash(hasher);
             }
         }
@@ -316,6 +315,7 @@ mod tests {
                 tx_id: 0,
                 total_events: Some(1),
                 event_index: 0,
+                log_order: None,
             }),
             envelope_version: EVENT_ENVELOPE_VERSION,
             shape: None,

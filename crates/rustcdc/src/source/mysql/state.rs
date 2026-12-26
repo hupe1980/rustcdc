@@ -130,7 +130,8 @@ pub(super) enum MysqlBinlogMessage {
         tx_id: u64,
         timestamp_ms: u64,
         /// Where its first event begins. A file opens with events of its own, so this is not
-        /// always where the transaction before it ended.
+        /// always where the transaction before it ended. It is the server's own
+        /// position, whatever the session started reading at.
         binlog_pos: u64,
     },
     WriteRows(MysqlRowChange),
@@ -161,6 +162,8 @@ pub(super) enum MysqlBinlogMessage {
     Rotate {
         binlog_file: String,
         binlog_pos: u64,
+        /// Whose binlog the file is: positions in it mean nothing on another server.
+        server_id: u32,
     },
     Gtid {
         gtid: String,

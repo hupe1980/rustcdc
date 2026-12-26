@@ -499,7 +499,6 @@ pub(crate) struct SinkMetricsSnapshot {
     runtime_soak_duration_seconds: u64,
     sink_retry_rate: f64,
     sink_retries_total: u64,
-    sink_dlq_total: u64,
     dlq_events_quarantined_total: u64,
     sink_http_requests_total: u64,
     sink_http_request_amplification: f64,
@@ -536,7 +535,6 @@ pub(crate) struct SinkMetricsSnapshot {
     sink_iceberg_dead_letter_rows_total: [u64; crate::sink::DEAD_LETTER_REASONS],
     sink_snowflake_channel_reopens_total: u64,
     sink_snowflake_commit_wait_ms_total: u64,
-    sink_resume_boundary_mismatches_total: u64,
     sink_zerobus_records_ingested_total: u64,
     sink_zerobus_ack_wait_ms_total: u64,
     sink_zerobus_stream_opens_total: u64,
@@ -887,12 +885,6 @@ impl SinkMetricsSnapshot {
             self.sink_retry_rate,
         );
         encoder.counter(
-            "rustcdc_sink_dlq_total",
-            "Total sink events written to DLQ",
-            &sink_labels,
-            self.sink_dlq_total,
-        );
-        encoder.counter(
             "rustcdc_dlq_events_total",
             "Events quarantined to the dead-letter queue. Each one was NOT delivered \
              and the checkpoint advanced past it — recorded data loss",
@@ -1157,12 +1149,6 @@ impl SinkMetricsSnapshot {
                  — so it is also a duplicate source",
                 self.sink_zerobus_stream_opens_total,
             ),
-            (
-                "rustcdc_sink_resume_boundary_mismatches_total",
-                "Resumes whose replay did not reproduce the event the destination committed last. \
-                 Rows near that resume point may be duplicated — alert on any increase",
-                self.sink_resume_boundary_mismatches_total,
-            ),
         ] {
             encoder.counter(name, help, &sink_labels, value);
         }
@@ -1367,7 +1353,6 @@ pub(crate) fn sink_metrics_prometheus(
     runtime_soak_duration_seconds: u64,
     sink_retry_rate: f64,
     sink_retries_total: u64,
-    sink_dlq_total: u64,
     sink_retryable_status_429_total: u64,
     sink_retryable_status_5xx_total: u64,
     sink_retryable_error_timeout_total: u64,
@@ -1415,7 +1400,6 @@ pub(crate) fn sink_metrics_prometheus(
         runtime_soak_duration_seconds,
         sink_retry_rate,
         sink_retries_total,
-        sink_dlq_total,
         sink_retryable_status_429_total,
         sink_retryable_status_5xx_total,
         sink_retryable_error_timeout_total,
@@ -1467,7 +1451,6 @@ pub(crate) fn sink_metrics_snapshot(
     runtime_soak_duration_seconds: u64,
     sink_retry_rate: f64,
     sink_retries_total: u64,
-    sink_dlq_total: u64,
     sink_retryable_status_429_total: u64,
     sink_retryable_status_5xx_total: u64,
     sink_retryable_error_timeout_total: u64,
@@ -1522,7 +1505,6 @@ pub(crate) fn sink_metrics_snapshot(
         runtime_soak_duration_seconds,
         sink_retry_rate,
         sink_retries_total,
-        sink_dlq_total,
         sink_http_requests_total: 0,
         sink_http_request_amplification: 0.0,
         sink_http_batch_size_p50: 0,
@@ -1557,7 +1539,6 @@ pub(crate) fn sink_metrics_snapshot(
         sink_iceberg_dead_letter_rows_total: [0; crate::sink::DEAD_LETTER_REASONS],
         sink_snowflake_channel_reopens_total: 0,
         sink_snowflake_commit_wait_ms_total: 0,
-        sink_resume_boundary_mismatches_total: 0,
         sink_zerobus_records_ingested_total: 0,
         sink_zerobus_ack_wait_ms_total: 0,
         sink_zerobus_stream_opens_total: 0,
@@ -1641,7 +1622,6 @@ pub(crate) struct RuntimeLoopMetricsAccumulator {
     checkpoint_commit_latency_us_last: u64,
     checkpoint_commit_latency_us_buckets: [u64; LATENCY_HISTOGRAM_BUCKETS_US.len()],
     sink_retries_total: u64,
-    sink_dlq_total: u64,
     sink_http_requests_total: u64,
     sink_http_batch_size_samples_total: u64,
     sink_http_batch_size_bucket_counts: [u64; HTTP_BATCH_SIZE_BUCKETS.len()],
@@ -1675,7 +1655,6 @@ pub(crate) struct RuntimeLoopMetricsAccumulator {
     sink_iceberg_dead_letter_rows_total: [u64; crate::sink::DEAD_LETTER_REASONS],
     sink_snowflake_channel_reopens_total: u64,
     sink_snowflake_commit_wait_ms_total: u64,
-    sink_resume_boundary_mismatches_total: u64,
     sink_zerobus_records_ingested_total: u64,
     sink_zerobus_ack_wait_ms_total: u64,
     sink_zerobus_stream_opens_total: u64,
@@ -1748,7 +1727,6 @@ impl RuntimeLoopMetricsAccumulator {
             checkpoint_commit_latency_us_last: 0,
             checkpoint_commit_latency_us_buckets: [0; LATENCY_HISTOGRAM_BUCKETS_US.len()],
             sink_retries_total: 0,
-            sink_dlq_total: 0,
             sink_http_requests_total: 0,
             sink_http_batch_size_samples_total: 0,
             sink_http_batch_size_bucket_counts: [0; HTTP_BATCH_SIZE_BUCKETS.len()],
@@ -1782,7 +1760,6 @@ impl RuntimeLoopMetricsAccumulator {
             sink_iceberg_dead_letter_rows_total: [0; crate::sink::DEAD_LETTER_REASONS],
             sink_snowflake_channel_reopens_total: 0,
             sink_snowflake_commit_wait_ms_total: 0,
-            sink_resume_boundary_mismatches_total: 0,
             sink_zerobus_records_ingested_total: 0,
             sink_zerobus_ack_wait_ms_total: 0,
             sink_zerobus_stream_opens_total: 0,
@@ -1913,9 +1890,6 @@ impl RuntimeLoopMetricsAccumulator {
         self.sink_retries_total = self
             .sink_retries_total
             .saturating_add(after.retries_total.saturating_sub(before.retries_total));
-        self.sink_dlq_total = self
-            .sink_dlq_total
-            .saturating_add(after.dlq_total.saturating_sub(before.dlq_total));
         self.sink_http_requests_total = self.sink_http_requests_total.saturating_add(
             after
                 .http_requests_total
@@ -2085,11 +2059,6 @@ impl RuntimeLoopMetricsAccumulator {
                 after.snowflake_commit_wait_ms_total,
             ),
             (
-                &mut self.sink_resume_boundary_mismatches_total,
-                before.resume_boundary_mismatches_total,
-                after.resume_boundary_mismatches_total,
-            ),
-            (
                 &mut self.sink_zerobus_records_ingested_total,
                 before.zerobus_records_ingested_total,
                 after.zerobus_records_ingested_total,
@@ -2241,7 +2210,6 @@ impl RuntimeLoopMetricsAccumulator {
             self.pipeline_started.elapsed().as_secs(),
             sink_retry_rate,
             self.sink_retries_total,
-            self.sink_dlq_total,
             self.sink_retryable_status_429_total,
             self.sink_retryable_status_5xx_total,
             self.sink_retryable_error_timeout_total,
@@ -2270,8 +2238,6 @@ impl RuntimeLoopMetricsAccumulator {
         sink_metrics.sink_snowflake_channel_reopens_total =
             self.sink_snowflake_channel_reopens_total;
         sink_metrics.sink_snowflake_commit_wait_ms_total = self.sink_snowflake_commit_wait_ms_total;
-        sink_metrics.sink_resume_boundary_mismatches_total =
-            self.sink_resume_boundary_mismatches_total;
         sink_metrics.sink_zerobus_records_ingested_total = self.sink_zerobus_records_ingested_total;
         sink_metrics.sink_zerobus_ack_wait_ms_total = self.sink_zerobus_ack_wait_ms_total;
         sink_metrics.sink_zerobus_stream_opens_total = self.sink_zerobus_stream_opens_total;

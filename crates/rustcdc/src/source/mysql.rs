@@ -275,6 +275,8 @@ struct LiveMysqlBinlogProvider {
     next_pos: u64,
     /// Where the event group being read starts: at the GTID event that precedes it.
     group_start: Option<u64>,
+    /// The server that wrote the last event read.
+    server_id: u32,
     tx: transaction_id::TransactionTracker,
     poll_interval_ms: u64,
     /// When the server last sent anything.
@@ -549,6 +551,7 @@ impl LiveMysqlBinlogProvider {
             binlog_file,
             next_pos,
             group_start: None,
+            server_id: 0,
             tx: transaction_id::TransactionTracker::default(),
             poll_interval_ms: poll_interval_ms.max(1),
             last_heard: std::time::Instant::now(),
@@ -826,6 +829,7 @@ impl LiveMysqlBinlogProvider {
                 out.push(MysqlBinlogMessage::Rotate {
                     binlog_file: self.binlog_file.clone(),
                     binlog_pos: self.next_pos,
+                    server_id: self.server_id,
                 });
             }
             EventData::GtidEvent(gtid) => {
@@ -934,6 +938,7 @@ impl MysqlBinlogProvider for LiveMysqlBinlogProvider {
                     .saturating_sub(u64::from(header.event_size()))
                     .max(before)
             };
+            self.server_id = header.server_id();
             // The binlog common header stores the timestamp in **whole seconds**, so this
             // is truncated down to the second — an event committed at T+0.999s reports
             // T+0.000s. Any lag figure derived from it is therefore over-reported by up
@@ -1011,6 +1016,8 @@ pub struct MysqlStreamHandle {
     /// Fingerprint of the table filter; see
     /// [`TransactionResume::filter`](crate::checkpoint::TransactionResume::filter).
     capture_filter: String,
+    /// The server whose binlog is read, once it has said so.
+    binlog_server: Option<u32>,
     events_polled: u64,
     max_events_per_poll: usize,
     stream_poll_interval_ms: u64,
@@ -1053,6 +1060,7 @@ impl MysqlStreamHandle {
                 &table_include_list,
                 &table_exclude_list,
             ]),
+            binlog_server: None,
             events_polled: 0,
             max_events_per_poll: max_events_per_poll.max(1),
             stream_poll_interval_ms: stream_poll_interval_ms.max(1),
@@ -3362,6 +3370,7 @@ mod tests {
                 MysqlBinlogMessage::Rotate {
                     binlog_file: "mysql-bin.000010".into(),
                     binlog_pos: 120,
+                    server_id: 1,
                 },
                 MysqlBinlogMessage::Gtid {
                     gtid: "uuid:100-120".into(),

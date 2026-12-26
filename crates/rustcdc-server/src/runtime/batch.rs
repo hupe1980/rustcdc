@@ -242,7 +242,13 @@ pub async fn process_batch_events(
                         return Err(err);
                     };
 
-                    let record = crate::dlq::DeadLetterRecord::new(sink.name(), &event, &err);
+                    let record = crate::dlq::DeadLetterRecord::for_sink(
+                        sink.name(),
+                        &event,
+                        &err,
+                        sink.route_for(&event)
+                            .is_some_and(SinkAdapter::reshapes_events),
+                    );
                     tracing::warn!(
                         target: "rustcdc_audit",
                         action = "dead_letter",

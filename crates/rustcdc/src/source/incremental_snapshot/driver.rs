@@ -3507,7 +3507,10 @@ mod partial_payload_repair_tests {
         );
         // The whole point: it is now a complete write rather than a merge into nothing.
         assert!(
-            !update.row_write().is_partial(),
+            update
+                .row_writes()
+                .unwrap()
+                .all(|write| !write.is_partial()),
             "a repaired event must yield a full-row write"
         );
     }

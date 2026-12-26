@@ -60,7 +60,6 @@ pub const HTTP_BATCH_RETRY_DURATION_MS_BUCKETS: [u64; 9] =
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SinkDeliveryMetrics {
     pub retries_total: u64,
-    pub dlq_total: u64,
     pub http_requests_total: u64,
     pub http_batch_size_samples_total: u64,
     pub http_batch_size_bucket_counts: [u64; HTTP_BATCH_SIZE_BUCKETS.len()],
@@ -144,10 +143,6 @@ pub struct SinkDeliveryMetrics {
     /// This is the sink's dominant latency and it is *deliberate*: returning before the
     /// commit would let the checkpoint advance past rows a channel reopen discards.
     pub snowflake_commit_wait_ms_total: u64,
-    /// Resumes whose replay did not reproduce the event the destination committed last.
-    ///
-    /// Rows near that resume point may be duplicated. Alert on any increase.
-    pub resume_boundary_mismatches_total: u64,
     /// Records queued to a Zerobus ingest stream.
     pub zerobus_records_ingested_total: u64,
     /// Total time `flush` spent waiting for Databricks to acknowledge durability.
@@ -188,7 +183,6 @@ impl SinkDeliveryMetrics {
         }
 
         add(&mut self.retries_total, other.retries_total);
-        add(&mut self.dlq_total, other.dlq_total);
         add(&mut self.http_requests_total, other.http_requests_total);
         add(
             &mut self.http_batch_size_samples_total,
@@ -309,10 +303,6 @@ impl SinkDeliveryMetrics {
         add(
             &mut self.snowflake_commit_wait_ms_total,
             other.snowflake_commit_wait_ms_total,
-        );
-        add(
-            &mut self.resume_boundary_mismatches_total,
-            other.resume_boundary_mismatches_total,
         );
         add(
             &mut self.zerobus_records_ingested_total,
@@ -442,6 +432,12 @@ pub struct SinkBuildContext {
     /// What only this pipeline reads from its source (`postgres://db:5432/app/cdc_slot`):
     /// with `path`, the default name an Iceberg sink writes its snapshots under.
     pub source_identity: String,
+
+    /// What the pipeline does between source and sink, as a hash: its transforms, routes and
+    /// sinks, and the release running them. A sink that skips what its destination holds does so
+    /// only for a position recorded under the same one, since a change that goes there now may
+    /// have gone elsewhere, or been dropped, before.
+    pub pipeline: u64,
 }
 
 impl SinkBuildContext {
@@ -454,11 +450,17 @@ impl SinkBuildContext {
             child_chains: ChildChains::default(),
             durable_checkpoint: crate::state::DurableCheckpoint::default(),
             source_identity: "rustcdc".to_string(),
+            pipeline: 0,
         }
     }
 
     pub fn with_source_identity(mut self, identity: impl Into<String>) -> Self {
         self.source_identity = identity.into();
+        self
+    }
+
+    pub fn with_pipeline(mut self, pipeline: u64) -> Self {
+        self.pipeline = pipeline;
         self
     }
 
@@ -562,9 +564,13 @@ fn build<'a>(
                 Ok(BuiltSink::Http(Box::new(sink)))
             }
             SinkConfig::Snowflake(cfg) => {
-                let sink =
-                    SnowflakeSink::new(cfg, ctx.max_event_bytes, ctx.durable_checkpoint.clone())
-                        .await?;
+                let sink = SnowflakeSink::new(
+                    cfg,
+                    ctx.max_event_bytes,
+                    ctx.durable_checkpoint.clone(),
+                    ctx.pipeline,
+                )
+                .await?;
                 Ok(BuiltSink::Snowflake(Box::new(sink)))
             }
             SinkConfig::Zerobus(cfg) => {
@@ -585,6 +591,7 @@ fn build<'a>(
                         .clone()
                         .unwrap_or_else(|| ctx.default_writer_id()),
                     durable: ctx.durable_checkpoint.clone(),
+                    pipeline: ctx.pipeline,
                 };
                 let sink = IcebergSink::open(cfg, writer)
                     .await
@@ -701,12 +708,29 @@ impl SinkBinding {
                 return Ok(());
             }
             if delivery.split_key_changes
-                && let Some((delete, insert)) = rustcdc::codec::split_key_change(event)
+                && let Some((delete, insert)) =
+                    rustcdc::codec::split_key_change(event).map_err(AppError::Runtime)?
             {
-                self.send_encoded_event(&delete, delivery).await?;
-                return self.send_encoded_event(&insert, delivery).await;
+                // Both are encoded and measured before either is sent, so that a row which
+                // cannot be sent does not cost the one under its old key.
+                let old = self.encode(&delete, delivery).await?;
+                let new = self.encode(&insert, delivery).await?;
+                self.transmit(&delete, old).await?;
+                return self.transmit(&insert, new).await.map_err(|error| {
+                    if !error.is_dead_letterable() {
+                        return error;
+                    }
+                    // Set aside, the event would be lost: its old row is gone already.
+                    AppError::Runtime(rustcdc::core::Error::Unrecoverable(format!(
+                        "the destination took the delete of a row of '{}' under its old key and \
+                         rejected the row under its new key: {error}. Correct what it rejects \
+                         and start again; the change is then sent again whole.",
+                        event.qualified_table_name()
+                    )))
+                });
             }
-            return self.send_encoded_event(event, delivery).await;
+            let encoded = self.encode(event, delivery).await?;
+            return self.transmit(event, encoded).await;
         }
 
         if !self.transport.enforces_own_size_limit() {
@@ -725,12 +749,12 @@ impl SinkBinding {
             .map_err(AppError::Runtime)
     }
 
-    /// Encode one event with the codec and hand the bytes to the transport.
-    async fn send_encoded_event(
+    /// Encode one event with the codec and check its size.
+    async fn encode(
         &mut self,
         event: &Event,
         delivery: rustcdc::codec::CodecDelivery,
-    ) -> Result<(), AppError> {
+    ) -> Result<EncodedEvent, AppError> {
         let output = self
             .codec
             .encode_async(event)
@@ -758,6 +782,20 @@ impl SinkBinding {
             key.as_ref().map_or(0, Bytes::len) + value.len(),
             self.max_event_bytes,
         )?;
+        Ok(EncodedEvent {
+            row_key,
+            key,
+            value,
+        })
+    }
+
+    /// Hand an encoded event to the transport.
+    async fn transmit(&mut self, event: &Event, encoded: EncodedEvent) -> Result<(), AppError> {
+        let EncodedEvent {
+            row_key,
+            key,
+            value,
+        } = encoded;
         self.transport
             .send_encoded(event, key, value)
             .await
@@ -770,6 +808,15 @@ impl SinkBinding {
             .await
             .map_err(AppError::Runtime)
     }
+}
+
+/// What the codec made of one event.
+struct EncodedEvent {
+    /// The key of the row the event names, if it names one.
+    row_key: Option<Bytes>,
+    /// The message key.
+    key: Option<Bytes>,
+    value: Bytes,
 }
 
 /// `SinkAdapter` implementation for [`SinkBinding`].
@@ -827,6 +874,10 @@ impl SinkAdapter for SinkBinding {
 
     fn end_batch(&mut self) {
         self.transport.end_batch();
+    }
+
+    fn reshapes_events(&self) -> bool {
+        matches!(&self.transport, BuiltSink::Fan(fan, _) if fan.reshapes_events())
     }
 
     async fn begin_checkpoint_barrier(&mut self) -> rustcdc::core::Result<()> {
@@ -948,12 +999,14 @@ impl BuiltSink {
     ///
     /// Kafka: verifies the target topic exists via a temporary AdminClient.
     /// HTTP:  sends a HEAD request to the configured endpoint URL.
+    /// Iceberg: refuses a table that was rolled back behind the checkpoint.
     /// Others: no-op (always `Ok`).
     pub async fn preflight_check(&mut self) -> Result<(), AppError> {
         match self {
             BuiltSink::Kafka(sink) => sink.preflight_check().await,
             BuiltSink::Http(sink) => Box::pin(sink.preflight_check()).await,
             BuiltSink::Snowflake(sink) => Box::pin(sink.preflight()).await,
+            BuiltSink::Iceberg(sink) => sink.preflight().map_err(AppError::Runtime),
             BuiltSink::Zerobus(sink) => Box::pin(sink.preflight()).await,
             BuiltSink::Fan(sink, _) => Box::pin(sink.preflight_check())
                 .await
@@ -1109,7 +1162,6 @@ impl BuiltSink {
                 let accounting = sink.delivery_metrics();
                 SinkDeliveryMetrics {
                     retries_total: accounting.retried,
-                    dlq_total: accounting.dlq_written,
                     http_requests_total: accounting.http_requests_total,
                     http_batch_size_samples_total: accounting.http_batch_size_samples_total,
                     http_batch_size_bucket_counts: accounting.http_batch_size_bucket_counts,
@@ -1146,30 +1198,24 @@ impl BuiltSink {
                     rows_skipped_on_resume_total: 0,
                     snowflake_channel_reopens_total: 0,
                     snowflake_commit_wait_ms_total: 0,
-                    resume_boundary_mismatches_total: 0,
                     zerobus_records_ingested_total: 0,
                     zerobus_ack_wait_ms_total: 0,
                     zerobus_stream_opens_total: 0,
                 }
             }
-            BuiltSink::Iceberg(sink) => {
-                let (skipped, mismatches) = sink.resume_counts();
-                SinkDeliveryMetrics {
-                    iceberg_orphaned_data_files_total: sink.orphaned_data_files_total(),
-                    iceberg_dead_letter_rows_total: sink.dead_letter_rows(),
-                    rows_skipped_on_resume_total: skipped,
-                    resume_boundary_mismatches_total: mismatches,
-                    ..SinkDeliveryMetrics::default()
-                }
-            }
+            BuiltSink::Iceberg(sink) => SinkDeliveryMetrics {
+                iceberg_orphaned_data_files_total: sink.orphaned_data_files_total(),
+                iceberg_dead_letter_rows_total: sink.dead_letter_rows(),
+                rows_skipped_on_resume_total: sink.rows_skipped(),
+                ..SinkDeliveryMetrics::default()
+            },
             BuiltSink::Snowflake(sink) => {
                 let accounting = sink.accounting();
                 SinkDeliveryMetrics {
                     snowflake_rows_appended_total: accounting.rows_appended,
-                    rows_skipped_on_resume_total: sink.resume_counts().0,
+                    rows_skipped_on_resume_total: sink.rows_skipped(),
                     snowflake_channel_reopens_total: accounting.channel_reopens,
                     snowflake_commit_wait_ms_total: accounting.commit_wait_ms_total,
-                    resume_boundary_mismatches_total: sink.resume_counts().1,
                     retries_total: accounting.retries,
                     ..SinkDeliveryMetrics::default()
                 }
@@ -1259,10 +1305,8 @@ impl BuiltSink {
     pub async fn begin_batch(&mut self) -> rustcdc::core::Result<()> {
         match self {
             // At-least-once transports with nothing to reconcile.
-            BuiltSink::Stdout(_)
-            | BuiltSink::FileJsonl(_)
-            | BuiltSink::Kafka(_)
-            | BuiltSink::Zerobus(_) => Ok(()),
+            BuiltSink::Stdout(_) | BuiltSink::FileJsonl(_) | BuiltSink::Kafka(_) => Ok(()),
+            BuiltSink::Zerobus(sink) => sink.begin_batch().await,
             BuiltSink::Http(sink) => sink.begin_batch().await,
             BuiltSink::Iceberg(sink) => sink.begin_batch().await,
             BuiltSink::Snowflake(sink) => sink.begin_batch().await,
@@ -1272,10 +1316,8 @@ impl BuiltSink {
 
     pub fn end_batch(&mut self) {
         match self {
-            BuiltSink::Stdout(_)
-            | BuiltSink::FileJsonl(_)
-            | BuiltSink::Kafka(_)
-            | BuiltSink::Zerobus(_) => {}
+            BuiltSink::Stdout(_) | BuiltSink::FileJsonl(_) | BuiltSink::Kafka(_) => {}
+            BuiltSink::Zerobus(sink) => sink.end_batch(),
             BuiltSink::Http(sink) => sink.end_batch(),
             BuiltSink::Iceberg(sink) => sink.end_batch(),
             BuiltSink::Snowflake(sink) => sink.end_batch(),

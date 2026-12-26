@@ -270,6 +270,8 @@ pub struct SqlServerStreamHandle {
     metas: Vec<CaptureInstanceMeta>,
     events_polled: u64,
     max_events_per_poll: usize,
+    /// Which copy of the database this is; `None` when the server does not say.
+    database_identity: Option<String>,
     /// Before-images (op 3) whose after-image (op 4) is on the next page.
     pending_update_befores: AHashMap<SqlServerCdcCursor, SqlServerRawChange>,
     open_transaction: Option<OpenTransaction>,
@@ -1684,6 +1686,7 @@ mod tests {
             metas: vec![],
             events_polled: 0,
             max_events_per_poll: MAX_EVENTS_PER_POLL,
+            database_identity: None,
             pending_update_befores: AHashMap::new(),
             open_transaction: None,
             window_buffer: Vec::new(),
@@ -2104,6 +2107,7 @@ mod tests {
             }],
             events_polled: 0,
             max_events_per_poll: MAX_EVENTS_PER_POLL,
+            database_identity: None,
             pending_update_befores: AHashMap::new(),
             open_transaction: None,
             window_buffer: Vec::new(),
@@ -2192,6 +2196,7 @@ mod tests {
             }],
             events_polled: 0,
             max_events_per_poll: MAX_EVENTS_PER_POLL,
+            database_identity: None,
             pending_update_befores: AHashMap::new(),
             open_transaction: None,
             window_buffer: Vec::new(),
@@ -2302,6 +2307,33 @@ mod tests {
             ..cursor
         };
         assert_eq!(poll_sql(Some(&earlier), None), poll_sql(None, None));
+    }
+
+    /// A sink skips by the log order, so it has to agree with the order changes are read in.
+    #[test]
+    fn the_log_order_is_the_cursors_order() {
+        let at = |lsn, command, seqval, operation| SqlServerCdcCursor {
+            lsn: [lsn; 10],
+            command,
+            seqval: [seqval; 10],
+            operation,
+        };
+        let cursors = [
+            at(1, 1, 9, 2),
+            at(1, 2, 3, 1),
+            at(1, 2, 3, 2),
+            at(1, 2, 4, 1),
+            at(1, 70_000, 1, 1),
+            at(2, 0, 0, 1),
+        ];
+        assert!(cursors.is_sorted());
+        for pair in cursors.windows(2) {
+            assert!(pair[0].log_order(5) < pair[1].log_order(5), "{pair:?}");
+        }
+        assert_eq!(
+            cursors[0].log_order(5).partial_cmp(&cursors[1].log_order(6)),
+            None
+        );
     }
 
     #[test]

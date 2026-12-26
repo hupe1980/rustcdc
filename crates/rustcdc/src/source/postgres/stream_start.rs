@@ -100,6 +100,7 @@ pub(super) async fn start_postgres_stream(
         .reselect_unavailable_columns
         .then(|| client.clone());
     let relation_catalog = super::relation_catalog::ClientRelationCatalog(client.clone());
+    let wal_identity = super::query::query_wal_identity(&client).await;
 
     let provider: Box<dyn super::decoder::PgOutputMessageProvider> =
         match connection.config.wal_transport {
@@ -165,6 +166,7 @@ pub(super) async fn start_postgres_stream(
         resume_within,
         connection.config.capture_filter_fingerprint(),
     )
+    .with_wal_identity(wal_identity)
     .with_slot_state_sample_interval_ms(connection.config.slot_state_sample_interval_ms)
     .with_relation_catalog(Box::new(relation_catalog));
     // The first reading is what every later one is compared with.

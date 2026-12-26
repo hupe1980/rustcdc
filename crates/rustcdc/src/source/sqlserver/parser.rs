@@ -460,6 +460,22 @@ impl std::fmt::Display for SqlServerCdcCursor {
 }
 
 impl SqlServerCdcCursor {
+    /// The cursor as an order within `scope`: its 28 bytes, most significant first.
+    pub(crate) fn log_order(&self, scope: u64) -> crate::core::LogOrder {
+        // Neither number is ever negative, so their unsigned bytes keep their order.
+        let mut bytes = [0u8; 32];
+        bytes[..10].copy_from_slice(&self.lsn);
+        bytes[10..14].copy_from_slice(&self.command.to_be_bytes());
+        bytes[14..24].copy_from_slice(&self.seqval);
+        bytes[24..28].copy_from_slice(&self.operation.to_be_bytes());
+        let word = |i: usize| {
+            bytes[i * 8..(i + 1) * 8]
+                .iter()
+                .fold(0u64, |value, &byte| (value << 8) | u64::from(byte))
+        };
+        crate::core::LogOrder::new(scope, [word(0), word(1), word(2), word(3)])
+    }
+
     /// Parse `"{lsn}:{command}:{seqval}:{op}"`. Returns `None` for a bare `"{lsn}"` offset,
     /// which means "start of window".
     pub(crate) fn decode(offset: &str) -> Option<Self> {

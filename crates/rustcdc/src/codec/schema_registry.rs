@@ -1220,8 +1220,7 @@ impl EventEncoder for ConfluentAvroEncoder {
 /// 2. Fetch (and cache) the **writer schema** from the registry by schema ID.
 /// 3. Decode Avro binary using `apache_avro::from_avro_datum` with schema resolution:
 ///    writer schema (from registry) is reconciled against the **reader schema**
-///    (local [`AVRO_SCHEMA`](crate::codec::avro::AVRO_SCHEMA) or a custom schema
-///    set via [`with_reader_schema`](Self::with_reader_schema)).
+///    (local [`AVRO_SCHEMA`](crate::codec::avro::AVRO_SCHEMA)).
 /// 4. Deserialise the resolved Avro value into an [`Event`] via `apache_avro::from_value`.
 pub struct ConfluentAvroDecoder<R = CachedSchemaRegistry<ConfluentSchemaRegistry>> {
     registry: Arc<R>,
@@ -1259,15 +1258,6 @@ impl<R: SchemaRegistryClient> ConfluentAvroDecoder<R> {
             registry,
             reader_schema: Arc::new(reader_schema),
         })
-    }
-
-    /// Create a decoder with a custom reader schema for schema-evolution testing
-    /// or cross-version compatibility scenarios.
-    pub fn with_reader_schema(registry: Arc<R>, reader_schema: Schema) -> Self {
-        Self {
-            registry,
-            reader_schema: Arc::new(reader_schema),
-        }
     }
 
     /// Decode a Confluent-framed Avro **value** message to a CDC [`Event`].
@@ -2031,19 +2021,6 @@ where
     /// rejected — a frame this crate produced and could not read back.
     pub fn message_indexes(&self) -> &[u32] {
         self.inner.message_indexes()
-    }
-
-    /// Number of subjects currently resolved in the encoder's cache.
-    pub fn cached_subject_count(&self) -> usize {
-        self.inner.cached_subject_count()
-    }
-
-    /// Drop a subject's cached schema id, forcing re-resolution on the next encode.
-    ///
-    /// Use after a deliberate schema change so the encoder picks up the new id without a
-    /// restart.
-    pub fn invalidate_subject(&self, subject: &str) {
-        self.inner.invalidate_subject(subject);
     }
 
     /// Encode an event as Confluent-framed Protobuf.
@@ -3474,14 +3451,6 @@ mod tests {
         assert!(ConfluentAvroDecoder::new(Arc::clone(&registry)).is_ok());
     }
 
-    #[test]
-    fn decoder_with_reader_schema_accepts_custom_schema() {
-        let cfg = SchemaRegistryConfig::new("http://localhost:8081", "t");
-        let registry = Arc::new(cfg.build().unwrap());
-        let reader = Schema::parse_str(KEY_AVRO_SCHEMA).unwrap();
-        let _decoder = ConfluentAvroDecoder::with_reader_schema(registry, reader);
-    }
-
     // ─── SchemaRegistryAuth Debug ─────────────────────────────────────────────
 
     #[test]
@@ -4155,6 +4124,7 @@ mod tests {
                 tx_id: 42,
                 total_events: Some(2),
                 event_index: 1,
+                log_order: None,
             }),
             unavailable_columns: vec!["big_doc".into()],
             ..Event::default()
@@ -4191,6 +4161,7 @@ mod tests {
             tx_id: 9,
             total_events: None,
             event_index: 0,
+            log_order: None,
         });
 
         let recovered = ProtoEvent::from_event(&event)

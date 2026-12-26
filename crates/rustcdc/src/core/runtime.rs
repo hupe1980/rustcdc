@@ -3151,6 +3151,7 @@ mod tests {
             tx_id,
             total_events: None,
             event_index,
+            log_order: None,
         });
         event
     }

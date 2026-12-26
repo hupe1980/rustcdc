@@ -11,14 +11,14 @@
 
 use ahash::AHashMap as HashMap;
 
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "encryption")]
 use crate::core::SecretString;
 use crate::core::{Error, Event, Operation, Result};
 
-use super::{Transform, UnmatchedRule};
+use super::{Transform, UnmatchedRule, document};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -28,7 +28,7 @@ use super::{Transform, UnmatchedRule};
 /// upstream rename silently disables one. Every rule carries a hit counter for exactly
 /// that reason — see [`Transform::unmatched_rules`].
 pub enum MaskRule {
-    /// Deterministic SHA-256 hash (no salt).
+    /// Deterministic SHA-256 hash (no salt). `NULL` stays `NULL`.
     ///
     /// Provides obfuscation only — **not** GDPR-safe pseudonymization for low-cardinality fields.
     /// Use `MaskRule::HmacSha256` or `MaskRule::Encrypt` (both `encryption`-gated) for keyed
@@ -55,6 +55,7 @@ pub enum MaskRule {
     /// Produces a deterministic, non-reversible 256-bit MAC tag using the supplied secret as the
     /// HMAC key. Safe to use for GDPR pseudonymization when the key is kept secret — unlike
     /// [`MaskRule::UnsaltedSha256`], a rainbow-table attack requires knowledge of the key.
+    /// `NULL` stays `NULL`.
     #[cfg(feature = "encryption")]
     HmacSha256(SecretString),
     #[cfg(feature = "encryption")]
@@ -84,6 +85,10 @@ pub struct MaskHashConfig {
     /// A trailing `.*` matches every child one level down, which is what makes
     /// variable-length arrays coverable — `emails.*` masks every element, whereas
     /// enumerating `emails.0`, `emails.1`, … leaks whatever the operator did not guess.
+    /// Connectors deliver a `json` or `jsonb` column as its text. A path below such a column
+    /// reaches into the document, and the column stays text. A column whose text is not a JSON
+    /// document (a PostgreSQL array, `{a,b}`) fails the event: name the column itself.
+    ///
     /// A rule that matches an object or array, by name or by wildcard, masks all of it.
     /// `Passthrough` leaves its fields to their own rules.
     ///
@@ -298,11 +303,83 @@ impl MaskHashTransform {
     /// Mask one payload; returns whether any value was rewritten.
     fn apply_payload(&self, payload: Option<&mut Value>, table: &str) -> Result<bool> {
         let mut masked = false;
-        if let Some(value) = payload {
-            let mut path_buf = String::new();
-            self.walk_value(value, &mut path_buf, table, &mut masked)?;
+        match payload {
+            None => {}
+            Some(Value::Object(row)) => {
+                for (column, value) in row {
+                    let mut path = column.clone();
+                    if !self.mask_document(column, value, table, &mut masked)? {
+                        self.walk_value(value, &mut path, table, &mut masked)?;
+                    }
+                }
+            }
+            Some(value) => self.walk_value(value, &mut String::new(), table, &mut masked)?,
         }
         Ok(masked)
+    }
+
+    /// Mask inside a column that holds a JSON document as text. `false` when the column is not
+    /// one a rule reaches into.
+    ///
+    /// Only a column: a string inside a document is a string, whatever it looks like.
+    fn mask_document(
+        &self,
+        column: &str,
+        value: &mut Value,
+        table: &str,
+        masked: &mut bool,
+    ) -> Result<bool> {
+        let Value::String(text) = &*value else {
+            return Ok(false);
+        };
+        let below = |rule: &String| {
+            rule.strip_prefix(column)
+                .is_some_and(|rest| rest.starts_with('.'))
+        };
+        let Some(rule) = self.rule_paths.iter().find(|rule| below(rule)) else {
+            return Ok(false);
+        };
+        if self.lookup_rule(column).is_some() {
+            return Ok(false);
+        }
+        let Ok(document) = serde_json::from_str::<&RawValue>(text) else {
+            if self.config.default_rule != MaskRule::Passthrough {
+                return Ok(false);
+            }
+            return Err(Error::TransformError(format!(
+                "mask rule '{rule}' reaches into column '{column}' of table '{table}', but the \
+                 column's text is not a JSON document, so nothing in it was masked. Write the \
+                 rule for '{column}' to mask the whole column"
+            )));
+        };
+        let rewritten = document::rewrite(document, &mut column.to_string(), &mut |path, raw| {
+            let matched = self.lookup_rule(path);
+            let container = raw.get().starts_with(['{', '[']);
+            let rule = match matched {
+                Some((rule, _)) => rule,
+                None if container => return Ok(None),
+                None => &self.config.default_rule,
+            };
+            // The document itself is not a value of its own.
+            if path == column || matches!(rule, MaskRule::Passthrough) {
+                return Ok(None);
+            }
+            let value = document::parse(raw.get()).ok_or_else(|| {
+                Error::TransformError(format!(
+                    "'{path}' of table '{table}' cannot be read, so it was not masked"
+                ))
+            })?;
+            if let Some((_, rule_path)) = matched {
+                self.record_rule_hit(rule_path);
+            }
+            let masked = apply_rule(&value, rule, &field_aad(table, path))?;
+            Ok::<_, Error>(Some(masked.to_string()))
+        })?;
+        if let Some(text) = rewritten {
+            *value = Value::String(text);
+            *masked = true;
+        }
+        Ok(true)
     }
 
     /// Resolve the rule for a JSON path, honouring a trailing-segment `*` wildcard.
@@ -499,6 +576,10 @@ fn apply_rule(value: &Value, rule: &MaskRule, aad: &str) -> Result<Value> {
 
     Ok(match rule {
         MaskRule::Passthrough => unreachable!("Passthrough is handled before apply_rule"),
+        // The hash of a NULL would say the column had a value.
+        MaskRule::UnsaltedSha256 if value.is_null() => Value::Null,
+        #[cfg(feature = "encryption")]
+        MaskRule::HmacSha256(_) if value.is_null() => Value::Null,
         MaskRule::UnsaltedSha256 => {
             // See `fingerprint_event_stable`: RustCrypto 0.11 digests no longer implement
             // `LowerHex`, and the hex encoding here is externally visible data.
@@ -743,6 +824,65 @@ mod tests {
         );
         // Untargeted fields are untouched.
         assert_eq!(after.get("email").unwrap(), "alice@example.com");
+    }
+
+    fn redact(path: &str) -> MaskHashTransform {
+        let mut config = MaskHashConfig::default();
+        config
+            .mask_rules
+            .insert(path.into(), MaskRule::Redact("***".into()));
+        mask_transform(config)
+    }
+
+    /// Connectors deliver a `json`/`jsonb` column as its text, so a rule for a path inside one
+    /// has to reach into the text, and the column stays text.
+    #[test]
+    fn a_path_rule_reaches_into_a_document_delivered_as_text() {
+        for (path, text, expected) in [
+            (
+                "doc.ssn",
+                r#"{"ssn":"123","n":1.50}"#,
+                r#"{"ssn":"***","n":1.50}"#,
+            ),
+            ("doc.*", r#"["a@x","b@y"]"#, r#"["***","***"]"#),
+            (
+                "doc.a.*",
+                r#"{"a":{"b":1,"c":2}}"#,
+                r#"{"a":{"b":"***","c":"***"}}"#,
+            ),
+        ] {
+            let mut event = event();
+            event.after = Some(json!({ "id": 1, "doc": text }));
+            redact(path).apply(&mut event).expect("apply");
+            assert_eq!(event.after.expect("after")["doc"], expected, "{path}");
+        }
+    }
+
+    /// A PostgreSQL array arrives as `{a,b}`, which no path addresses. Shipping it unmasked
+    /// would be the rule failing open.
+    #[test]
+    fn a_path_rule_on_text_that_is_no_document_fails() {
+        let mut event = event();
+        event.after = Some(json!({ "id": 1, "emails": "{a@x,b@y}" }));
+        let error = redact("emails.*")
+            .apply(&mut event)
+            .expect_err("the addresses must not ship")
+            .to_string();
+        assert!(error.contains("'emails'"), "{error}");
+        assert!(!error.contains("a@x"), "{error}");
+    }
+
+    /// A hash of NULL would tell a consumer the column had a value.
+    #[test]
+    fn hashing_keeps_null_null() {
+        let mut config = MaskHashConfig::default();
+        config
+            .mask_rules
+            .insert("email".into(), MaskRule::UnsaltedSha256);
+        let mut event = event();
+        event.after = Some(json!({ "id": 1, "email": null }));
+        mask_transform(config).apply(&mut event).expect("apply");
+        assert_eq!(event.after.expect("after")["email"], json!(null));
     }
 
     /// Array elements address as `field.0`, `field.1`, … so a variable-length array is

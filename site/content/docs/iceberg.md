@@ -47,7 +47,8 @@ pipeline at an event that has no schema, so use `${table}` for outbox events.
 
 A template can merge tables on purpose: `"${table}"` writes `sales.orders` and `archive.orders` to `orders`. Two
 names that become equal only through replaced characters, such as `order.placed` and `order_placed`, stop the
-pipeline. **Limit:** the check compares the names seen since the start, not the tables already in the catalog.
+pipeline. So do two tables that a template with both `${schema}` and `${table}` gives one name, such as `a_b`.`c`
+and `a`.`b_c`. **Limit:** the check compares the names seen since the start, not the tables already in the catalog.
 
 ## What does a typed table contain?
 
@@ -180,7 +181,7 @@ to the config file. A schema the sink cannot map fails the start.
 |---|---|
 | `"type": "integer"` | `long` |
 | `"type": "number"` | `double` |
-| `"type": "string", "format": "decimal", "multipleOf": 0.01` | `decimal(38,2)`, with the scale of `multipleOf`. The value is a string, or a number of at most 15 significant digits |
+| `"type": "string", "format": "decimal", "multipleOf": 0.01` | `decimal(38,2)`, with the scale of `multipleOf`. The value is a string or a number |
 | `"type": "boolean"` | `boolean` |
 | `"type": "string"` | `string` |
 | `"type": "string", "format": "date-time"` | `timestamptz`, from an RFC 3339 time with an offset |
@@ -232,7 +233,8 @@ row from `event_json` with your query engine.
 ## How does the sink deliver effectively once?
 
 Each commit stores the writer's position in the table's snapshot summary. After a crash or an uncertain commit, the
-sink reads that position and skips what each table already holds. `delivery_contract = "effectively_once"` therefore
+sink reads that position and skips the changes each table already holds. Snapshot rows and dead-letter rows can
+repeat. `delivery_contract = "effectively_once"` therefore
 works without Kafka. The limits are in the [configuration reference](@/docs/configuration.md#apache-iceberg).
 
 ## Limits of the Iceberg sink

@@ -48,6 +48,8 @@ pub struct ZerobusSink {
     /// (`durability_ack_up_to_offset`), so waiting for the newest record covers every record
     /// before it and costs one wait rather than one per record.
     pending_offset: Option<OffsetId>,
+    /// A batch began and has not ended.
+    in_batch: bool,
     pending_records: usize,
     max_event_bytes: usize,
     accounting: ZerobusAccounting,
@@ -77,6 +79,7 @@ impl ZerobusSink {
             sdk,
             stream: None,
             pending_offset: None,
+            in_batch: false,
             pending_records: 0,
             max_event_bytes,
             accounting: ZerobusAccounting::default(),
@@ -109,6 +112,22 @@ impl ZerobusSink {
         self.open_stream()
             .await
             .map_err(|e| AppError::Other(format!("Zerobus sink preflight: {e}")))
+    }
+
+    /// An attempt at a batch starts. A retry gets a new stream: the service may have closed the
+    /// old one, and what is pending on it is sent again anyway.
+    pub(crate) async fn begin_batch(&mut self) -> Result<(), RtError> {
+        if std::mem::replace(&mut self.in_batch, true) {
+            self.stream = None;
+            self.pending_offset = None;
+            self.pending_records = 0;
+            self.open_stream().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn end_batch(&mut self) {
+        self.in_batch = false;
     }
 
     async fn open_stream(&mut self) -> Result<(), RtError> {

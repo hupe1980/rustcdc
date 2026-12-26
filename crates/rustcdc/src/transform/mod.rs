@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::core::{Event, Result};
 
+mod document;
 pub mod field_mapping;
 pub mod filter_projection;
 mod key_guard;
@@ -32,11 +33,15 @@ pub use unwrap::{UnwrapConfig, UnwrapTransform};
 /// The object a column holds: a JSON object, or the text of one.
 ///
 /// Connectors deliver a `json`/`jsonb` column as its text; an object appears when an earlier
-/// stage or a custom source built one.
+/// stage or a custom source built one. A number that a 64-bit integer or a double would change
+/// arrives as its text, as a `NUMERIC` column does.
 pub fn json_object(value: &Value) -> Option<Map<String, Value>> {
     match value {
         Value::Object(object) => Some(object.clone()),
-        Value::String(text) => serde_json::from_str(text).ok(),
+        Value::String(text) => match document::parse(text) {
+            Some(Value::Object(object)) => Some(object),
+            _ => None,
+        },
         _ => None,
     }
 }

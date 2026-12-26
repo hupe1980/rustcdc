@@ -276,25 +276,17 @@ impl Default for CodecDelivery {
 /// An update that changes the primary key, as the delete and insert a format with
 /// [`CodecDelivery::split_key_changes`] delivers it as; `None` for any other event.
 ///
-/// The key counts as changed only when both images carry every key column and one differs:
-/// an image that does not carry the key cannot say it moved.
-pub fn split_key_change(event: &Event) -> Option<(Event, Event)> {
-    if event.op != crate::core::Operation::Update {
-        return None;
-    }
-    let keys = event
-        .primary_key
-        .as_deref()
-        .filter(|keys| !keys.is_empty())?;
-    let before = event.before.row()?.as_object()?;
-    let after = event.after.as_ref()?.as_object()?;
-    let mut changed = false;
-    for key in keys {
-        changed |= before.get(key)? != after.get(key)?;
-    }
-    if !changed {
-        return None;
-    }
+/// The same decision as [`Event::row_writes`], for a sink that sends encoded events. Encode both
+/// before sending either: a delete whose insert cannot be sent loses the row.
+///
+/// # Errors
+///
+/// As [`Event::row_writes`]: a column value that only the old row has.
+pub fn split_key_change(event: &Event) -> Result<Option<(Event, Event)>> {
+    let Some(change) = event.key_change()? else {
+        return Ok(None);
+    };
+    let row = change.row.into_owned();
     let mut delete = event.clone();
     delete.op = crate::core::Operation::Delete;
     delete.after = None;
@@ -302,7 +294,9 @@ pub fn split_key_change(event: &Event) -> Option<(Event, Event)> {
     let mut insert = event.clone();
     insert.op = crate::core::Operation::Insert;
     insert.before = crate::core::BeforeImage::Unavailable;
-    Some((delete, insert))
+    insert.after = Some(row);
+    insert.unavailable_columns.clear();
+    Ok(Some((delete, insert)))
 }
 
 /// Higher-level encoding abstraction that produces both a key and a value.
@@ -672,6 +666,33 @@ mod tests {
             .into_event()
             .unwrap();
         assert!(proto.shape.is_none());
+    }
+
+    /// The new row lacks a column only the old row's copy downstream has. Deleting that copy
+    /// loses the value.
+    #[test]
+    fn a_key_change_without_a_column_value_is_refused_or_filled() {
+        let mut event = sample_event();
+        event.op = Operation::Update;
+        event.primary_key = Some(vec!["id".into()]);
+        event.before = BeforeImage::KeyOnly {
+            key: serde_json::json!({"id": 1}),
+        };
+        event.after = Some(serde_json::json!({"id": 2}));
+        event.unavailable_columns = vec!["doc".into()];
+        assert!(split_key_change(&event).is_err());
+
+        event.before = BeforeImage::full(serde_json::json!({"id": 1, "doc": "large"}));
+        let (delete, insert) = split_key_change(&event).unwrap().expect("the key changed");
+        assert_eq!(
+            delete.primary_key_values(),
+            Some(serde_json::json!({"id": 1}))
+        );
+        assert_eq!(
+            insert.after,
+            Some(serde_json::json!({"id": 2, "doc": "large"}))
+        );
+        assert!(insert.unavailable_columns.is_empty());
     }
 
     #[test]

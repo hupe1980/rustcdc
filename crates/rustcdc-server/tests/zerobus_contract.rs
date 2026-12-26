@@ -42,6 +42,8 @@ struct FakeState {
     never_ack: bool,
     /// Acknowledge only after this many records have arrived — makes the wait a real wait.
     ack_after_records: usize,
+    /// End this many streams with an error when their first record arrives.
+    close_streams: u32,
 }
 
 type Shared = Arc<Mutex<FakeState>>;
@@ -90,6 +92,16 @@ impl Zerobus for FakeZerobus {
                     }
                     Some(ephemeral_stream_request::Payload::IngestRecord(record)) => {
                         let offset = record.offset_id.unwrap_or_default();
+                        let close = {
+                            let mut fake = lock(&state);
+                            let close = fake.close_streams > 0;
+                            fake.close_streams = fake.close_streams.saturating_sub(1);
+                            close
+                        };
+                        if close {
+                            let _ = tx.send(Err(Status::unavailable("stream closed"))).await;
+                            break;
+                        }
                         let ack = {
                             let mut fake = lock(&state);
                             if let Some(
@@ -270,6 +282,42 @@ async fn an_acknowledgement_that_never_arrives_fails_the_flush() {
         started.elapsed() >= Duration::from_millis(200),
         "the flush must actually have waited"
     );
+}
+
+/// The service ended the stream and the SDK does not recover it. The retry of the batch opens a
+/// new one instead of failing on the dead stream until the process gives up.
+#[tokio::test]
+async fn a_retry_reopens_a_stream_the_service_closed() {
+    let state: Shared = Arc::new(Mutex::new(FakeState {
+        close_streams: 1,
+        ..Default::default()
+    }));
+    let addr = start_fake(Arc::clone(&state)).await;
+    let mut config = sink_config(addr);
+    if let rustcdc_server::config::schema::SinkConfig::Zerobus(zerobus) = &mut config {
+        zerobus.recovery_enabled = false;
+    }
+    let mut binding = rustcdc_server::sink::build_binding(
+        &config,
+        &rustcdc_server::sink::SinkBuildContext::new(1 << 20),
+    )
+    .await
+    .expect("zerobus binding");
+    let metrics = binding.metrics_handle();
+    binding.preflight_check().await.expect("preflight");
+
+    binding.begin_batch().await.expect("begin");
+    let first = match binding.send(&event(1)).await {
+        Ok(()) => binding.flush().await,
+        Err(error) => Err(error),
+    };
+    assert!(first.expect_err("the stream is gone").is_recoverable());
+
+    binding.begin_batch().await.expect("the retry reopens");
+    binding.send(&event(1)).await.expect("send");
+    binding.flush().await.expect("flush");
+    binding.end_batch();
+    assert_eq!(metrics.snapshot().zerobus_stream_opens_total, 2);
 }
 
 /// Records go on the wire as JSON, in order, once each.

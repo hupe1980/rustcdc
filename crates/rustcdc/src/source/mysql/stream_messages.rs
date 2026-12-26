@@ -1,9 +1,13 @@
 use crate::{
+    checkpoint::binlog_sequence,
     core::{
         BeforeImage, EVENT_ENVELOPE_VERSION, Error, Event, Operation, Result, SourceMetadata,
         TransactionMetadata,
     },
-    source::table_is_allowed,
+    source::{
+        table_is_allowed,
+        transaction::{TxOrder, stable_hash},
+    },
 };
 
 use super::{
@@ -17,6 +21,23 @@ impl MysqlStreamHandle {
             tx_id,
             total_events: None,
             event_index: self.tx_buffer.next_index(),
+            log_order: None,
+        })
+    }
+
+    /// The place of the transaction that begins at `binlog_pos` of the current file, in this
+    /// server's binlog.
+    fn tx_order(&self, binlog_pos: u64) -> Option<TxOrder> {
+        let server = self.binlog_server?;
+        let (base, _) = self.stream.binlog_file.rsplit_once('.')?;
+        Some(TxOrder {
+            scope: stable_hash(&[&[
+                self.source_name.clone(),
+                server.to_string(),
+                base.to_string(),
+                self.capture_filter.clone(),
+            ]]),
+            position: [binlog_sequence(&self.stream.binlog_file)?, binlog_pos],
         })
     }
 
@@ -202,7 +223,8 @@ impl MysqlStreamHandle {
                         },
                         None => 0,
                     };
-                    self.tx_buffer.begin(skip);
+                    let order = self.tx_order(binlog_pos);
+                    self.tx_buffer.begin(skip, order);
                 }
                 MysqlBinlogMessage::WriteRows(change) => {
                     self.hold_row(Operation::Insert, change, &mut committed)
@@ -263,9 +285,11 @@ impl MysqlStreamHandle {
                 MysqlBinlogMessage::Rotate {
                     binlog_file,
                     binlog_pos,
+                    server_id,
                 } => {
                     self.stream.binlog_file = binlog_file;
                     self.stream.binlog_pos = binlog_pos;
+                    self.binlog_server = Some(server_id);
                 }
                 MysqlBinlogMessage::Gtid { gtid } => {
                     if let Some(open) = &self.tx_gtid {

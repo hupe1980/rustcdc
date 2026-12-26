@@ -164,19 +164,6 @@ groups:
             CDC event delivery P99 latency exceeds 30 s — sink back-pressure,
             slow catalog commits, or network congestion suspected.
 
-      - alert: RUSTCDCResumeBoundaryMismatch
-        expr: increase(rustcdc_sink_resume_boundary_mismatches_total[15m]) > 0
-        for: 1m
-        labels:
-          severity: warning
-        annotations:
-          summary: >
-            A restart's replay did not reproduce the event the destination (a
-            Snowflake channel, an Iceberg table) committed last: the source replayed
-            from before the checkpoint, or a transform dropped a different set of
-            events. Rows near the resume point may be duplicated, or skipped if the
-            replay was shorter. Check the source's replay and the transforms.
-
       - alert: RUSTCDCEventsQuarantined
         expr: increase(rustcdc_dlq_events_total[5m]) > 0
         for: 1m

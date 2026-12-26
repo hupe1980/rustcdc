@@ -319,6 +319,22 @@ impl SqlServerStreamHandle {
         successor_floor(&self.metas, meta)
     }
 
+    /// The log its changes are ordered in. The capture instances read are part of it: under
+    /// others, a change before a stored one may never have been read.
+    fn log_scope(&self) -> Option<u64> {
+        let database = self.database_identity.clone()?;
+        let mut instances: Vec<String> = self
+            .metas
+            .iter()
+            .map(|meta| meta.capture_instance.clone())
+            .collect();
+        instances.sort_unstable();
+        Some(crate::source::transaction::stable_hash(&[
+            &[database],
+            &instances,
+        ]))
+    }
+
     /// Turn a page of changes into events, numbered within their transaction.
     ///
     /// SQL Server stamps every change of a transaction with its commit LSN. The total goes on
@@ -332,6 +348,7 @@ impl SqlServerStreamHandle {
         let mut events: Vec<Event> = Vec::with_capacity(changes.len());
         let mut first_of_transaction = 0;
         let delivered_through = self.stream.delivered_through;
+        let scope = self.log_scope();
         for (instance, change) in changes {
             let position = change.position;
             let ts = change.ts_ms;
@@ -406,6 +423,7 @@ impl SqlServerStreamHandle {
                     tx_id: tx_id_from_lsn(&position.lsn),
                     total_events: None,
                     event_index,
+                    log_order: scope.map(|scope| position.log_order(scope)),
                 }),
                 envelope_version: EVENT_ENVELOPE_VERSION,
                 // Built once per capture instance; a capture-instance change brings a new meta.

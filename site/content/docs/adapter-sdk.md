@@ -111,6 +111,11 @@ let router = HeterogeneousTableRouter::builder("demo")
 # }
 ```
 
+When some children reject the record and another fails for its own reason, the fan-out reports the
+second failure, so the event is retried. Only when every failing child rejects the record does the
+error say so. `SinkAdapter::reshapes_events` tells the caller that a child has its own transforms: an
+event such a sink refuses can still hold a value the transform removes.
+
 A fan-out without children is refused. Without a default sink, an event that matches no route is an
 error, or is discarded with `drop_unrouted(true)`.
 

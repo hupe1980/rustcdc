@@ -52,7 +52,8 @@ pub struct DeadLetterRecord {
     pub error: String,
     /// The event itself, as the sink was sent it; `null` when it had to be dropped to fit
     /// a target's message limit — see [`DeadLetterRecord::without_payload`] — and always
-    /// `null` for a [`DeadLetterStage::Transform`] record.
+    /// `null` when the row at hand is not what a destination was meant to see: for a
+    /// [`DeadLetterStage::Transform`] record, and for a fan-out whose children transform it.
     pub event: serde_json::Value,
     /// Whether [`Self::event`] was dropped.
     ///
@@ -70,7 +71,8 @@ pub struct DeadLetterRecord {
 #[serde(rename_all = "snake_case")]
 pub enum DeadLetterStage {
     /// A sink refused the event. The record holds the event the sink was sent, which is
-    /// after the transforms, so masking applies; replaying it needs no transform.
+    /// after the transforms, so masking applies; replaying it needs no transform. Without a
+    /// row — a fan-out child's own transforms come later — replay from the source position.
     Sink,
     /// A transform failed on the event, under `transform_error_policy = "dead_letter"`.
     /// The record holds no row: before the transforms is before masking. Replay from the
@@ -88,6 +90,21 @@ impl DeadLetterStage {
 }
 
 impl DeadLetterRecord {
+    /// The record of an event a sink refused. `reshaped`: the sink changes events before a
+    /// destination sees them, so the row at hand may hold a value that a child masks.
+    pub fn for_sink(
+        sink: &str,
+        event: &rustcdc::core::Event,
+        error: &AppError,
+        reshaped: bool,
+    ) -> Self {
+        if reshaped {
+            Self::without_row(sink, event, error)
+        } else {
+            Self::new(sink, event, error)
+        }
+    }
+
     /// Build a record from the event a sink refused and the failure that condemned it.
     pub fn new(sink: &str, event: &rustcdc::core::Event, error: &AppError) -> Self {
         Self {
@@ -112,6 +129,12 @@ impl DeadLetterRecord {
     pub fn transform_failure(sink: &str, event: &rustcdc::core::Event, error: &AppError) -> Self {
         Self {
             stage: DeadLetterStage::Transform,
+            ..Self::without_row(sink, event, error)
+        }
+    }
+
+    fn without_row(sink: &str, event: &rustcdc::core::Event, error: &AppError) -> Self {
+        Self {
             event: serde_json::Value::Null,
             ..Self::new(sink, &event_without_rows(event), error)
         }

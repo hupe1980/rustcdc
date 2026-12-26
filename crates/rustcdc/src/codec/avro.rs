@@ -333,6 +333,7 @@ mod tests {
                 tx_id: 7,
                 total_events: Some(2),
                 event_index: 0,
+                log_order: None,
             }),
             envelope_version: EVENT_ENVELOPE_VERSION,
             shape: None,

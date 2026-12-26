@@ -188,6 +188,44 @@ pub(super) async fn query_publication_coverage(
     })
 }
 
+/// Which WAL this server writes: its system identifier and timeline.
+///
+/// `None` when it does not say. A failover that lost WAL writes other changes at the same
+/// positions on a new timeline, so without the timeline no position proves which change it is.
+pub(super) async fn query_wal_identity(client: &Client) -> Option<String> {
+    let row = client
+        .query_one(
+            "SELECT (SELECT system_identifier::text FROM pg_catalog.pg_control_system()),
+                    CASE WHEN pg_catalog.pg_is_in_recovery()
+                         THEN (SELECT timeline_id::text FROM pg_catalog.pg_control_checkpoint())
+                         ELSE pg_catalog.substr(
+                             pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_lsn()), 1, 8)
+                    END",
+            &[],
+        )
+        .await;
+    match row.map(|row| {
+        (
+            row.get::<_, Option<String>>(0),
+            row.get::<_, Option<String>>(1),
+        )
+    }) {
+        Ok((Some(system), Some(timeline))) => Some(format!("{system}/{timeline}")),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(
+                target: "rustcdc::source::postgres",
+                error = %PgError::from(error),
+                "the server does not tell its system identifier and timeline, so changes carry no \
+                 log order: after a crash a sink that resumes by it repeats changes instead of \
+                 skipping them. Grant EXECUTE on pg_control_system(), pg_control_checkpoint() and \
+                 pg_walfile_name() to the replication user",
+            );
+            None
+        }
+    }
+}
+
 /// The slot's confirmed position and the end of the WAL this server can decode.
 pub(super) async fn query_slot_and_wal_end(client: &Client, slot_name: &str) -> Result<(u64, u64)> {
     let confirmed = query_slot_confirmed_lsn(client, slot_name).await?;
