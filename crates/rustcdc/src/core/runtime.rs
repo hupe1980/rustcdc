@@ -5898,6 +5898,54 @@ mod tests {
         );
     }
 
+    /// A caller that timed out has reported a failure, which must stay true.
+    #[tokio::test]
+    async fn a_control_command_whose_caller_gave_up_is_not_applied() {
+        struct PauseCounter(Arc<Mutex<u32>>);
+
+        #[async_trait::async_trait]
+        impl crate::source::StreamHandle for PauseCounter {
+            async fn next_events(&mut self, _timeout_ms: u64) -> crate::core::Result<Vec<Event>> {
+                Ok(Vec::new())
+            }
+            async fn save_position(
+                &self,
+                _checkpoint: &mut dyn crate::checkpoint::Checkpoint,
+            ) -> crate::core::Result<()> {
+                Ok(())
+            }
+            async fn confirm_lsn(&mut self, _lsn: u64) -> crate::core::Result<()> {
+                Ok(())
+            }
+            async fn set_snapshot_paused(&mut self, _paused: bool) -> crate::core::Result<bool> {
+                *self.0.lock().expect("count lock") += 1;
+                Ok(false)
+            }
+        }
+
+        let applied = Arc::new(Mutex::new(0));
+        let mut runtime = CdcRuntime::new(RuntimeConfig::new(
+            RuntimeSourceConfig::Disabled,
+            InMemoryCheckpoint::default(),
+            InMemorySchemaHistory::default(),
+        ))
+        .unwrap();
+        let control = runtime.control_handle();
+        runtime.start().await.unwrap();
+        runtime.stream = Some(Box::new(PauseCounter(Arc::clone(&applied))));
+
+        let wait = std::time::Duration::from_millis(20);
+        tokio::time::timeout(wait, control.pause_incremental_snapshot())
+            .await
+            .expect_err("nothing polls yet, so the caller gives up");
+        let _batch = runtime.poll_event_batch().await.unwrap();
+        assert_eq!(
+            *applied.lock().unwrap(),
+            0,
+            "an abandoned command was applied"
+        );
+    }
+
     #[tokio::test]
     async fn a_control_handle_drives_the_runtime_from_another_task() {
         // The problem this solves: an event loop holds `&mut CdcRuntime` for its lifetime,

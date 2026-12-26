@@ -33,9 +33,9 @@ Install the server (macOS on Apple Silicon, Linux on x86_64 or arm64) and write 
 
 ```bash
 brew install hupe1980/tap/rustcdc
-rustcdc init --output cdc.toml --state-dir ./state
-rustcdc validate-config -c cdc.toml   # check the file
-rustcdc run -c cdc.toml               # start the pipeline
+rustcdc init              # writes ./cdc.toml
+rustcdc validate-config   # check the file
+rustcdc run               # start the pipeline
 ```
 
 Or add the library to a project:

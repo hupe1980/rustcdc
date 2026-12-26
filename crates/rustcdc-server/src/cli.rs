@@ -15,20 +15,61 @@ pub struct Cli {
     #[arg(short = 'V', long)]
     pub version: bool,
 
-    /// Path to the TOML configuration file.
+    /// Path to the TOML configuration file. Default: `cdc.toml` in the current directory.
     #[arg(short = 'c', long, global = true, value_name = "FILE")]
     pub config_file: Option<PathBuf>,
 
-    /// Log level override (trace | debug | info | warn | error).
+    /// Log level: trace, debug, info (default), warn, error or off. Per module as in
+    /// `info,rustcdc::source=debug`. Logs go to standard error.
     #[arg(long, env = "RUSTCDC_LOG_LEVEL", global = true, value_name = "LEVEL")]
     pub log_level: Option<String>,
 
-    /// Log format (text | json).  Defaults to `text`.
-    #[arg(long, env = "RUSTCDC_LOG_FORMAT", global = true, value_name = "FORMAT")]
-    pub log_format: Option<String>,
+    /// Log format.
+    #[arg(
+        long,
+        env = "RUSTCDC_LOG_FORMAT",
+        global = true,
+        value_enum,
+        default_value = "text",
+        value_name = "FORMAT"
+    )]
+    pub log_format: LogFormat,
 
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+impl Cli {
+    /// The configuration file this command reads: the one named, else `cdc.toml` in the
+    /// current directory, which is where `init` writes it.
+    ///
+    /// `replay` and `migrate-state` also run without a configuration, so they use only one
+    /// that was named.
+    pub fn resolve_config_file(&self) -> Option<PathBuf> {
+        if self.config_file.is_some() {
+            return self.config_file.clone();
+        }
+        let needs_config = matches!(
+            self.command,
+            Some(
+                Command::Run(_)
+                    | Command::ValidateConfig(_)
+                    | Command::Test(_)
+                    | Command::Doctor { .. }
+                    | Command::DryRun(_)
+                    | Command::InitState(_)
+                    | Command::InspectCheckpoint(_)
+            )
+        );
+        let default = PathBuf::from("cdc.toml");
+        (needs_config && default.is_file()).then_some(default)
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -182,7 +223,7 @@ pub struct InitArgs {
     pub profile: InitProfile,
 
     /// State directory in generated config.
-    #[arg(long, default_value = "/var/lib/cdc/state", value_name = "DIR")]
+    #[arg(long, default_value = "./state", value_name = "DIR")]
     pub state_dir: PathBuf,
 
     /// Admin API bind address in generated config.

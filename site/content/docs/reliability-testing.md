@@ -149,5 +149,5 @@ throughput. Measure on your own storage.
 ### What does the integration matrix prove?
 
 `bash scripts/run_full_integration_matrix_evidence.sh` runs the container suites for every database, the reliability
-suites and the latency gate, and writes `target/integration-full-matrix-evidence.txt`. A suite whose image could not be
-pulled is listed as skipped and fails the run. `ALLOW_IMAGE_PULL_SKIPS=1` accepts a partial run for local work.
+suites and the latency gate, and writes `target/integration-full-matrix-evidence.txt`. A suite whose image cannot be
+pulled fails, and so does the run.

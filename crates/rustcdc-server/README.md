@@ -69,8 +69,8 @@ dir = "./state"
 
 ```bash
 export POSTGRES_PASSWORD="mysecret"
-rustcdc validate-config -c cdc.toml
-rustcdc run -c cdc.toml
+rustcdc validate-config   # reads ./cdc.toml, or -c FILE
+rustcdc run
 ```
 
 [Getting started](https://hupe1980.github.io/rustcdc/docs/getting-started/) has the PostgreSQL setup, the Docker command and a production

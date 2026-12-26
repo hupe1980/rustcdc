@@ -16,8 +16,7 @@ use std::path::PathBuf;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct AppConfig {
-    /// Must be `"v1"`.  Legacy configs with `api_version = "v1alpha1"` are
-    /// automatically accepted by the migration layer in `config/migrations.rs`.
+    /// Must be `"v1"`.
     pub api_version: String,
 
     pub source: SourceConfig,
@@ -296,29 +295,14 @@ pub struct AdminConfig {
     #[serde(default = "default_admin_timeout_ms")]
     pub timeout_ms: u64,
 
-    /// Sustained per-client request rate allowed for `/metrics`.
-    #[serde(default = "default_admin_metrics_rate_limit_rps")]
-    pub metrics_rate_limit_rps: u32,
+    /// Requests per second one client may make, for the probes, for `/metrics` and for the
+    /// rest of the read API separately.
+    #[serde(default = "default_admin_rate_limit_rps")]
+    pub rate_limit_rps: u32,
 
-    /// Per-client burst capacity for `/metrics`.
-    #[serde(default = "default_admin_metrics_rate_limit_burst")]
-    pub metrics_rate_limit_burst: u32,
-
-    /// Sustained per-client request rate allowed for `/readyz`.
-    #[serde(default = "default_admin_readyz_rate_limit_rps")]
-    pub readyz_rate_limit_rps: u32,
-
-    /// Per-client burst capacity for `/readyz`.
-    #[serde(default = "default_admin_readyz_rate_limit_burst")]
-    pub readyz_rate_limit_burst: u32,
-
-    /// Sustained per-client request rate allowed for `/status`.
-    #[serde(default = "default_admin_status_rate_limit_rps")]
-    pub status_rate_limit_rps: u32,
-
-    /// Per-client burst capacity for `/status`.
-    #[serde(default = "default_admin_status_rate_limit_burst")]
-    pub status_rate_limit_burst: u32,
+    /// Requests one client may make at once before `rate_limit_rps` applies.
+    #[serde(default = "default_admin_rate_limit_burst")]
+    pub rate_limit_burst: u32,
 
     /// Bearer token for the read-only admin endpoints, as `{ env = "VAR" }` or
     /// `{ file = "path" }`.
@@ -332,23 +316,6 @@ pub struct AdminConfig {
     /// Readiness probe auth policy.
     #[serde(default)]
     pub probe_auth_mode: AdminProbeAuthMode,
-
-    /// Optional JSON token manifest with rotation/expiry/revocation metadata.
-    #[serde(default)]
-    pub token_manifest_file: Option<PathBuf>,
-
-    /// Trusted Ed25519 public keys (hex-encoded, 32 bytes) accepted for token-manifest signatures.
-    #[serde(default)]
-    pub token_manifest_trusted_public_keys_hex: Vec<String>,
-
-    /// Refresh interval in milliseconds for reloading `token_manifest_file` at runtime.
-    #[serde(default = "default_admin_token_manifest_refresh_ms")]
-    pub token_manifest_refresh_ms: u64,
-
-    /// Optional maximum age in milliseconds of the last successful manifest reload
-    /// before admin auth fails closed.
-    #[serde(default)]
-    pub token_manifest_max_staleness_ms: Option<u64>,
 
     /// Ed25519 private key, 64 hex characters, signing support-bundle audit trail exports.
     /// A secret reference; a value that does not decode fails the load.
@@ -381,10 +348,6 @@ pub struct AdminConfig {
     /// Optional append-only JSONL file receiving CloudEvents notification fan-out records.
     #[serde(default)]
     pub notification_log_file: Option<PathBuf>,
-
-    /// Optional append-only JSONL file providing external control-plane signal ingress.
-    #[serde(default)]
-    pub signal_ingress_file: Option<PathBuf>,
 
     /// Optional Kafka topic providing external control-plane signal ingress.
     #[serde(default)]
@@ -429,25 +392,16 @@ impl Default for AdminConfig {
             enabled: true,
             bind: default_admin_bind(),
             timeout_ms: default_admin_timeout_ms(),
-            metrics_rate_limit_rps: default_admin_metrics_rate_limit_rps(),
-            metrics_rate_limit_burst: default_admin_metrics_rate_limit_burst(),
-            readyz_rate_limit_rps: default_admin_readyz_rate_limit_rps(),
-            readyz_rate_limit_burst: default_admin_readyz_rate_limit_burst(),
-            status_rate_limit_rps: default_admin_status_rate_limit_rps(),
-            status_rate_limit_burst: default_admin_status_rate_limit_burst(),
+            rate_limit_rps: default_admin_rate_limit_rps(),
+            rate_limit_burst: default_admin_rate_limit_burst(),
             read_token: None,
             write_token: None,
             probe_auth_mode: AdminProbeAuthMode::RequireReadToken,
-            token_manifest_file: None,
-            token_manifest_trusted_public_keys_hex: Vec::new(),
-            token_manifest_refresh_ms: default_admin_token_manifest_refresh_ms(),
-            token_manifest_max_staleness_ms: None,
             audit_signing_key: None,
             audit_ip_pseudonymise: true,
             audit_ip_salt: None,
             audit_log_file: None,
             notification_log_file: None,
-            signal_ingress_file: None,
             signal_ingress_kafka: None,
             notification_kafka: None,
             tls: None,
@@ -510,13 +464,10 @@ pub struct AdminTlsConfig {
     /// PEM-encoded server private key file (PKCS#8 or PKCS#1/RSA).
     pub key_file: PathBuf,
 
-    /// Optional PEM-encoded client CA bundle used for mTLS verification.
+    /// PEM-encoded client CA bundle. Set, every client must present a certificate it signed
+    /// (mTLS).
     #[serde(default)]
     pub client_ca_file: Option<PathBuf>,
-
-    /// Require a valid client certificate for admin requests.
-    #[serde(default)]
-    pub require_client_cert: bool,
 }
 
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -536,32 +487,12 @@ fn default_admin_timeout_ms() -> u64 {
     5_000
 }
 
-fn default_admin_metrics_rate_limit_rps() -> u32 {
+fn default_admin_rate_limit_rps() -> u32 {
     20
 }
 
-fn default_admin_metrics_rate_limit_burst() -> u32 {
+fn default_admin_rate_limit_burst() -> u32 {
     40
-}
-
-fn default_admin_readyz_rate_limit_rps() -> u32 {
-    20
-}
-
-fn default_admin_readyz_rate_limit_burst() -> u32 {
-    40
-}
-
-fn default_admin_status_rate_limit_rps() -> u32 {
-    20
-}
-
-fn default_admin_status_rate_limit_burst() -> u32 {
-    40
-}
-
-fn default_admin_token_manifest_refresh_ms() -> u64 {
-    5_000
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

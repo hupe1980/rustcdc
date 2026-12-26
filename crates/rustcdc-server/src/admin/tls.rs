@@ -20,12 +20,7 @@ pub(super) fn build_tls_server_config(
     let private_key = read_private_key(&tls.key_file)?;
 
     let builder = rustls::ServerConfig::builder();
-    let mut config = if tls.require_client_cert {
-        let ca_path = tls.client_ca_file.as_ref().ok_or_else(|| {
-            AppError::Other(
-                "admin.tls.client_ca_file is required when require_client_cert=true".to_string(),
-            )
-        })?;
+    let mut config = if let Some(ca_path) = &tls.client_ca_file {
         let client_ca_certs = read_certs(ca_path)?;
         let mut roots = rustls::RootCertStore::empty();
         let (_, rejected) = roots.add_parsable_certificates(client_ca_certs);

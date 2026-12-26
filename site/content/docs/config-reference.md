@@ -711,7 +711,7 @@ The form never depends on the value, so use one decoder per source.
 | `auth_mode` | `DatabaseAuthMode` | `Password` | `AwsIamToken` needs TLS |
 | `database` | `String` | required | Database to capture |
 | `server_id` | `u32` | `0`, which is rejected | Unique id among all replication clients. Two clients with one id disconnect each other |
-| `server_flavor` | `ServerFlavor` | `Mysql` | `MariaDb` for MariaDB; `MariaDbSourceConfig` sets it |
+| `server_flavor` | `ServerFlavor` | `Mysql` | `MariaDb` for MariaDB; `MariaDbSourceConfig` sets it. Rust only: a serialised configuration does not contain it |
 | `gtid_mode_enabled` | `bool` | `false` | Resume by GTID set. Needs `gtid_mode = ON`; must be `false` for MariaDB |
 | `binlog_format_check` | `bool` | `true` | Check `binlog_format = ROW` before streaming |
 | `table_include_list` | `Vec<String>` | `[]` | [Patterns](#table-filter-patterns) to capture |

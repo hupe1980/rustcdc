@@ -29,7 +29,8 @@ async fn main() {
         tracing::debug!("rustls crypto provider was already installed");
     }
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    cli.config_file = cli.resolve_config_file();
 
     if cli.version {
         println!("rustcdc {VERSION} ({GIT_SHA}, {BUILD_PROFILE}, {BUILD_TARGET})");
@@ -50,18 +51,12 @@ async fn main() {
         std::process::exit(run(cli).await.unwrap_or(1));
     }
 
-    // Pre-read the observability section so we can include the OTel exporter
-    // in the single global subscriber initialisation call.  Config errors
-    // here are non-fatal (OTel will just be disabled for that run).
+    // The subscriber is installed once, and `[observability]` decides its layers.
     let obs = match cli.config_file.as_deref() {
         Some(path) => match rustcdc_server::config::load(path) {
             Ok(config) => Some(config.observability),
             Err(error) => {
-                eprintln!(
-                    "fatal: failed to load configuration {}: {}",
-                    path.display(),
-                    error
-                );
+                eprintln!("error: {}: {error}", path.display());
                 std::process::exit(1);
             }
         },
@@ -79,22 +74,27 @@ async fn main() {
     // optional OTel span-exporter and metrics-exporter layers.
     // The returned guard flushes both exporters on drop.
     let _telemetry_guard = match rustcdc_server::telemetry::init_with_metrics(
-        cli.log_format.as_deref(),
+        cli.log_format,
         cli.log_level.as_deref(),
         &otlp,
     ) {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("fatal: failed to initialise telemetry: {e}");
+            eprintln!("error: {e}");
             std::process::exit(1);
         }
     };
 
+    let is_server = matches!(cli.command, Some(rustcdc_server::cli::Command::Run(_)));
     let exit_code = match run(cli).await {
         Ok(code) => code,
         Err(e) => {
-            tracing::error!(error = %e, "rustcdc exited with error");
-            eprintln!("error: {e}");
+            // Once: both go to standard error.
+            if is_server {
+                tracing::error!(error = %e, "rustcdc exited with error");
+            } else {
+                eprintln!("error: {e}");
+            }
             1
         }
     };

@@ -9,6 +9,7 @@
 //! streams under v2: [`StreamAssembler`] holds it and hands it on at its commit as the v1
 //! bytes it is made of, so the decoder still cannot disagree between the two transports.
 
+use crate::source::POLL_BYTES;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,10 +26,6 @@ use super::stream_assembly::{
 use super::wire::{
     OpenError, PgOutputProtocol, ReplicationParams, ReplicationStream, SharedStream, WalMessage,
 };
-
-/// Payload bytes after which a poll hands over what it has. The message that passes it is still
-/// taken, so a row of any size goes through.
-const POLL_BYTES: usize = 4 * 1024 * 1024;
 
 /// A committed streamed transaction being handed on, a poll's worth at a time.
 type Replay = Box<dyn Iterator<Item = Result<PgOutputXLogData>> + Send + Sync>;

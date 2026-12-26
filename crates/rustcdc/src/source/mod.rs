@@ -29,6 +29,11 @@ pub use incremental_snapshot::{
 };
 pub use snapshot_offset::SnapshotOffsetKey;
 
+/// How much of the log one poll takes at most, about. A backlog of small transactions fills a
+/// batch by its rows; this bounds the memory of one whose rows are large.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) const POLL_BYTES: usize = 4 * 1024 * 1024;
+
 /// Authentication mode for database source connectors.
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

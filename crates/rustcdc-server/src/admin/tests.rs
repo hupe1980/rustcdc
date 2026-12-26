@@ -5,10 +5,7 @@
 //! navigate for either purpose. `super::` still resolves to `admin`, so nothing about how
 //! they reach the code under test changed.
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::path::Path;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::{
@@ -16,70 +13,21 @@ use axum::{
     body::to_bytes,
     extract::{ConnectInfo, State},
     http::{HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION, header::RETRY_AFTER},
+    response::Response,
 };
-use ed25519_dalek::{Signer, SigningKey};
 use jiff::{SignedDuration, Timestamp};
-use krafka::consumer::{Consumer, ConsumerRecord};
 use tempfile::tempdir;
-use tokio::sync::mpsc;
 use tokio::time::sleep;
 
-use super::QueuedSignalAction;
-
-use super::auth::AuthToken;
 use super::{
-    AbuseLimitScope, AdminAbuseGuard, AdminState, AuditTrailEntry, InstanceState,
-    SignalActionRequest, SignalActionType, SignalIngressRecord, SignalIngressSource,
-    collect_control_notifications, healthz, notifications_authed, notifications_cloudevents_authed,
-    notifications_stream_authed, readyz, runtime_metrics_prometheus, signal_action, slo_json,
-    slo_prometheus, token_sha256_hex,
+    AdminAbuseGuard, AdminState, AuditTrailEntry, InstanceState, SignalActionEnvelope,
+    SignalActionRequest, SignalActionType, SignalOutcome, collect_control_notifications, healthz,
+    notification_to_cloudevent, notifications_authed, notifications_stream_authed, readyz,
+    runtime_metrics_prometheus, signal_action, slo_json, slo_prometheus,
 };
 use crate::admin::rate_limit::EndpointRateLimiter;
 use crate::config;
-use crate::config::schema::{AdminProbeAuthMode, KafkaSecurityConfig, KafkaSecurityProtocol};
-use crate::token_manifest_policy::{
-    TokenManifestFile, TokenManifestSignature, TokenManifestToken, TokenManifestUnsigned,
-    canonical_signing_payload,
-};
-
-pub(super) fn write_signed_manifest(
-    path: &Path,
-    signing_key: &SigningKey,
-    tokens: Vec<TokenManifestToken>,
-) {
-    let unsigned = TokenManifestUnsigned {
-        tokens: tokens.clone(),
-    };
-    let unsigned_bytes =
-        canonical_signing_payload(&unsigned).expect("serialize canonical manifest payload");
-    let signature = signing_key.sign(&unsigned_bytes);
-
-    let manifest = TokenManifestFile {
-        tokens,
-        signature: TokenManifestSignature {
-            algorithm: "ed25519".to_string(),
-            public_key_hex: hex::encode(signing_key.verifying_key().to_bytes()),
-            signature_hex: hex::encode(signature.to_bytes()),
-        },
-    };
-
-    std::fs::write(
-        path,
-        serde_json::to_vec_pretty(&manifest).expect("serialize signed manifest"),
-    )
-    .expect("write signed manifest");
-}
-
-pub(super) fn auth_token_manifest(id: &str, token: &str, scopes: &[&str]) -> TokenManifestToken {
-    TokenManifestToken {
-        id: id.to_string(),
-        token_sha256_hex: token_sha256_hex(token),
-        scopes: scopes.iter().map(|scope| scope.to_string()).collect(),
-        not_before: None,
-        expires_at: None,
-        revoked: false,
-    }
-}
+use crate::config::schema::AdminProbeAuthMode;
 
 /// `admin.audit_signing_key` must actually be read, and a value that is not a key is an
 /// error rather than unsigned exports.
@@ -150,7 +98,25 @@ notification_log_file = "{}"
     )
     .expect("write config");
 
-    config::load(&config_path).expect("config should load")
+    let mut config = config::load(&config_path).expect("config should load");
+    config.admin.read_token = Some(rustcdc::SecretString::new("read-secret"));
+    config.admin.write_token = Some(rustcdc::SecretString::new("write-secret"));
+    config
+}
+
+/// Send a signal the way `POST /signals` does.
+pub(super) async fn post_signal(
+    admin: &AdminState,
+    headers: HeaderMap,
+    request: SignalActionRequest,
+) -> Response {
+    signal_action(
+        State(admin.clone()),
+        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9000))),
+        headers,
+        Ok(Json(request)),
+    )
+    .await
 }
 
 pub(super) async fn wait_for_signal_state(
@@ -174,21 +140,6 @@ pub(super) async fn wait_for_signal_state(
     }
 
     panic!("timed out waiting for {signal_id}/{action_type} state {expected_state}");
-}
-
-/// Poll until the async signal-action queue has fully drained.
-///
-/// The worker decrements `signal_action_queue_depth` *after* emitting the
-/// terminal lifecycle notification, so observing COMPLETED does not imply
-/// the depth has reached zero yet — a fixed sleep here is a CI flake.
-pub(super) async fn wait_for_signal_queue_drained(admin: &AdminState) {
-    for _ in 0..250 {
-        if admin.data.read().await.signal_action_queue_depth == 0 {
-            return;
-        }
-        sleep(Duration::from_millis(20)).await;
-    }
-    panic!("timed out waiting for signal action queue to drain");
 }
 
 /// Poll a file until it contains at least `expected_lines` non-empty lines,
@@ -226,119 +177,6 @@ pub(super) fn test_suffix() -> String {
             .expect("clock")
             .as_nanos()
     )
-}
-
-pub(super) fn append_signal_ingress_line(path: &Path, payload: &str) {
-    use std::io::Write as _;
-
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .expect("open signal ingress file");
-    writeln!(file, "{payload}").expect("append signal ingress line");
-}
-
-pub(super) async fn wait_for_signal_ingress_rejection_counters(
-    admin: &AdminState,
-    parse_rejections: u64,
-    line_too_large_rejections: u64,
-    validation_rejections: u64,
-) {
-    for _ in 0..200 {
-        let data = admin.data.read().await;
-        let observed = data.signal_ingress_parse_rejections_total == parse_rejections
-            && data.signal_ingress_line_too_large_rejections_total == line_too_large_rejections
-            && data.signal_ingress_validation_rejections_total == validation_rejections;
-        if observed {
-            return;
-        }
-        drop(data);
-        sleep(Duration::from_millis(20)).await;
-    }
-
-    panic!(
-        "timed out waiting for ingress counters parse={parse_rejections} too_large={line_too_large_rejections} validation={validation_rejections}"
-    );
-}
-
-pub(super) fn kafka_auth_from_env() -> krafka::auth::AuthConfig {
-    let security = KafkaSecurityConfig {
-        protocol: match std::env::var("CDC_TEST_KAFKA_PROTOCOL") {
-            Ok(protocol) if protocol.eq_ignore_ascii_case("tls") => KafkaSecurityProtocol::Tls,
-            _ => KafkaSecurityProtocol::Plaintext,
-        },
-        ssl_ca_location: std::env::var("CDC_TEST_KAFKA_CA").ok().map(PathBuf::from),
-        ..KafkaSecurityConfig::default()
-    };
-
-    security
-        .to_auth_config()
-        .expect("kafka auth config should be valid")
-}
-
-pub(super) async fn consume_notification_states_until_seen(
-    consumer: &Consumer,
-    signal_id: &str,
-    expected_states: &[&str],
-    attempts: usize,
-) -> HashSet<String> {
-    let expected = expected_states
-        .iter()
-        .map(|state| state.to_string())
-        .collect::<HashSet<_>>();
-    let mut seen = HashSet::new();
-
-    for _ in 0..attempts {
-        let records = consumer
-            .poll(Duration::from_millis(250))
-            .await
-            .expect("consumer poll should succeed");
-
-        for record in records {
-            let Some(value) = &record.value else {
-                continue;
-            };
-            let Ok(event) = serde_json::from_slice::<serde_json::Value>(value.as_ref()) else {
-                continue;
-            };
-            if event["signalid"].as_str() != Some(signal_id) {
-                continue;
-            }
-            if event["source"] != "urn:cdc-server:kafka-notifications" {
-                continue;
-            }
-            if let Some(state) = event["data"]["state"].as_str() {
-                seen.insert(state.to_string());
-            }
-        }
-
-        if expected.is_subset(&seen) {
-            break;
-        }
-
-        sleep(Duration::from_millis(100)).await;
-    }
-
-    seen
-}
-
-pub(super) fn configure_test_read_write_tokens(admin: &AdminState) {
-    let mut auth = admin.auth_state.write().expect("auth lock");
-    auth.read_tokens = vec![AuthToken {
-        id: "read-test".to_string(),
-        token_sha256_hex: token_sha256_hex("read-secret"),
-        not_before: None,
-        expires_at: None,
-        revoked: false,
-    }];
-    auth.write_tokens = vec![AuthToken {
-        id: "write-test".to_string(),
-        token_sha256_hex: token_sha256_hex("write-secret"),
-        not_before: None,
-        expires_at: None,
-        revoked: false,
-    }];
 }
 
 /// Asserts the property rather than the mechanism: after `shutdown_workers` returns,
@@ -491,11 +329,10 @@ pub(super) async fn raise_test_signal(admin: &AdminState, signal_id: &str, corre
         HeaderValue::from_static("Bearer write-secret"),
     );
 
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9000))),
+    let response = post_signal(
+        &admin,
         write_headers,
-        Json(SignalActionRequest {
+        SignalActionRequest {
             signal_id: Some(signal_id.to_string()),
             correlation_id: Some(correlation_id.to_string()),
             action_type: SignalActionType::LogMarker,
@@ -503,7 +340,8 @@ pub(super) async fn raise_test_signal(admin: &AdminState, signal_id: &str, corre
             conditions: None,
             message: Some("checkpoint marker".to_string()),
             additional_data: Some(serde_json::json!({"operator": "unit-test"})),
-        }),
+            traceparent: None,
+        },
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -570,7 +408,6 @@ pub(super) async fn read_sse_frames(
 pub(super) async fn the_config_endpoint_requires_a_read_token() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     let unauthenticated = super::config_authed(
         State(admin.clone()),
@@ -670,7 +507,6 @@ pub(super) async fn a_panicking_admin_handler_answers_500_without_leaking_the_pa
 pub(super) async fn a_multi_byte_message_across_the_audit_budget_does_not_panic() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     let mut write_headers = HeaderMap::new();
     write_headers.insert(
@@ -688,11 +524,10 @@ pub(super) async fn a_multi_byte_message_across_the_audit_budget_does_not_panic(
             "世".repeat(super::AUDIT_DETAIL_MAX_BYTES)
         );
 
-        let response = signal_action(
-            State(admin.clone()),
-            ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9010))),
+        let response = post_signal(
+            &admin,
             write_headers.clone(),
-            Json(SignalActionRequest {
+            SignalActionRequest {
                 signal_id: Some(format!("sig-wide-{padding}")),
                 correlation_id: None,
                 action_type: SignalActionType::LogMarker,
@@ -700,7 +535,8 @@ pub(super) async fn a_multi_byte_message_across_the_audit_budget_does_not_panic(
                 conditions: None,
                 message: Some(message),
                 additional_data: None,
-            }),
+                traceparent: None,
+            },
         )
         .await;
 
@@ -816,124 +652,12 @@ pub(super) fn alert_rules_file_contains_expected_slo_gates() {
     assert!(rules.contains("CDCCheckpointAgeHigh"));
     assert!(rules.contains("CDCAdminAPILatencyHigh"));
     assert!(rules.contains("CDCRestartRecoverySlow"));
-    assert!(rules.contains("CDCAdminManifestReloadFailed"));
     assert!(rules.contains("CDCAdminControlPlaneDown"));
-    assert!(rules.contains("CDCAdminManifestStaleBlocked"));
-    assert!(rules.contains("CDCAdminRevokedTokenUseDetected"));
     assert!(rules.contains("CDCAdminRateLimited"));
     assert!(rules.contains("CDCDataCorrectnessDegradation"));
     assert!(rules.contains("CDCHttpBatchOldestEventAgeHigh"));
     assert!(rules.contains("CDCRuntimeRecoverableBreakerOpen"));
     assert!(rules.contains("CDCRuntimeRecoverableBreakerEscalationRisk"));
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Kafka signal ingress: commit after the action, not before it
-// ─────────────────────────────────────────────────────────────────────────────
-
-pub(super) fn kafka_signal_record(
-    topic: &str,
-    partition: i32,
-    offset: i64,
-    payload: &str,
-) -> ConsumerRecord {
-    ConsumerRecord::new(
-        topic,
-        partition,
-        offset,
-        None,
-        Some(bytes::Bytes::copy_from_slice(payload.as_bytes())),
-    )
-}
-
-/// An unparseable record is settled, not retried forever.
-///
-/// A malformed payload will be just as malformed on redelivery. Holding the offset for it
-/// would wedge the channel behind a record that can never succeed.
-#[tokio::test]
-pub(super) async fn an_unparseable_signal_record_still_lets_the_offset_advance() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-
-    let outcome = admin
-        .ingest_kafka_signal_batch(vec![kafka_signal_record(
-            "cdc.signals",
-            0,
-            1,
-            "{ not json at all",
-        )])
-        .await;
-    admin.shutdown_workers().await;
-
-    assert_eq!(outcome.ingested, 0, "nothing was dispatched");
-    assert!(
-        outcome.commit,
-        "a permanently invalid record must not block the ingress channel"
-    );
-}
-
-/// An action still in flight past its budget must hold the offset **and** stay unledgered: a ledger
-/// entry written at dispatch would, after a crash here, leave the command recorded and never
-/// executed.
-///
-/// The stall is constructed rather than waited for: a `STARTED` lifecycle entry with no terminal
-/// entry is what an in-flight action looks like to `latest_signal_action_state`, and the in-flight
-/// guard makes the dispatch return `ExistingState`.
-#[tokio::test]
-pub(super) async fn an_action_still_running_holds_the_offset_and_is_not_ledgered() {
-    let cfg = sample_config();
-    let mut admin = AdminState::new(&cfg).await.expect("admin state");
-    // Milliseconds instead of the 30 s production budget; the property is the same.
-    admin.signal_terminal_budget = Duration::from_millis(80);
-
-    let signal_id = "sig-still-running";
-    // Make it look in-flight: a STARTED entry and no terminal one, plus the guard entry
-    // that stops a second dispatch.
-    admin
-        .append_signal_lifecycle_entry(
-            signal_id,
-            signal_id,
-            SignalActionType::ExecuteSnapshot,
-            "signal_execute_snapshot_started",
-            "accepted",
-            "STARTED",
-            "stalled",
-            None,
-            serde_json::Value::Null,
-            None,
-            None,
-        )
-        .await;
-    admin
-        .signal_inflight
-        .insert((signal_id.to_string(), "execute_snapshot".to_string()), ());
-
-    let payload = serde_json::json!({
-        "signal_id": signal_id,
-        "action_type": "execute_snapshot",
-        "tables": ["public.orders"],
-    })
-    .to_string();
-
-    let outcome = admin
-        .ingest_kafka_signal_batch(vec![kafka_signal_record("cdc.signals", 0, 99, &payload)])
-        .await;
-    admin.shutdown_workers().await;
-
-    assert!(
-        !outcome.commit,
-        "an action that has not reported a terminal state must hold the ingress offset — \
-         committing past it is how the command gets lost"
-    );
-    assert!(
-        !admin.signal_ingress_already_processed(&super::signal_ledger::kafka_ingress_key(
-            "cdc.signals",
-            0,
-            99
-        )),
-        "an unfinished action must not be recorded as processed; a restart has to redeliver \
-         it, and a ledger entry would make the restart skip it"
-    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1027,7 +751,6 @@ pub(super) fn a_valid_condition_survives_validation() {
 pub(super) async fn the_signals_endpoint_accepts_a_row_filter() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
     admin.advertise_snapshot_capability().await;
 
     let mut write_headers = HeaderMap::new();
@@ -1039,11 +762,10 @@ pub(super) async fn the_signals_endpoint_accepts_a_row_filter() {
     let mut conditions = std::collections::BTreeMap::new();
     conditions.insert("public.orders".to_string(), "tenant_id = 42".to_string());
 
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9010))),
+    let response = post_signal(
+        &admin,
         write_headers,
-        Json(SignalActionRequest {
+        SignalActionRequest {
             signal_id: Some("sig-filtered-1".to_string()),
             correlation_id: None,
             action_type: SignalActionType::ExecuteSnapshot,
@@ -1051,7 +773,8 @@ pub(super) async fn the_signals_endpoint_accepts_a_row_filter() {
             conditions: Some(conditions),
             message: None,
             additional_data: None,
-        }),
+            traceparent: None,
+        },
     )
     .await;
 
@@ -1068,7 +791,6 @@ pub(super) async fn the_signals_endpoint_accepts_a_row_filter() {
 pub(super) async fn the_signals_endpoint_rejects_a_mismatched_row_filter() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
     admin.advertise_snapshot_capability().await;
 
     let mut write_headers = HeaderMap::new();
@@ -1080,11 +802,10 @@ pub(super) async fn the_signals_endpoint_rejects_a_mismatched_row_filter() {
     let mut conditions = std::collections::BTreeMap::new();
     conditions.insert("public.customers".to_string(), "tenant_id = 42".to_string());
 
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9011))),
+    let response = post_signal(
+        &admin,
         write_headers,
-        Json(SignalActionRequest {
+        SignalActionRequest {
             signal_id: Some("sig-filtered-2".to_string()),
             correlation_id: None,
             action_type: SignalActionType::ExecuteSnapshot,
@@ -1092,7 +813,8 @@ pub(super) async fn the_signals_endpoint_rejects_a_mismatched_row_filter() {
             conditions: Some(conditions),
             message: None,
             additional_data: None,
-        }),
+            traceparent: None,
+        },
     )
     .await;
 
@@ -1176,8 +898,8 @@ pub(super) async fn the_openapi_document_is_built_once_and_shared() {
 #[tokio::test]
 pub(super) async fn the_openapi_endpoint_is_rate_limited() {
     let mut cfg = sample_config();
-    cfg.admin.status_rate_limit_rps = 1;
-    cfg.admin.status_rate_limit_burst = 1;
+    cfg.admin.rate_limit_rps = 1;
+    cfg.admin.rate_limit_burst = 1;
     let admin = AdminState::new(&cfg).await.expect("admin state");
 
     let peer = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9021)));
@@ -1198,198 +920,6 @@ pub(super) async fn the_openapi_endpoint_is_rate_limited() {
     );
 }
 
-/// A panicking signal action must not take the control plane with it.
-///
-/// A panic in `run_signal_action` that ended the worker task would leave the pipeline
-/// capturing, `/status` reporting `snapshot_requests_available: true` and `POST /signals`
-/// answering `STARTED` — while every subsequent action was queued and silently never
-/// executed, until a restart.
-///
-/// Three properties, and all three matter:
-///
-/// 1. the worker survives and processes the *next* action;
-/// 2. the panicking signal's in-flight guard is released, or that
-///    `(signal_id, action_type)` is permanently unusable — `execute_signal_action_envelope`
-///    reads a present entry as "already running" and refuses every retry;
-/// 3. the panic is counted, so a recovered bug is visible rather than invisible.
-#[tokio::test]
-pub(super) async fn a_panicking_signal_action_does_not_kill_the_worker() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
-
-    // `pause_snapshot` rather than `log_marker`: only async actions reach the worker.
-    // `signal_action_requires_async_worker` excludes `log_marker`, which completes inline
-    // in `execute_signal_action_envelope` and would never exercise the recovery path.
-    admin
-        .process_signal_ingress_payload(
-            serde_json::json!({
-                "signal_id": "sig-panics",
-                "action_type": "pause_snapshot",
-                "message": super::PANIC_PROBE_MESSAGE,
-            })
-            .to_string()
-            .as_bytes(),
-            SignalIngressSource::Kafka,
-        )
-        .await;
-
-    // The panic is recovered asynchronously; wait for the counter rather than sleeping.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if admin.data.read().await.signal_worker_panics_total > 0 {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the panic was never recorded; the worker probably died instead of recovering"
-        );
-        sleep(Duration::from_millis(25)).await;
-    }
-
-    assert!(
-        !admin
-            .signal_inflight
-            .contains_key(&("sig-panics".to_string(), "pause_snapshot".to_string())),
-        "the in-flight guard must be released, or this signal id can never be retried"
-    );
-
-    assert!(
-        admin.signal_worker_alive(),
-        "the worker must still be running after a recovered panic"
-    );
-
-    // And it must still do work: a following action reaches a terminal state.
-    admin
-        .process_signal_ingress_payload(
-            serde_json::json!({
-                "signal_id": "sig-after-panic",
-                "action_type": "log_marker",
-                "message": "still alive",
-            })
-            .to_string()
-            .as_bytes(),
-            SignalIngressSource::Kafka,
-        )
-        .await;
-    wait_for_signal_state(&admin, "sig-after-panic", "log_marker", "COMPLETED").await;
-
-    let metrics = super::slo_prometheus(&*admin.data.read().await, admin.signal_worker_alive());
-    assert!(
-        metrics.contains("rustcdc_admin_signal_worker_alive 1"),
-        "liveness must be exported: a dead worker is otherwise only inferable from a \
-         different metric 30 seconds later"
-    );
-    assert!(
-        metrics.contains("rustcdc_admin_signal_worker_panics_total 1"),
-        "a recovered panic must be counted, not silently swallowed"
-    );
-
-    admin.shutdown_workers().await;
-}
-
-#[tokio::test]
-async fn status_surface_exposes_slo_snapshot() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-
-    admin
-        .record_readiness_probe(true, Duration::from_millis(12))
-        .await;
-    admin.set_state(InstanceState::Running).await;
-
-    {
-        let mut data = admin.data.write().await;
-        data.runtime_metrics = "runtime_metric 1\n".to_string();
-        data.checkpoint_age_seconds = Some(15.0);
-        data.last_admin_api_latency_us = Some(12);
-        data.restart_recovery_seconds = Some(2.5);
-        let started_at = data.started_at;
-        data.first_ready_at = Some(started_at + SignedDuration::from_millis(900));
-        data.first_checkpoint_advanced_at = Some(started_at + SignedDuration::from_millis(2_100));
-    }
-
-    let data = admin.data.read().await;
-    let slo = slo_json(&data);
-
-    assert_eq!(slo["readiness_checks_total"].as_u64(), Some(1));
-    assert_eq!(slo["readiness_ready_total"].as_u64(), Some(1));
-    assert_eq!(slo["source_lag_seconds"].as_f64(), Some(15.0));
-    assert_eq!(slo["admin_api_latency_us"].as_u64(), Some(12));
-    assert_eq!(slo["restart_recovery_seconds"].as_f64(), Some(2.5));
-    assert_eq!(slo["cold_start_to_ready_ms"].as_u64(), Some(900));
-    assert_eq!(
-        slo["cold_start_to_checkpoint_advance_ms"].as_u64(),
-        Some(2100)
-    );
-    assert!(slo["reasons"].as_array().expect("array").is_empty());
-
-    let metrics = slo_prometheus(&data, true);
-    assert!(metrics.contains("rustcdc_slo_readiness_checks_total 1"));
-    assert!(metrics.contains("rustcdc_source_lag_seconds 15"));
-    assert!(metrics.contains("rustcdc_slo_restart_recovery_seconds 2.5"));
-    assert!(metrics.contains("rustcdc_slo_cold_start_to_ready_ms 900"));
-    assert!(metrics.contains("rustcdc_slo_cold_start_to_checkpoint_advance_ms 2100"));
-    assert!(metrics.contains("rustcdc_admin_control_plane_up 1"));
-    assert!(metrics.contains("rustcdc_admin_control_plane_heartbeat_unix_seconds"));
-    assert!(metrics.contains("rustcdc_admin_control_plane_state_code 1"));
-    assert!(metrics.contains("rustcdc_admin_shutdown_requests_os_signal_total 0"));
-    assert!(metrics.contains("rustcdc_admin_shutdown_completions_stopped_total 0"));
-    assert!(metrics.contains("rustcdc_admin_shutdown_completions_error_total 0"));
-    assert!(metrics.contains("rustcdc_admin_rate_limited_metrics_total 0"));
-    assert!(metrics.contains("rustcdc_admin_rate_limiter_metrics_decisions_total 0"));
-    assert!(metrics.contains("rustcdc_admin_last_terminal_reason_code{reason=\"none\"} 1"));
-
-    let runtime_metrics = runtime_metrics_prometheus(&data);
-    assert!(runtime_metrics.contains("runtime_metric 1"));
-}
-
-#[tokio::test]
-async fn shutdown_lifecycle_counters_surface_in_slo_snapshot_and_metrics() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-
-    admin.record_shutdown_request_os_signal().await;
-    admin
-        .record_rate_limited_request(AbuseLimitScope::Metrics)
-        .await;
-    admin
-        .record_rate_limiter_decision(AbuseLimitScope::Metrics, Duration::from_millis(2))
-        .await;
-    admin.set_state(InstanceState::Stopping).await;
-    admin.set_state(InstanceState::Stopped).await;
-    admin.set_state(InstanceState::Stopping).await;
-    admin.set_state(InstanceState::Error).await;
-
-    let data = admin.data.read().await;
-    let slo = slo_json(&data);
-    let shutdown = &slo["shutdown"];
-    assert_eq!(shutdown["requests_os_signal_total"].as_u64(), Some(1));
-    assert_eq!(shutdown["completions_stopped_total"].as_u64(), Some(1));
-    assert_eq!(shutdown["completions_error_total"].as_u64(), Some(1));
-    assert_eq!(slo["abuse"]["rate_limited_metrics_total"].as_u64(), Some(1));
-    assert_eq!(
-        slo["abuse"]["rate_limiter_metrics_decisions_total"].as_u64(),
-        Some(1)
-    );
-    assert_eq!(
-        slo["abuse"]["rate_limiter_metrics_decision_latency_seconds_avg"].as_f64(),
-        Some(0.002),
-        "the rate-limiter decision latency is denominated in seconds like every \
-         other duration the server exports"
-    );
-
-    let metrics = slo_prometheus(&data, true);
-    assert!(metrics.contains("rustcdc_admin_shutdown_requests_os_signal_total 1"));
-    assert!(metrics.contains("rustcdc_admin_shutdown_completions_stopped_total 1"));
-    assert!(metrics.contains("rustcdc_admin_shutdown_completions_error_total 1"));
-    assert!(metrics.contains("rustcdc_admin_rate_limited_metrics_total 1"));
-    assert!(metrics.contains("rustcdc_admin_rate_limiter_metrics_decisions_total 1"));
-    assert!(
-        metrics.contains("rustcdc_admin_rate_limiter_metrics_decision_latency_seconds_avg 0.002")
-    );
-}
-
 #[tokio::test]
 async fn signal_action_persists_non_admin_notification_log_events_when_configured() {
     let mut cfg = sample_config();
@@ -1398,7 +928,6 @@ async fn signal_action_persists_non_admin_notification_log_events_when_configure
     cfg.admin.notification_log_file = Some(notification_log_path.clone());
 
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     let mut write_headers = HeaderMap::new();
     write_headers.insert(
@@ -1406,11 +935,10 @@ async fn signal_action_persists_non_admin_notification_log_events_when_configure
         HeaderValue::from_static("Bearer write-secret"),
     );
 
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9011))),
+    let response = post_signal(
+        &admin,
         write_headers,
-        Json(SignalActionRequest {
+        SignalActionRequest {
             signal_id: Some("sig-log-1".to_string()),
             correlation_id: Some("corr-log-1".to_string()),
             action_type: SignalActionType::ExecuteSnapshot,
@@ -1418,7 +946,8 @@ async fn signal_action_persists_non_admin_notification_log_events_when_configure
             conditions: None,
             message: Some("run snapshot".to_string()),
             additional_data: Some(serde_json::json!({"operator": "unit-test"})),
-        }),
+            traceparent: None,
+        },
     )
     .await;
 
@@ -1444,8 +973,6 @@ async fn signal_action_persists_non_admin_notification_log_events_when_configure
     );
 
     let data = admin.data.read().await;
-    assert_eq!(data.notification_log_emitted_total, 3);
-    assert_eq!(data.notification_log_emit_failures_total, 0);
     assert_eq!(
         data.notification_channel_emitted_total.get("file").copied(),
         Some(3)
@@ -1458,19 +985,12 @@ async fn signal_action_persists_non_admin_notification_log_events_when_configure
     );
 
     let slo = slo_json(&data);
-    assert_eq!(slo["notification_log"]["emitted_total"].as_u64(), Some(3));
     assert_eq!(
-        slo["notification_log"]["emit_failures_total"].as_u64(),
-        Some(0)
-    );
-    assert_eq!(
-        slo["notification_log"]["channels"]["emitted_total"]["file"].as_u64(),
+        slo["notification_channels"]["emitted_total"]["file"].as_u64(),
         Some(3)
     );
 
     let metrics = slo_prometheus(&data, true);
-    assert!(metrics.contains("rustcdc_signal_notification_log_emitted_total 3"));
-    assert!(metrics.contains("rustcdc_signal_notification_log_emit_failures_total 0"));
     assert!(
         metrics.contains("rustcdc_signal_notification_channel_emitted_total{channel=\"file\"} 3")
     );
@@ -1480,7 +1000,6 @@ async fn signal_action_persists_non_admin_notification_log_events_when_configure
 async fn signal_action_requires_write_token() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -1488,11 +1007,10 @@ async fn signal_action_requires_write_token() {
         HeaderValue::from_static("Bearer read-secret"),
     );
 
-    let response = signal_action(
-        State(admin),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8080))),
+    let response = post_signal(
+        &admin,
         headers,
-        Json(SignalActionRequest {
+        SignalActionRequest {
             signal_id: Some("sig-read-only".to_string()),
             correlation_id: Some("corr-read-only".to_string()),
             action_type: SignalActionType::LogMarker,
@@ -1500,7 +1018,8 @@ async fn signal_action_requires_write_token() {
             conditions: None,
             message: Some("hello".to_string()),
             additional_data: None,
-        }),
+            traceparent: None,
+        },
     )
     .await;
 
@@ -1511,7 +1030,6 @@ async fn signal_action_requires_write_token() {
 async fn signal_action_emits_started_and_completed_notifications() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     let mut write_headers = HeaderMap::new();
     write_headers.insert(
@@ -1523,11 +1041,10 @@ async fn signal_action_emits_started_and_completed_notifications() {
         HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
     );
 
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9000))),
+    let response = post_signal(
+        &admin,
         write_headers,
-        Json(SignalActionRequest {
+        SignalActionRequest {
             signal_id: Some("sig-1".to_string()),
             correlation_id: Some("corr-1".to_string()),
             action_type: SignalActionType::LogMarker,
@@ -1535,7 +1052,8 @@ async fn signal_action_emits_started_and_completed_notifications() {
             conditions: None,
             message: Some("checkpoint marker".to_string()),
             additional_data: Some(serde_json::json!({"operator": "unit-test"})),
-        }),
+            traceparent: None,
+        },
     )
     .await;
 
@@ -1548,18 +1066,6 @@ async fn signal_action_emits_started_and_completed_notifications() {
     assert!(notifications.iter().any(|n| n.state == "COMPLETED"));
     assert!(notifications.iter().all(|n| n.signal_id == "sig-1"));
     assert!(notifications.iter().all(|n| n.correlation_id == "corr-1"));
-
-    let slo = slo_json(&data);
-    assert_eq!(
-        slo["signal_notifications"]["without_terminal_total"].as_u64(),
-        Some(0)
-    );
-    assert!(
-        slo["signal_notifications"]["lag_seconds"]
-            .as_f64()
-            .unwrap_or(-1.0)
-            >= 0.0
-    );
 
     drop(data);
 
@@ -1653,7 +1159,6 @@ async fn collect_control_notifications_ignores_missing_or_unknown_action_type() 
 async fn notifications_stream_requires_read_token() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     let response = notifications_stream_authed(
         State(admin),
@@ -1669,7 +1174,6 @@ async fn notifications_stream_requires_read_token() {
 async fn notifications_stream_replays_the_backlog_and_stays_open() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     raise_test_signal(&admin, "sig-sse-1", "corr-sse-1").await;
 
@@ -1710,7 +1214,6 @@ async fn notifications_stream_replays_the_backlog_and_stays_open() {
 async fn notifications_stream_delivers_events_raised_after_connecting() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     let stream_response = open_notification_stream(&admin, None).await;
     assert_eq!(stream_response.status(), StatusCode::OK);
@@ -1738,7 +1241,6 @@ async fn notifications_stream_delivers_events_raised_after_connecting() {
 async fn notifications_stream_resumes_after_the_last_event_id() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     raise_test_signal(&admin, "sig-old-1", "corr-old-1").await;
 
@@ -1772,431 +1274,6 @@ async fn notifications_stream_resumes_after_the_last_event_id() {
 }
 
 #[tokio::test]
-async fn notifications_cloudevents_requires_read_token() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
-
-    let response = notifications_cloudevents_authed(
-        State(admin),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8084))),
-        HeaderMap::new(),
-    )
-    .await;
-
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn notifications_cloudevents_renders_required_fields() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
-
-    let mut write_headers = HeaderMap::new();
-    write_headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_static("Bearer write-secret"),
-    );
-    write_headers.insert(
-        "traceparent",
-        HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
-    );
-
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9007))),
-        write_headers,
-        Json(SignalActionRequest {
-            signal_id: Some("sig-ce-1".to_string()),
-            correlation_id: Some("corr-ce-1".to_string()),
-            action_type: SignalActionType::ExecuteSnapshot,
-            tables: Some(vec!["public.orders".to_string()]),
-            conditions: None,
-            message: None,
-            additional_data: Some(serde_json::json!({"operator": "unit-test"})),
-        }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let mut read_headers = HeaderMap::new();
-    read_headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_static("Bearer read-secret"),
-    );
-    let response = notifications_cloudevents_authed(
-        State(admin),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8085))),
-        read_headers,
-    )
-    .await;
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("read cloudevents body");
-    let payload: serde_json::Value = serde_json::from_slice(&body).expect("valid cloudevents json");
-    assert_eq!(payload["format"], "cloudevents");
-
-    let events = payload["events"].as_array().expect("events array");
-    assert!(!events.is_empty());
-    let first = &events[0];
-    assert_eq!(first["specversion"], "1.0");
-    assert_eq!(first["source"], "urn:cdc-server:admin:notifications");
-    assert!(
-        first["type"]
-            .as_str()
-            .is_some_and(|v| v.starts_with("cdc.signal."))
-    );
-    assert!(first["id"].as_str().is_some());
-    assert!(first["time"].as_str().is_some());
-    assert_eq!(first["datacontenttype"], "application/json");
-}
-
-#[tokio::test]
-async fn signal_notification_timeout_and_lag_metrics_surface_in_slo() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-
-    {
-        let mut data = admin.data.write().await;
-        let stale_started_at = Timestamp::now() - SignedDuration::from_secs(90);
-        data.notification_log_enabled = false;
-        data.notification_kafka_enabled = false;
-        data.audit_entries_total = 5;
-        data.audit_recent_entries = vec![
-            AuditTrailEntry {
-                sequence: 1,
-                at: stale_started_at,
-                action: "signal_execute_snapshot_started".to_string(),
-                result: "accepted".to_string(),
-                detail: serde_json::json!({
-                    "signal_id": "sig-stale-1",
-                    "correlation_id": "corr-stale-1",
-                    "action_type": "execute_snapshot",
-                    "tables": ["public.orders"],
-                    "state": "STARTED"
-                })
-                .to_string(),
-                actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-config".to_string()),
-                prev_hash_hex: "genesis".to_string(),
-                entry_hash_hex: "hash-1".to_string(),
-                ed25519_signature_hex: None,
-            },
-            AuditTrailEntry {
-                sequence: 2,
-                at: Timestamp::now() - SignedDuration::from_secs(40),
-                action: "signal_pause_snapshot_started".to_string(),
-                result: "accepted".to_string(),
-                detail: serde_json::json!({
-                    "signal_id": "sig-lag-1",
-                    "correlation_id": "corr-lag-1",
-                    "action_type": "pause_snapshot",
-                    "state": "STARTED"
-                })
-                .to_string(),
-                actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-config".to_string()),
-                prev_hash_hex: "hash-1".to_string(),
-                entry_hash_hex: "hash-2".to_string(),
-                ed25519_signature_hex: None,
-            },
-            AuditTrailEntry {
-                sequence: 3,
-                at: Timestamp::now() - SignedDuration::from_secs(37),
-                action: "signal_pause_snapshot_completed".to_string(),
-                result: "completed".to_string(),
-                detail: serde_json::json!({
-                    "signal_id": "sig-lag-1",
-                    "correlation_id": "corr-lag-1",
-                    "action_type": "pause_snapshot",
-                    "state": "COMPLETED"
-                })
-                .to_string(),
-                actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-config".to_string()),
-                prev_hash_hex: "hash-2".to_string(),
-                entry_hash_hex: "hash-3".to_string(),
-                ed25519_signature_hex: None,
-            },
-            AuditTrailEntry {
-                sequence: 4,
-                at: Timestamp::now() - SignedDuration::from_secs(34),
-                action: "signal_pause_snapshot_completed".to_string(),
-                result: "completed".to_string(),
-                detail: serde_json::json!({
-                    "signal_id": "sig-lag-1",
-                    "correlation_id": "corr-lag-1",
-                    "action_type": "pause_snapshot",
-                    "state": "COMPLETED"
-                })
-                .to_string(),
-                actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-config".to_string()),
-                prev_hash_hex: "hash-3".to_string(),
-                entry_hash_hex: "hash-4".to_string(),
-                ed25519_signature_hex: None,
-            },
-        ];
-    }
-
-    let data = admin.data.read().await;
-    let slo = slo_json(&data);
-    assert_eq!(
-        slo["signal_notifications"]["without_terminal_total"].as_u64(),
-        Some(1)
-    );
-    assert_eq!(
-        slo["signal_notifications"]["duplicate_terminal_total"].as_u64(),
-        Some(1)
-    );
-    assert_eq!(
-        slo["signal_notifications"]["terminal_timeout_budget_seconds"].as_i64(),
-        Some(30)
-    );
-    assert!(
-        slo["signal_notifications"]["lag_seconds"]
-            .as_f64()
-            .expect("lag metric")
-            >= 3.0
-    );
-
-    let metrics = slo_prometheus(&data, true);
-    assert!(metrics.contains("rustcdc_signal_without_terminal_notification_total 1"));
-    assert!(metrics.contains("rustcdc_signal_duplicate_terminal_notification_total 1"));
-    assert!(metrics.contains("rustcdc_signal_notification_lag_seconds"));
-    assert!(metrics.contains("rustcdc_signal_terminal_timeout_budget_seconds 30"));
-    assert!(metrics.contains("rustcdc_signal_notification_log_emitted_total"));
-    assert!(metrics.contains("rustcdc_signal_notification_log_emit_failures_total"));
-    assert!(metrics.contains("rustcdc_signal_notification_channel_enabled{channel=\"file\"} 0"));
-    assert!(metrics.contains("rustcdc_signal_notification_channel_enabled{channel=\"kafka\"} 0"));
-    let reasons = slo["reasons"]
-        .as_array()
-        .expect("reasons array")
-        .iter()
-        .filter_map(|entry| entry.as_str())
-        .collect::<Vec<_>>();
-    assert!(
-        reasons
-            .iter()
-            .any(|reason| reason.contains("duplicate terminal lifecycle notifications"))
-    );
-    assert!(
-        reasons
-            .iter()
-            .any(|reason| reason.contains("no non-admin notification channels are enabled"))
-    );
-    assert_eq!(
-        slo["notification_channels"]["enabled_total"].as_u64(),
-        Some(0)
-    );
-}
-
-#[tokio::test]
-async fn signal_notification_emit_failures_surface_in_slo_reasons() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-
-    {
-        let mut data = admin.data.write().await;
-        data.state = InstanceState::Running;
-        data.notification_log_enabled = true;
-        data.notification_kafka_enabled = true;
-        data.notification_log_emit_failures_total = 2;
-        data.notification_channel_emit_failures_total
-            .insert("file".to_string(), 2);
-    }
-
-    let data = admin.data.read().await;
-    let slo = slo_json(&data);
-    let reasons = slo["reasons"]
-        .as_array()
-        .expect("reasons array")
-        .iter()
-        .filter_map(|entry| entry.as_str())
-        .collect::<Vec<_>>();
-    assert!(reasons.iter().any(|reason| {
-        reason.contains("2 non-admin notification lifecycle events failed to emit")
-    }));
-
-    let metrics = slo_prometheus(&data, true);
-    assert!(metrics.contains("rustcdc_signal_notification_log_emit_failures_total 2"));
-    assert!(
-        metrics.contains(
-            "rustcdc_signal_notification_channel_emit_failures_total{channel=\"file\"} 2"
-        )
-    );
-}
-
-#[tokio::test]
-async fn signal_notification_health_keeps_earliest_started_timestamp() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-
-    {
-        let mut data = admin.data.write().await;
-        let early_started_at = Timestamp::now() - SignedDuration::from_secs(90);
-        let late_started_at = Timestamp::now() - SignedDuration::from_secs(10);
-        data.notification_log_enabled = true;
-        data.notification_kafka_enabled = true;
-        data.audit_entries_total = 2;
-        data.audit_recent_entries = vec![
-            AuditTrailEntry {
-                sequence: 1,
-                at: early_started_at,
-                action: "signal_execute_snapshot_started".to_string(),
-                result: "accepted".to_string(),
-                detail: serde_json::json!({
-                    "signal_id": "sig-stale-dup-1",
-                    "correlation_id": "corr-stale-dup-1",
-                    "action_type": "execute_snapshot",
-                    "tables": ["public.orders"],
-                    "state": "STARTED"
-                })
-                .to_string(),
-                actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-config".to_string()),
-                prev_hash_hex: "genesis".to_string(),
-                entry_hash_hex: "hash-1".to_string(),
-                ed25519_signature_hex: None,
-            },
-            AuditTrailEntry {
-                sequence: 2,
-                at: late_started_at,
-                action: "signal_execute_snapshot_started".to_string(),
-                result: "accepted".to_string(),
-                detail: serde_json::json!({
-                    "signal_id": "sig-stale-dup-1",
-                    "correlation_id": "corr-stale-dup-1",
-                    "action_type": "execute_snapshot",
-                    "tables": ["public.orders"],
-                    "state": "STARTED"
-                })
-                .to_string(),
-                actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-config".to_string()),
-                prev_hash_hex: "hash-1".to_string(),
-                entry_hash_hex: "hash-2".to_string(),
-                ed25519_signature_hex: None,
-            },
-        ];
-    }
-
-    let data = admin.data.read().await;
-    let slo = slo_json(&data);
-    assert_eq!(
-        slo["signal_notifications"]["without_terminal_total"].as_u64(),
-        Some(1)
-    );
-    assert_eq!(
-        slo["signal_notifications"]["duplicate_terminal_total"].as_u64(),
-        Some(0)
-    );
-    assert!(
-        slo["signal_notifications"]["lag_seconds"]
-            .as_f64()
-            .expect("lag metric")
-            >= 0.0
-    );
-    assert_eq!(
-        slo["notification_channels"]["enabled"]["file"].as_bool(),
-        Some(true)
-    );
-    assert_eq!(
-        slo["notification_channels"]["enabled"]["kafka"].as_bool(),
-        Some(true)
-    );
-    assert_eq!(
-        slo["notification_channels"]["enabled_total"].as_u64(),
-        Some(2)
-    );
-
-    let metrics = slo_prometheus(&data, true);
-    assert!(metrics.contains("rustcdc_signal_notification_channel_enabled{channel=\"file\"} 1"));
-    assert!(metrics.contains("rustcdc_signal_notification_channel_enabled{channel=\"kafka\"} 1"));
-}
-
-#[tokio::test]
-async fn signal_notification_health_ignores_unknown_action_types() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-
-    {
-        let mut data = admin.data.write().await;
-        data.audit_entries_total = 3;
-        data.audit_recent_entries = vec![
-            AuditTrailEntry {
-                sequence: 1,
-                at: Timestamp::now() - SignedDuration::from_secs(40),
-                action: "signal_execute_snapshot_started".to_string(),
-                result: "accepted".to_string(),
-                detail: serde_json::json!({
-                    "signal_id": "sig-unknown-action-1",
-                    "correlation_id": "corr-unknown-action-1",
-                    "action_type": "unknown_action",
-                    "state": "STARTED"
-                })
-                .to_string(),
-                actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-config".to_string()),
-                prev_hash_hex: "genesis".to_string(),
-                entry_hash_hex: "hash-1".to_string(),
-                ed25519_signature_hex: None,
-            },
-            AuditTrailEntry {
-                sequence: 2,
-                at: Timestamp::now() - SignedDuration::from_secs(30),
-                action: "signal_execute_snapshot_completed".to_string(),
-                result: "completed".to_string(),
-                detail: serde_json::json!({
-                    "signal_id": "sig-unknown-action-1",
-                    "correlation_id": "corr-unknown-action-1",
-                    "action_type": "unknown_action",
-                    "state": "COMPLETED"
-                })
-                .to_string(),
-                actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-config".to_string()),
-                prev_hash_hex: "hash-1".to_string(),
-                entry_hash_hex: "hash-2".to_string(),
-                ed25519_signature_hex: None,
-            },
-            AuditTrailEntry {
-                sequence: 3,
-                at: Timestamp::now() - SignedDuration::from_secs(50),
-                action: "signal_log_marker_started".to_string(),
-                result: "accepted".to_string(),
-                detail: serde_json::json!({
-                    "signal_id": "sig-valid-action-1",
-                    "correlation_id": "corr-valid-action-1",
-                    "action_type": "log_marker",
-                    "state": "STARTED"
-                })
-                .to_string(),
-                actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-config".to_string()),
-                prev_hash_hex: "hash-2".to_string(),
-                entry_hash_hex: "hash-3".to_string(),
-                ed25519_signature_hex: None,
-            },
-        ];
-    }
-
-    let data = admin.data.read().await;
-    let slo = slo_json(&data);
-    assert_eq!(
-        slo["signal_notifications"]["without_terminal_total"].as_u64(),
-        Some(1)
-    );
-    assert_eq!(
-        slo["signal_notifications"]["duplicate_terminal_total"].as_u64(),
-        Some(0)
-    );
-}
-
-#[tokio::test]
 async fn signal_action_accepts_execute_snapshot_and_emits_lifecycle_notifications() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
@@ -2206,7 +1283,6 @@ async fn signal_action_accepts_execute_snapshot_and_emits_lifecycle_notification
     // COMPLETED or ABORTED. The success path is covered end to end, against a real runtime,
     // by `tests/integration_postgres.rs`.
     admin.advertise_snapshot_capability().await;
-    configure_test_read_write_tokens(&admin);
 
     let mut write_headers = HeaderMap::new();
     write_headers.insert(
@@ -2214,11 +1290,10 @@ async fn signal_action_accepts_execute_snapshot_and_emits_lifecycle_notification
         HeaderValue::from_static("Bearer write-secret"),
     );
 
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9002))),
+    let response = post_signal(
+        &admin,
         write_headers,
-        Json(SignalActionRequest {
+        SignalActionRequest {
             signal_id: Some("sig-exec-1".to_string()),
             correlation_id: Some("corr-exec-1".to_string()),
             action_type: SignalActionType::ExecuteSnapshot,
@@ -2229,17 +1304,16 @@ async fn signal_action_accepts_execute_snapshot_and_emits_lifecycle_notification
                 "data_collections": ["public.accounts", "public.orders"],
                 "snapshot_mode": "incremental"
             })),
-        }),
+            traceparent: None,
+        },
     )
     .await;
 
     assert_eq!(response.status(), StatusCode::OK);
 
     wait_for_signal_state(&admin, "sig-exec-1", "execute_snapshot", "ABORTED").await;
-    wait_for_signal_queue_drained(&admin).await;
 
     let data = admin.data.read().await;
-    assert_eq!(data.signal_action_queue_depth, 0);
     let notifications = collect_control_notifications(&data);
     let execute_notifications: Vec<_> = notifications
         .iter()
@@ -2351,7 +1425,6 @@ fn snapshot_progress_escapes_label_values() {
 async fn snapshot_controls_are_dispatched_to_the_runtime() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     let mut write_headers = HeaderMap::new();
     write_headers.insert(
@@ -2364,11 +1437,10 @@ async fn snapshot_controls_are_dispatched_to_the_runtime() {
         ("sig-resume-1", SignalActionType::ResumeSnapshot),
         ("sig-stop-1", SignalActionType::StopSnapshot),
     ] {
-        let response = signal_action(
-            State(admin.clone()),
-            ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9010))),
+        let response = post_signal(
+            &admin,
             write_headers.clone(),
-            Json(SignalActionRequest {
+            SignalActionRequest {
                 signal_id: Some(signal_id.to_string()),
                 correlation_id: Some(format!("corr-{signal_id}")),
                 action_type,
@@ -2376,7 +1448,8 @@ async fn snapshot_controls_are_dispatched_to_the_runtime() {
                 conditions: None,
                 message: None,
                 additional_data: Some(serde_json::json!({"operator": "test"})),
-            }),
+                traceparent: None,
+            },
         )
         .await;
 
@@ -2412,7 +1485,6 @@ async fn snapshot_controls_are_dispatched_to_the_runtime() {
 async fn execute_snapshot_without_tables_is_rejected() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
     admin.advertise_snapshot_capability().await;
 
     let mut write_headers = HeaderMap::new();
@@ -2421,11 +1493,10 @@ async fn execute_snapshot_without_tables_is_rejected() {
         HeaderValue::from_static("Bearer write-secret"),
     );
 
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9010))),
+    let response = post_signal(
+        &admin,
         write_headers,
-        Json(SignalActionRequest {
+        SignalActionRequest {
             signal_id: Some("sig-empty-tables".to_string()),
             correlation_id: None,
             action_type: SignalActionType::ExecuteSnapshot,
@@ -2433,7 +1504,8 @@ async fn execute_snapshot_without_tables_is_rejected() {
             conditions: None,
             message: None,
             additional_data: None,
-        }),
+            traceparent: None,
+        },
     )
     .await;
 
@@ -2449,7 +1521,6 @@ async fn execute_snapshot_without_tables_is_rejected() {
 async fn execute_snapshot_without_a_pipeline_executor_aborts() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     let mut write_headers = HeaderMap::new();
     write_headers.insert(
@@ -2457,11 +1528,10 @@ async fn execute_snapshot_without_a_pipeline_executor_aborts() {
         HeaderValue::from_static("Bearer write-secret"),
     );
 
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9010))),
+    let response = post_signal(
+        &admin,
         write_headers,
-        Json(SignalActionRequest {
+        SignalActionRequest {
             signal_id: Some("sig-no-executor".to_string()),
             correlation_id: None,
             action_type: SignalActionType::ExecuteSnapshot,
@@ -2469,7 +1539,8 @@ async fn execute_snapshot_without_a_pipeline_executor_aborts() {
             conditions: None,
             message: None,
             additional_data: None,
-        }),
+            traceparent: None,
+        },
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK, "the signal is accepted");
@@ -2501,7 +1572,6 @@ async fn execute_snapshot_without_a_pipeline_executor_aborts() {
 async fn snapshot_requests_are_counted_for_metrics_and_status() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     let mut write_headers = HeaderMap::new();
     write_headers.insert(
@@ -2520,6 +1590,7 @@ async fn snapshot_requests_are_counted_for_metrics_and_status() {
         conditions: None,
         message: None,
         additional_data: None,
+        traceparent: None,
     };
 
     // Both requests are refused: `RuntimeControl` is not constructible outside rustcdc, so
@@ -2527,24 +1598,12 @@ async fn snapshot_requests_are_counted_for_metrics_and_status() {
     // is counted — a refusal that is not counted looks exactly like no request at all, and
     // `RUSTCDCSnapshotRequestsRefused` would never fire. The accepted counters are asserted
     // against a real runtime in `tests/integration_postgres.rs`.
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9010))),
-        write_headers.clone(),
-        Json(request("sig-count-refused")),
-    )
-    .await;
+    let response = post_signal(&admin, write_headers.clone(), request("sig-count-refused")).await;
     assert_eq!(response.status(), StatusCode::OK);
     wait_for_signal_state(&admin, "sig-count-refused", "execute_snapshot", "ABORTED").await;
 
     admin.advertise_snapshot_capability().await;
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9010))),
-        write_headers,
-        Json(request("sig-count-accepted")),
-    )
-    .await;
+    let response = post_signal(&admin, write_headers, request("sig-count-accepted")).await;
     assert_eq!(response.status(), StatusCode::OK);
     wait_for_signal_state(&admin, "sig-count-accepted", "execute_snapshot", "ABORTED").await;
 
@@ -2553,7 +1612,6 @@ async fn snapshot_requests_are_counted_for_metrics_and_status() {
         data.snapshot_requests_refused_total, 2,
         "every refusal must be counted"
     );
-    assert_eq!(data.snapshot_requests_accepted_total, 0);
 
     let metrics = slo_prometheus(&data, true);
     assert!(
@@ -2582,7 +1640,6 @@ async fn snapshot_requests_are_counted_for_metrics_and_status() {
 async fn an_execute_snapshot_outcome_reaches_the_terminal_record() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
     admin.advertise_snapshot_capability().await;
 
     let mut write_headers = HeaderMap::new();
@@ -2591,11 +1648,10 @@ async fn an_execute_snapshot_outcome_reaches_the_terminal_record() {
         HeaderValue::from_static("Bearer write-secret"),
     );
 
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9010))),
+    let response = post_signal(
+        &admin,
         write_headers,
-        Json(SignalActionRequest {
+        SignalActionRequest {
             signal_id: Some("sig-enqueued".to_string()),
             correlation_id: None,
             action_type: SignalActionType::ExecuteSnapshot,
@@ -2606,7 +1662,8 @@ async fn an_execute_snapshot_outcome_reaches_the_terminal_record() {
             conditions: None,
             message: None,
             additional_data: Some(serde_json::json!({"operator": "unit-test"})),
-        }),
+            traceparent: None,
+        },
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -2633,212 +1690,9 @@ async fn an_execute_snapshot_outcome_reaches_the_terminal_record() {
 }
 
 #[tokio::test]
-async fn signal_lifecycle_conformance_matrix_for_http_file_kafka_and_source_ingress() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-    // Advertises the capability without a runtime. `RuntimeControl` is not constructible
-    // outside rustcdc, so these tests assert the signal **lifecycle** — STARTED, terminal
-    // state, notifications, idempotency — which is identical whether the terminal state is
-    // COMPLETED or ABORTED. The success path is covered end to end, against a real runtime,
-    // by `tests/integration_postgres.rs`.
-    admin.advertise_snapshot_capability().await;
-    configure_test_read_write_tokens(&admin);
-
-    let mut write_headers = HeaderMap::new();
-    write_headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_static("Bearer write-secret"),
-    );
-
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9020))),
-        write_headers,
-        Json(SignalActionRequest {
-            signal_id: Some("sig-matrix-http-1".to_string()),
-            correlation_id: Some("corr-matrix-http-1".to_string()),
-            action_type: SignalActionType::ExecuteSnapshot,
-            tables: Some(vec!["public.orders".to_string()]),
-            conditions: None,
-            message: Some("matrix http execute".to_string()),
-            additional_data: Some(serde_json::json!({"ingress": "http"})),
-        }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    admin
-        .process_file_signal_ingress_record(SignalIngressRecord {
-            signal_id: Some("sig-matrix-file-exec-1".to_string()),
-            correlation_id: Some("corr-matrix-file-exec-1".to_string()),
-            action_type: SignalActionType::ExecuteSnapshot,
-            tables: Some(vec!["public.orders".to_string()]),
-            conditions: Default::default(),
-            message: Some("matrix file execute".to_string()),
-            additional_data: Some(serde_json::json!({"ingress": "file"})),
-            traceparent: None,
-        })
-        .await;
-
-    admin
-        .process_file_signal_ingress_record(SignalIngressRecord {
-            signal_id: Some("sig-matrix-file-log-1".to_string()),
-            correlation_id: Some("corr-matrix-file-log-1".to_string()),
-            action_type: SignalActionType::LogMarker,
-            tables: None,
-            conditions: Default::default(),
-            message: Some("matrix file log".to_string()),
-            additional_data: Some(serde_json::json!({"ingress": "file"})),
-            traceparent: None,
-        })
-        .await;
-
-    let kafka_exec_payload = serde_json::to_vec(&serde_json::json!({
-        "signal_id": "sig-matrix-kafka-exec-1",
-        "correlation_id": "corr-matrix-kafka-exec-1",
-        "action_type": "execute_snapshot",
-        "tables": ["public.orders"],
-        "message": "matrix kafka execute",
-        "additional_data": {"ingress": "kafka"},
-    }))
-    .expect("serialize kafka matrix execute payload");
-    assert!(
-        admin
-            .process_signal_ingress_payload(
-                kafka_exec_payload.as_slice(),
-                SignalIngressSource::Kafka,
-            )
-            .await
-            .is_some()
-    );
-
-    let kafka_log_payload = serde_json::to_vec(&serde_json::json!({
-        "signal_id": "sig-matrix-kafka-log-1",
-        "correlation_id": "corr-matrix-kafka-log-1",
-        "action_type": "log_marker",
-        "message": "matrix kafka log",
-        "additional_data": {"ingress": "kafka"},
-    }))
-    .expect("serialize kafka matrix log payload");
-    assert!(
-        admin
-            .process_signal_ingress_payload(
-                kafka_log_payload.as_slice(),
-                SignalIngressSource::Kafka,
-            )
-            .await
-            .is_some()
-    );
-
-    wait_for_signal_state(&admin, "sig-matrix-http-1", "execute_snapshot", "ABORTED").await;
-    wait_for_signal_state(
-        &admin,
-        "sig-matrix-file-exec-1",
-        "execute_snapshot",
-        "ABORTED",
-    )
-    .await;
-    wait_for_signal_state(&admin, "sig-matrix-file-log-1", "log_marker", "COMPLETED").await;
-    wait_for_signal_state(
-        &admin,
-        "sig-matrix-kafka-exec-1",
-        "execute_snapshot",
-        "ABORTED",
-    )
-    .await;
-    wait_for_signal_state(&admin, "sig-matrix-kafka-log-1", "log_marker", "COMPLETED").await;
-    sleep(Duration::from_millis(500)).await;
-
-    let data = admin.data.read().await;
-    let notifications = collect_control_notifications(&data);
-
-    let http_exec: Vec<_> = notifications
-        .iter()
-        .filter(|n| n.signal_id == "sig-matrix-http-1" && n.action_type == "execute_snapshot")
-        .collect();
-    assert!(http_exec.iter().any(|n| n.state == "STARTED"));
-    assert!(http_exec.iter().any(|n| n.state == "IN_PROGRESS"));
-    assert!(http_exec.iter().any(|n| n.state == "ABORTED"));
-    assert_eq!(
-        http_exec.iter().filter(|n| n.state == "ABORTED").count(),
-        1,
-        "http execute must emit exactly one terminal notification"
-    );
-
-    let file_exec: Vec<_> = notifications
-        .iter()
-        .filter(|n| n.signal_id == "sig-matrix-file-exec-1" && n.action_type == "execute_snapshot")
-        .collect();
-    assert!(file_exec.iter().any(|n| n.state == "STARTED"));
-    assert!(file_exec.iter().any(|n| n.state == "IN_PROGRESS"));
-    assert!(file_exec.iter().any(|n| n.state == "ABORTED"));
-    assert_eq!(
-        file_exec.iter().filter(|n| n.state == "ABORTED").count(),
-        1,
-        "file execute must emit exactly one terminal notification"
-    );
-
-    let file_log: Vec<_> = notifications
-        .iter()
-        .filter(|n| n.signal_id == "sig-matrix-file-log-1" && n.action_type == "log_marker")
-        .collect();
-    assert!(file_log.iter().any(|n| n.state == "STARTED"));
-    assert!(file_log.iter().any(|n| n.state == "COMPLETED"));
-    assert!(
-        file_log.iter().all(|n| n.state != "IN_PROGRESS"),
-        "log marker lifecycle must not emit IN_PROGRESS"
-    );
-    assert_eq!(
-        file_log.iter().filter(|n| n.state == "COMPLETED").count(),
-        1,
-        "file log marker must emit exactly one terminal notification"
-    );
-
-    let kafka_exec: Vec<_> = notifications
-        .iter()
-        .filter(|n| n.signal_id == "sig-matrix-kafka-exec-1" && n.action_type == "execute_snapshot")
-        .collect();
-    assert!(kafka_exec.iter().any(|n| n.state == "STARTED"));
-    assert!(kafka_exec.iter().any(|n| n.state == "IN_PROGRESS"));
-    assert!(kafka_exec.iter().any(|n| n.state == "ABORTED"));
-    assert_eq!(
-        kafka_exec.iter().filter(|n| n.state == "ABORTED").count(),
-        1,
-        "kafka execute must emit exactly one terminal notification"
-    );
-
-    let kafka_log: Vec<_> = notifications
-        .iter()
-        .filter(|n| n.signal_id == "sig-matrix-kafka-log-1" && n.action_type == "log_marker")
-        .collect();
-    assert!(kafka_log.iter().any(|n| n.state == "STARTED"));
-    assert!(kafka_log.iter().any(|n| n.state == "COMPLETED"));
-    assert!(
-        kafka_log.iter().all(|n| n.state != "IN_PROGRESS"),
-        "kafka log marker lifecycle must not emit IN_PROGRESS"
-    );
-    assert_eq!(
-        kafka_log.iter().filter(|n| n.state == "COMPLETED").count(),
-        1,
-        "kafka log marker must emit exactly one terminal notification"
-    );
-
-    let slo = slo_json(&data);
-    assert_eq!(
-        slo["signal_notifications"]["without_terminal_total"].as_u64(),
-        Some(0)
-    );
-    assert_eq!(
-        slo["signal_notifications"]["duplicate_terminal_total"].as_u64(),
-        Some(0)
-    );
-}
-
-#[tokio::test]
 async fn signal_action_rejects_empty_log_marker_message() {
     let cfg = sample_config();
     let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
 
     let mut write_headers = HeaderMap::new();
     write_headers.insert(
@@ -2846,11 +1700,10 @@ async fn signal_action_rejects_empty_log_marker_message() {
         HeaderValue::from_static("Bearer write-secret"),
     );
 
-    let response = signal_action(
-        State(admin),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9003))),
+    let response = post_signal(
+        &admin,
         write_headers,
-        Json(SignalActionRequest {
+        SignalActionRequest {
             signal_id: None,
             correlation_id: None,
             action_type: SignalActionType::LogMarker,
@@ -2858,853 +1711,12 @@ async fn signal_action_rejects_empty_log_marker_message() {
             conditions: None,
             message: Some("   ".to_string()),
             additional_data: None,
-        }),
+            traceparent: None,
+        },
     )
     .await;
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn signal_action_is_idempotent_for_duplicate_terminal_signal() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-    // Advertises the capability without a runtime. `RuntimeControl` is not constructible
-    // outside rustcdc, so these tests assert the signal **lifecycle** — STARTED, terminal
-    // state, notifications, idempotency — which is identical whether the terminal state is
-    // COMPLETED or ABORTED. The success path is covered end to end, against a real runtime,
-    // by `tests/integration_postgres.rs`.
-    admin.advertise_snapshot_capability().await;
-    configure_test_read_write_tokens(&admin);
-
-    let mut write_headers = HeaderMap::new();
-    write_headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_static("Bearer write-secret"),
-    );
-
-    let req = SignalActionRequest {
-        signal_id: Some("sig-idempotent-1".to_string()),
-        correlation_id: Some("corr-idempotent-1".to_string()),
-        action_type: SignalActionType::ExecuteSnapshot,
-        tables: Some(vec!["public.orders".to_string()]),
-        conditions: None,
-        message: None,
-        additional_data: Some(serde_json::json!({"snapshot_mode": "incremental"})),
-    };
-
-    let first = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9004))),
-        write_headers.clone(),
-        Json(req),
-    )
-    .await;
-    assert_eq!(first.status(), StatusCode::OK);
-
-    wait_for_signal_state(&admin, "sig-idempotent-1", "execute_snapshot", "ABORTED").await;
-    sleep(Duration::from_millis(500)).await;
-
-    let second = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9005))),
-        write_headers,
-        Json(SignalActionRequest {
-            signal_id: Some("sig-idempotent-1".to_string()),
-            correlation_id: Some("corr-idempotent-1".to_string()),
-            action_type: SignalActionType::ExecuteSnapshot,
-            tables: Some(vec!["public.orders".to_string()]),
-            conditions: None,
-            message: None,
-            additional_data: Some(serde_json::json!({"snapshot_mode": "incremental"})),
-        }),
-    )
-    .await;
-    assert_eq!(second.status(), StatusCode::OK);
-
-    let data = admin.data.read().await;
-    let notifications = collect_control_notifications(&data);
-    let execute_notifications: Vec<_> = notifications
-        .iter()
-        .filter(|n| n.action_type == "execute_snapshot" && n.signal_id == "sig-idempotent-1")
-        .collect();
-    assert_eq!(execute_notifications.len(), 3);
-    assert!(execute_notifications.iter().any(|n| n.state == "STARTED"));
-    assert!(
-        execute_notifications
-            .iter()
-            .any(|n| n.state == "IN_PROGRESS")
-    );
-    assert!(execute_notifications.iter().any(|n| n.state == "ABORTED"));
-}
-
-#[tokio::test]
-async fn signal_action_fails_closed_when_queue_is_saturated() {
-    let cfg = sample_config();
-    let mut admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
-
-    let (tx, rx) = mpsc::channel(1);
-    admin.signal_action_tx = tx;
-    let _keep_receiver_alive = rx;
-    {
-        let mut data = admin.data.write().await;
-        data.signal_action_queue_depth = 1;
-    }
-
-    admin
-        .signal_action_tx
-        .try_send(QueuedSignalAction {
-            signal_id: "sig-fill-1".to_string(),
-            correlation_id: "corr-fill-1".to_string(),
-            action_type: SignalActionType::ExecuteSnapshot,
-            tables: vec!["public.orders".to_string()],
-            conditions: Default::default(),
-            message: String::new(),
-            traceparent: None,
-            additional_data: serde_json::Value::Null,
-            actor_source_ip: None,
-            actor_token_id: "write-test".to_string(),
-        })
-        .expect("queue prefill");
-
-    let mut write_headers = HeaderMap::new();
-    write_headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_static("Bearer write-secret"),
-    );
-
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9006))),
-        write_headers,
-        Json(SignalActionRequest {
-            signal_id: Some("sig-saturated-1".to_string()),
-            correlation_id: Some("corr-saturated-1".to_string()),
-            action_type: SignalActionType::ExecuteSnapshot,
-            tables: Some(vec!["public.orders".to_string()]),
-            conditions: None,
-            message: None,
-            additional_data: Some(serde_json::json!({"snapshot_mode": "incremental"})),
-        }),
-    )
-    .await;
-
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        response
-            .headers()
-            .get(RETRY_AFTER)
-            .and_then(|value| value.to_str().ok()),
-        Some("1")
-    );
-    let body = to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("read queue saturation response body");
-    let payload: serde_json::Value =
-        serde_json::from_slice(&body).expect("valid queue saturation response json");
-    assert_eq!(payload["current_state"], "ABORTED");
-    assert_eq!(payload["action_type"], "execute_snapshot");
-    assert_eq!(payload["signal_id"], "sig-saturated-1");
-
-    let data = admin.data.read().await;
-    assert_eq!(data.signal_action_queue_rejections_total, 1);
-    assert_eq!(data.signal_action_queue_depth, 1);
-    assert!(!admin.signal_inflight.contains_key(&(
-        "sig-saturated-1".to_string(),
-        "execute_snapshot".to_string()
-    )));
-
-    let slo = slo_json(&data);
-    assert_eq!(
-        slo["signal_actions"]["queue_rejections_total"].as_u64(),
-        Some(1)
-    );
-    assert_eq!(
-        slo["signal_notifications"]["without_terminal_total"].as_u64(),
-        Some(0)
-    );
-    let reasons = slo["reasons"].as_array().expect("reasons array");
-    assert!(reasons.iter().any(|reason| {
-        reason
-            .as_str()
-            .expect("reason string")
-            .contains("worker queue was saturated or unavailable")
-    }));
-
-    let metrics = slo_prometheus(&data, true);
-    assert!(metrics.contains("rustcdc_signal_action_queue_rejections_total 1"));
-}
-
-#[tokio::test]
-async fn signal_action_fails_closed_without_non_admin_notification_channels() {
-    let mut cfg = sample_config();
-    cfg.admin.notification_log_file = None;
-    cfg.admin.notification_kafka = None;
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
-
-    let mut write_headers = HeaderMap::new();
-    write_headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_static("Bearer write-secret"),
-    );
-
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9010))),
-        write_headers,
-        Json(SignalActionRequest {
-            signal_id: Some("sig-no-channel-1".to_string()),
-            correlation_id: Some("corr-no-channel-1".to_string()),
-            action_type: SignalActionType::ExecuteSnapshot,
-            tables: Some(vec!["public.orders".to_string()]),
-            conditions: None,
-            message: None,
-            additional_data: Some(serde_json::json!({"snapshot_mode": "incremental"})),
-        }),
-    )
-    .await;
-
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("read response body");
-    let payload: serde_json::Value = serde_json::from_slice(&body).expect("valid response json");
-    assert_eq!(payload["current_state"], "ABORTED");
-    assert!(
-        payload["error"]
-            .as_str()
-            .is_some_and(|msg| msg.contains("no non-admin notification channels are enabled"))
-    );
-
-    assert!(!admin.signal_inflight.contains_key(&(
-        "sig-no-channel-1".to_string(),
-        "execute_snapshot".to_string()
-    )));
-
-    let data = admin.data.read().await;
-    let notifications = collect_control_notifications(&data);
-    assert!(notifications.iter().any(|notification| {
-        notification.signal_id == "sig-no-channel-1"
-            && notification.action_type == "execute_snapshot"
-            && notification.state == "ABORTED"
-    }));
-}
-
-#[tokio::test]
-async fn signal_action_fails_closed_when_notification_flags_are_stale() {
-    let cfg = sample_config();
-    let mut admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
-
-    {
-        let mut data = admin.data.write().await;
-        data.notification_log_enabled = true;
-        data.notification_kafka_enabled = false;
-    }
-    admin.notification_log = None;
-    admin.notification_kafka = None;
-
-    let mut write_headers = HeaderMap::new();
-    write_headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_static("Bearer write-secret"),
-    );
-
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9011))),
-        write_headers,
-        Json(SignalActionRequest {
-            signal_id: Some("sig-started-notify-fail-1".to_string()),
-            correlation_id: Some("corr-started-notify-fail-1".to_string()),
-            action_type: SignalActionType::ExecuteSnapshot,
-            tables: Some(vec!["public.orders".to_string()]),
-            conditions: None,
-            message: None,
-            additional_data: Some(serde_json::json!({"snapshot_mode": "incremental"})),
-        }),
-    )
-    .await;
-
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("read response body");
-    let payload: serde_json::Value = serde_json::from_slice(&body).expect("valid response json");
-    assert_eq!(payload["current_state"], "ABORTED");
-    assert!(
-        payload["error"]
-            .as_str()
-            .is_some_and(|msg| { msg.contains("no non-admin notification channels are enabled") })
-    );
-
-    assert!(!admin.signal_inflight.contains_key(&(
-        "sig-started-notify-fail-1".to_string(),
-        "execute_snapshot".to_string()
-    )));
-
-    let data = admin.data.read().await;
-    let notifications = collect_control_notifications(&data);
-    assert!(notifications.iter().any(|notification| {
-        notification.signal_id == "sig-started-notify-fail-1"
-            && notification.action_type == "execute_snapshot"
-            && notification.state == "ABORTED"
-    }));
-}
-
-#[tokio::test]
-async fn log_marker_fails_closed_when_started_notification_cannot_emit() {
-    let cfg = sample_config();
-    let mut admin = AdminState::new(&cfg).await.expect("admin state");
-    configure_test_read_write_tokens(&admin);
-
-    {
-        let mut data = admin.data.write().await;
-        data.notification_log_enabled = true;
-        data.notification_kafka_enabled = false;
-    }
-    admin.notification_log = None;
-    admin.notification_kafka = None;
-
-    let mut write_headers = HeaderMap::new();
-    write_headers.insert(
-        AUTHORIZATION,
-        HeaderValue::from_static("Bearer write-secret"),
-    );
-
-    let response = signal_action(
-        State(admin.clone()),
-        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9012))),
-        write_headers,
-        Json(SignalActionRequest {
-            signal_id: Some("sig-log-started-notify-fail-1".to_string()),
-            correlation_id: Some("corr-log-started-notify-fail-1".to_string()),
-            action_type: SignalActionType::LogMarker,
-            tables: None,
-            conditions: None,
-            message: Some("strict-log-marker".to_string()),
-            additional_data: Some(serde_json::json!({"operator": "unit-test"})),
-        }),
-    )
-    .await;
-
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("read response body");
-    let payload: serde_json::Value = serde_json::from_slice(&body).expect("valid response json");
-    assert_eq!(payload["current_state"], "ABORTED");
-    assert!(
-        payload["error"]
-            .as_str()
-            .is_some_and(|msg| { msg.contains("failed to emit STARTED lifecycle notification") })
-    );
-
-    let data = admin.data.read().await;
-    assert_eq!(data.signal_action_started_notification_rejections_total, 1);
-    let notifications = collect_control_notifications(&data);
-    assert!(notifications.iter().any(|notification| {
-        notification.signal_id == "sig-log-started-notify-fail-1"
-            && notification.action_type == "log_marker"
-            && notification.state == "ABORTED"
-    }));
-
-    let slo = slo_json(&data);
-    assert_eq!(
-        slo["signal_actions"]["started_notification_rejections_total"].as_u64(),
-        Some(1)
-    );
-    let reasons = slo["reasons"]
-        .as_array()
-        .expect("reasons array")
-        .iter()
-        .filter_map(|entry| entry.as_str())
-        .collect::<Vec<_>>();
-    assert!(
-        reasons.iter().any(|reason| {
-            reason.contains("STARTED lifecycle notifications could not be emitted")
-        })
-    );
-
-    let metrics = slo_prometheus(&data, true);
-    assert!(metrics.contains("rustcdc_signal_action_started_notification_rejections_total 1"));
-}
-
-#[tokio::test]
-async fn paused_signal_is_treated_as_terminal_for_timeout_health() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-
-    {
-        let mut data = admin.data.write().await;
-        let started_at = Timestamp::now() - SignedDuration::from_secs(40);
-        data.audit_entries_total = 3;
-        data.audit_recent_entries = vec![
-            AuditTrailEntry {
-                sequence: 1,
-                at: started_at,
-                action: "signal_pause_snapshot_started".to_string(),
-                result: "accepted".to_string(),
-                detail: serde_json::json!({
-                    "signal_id": "sig-pause-health-1",
-                    "correlation_id": "corr-pause-health-1",
-                    "action_type": "pause_snapshot",
-                    "state": "STARTED"
-                })
-                .to_string(),
-                actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-config".to_string()),
-                prev_hash_hex: "genesis".to_string(),
-                entry_hash_hex: "hash-1".to_string(),
-                ed25519_signature_hex: None,
-            },
-            AuditTrailEntry {
-                sequence: 2,
-                at: Timestamp::now() - SignedDuration::from_secs(35),
-                action: "signal_pause_snapshot_paused".to_string(),
-                result: "paused".to_string(),
-                detail: serde_json::json!({
-                    "signal_id": "sig-pause-health-1",
-                    "correlation_id": "corr-pause-health-1",
-                    "action_type": "pause_snapshot",
-                    "state": "PAUSED"
-                })
-                .to_string(),
-                actor_source_ip: Some("127.0.0.1".to_string()),
-                actor_token_id: Some("write-config".to_string()),
-                prev_hash_hex: "hash-1".to_string(),
-                entry_hash_hex: "hash-2".to_string(),
-                ed25519_signature_hex: None,
-            },
-        ];
-    }
-
-    let data = admin.data.read().await;
-    let slo = slo_json(&data);
-    assert_eq!(
-        slo["signal_notifications"]["without_terminal_total"].as_u64(),
-        Some(0)
-    );
-}
-
-#[tokio::test]
-async fn signal_ingress_file_processes_execute_snapshot_and_emits_notifications() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-    // Advertises the capability without a runtime. `RuntimeControl` is not constructible
-    // outside rustcdc, so these tests assert the signal **lifecycle** — STARTED, terminal
-    // state, notifications, idempotency — which is identical whether the terminal state is
-    // COMPLETED or ABORTED. The success path is covered end to end, against a real runtime,
-    // by `tests/integration_postgres.rs`.
-    admin.advertise_snapshot_capability().await;
-    admin
-        .process_file_signal_ingress_record(SignalIngressRecord {
-            signal_id: Some("sig-ingress-1".to_string()),
-            correlation_id: Some("corr-ingress-1".to_string()),
-            action_type: SignalActionType::ExecuteSnapshot,
-            tables: Some(vec!["public.orders".to_string()]),
-            conditions: Default::default(),
-            message: Some("ingress execute".to_string()),
-            additional_data: Some(serde_json::json!({"source": "file-ingress"})),
-            traceparent: Some(
-                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00".to_string(),
-            ),
-        })
-        .await;
-
-    wait_for_signal_state(&admin, "sig-ingress-1", "execute_snapshot", "ABORTED").await;
-
-    let data = admin.data.read().await;
-    let notifications = collect_control_notifications(&data);
-    assert!(notifications.iter().any(|notification| {
-        notification.signal_id == "sig-ingress-1"
-            && notification.action_type == "execute_snapshot"
-            && notification.state == "ABORTED"
-    }));
-
-    assert!(data.audit_recent_entries.iter().any(|entry| {
-        entry.action == "signal_execute_snapshot_aborted"
-            && entry.actor_token_id.as_deref() == Some("signal-ingress-file")
-    }));
-}
-
-#[tokio::test]
-async fn signal_ingress_file_fails_closed_without_non_admin_notification_channels() {
-    let mut cfg = sample_config();
-    cfg.admin.notification_log_file = None;
-    cfg.admin.notification_kafka = None;
-
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-    admin
-        .process_file_signal_ingress_record(SignalIngressRecord {
-            signal_id: Some("sig-ingress-no-channel-1".to_string()),
-            correlation_id: Some("corr-ingress-no-channel-1".to_string()),
-            action_type: SignalActionType::ExecuteSnapshot,
-            tables: Some(vec!["public.orders".to_string()]),
-            conditions: Default::default(),
-            message: Some("ingress execute".to_string()),
-            additional_data: None,
-            traceparent: None,
-        })
-        .await;
-
-    wait_for_signal_state(
-        &admin,
-        "sig-ingress-no-channel-1",
-        "execute_snapshot",
-        "ABORTED",
-    )
-    .await;
-
-    let data = admin.data.read().await;
-    let notifications = collect_control_notifications(&data);
-    assert!(notifications.iter().any(|notification| {
-        notification.signal_id == "sig-ingress-no-channel-1"
-            && notification.action_type == "execute_snapshot"
-            && notification.state == "ABORTED"
-    }));
-}
-
-#[test]
-fn signal_ingress_file_record_rejects_unknown_fields() {
-    let parsed = serde_json::from_str::<SignalIngressRecord>(
-        r#"{
-            "signal_id": "sig-ingress-unknown-1",
-            "action_type": "log_marker",
-            "message": "ok",
-            "unexpected": true
-        }"#,
-    );
-
-    assert!(parsed.is_err(), "unknown ingress fields must be rejected");
-}
-
-#[tokio::test]
-async fn signal_ingress_file_worker_surfaces_parse_rejections_in_slo_and_metrics() {
-    let mut cfg = sample_config();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let ingress_path = dir.path().join("signal-ingress.jsonl");
-    std::fs::write(&ingress_path, "").expect("create ingress file");
-    cfg.admin.signal_ingress_file = Some(ingress_path.clone());
-
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-    append_signal_ingress_line(&ingress_path, "{invalid json}");
-
-    wait_for_signal_ingress_rejection_counters(&admin, 1, 0, 0).await;
-
-    let data = admin.data.read().await;
-    let slo = slo_json(&data);
-    assert_eq!(
-        slo["signal_ingress"]["parse_rejections_total"].as_u64(),
-        Some(1)
-    );
-    let reasons = slo["reasons"].as_array().expect("reasons array");
-    assert!(reasons.iter().any(|reason| {
-        reason
-            .as_str()
-            .expect("reason string")
-            .contains("malformed payloads")
-    }));
-
-    let metrics = slo_prometheus(&data, true);
-    assert!(metrics.contains("rustcdc_signal_ingress_parse_rejections_total 1"));
-}
-
-/// A restart must not re-execute the signals already in the file.
-///
-/// The read offset is process-local, so starting at byte 0 would re-run the file's whole
-/// history on every restart. A snapshot signal *rewinds an already-complete table and reads
-/// it again*, so that would re-scan every table ever requested through this channel and
-/// re-emit every row downstream.
-///
-/// Restarting is modelled by building a second `AdminState` over the same file, which is
-/// what a redeploy does. Changing `spawn_signal_ingress_file_worker` back to `offset = 0`
-/// fails this test.
-#[tokio::test]
-async fn a_restart_does_not_re_execute_the_signals_already_in_the_ingress_file() {
-    let mut cfg = sample_config();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let ingress_path = dir.path().join("signal-ingress.jsonl");
-    std::fs::write(&ingress_path, "").expect("create ingress file");
-    cfg.admin.signal_ingress_file = Some(ingress_path.clone());
-
-    // A history of signals, as an operator's file accumulates over months.
-    let first = AdminState::new(&cfg).await.expect("admin state");
-    first.advertise_snapshot_capability().await;
-    append_signal_ingress_line(
-        &ingress_path,
-        &serde_json::json!({
-            "signal_id": "sig-history-1",
-            "action_type": "execute_snapshot",
-            "tables": ["public.orders"],
-        })
-        .to_string(),
-    );
-    wait_for_signal_state(&first, "sig-history-1", "execute_snapshot", "ABORTED").await;
-    first.shutdown_workers().await;
-
-    // The restart. The same file is still on disk, still holding that request.
-    let second = AdminState::new(&cfg).await.expect("restarted admin state");
-    second.advertise_snapshot_capability().await;
-    tokio::time::sleep(Duration::from_millis(750)).await;
-
-    let data = second.data.read().await;
-    assert!(
-        data.audit_recent_entries.is_empty(),
-        "a restart must not re-execute historical signals; it replayed: {:?}",
-        data.audit_recent_entries
-    );
-    drop(data);
-
-    // The channel is still live — a signal appended *after* the restart runs.
-    append_signal_ingress_line(
-        &ingress_path,
-        &serde_json::json!({
-            "signal_id": "sig-after-restart",
-            "action_type": "execute_snapshot",
-            "tables": ["public.orders"],
-        })
-        .to_string(),
-    );
-    wait_for_signal_state(&second, "sig-after-restart", "execute_snapshot", "ABORTED").await;
-}
-
-#[tokio::test]
-async fn signal_ingress_file_worker_rejects_oversized_lines() {
-    let mut cfg = sample_config();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let ingress_path = dir.path().join("signal-ingress.jsonl");
-    std::fs::write(&ingress_path, "").expect("create ingress file");
-    cfg.admin.signal_ingress_file = Some(ingress_path.clone());
-
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-    let oversized_payload = "a".repeat(super::SIGNAL_INGRESS_MAX_LINE_BYTES + 128);
-    append_signal_ingress_line(&ingress_path, &oversized_payload);
-
-    wait_for_signal_ingress_rejection_counters(&admin, 0, 1, 0).await;
-
-    let data = admin.data.read().await;
-    let slo = slo_json(&data);
-    assert_eq!(
-        slo["signal_ingress"]["line_too_large_rejections_total"].as_u64(),
-        Some(1)
-    );
-    assert_eq!(
-        slo["signal_ingress"]["max_line_bytes"].as_u64(),
-        Some(super::SIGNAL_INGRESS_MAX_LINE_BYTES as u64)
-    );
-
-    let metrics = slo_prometheus(&data, true);
-    assert!(metrics.contains("rustcdc_signal_ingress_line_too_large_rejections_total 1"));
-    assert!(metrics.contains(&format!(
-        "rustcdc_signal_ingress_max_line_bytes {}",
-        super::SIGNAL_INGRESS_MAX_LINE_BYTES
-    )));
-}
-
-#[tokio::test]
-async fn signal_ingress_log_marker_fails_closed_when_started_notification_cannot_emit() {
-    let cfg = sample_config();
-    let mut admin = AdminState::new(&cfg).await.expect("admin state");
-
-    {
-        let mut data = admin.data.write().await;
-        data.notification_log_enabled = true;
-        data.notification_kafka_enabled = false;
-    }
-    admin.notification_log = None;
-    admin.notification_kafka = None;
-
-    admin
-        .process_file_signal_ingress_record(SignalIngressRecord {
-            signal_id: Some("sig-ingress-log-fail-1".to_string()),
-            correlation_id: Some("corr-ingress-log-fail-1".to_string()),
-            action_type: SignalActionType::LogMarker,
-            tables: None,
-            conditions: Default::default(),
-            message: Some("ingress marker".to_string()),
-            additional_data: None,
-            traceparent: None,
-        })
-        .await;
-
-    wait_for_signal_state(&admin, "sig-ingress-log-fail-1", "log_marker", "ABORTED").await;
-
-    let data = admin.data.read().await;
-    assert_eq!(data.signal_action_started_notification_rejections_total, 1);
-    assert_eq!(data.signal_ingress_validation_rejections_total, 0);
-    let notifications = collect_control_notifications(&data);
-    assert!(notifications.iter().any(|notification| {
-        notification.signal_id == "sig-ingress-log-fail-1"
-            && notification.action_type == "log_marker"
-            && notification.state == "ABORTED"
-    }));
-}
-
-#[tokio::test]
-async fn signal_ingress_log_marker_empty_message_increments_validation_rejections() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-
-    admin
-        .process_file_signal_ingress_record(SignalIngressRecord {
-            signal_id: Some("sig-ingress-log-empty-1".to_string()),
-            correlation_id: Some("corr-ingress-log-empty-1".to_string()),
-            action_type: SignalActionType::LogMarker,
-            tables: None,
-            conditions: Default::default(),
-            message: Some("   ".to_string()),
-            additional_data: None,
-            traceparent: None,
-        })
-        .await;
-
-    wait_for_signal_ingress_rejection_counters(&admin, 0, 0, 1).await;
-    let data = admin.data.read().await;
-    let slo = slo_json(&data);
-    assert_eq!(
-        slo["signal_ingress"]["validation_rejections_total"].as_u64(),
-        Some(1)
-    );
-
-    let metrics = slo_prometheus(&data, true);
-    assert!(metrics.contains("rustcdc_signal_ingress_validation_rejections_total 1"));
-}
-
-#[tokio::test]
-async fn signal_ingress_payload_processor_preserves_kafka_actor_metadata() {
-    let cfg = sample_config();
-    let admin = AdminState::new(&cfg).await.expect("admin state");
-    // Advertises the capability without a runtime. `RuntimeControl` is not constructible
-    // outside rustcdc, so these tests assert the signal **lifecycle** — STARTED, terminal
-    // state, notifications, idempotency — which is identical whether the terminal state is
-    // COMPLETED or ABORTED. The success path is covered end to end, against a real runtime,
-    // by `tests/integration_postgres.rs`.
-    admin.advertise_snapshot_capability().await;
-
-    let payload = serde_json::json!({
-        "signal_id": "sig-ingress-kafka-actor-1",
-        "correlation_id": "corr-ingress-kafka-actor-1",
-        "action_type": "execute_snapshot",
-        "tables": ["public.orders"],
-        "message": "kafka ingress"
-    });
-    let payload_bytes = serde_json::to_vec(&payload).expect("serialize ingress payload");
-
-    assert!(
-        admin
-            .process_signal_ingress_payload(payload_bytes.as_slice(), SignalIngressSource::Kafka,)
-            .await
-            .is_some()
-    );
-
-    wait_for_signal_state(
-        &admin,
-        "sig-ingress-kafka-actor-1",
-        "execute_snapshot",
-        "ABORTED",
-    )
-    .await;
-
-    let data = admin.data.read().await;
-    assert!(data.audit_recent_entries.iter().any(|entry| {
-        entry.action == SignalActionType::ExecuteSnapshot.started_audit_action()
-            && entry.actor_source_ip.as_deref() == Some("signal_ingress_kafka")
-            && entry.actor_token_id.as_deref() == Some("signal-ingress-kafka")
-            && entry
-                .detail
-                .contains("\"signal_id\":\"sig-ingress-kafka-actor-1\"")
-    }));
-}
-
-/// A redelivered record whose action already completed must not run a second time.
-///
-/// This is the property that lets the ingress loop commit *after* an action rather than
-/// before it. Without a durable ledger the only dedup was `audit_recent_entries` — 512
-/// entries, in memory, empty after a restart — so the loop had to choose between losing a
-/// command to a crash and re-running one on redelivery. `execute_snapshot` is not
-/// idempotent: rustcdc rewinds an already-complete table and reads it again.
-///
-/// The second `AdminState` shares the first's state directory, which is exactly what a
-/// restart looks like: same durable state, empty in-memory state.
-#[tokio::test]
-async fn a_redelivered_signal_record_is_not_executed_twice() {
-    let cfg = sample_config();
-    let payload = serde_json::json!({
-        "signal_id": "sig-redelivery-1",
-        "action_type": "log_marker",
-        "message": "redelivery guard",
-    })
-    .to_string();
-    let record = || kafka_signal_record("cdc.signals", 0, 11, &payload);
-
-    let first_batch = {
-        let admin = AdminState::new(&cfg).await.expect("admin state");
-        let outcome = admin.ingest_kafka_signal_batch(vec![record()]).await;
-        assert_eq!(outcome.ingested, 1, "the first delivery must be executed");
-        assert!(
-            outcome.commit,
-            "a completed action must let the offset advance"
-        );
-        admin.shutdown_workers().await;
-        outcome
-    };
-    let _ = first_batch;
-
-    // Restart: new in-memory state, same state directory. The offset commit is assumed
-    // lost, so the broker redelivers.
-    let admin = AdminState::new(&cfg)
-        .await
-        .expect("admin state after restart");
-    let outcome = admin.ingest_kafka_signal_batch(vec![record()]).await;
-    admin.shutdown_workers().await;
-
-    assert_eq!(
-        outcome.ingested, 0,
-        "a record whose action already reached a terminal state must be skipped, not \
-         re-executed — for execute_snapshot that would be a full table re-scan"
-    );
-    assert!(
-        outcome.commit,
-        "a skipped record is settled, so the offset must still advance past it"
-    );
-}
-
-/// A record that was never decided must be re-executed after a restart: a
-/// `mark_signal_ingress_processed` called before the action ran would lose the command.
-#[tokio::test]
-async fn an_undelivered_signal_record_still_runs_after_a_restart() {
-    let cfg = sample_config();
-    let payload = serde_json::json!({
-        "signal_id": "sig-redelivery-2",
-        "action_type": "log_marker",
-        "message": "never decided",
-    })
-    .to_string();
-
-    {
-        // A different offset was processed; ours was not.
-        let admin = AdminState::new(&cfg).await.expect("admin state");
-        admin
-            .ingest_kafka_signal_batch(vec![kafka_signal_record("cdc.signals", 0, 5, &payload)])
-            .await;
-        admin.shutdown_workers().await;
-    }
-
-    let admin = AdminState::new(&cfg)
-        .await
-        .expect("admin state after restart");
-    let outcome = admin
-        .ingest_kafka_signal_batch(vec![kafka_signal_record("cdc.signals", 0, 6, &payload)])
-        .await;
-    admin.shutdown_workers().await;
-
-    assert_eq!(
-        outcome.ingested, 1,
-        "a record that never reached a terminal state must run after the restart"
-    );
 }
 
 /// The lineage API key never reaches `GET /config`: the body is the same redacted snapshot
@@ -3723,5 +1735,252 @@ fn the_lineage_api_key_is_not_in_the_config_snapshot() {
     assert!(
         !snapshot.contains("test-only-not-a-real-credential"),
         "the key's value is in GET /config: {snapshot}"
+    );
+}
+
+/// The unauthenticated caller learns nothing about its body: neither whether it parses nor
+/// which fields exist.
+#[tokio::test]
+async fn a_malformed_signal_without_the_token_answers_unauthorized() {
+    use tower::ServiceExt as _;
+
+    let admin = AdminState::new(&sample_config())
+        .await
+        .expect("admin state");
+    let post = |token: &str| {
+        let mut request = axum::http::Request::post("/signals")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"no_such_field":1}"#))
+            .expect("request");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9010))));
+        super::router(admin.clone(), false).oneshot(request)
+    };
+    assert_eq!(
+        post("wrong").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post("write-secret").await.unwrap().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+fn queued_signal(id: &str, message: &str) -> SignalActionEnvelope {
+    SignalActionEnvelope {
+        signal_id: id.to_string(),
+        correlation_id: id.to_string(),
+        action_type: SignalActionType::PauseSnapshot,
+        message: message.to_string(),
+        traceparent: None,
+        additional_data: serde_json::Value::Null,
+        tables: Vec::new(),
+        conditions: Default::default(),
+        actor_source_ip: "127.0.0.1".to_string(),
+        actor_token_id: "test",
+    }
+}
+
+/// The claim on an id is released after its outcome is reported.
+async fn wait_for_released_claims(admin: &AdminState) {
+    for _ in 0..100 {
+        if admin.signal_inflight.is_empty() {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("a signal id is still claimed, so it could not be used again");
+}
+
+/// A panicking action does not end the worker: every later signal would be answered
+/// `STARTED` and never run.
+#[tokio::test]
+async fn a_panicking_signal_action_does_not_kill_the_worker() {
+    let admin = AdminState::new(&sample_config())
+        .await
+        .expect("admin state");
+
+    admin
+        .execute_signal_action_envelope(queued_signal("panics", super::PANIC_PROBE_MESSAGE))
+        .await;
+    wait_for_signal_state(&admin, "panics", "pause_snapshot", "ABORTED").await;
+    wait_for_released_claims(&admin).await;
+
+    admin
+        .execute_signal_action_envelope(queued_signal("after-the-panic", ""))
+        .await;
+    wait_for_signal_state(&admin, "after-the-panic", "pause_snapshot", "ABORTED").await;
+
+    let metrics = admin.metrics_exposition().await;
+    assert!(metrics.contains("rustcdc_admin_signal_worker_alive 1"));
+    assert!(metrics.contains("rustcdc_admin_signal_worker_panics_total 1"));
+    admin.shutdown_workers().await;
+}
+
+#[tokio::test]
+async fn status_surface_exposes_slo_snapshot() {
+    let admin = AdminState::new(&sample_config())
+        .await
+        .expect("admin state");
+    admin
+        .record_readiness_probe(true, Duration::from_millis(12))
+        .await;
+    admin.set_state(InstanceState::Running).await;
+    {
+        let mut data = admin.data.write().await;
+        data.runtime_metrics = "runtime_metric 1\n".to_string();
+        data.checkpoint_age_seconds = Some(15.0);
+        data.restart_recovery_seconds = Some(2.5);
+    }
+
+    let data = admin.data.read().await;
+    let slo = slo_json(&data);
+    assert_eq!(slo["readiness_checks_total"].as_u64(), Some(1));
+    assert_eq!(slo["readiness_ready_total"].as_u64(), Some(1));
+    assert_eq!(slo["checkpoint_age_seconds"].as_f64(), Some(15.0));
+    assert_eq!(slo["admin_api_latency_us"].as_u64(), Some(12_000));
+    assert_eq!(slo["restart_recovery_seconds"].as_f64(), Some(2.5));
+    assert!(slo["reasons"].as_array().expect("array").is_empty());
+
+    let metrics = slo_prometheus(&data, true);
+    assert!(metrics.contains("rustcdc_slo_readiness_checks_total 1"));
+    assert!(metrics.contains("rustcdc_slo_checkpoint_age_seconds 15"));
+    assert!(metrics.contains("rustcdc_slo_restart_recovery_seconds 2.5"));
+    assert!(metrics.contains("rustcdc_admin_control_plane_up 1"));
+    assert!(metrics.contains("rustcdc_admin_rate_limited_metrics_total 0"));
+    assert!(runtime_metrics_prometheus(&data).contains("runtime_metric 1"));
+}
+
+#[tokio::test]
+async fn undelivered_notifications_surface_in_slo_reasons() {
+    let admin = AdminState::new(&sample_config())
+        .await
+        .expect("admin state");
+    admin.record_notification_channel_result("file", 0, 2).await;
+
+    let data = admin.data.read().await;
+    let reasons = super::slo_reasons(&data);
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.starts_with("2 signal notifications could not be written")),
+        "{reasons:?}"
+    );
+    assert!(
+        slo_prometheus(&data, true).contains(
+            "rustcdc_signal_notification_channel_emit_failures_total{channel=\"file\"} 2"
+        )
+    );
+}
+
+/// The CloudEvents fields every notification channel sends.
+#[tokio::test]
+async fn a_notification_renders_the_cloudevent_fields() {
+    let admin = AdminState::new(&sample_config())
+        .await
+        .expect("admin state");
+    raise_test_signal(&admin, "sig-ce-1", "corr-ce-1").await;
+    let data = admin.data.read().await;
+    let event = notification_to_cloudevent(&collect_control_notifications(&data)[0]);
+    assert_eq!(event["specversion"], "1.0");
+    assert_eq!(event["source"], "urn:cdc-server:admin:notifications");
+    assert_eq!(event["type"], "cdc.signal.started");
+    assert_eq!(event["datacontenttype"], "application/json");
+    assert_eq!(event["signalid"], "sig-ce-1");
+    assert_eq!(event["correlationid"], "corr-ce-1");
+    assert!(event["id"].is_string() && event["time"].is_string());
+}
+
+/// An action that is done is not done again under the same id, while one that was `ABORTED`
+/// was not done, so its id may be used for the next attempt.
+#[tokio::test]
+async fn a_signal_id_is_done_once_and_an_aborted_one_may_try_again() {
+    let admin = AdminState::new(&sample_config())
+        .await
+        .expect("admin state");
+    for expected_replay in [false, true] {
+        let mut marker = queued_signal("marker", "deploy");
+        marker.action_type = SignalActionType::LogMarker;
+        let outcome = admin.execute_signal_action_envelope(marker).await;
+        assert!(
+            matches!(&outcome, SignalOutcome::Accepted { state, replay }
+                if state == "COMPLETED" && *replay == expected_replay),
+            "{outcome:?}"
+        );
+    }
+
+    // No runtime is attached, so this action ends ABORTED.
+    for _ in 0..2 {
+        let outcome = admin
+            .execute_signal_action_envelope(queued_signal("again", ""))
+            .await;
+        assert!(
+            matches!(outcome, SignalOutcome::Accepted { replay: false, .. }),
+            "{outcome:?}"
+        );
+        wait_for_released_claims(&admin).await;
+    }
+    let data = admin.data.read().await;
+    let aborted = collect_control_notifications(&data)
+        .into_iter()
+        .filter(|n| n.signal_id == "again" && n.state == "ABORTED")
+        .count();
+    assert_eq!(aborted, 2);
+}
+
+/// A signal without a place in the queue is refused and leaves no trace, so the same id can
+/// be sent again.
+#[tokio::test]
+async fn a_signal_the_queue_has_no_room_for_is_refused_and_not_recorded() {
+    let mut admin = AdminState::new(&sample_config())
+        .await
+        .expect("admin state");
+    let (tx, _receiver_nobody_reads) = tokio::sync::mpsc::channel(1);
+    admin.signal_action_tx = tx;
+    admin
+        .execute_signal_action_envelope(queued_signal("fills-the-queue", ""))
+        .await;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_static("Bearer write-secret"),
+    );
+    let response = post_signal(
+        &admin,
+        headers,
+        SignalActionRequest {
+            signal_id: Some("no-room".to_string()),
+            correlation_id: None,
+            action_type: SignalActionType::PauseSnapshot,
+            tables: None,
+            conditions: None,
+            message: None,
+            additional_data: None,
+            traceparent: None,
+        },
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[RETRY_AFTER], "1");
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(body["signal_id"], "no-room");
+    assert!(body["error"].as_str().expect("error").contains("again"));
+
+    assert!(
+        !admin
+            .signal_inflight
+            .contains_key(&("no-room".to_string(), "pause_snapshot".to_string()))
+    );
+    let data = admin.data.read().await;
+    assert!(
+        collect_control_notifications(&data)
+            .iter()
+            .all(|n| n.signal_id != "no-room")
     );
 }

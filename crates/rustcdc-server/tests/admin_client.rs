@@ -158,3 +158,44 @@ async fn a_blank_token_file_fails_before_any_request() {
     assert!(!stderr.contains("write-from-env"), "{stderr}");
     assert!(seen.all().is_empty(), "a request was sent");
 }
+
+/// The refusal says where the client reads the token and which server setting it must match.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_request_names_the_variable_the_flag_and_the_setting() {
+    let app = Router::new()
+        .route(
+            "/status",
+            get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+        )
+        .route(
+            "/signals",
+            post(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    for (args, names) in [
+        (
+            &["status"][..],
+            [READ_VARIABLE, "--admin-read-token-file", "admin.read_token"],
+        ),
+        (
+            &["snapshot", "public.orders"][..],
+            [
+                WRITE_VARIABLE,
+                "--admin-write-token-file",
+                "admin.write_token",
+            ],
+        ),
+    ] {
+        let output = rustcdc(addr, args, &[]).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        for name in names {
+            assert!(stderr.contains(name), "{args:?}: {stderr}");
+        }
+    }
+}

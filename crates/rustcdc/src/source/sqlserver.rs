@@ -2331,7 +2331,9 @@ mod tests {
             assert!(pair[0].log_order(5) < pair[1].log_order(5), "{pair:?}");
         }
         assert_eq!(
-            cursors[0].log_order(5).partial_cmp(&cursors[1].log_order(6)),
+            cursors[0]
+                .log_order(5)
+                .partial_cmp(&cursors[1].log_order(6)),
             None
         );
     }

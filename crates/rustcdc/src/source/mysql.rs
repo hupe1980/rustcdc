@@ -17,6 +17,7 @@ use mysql_common::{
 };
 use tokio::sync::Mutex;
 
+use crate::source::POLL_BYTES;
 use crate::{
     checkpoint::{GenericOffset, MysqlOffset},
     core::{Error, Event, Offset, Result, SecretString, StructuredLogger, TransportConfig},
@@ -165,12 +166,12 @@ pub struct MysqlSourceConfig {
     /// Maximum events yielded by a single stream poll cycle.
     #[serde(default = "MysqlSourceConfig::default_max_events_per_poll")]
     pub max_events_per_poll: usize,
-    /// Identifies the server dialect (MySQL or MariaDB).
+    /// Whether the server is MySQL or MariaDB. It decides `source_type()` and with it the
+    /// checkpoint's name.
     ///
-    /// Defaults to `ServerFlavor::Mysql`. Set to `ServerFlavor::MariaDb` when
-    /// connecting to a MariaDB server so that `source_type()` returns `"mariadb"`
-    /// and checkpoints use a separate `checkpoint_mariadb.json` file.
-    #[serde(default)]
+    /// Not a serialised setting: the configuration's type already says it, and
+    /// [`MariaDbSourceConfig`](crate::MariaDbSourceConfig) sets it.
+    #[serde(skip)]
     pub server_flavor: ServerFlavor,
     /// Allowlist of tables to stream, in `"schema.table"` format.
     ///
@@ -252,13 +253,10 @@ pub struct MysqlSnapshotHandle {
 
 #[async_trait]
 trait MysqlBinlogProvider: Send + Sync {
-    /// Read up to `max_events` binlog messages, returning by `deadline` at the latest.
+    /// Read up to about `max_events` row changes, returning by `deadline` at the latest.
     ///
-    /// `deadline` is not advisory. Bounded by `max_events` alone, a writer that keeps
-    /// producing never lets the loop break early: it accumulates to the cap, and the first
-    /// event of a 1,000-event batch waits for the other 999 — hundreds of milliseconds of
-    /// capture latency that the caller's `max_poll_wait_ms` is meant to bound. See
-    /// `binlog_read_timeout` for the measured effect.
+    /// `deadline` is not advisory, nor is `max_events` bound enough: under a writer that keeps
+    /// producing, the first event of a full batch would wait for all the others.
     ///
     /// Returning fewer events than `max_events` is always correct: the remainder stays in
     /// the stream and arrives on the next poll.
@@ -356,36 +354,27 @@ fn dump_start(binlog_file: &str, position: u64, by_gtid: bool) -> Result<(&str, 
     Ok((binlog_file, position))
 }
 
-/// How long the binlog read loop may block for its next event, or `None` to stop.
+/// How long a batch that holds something waits for more: long enough for the next packet of a
+/// backlog, too short to be noticed when there is none.
+const BATCH_GAP: Duration = Duration::from_millis(1);
+/// How long a batch goes on collecting while changes keep coming. Every one of them waits for it.
+const BATCH_COLLECT_FOR: Duration = Duration::from_millis(10);
+
+/// How long the binlog read loop may block for its next event, or `None` to return the batch.
 ///
-/// The loop is bounded by a wall-clock deadline as well as `max_events_per_poll`. Bounded
-/// by the cap alone, a writer that keeps producing returns every `stream.next()` inside
-/// the per-event timeout, so the loop never breaks early and accumulates to the cap — and
-/// the *first* event of a 1,000-event batch waits for the other 999. Against MySQL 8 that
-/// is the difference between p50 431 ms / p95 1,559 ms of capture latency and
-/// p50 55 ms / p95 99 ms, at 2.8× the sustained throughput.
-///
-/// Rules:
-///
-/// * **Batch still empty** — wait a full poll interval regardless of the deadline. An idle
-///   stream must not become a busy loop, and returning nothing early helps no one.
-/// * **Batch has data, deadline passed** — `None`: return what we have. The remainder
-///   stays in the stream and arrives on the next poll.
-/// * **Batch has data, time remaining** — wait the shorter of the remaining budget and
-///   one poll interval.
+/// `collecting` is how long ago the batch took its first event, and `remaining` the caller's
+/// budget. An empty batch waits a full poll interval whatever the budget, so that an idle stream
+/// is no busy loop.
 fn binlog_read_timeout(
-    collected: usize,
+    collecting: Option<Duration>,
     remaining: Duration,
     poll_interval_ms: u64,
 ) -> Option<Duration> {
-    let poll_interval = Duration::from_millis(poll_interval_ms);
-    if collected == 0 {
-        return Some(poll_interval);
-    }
-    if remaining.is_zero() {
-        return None;
-    }
-    Some(remaining.min(poll_interval))
+    let Some(collecting) = collecting else {
+        return Some(Duration::from_millis(poll_interval_ms));
+    };
+    let left = remaining.min(BATCH_COLLECT_FOR.saturating_sub(collecting));
+    (!left.is_zero()).then(|| left.min(BATCH_GAP))
 }
 
 /// Decode a MariaDB `GTID_EVENT` (type 162) body: `domain-server-sequence`, and whether the
@@ -892,11 +881,19 @@ impl MysqlBinlogProvider for LiveMysqlBinlogProvider {
         }
 
         let mut out = Vec::new();
+        let mut first_event_at = None;
+        // Rows, not messages: a transaction of one row takes four or five messages.
+        let mut rows = 0;
+        let mut bytes = 0;
 
-        while out.len() < max_events {
+        while rows < max_events && bytes < POLL_BYTES {
+            let now = std::time::Instant::now();
+            if !out.is_empty() && first_event_at.is_none() {
+                first_event_at = Some(now);
+            }
             let Some(read_timeout) = binlog_read_timeout(
-                out.len(),
-                deadline.saturating_duration_since(std::time::Instant::now()),
+                first_event_at.map(|at| now.duration_since(at)),
+                deadline.saturating_duration_since(now),
                 self.poll_interval_ms,
             ) else {
                 break;
@@ -927,6 +924,7 @@ impl MysqlBinlogProvider for LiveMysqlBinlogProvider {
 
             self.last_heard = std::time::Instant::now();
             let header = event.header();
+            bytes += header.event_size() as usize;
             let before = self.next_pos;
             self.next_pos = advance_binlog_pos(self.next_pos, header.log_pos());
             // Where this event begins. Not the end of the one before it, which the server may
@@ -968,7 +966,9 @@ impl MysqlBinlogProvider for LiveMysqlBinlogProvider {
                     "failed decoding mysql binlog event payload: {error}"
                 ))
             })? {
-                out.extend(self.decode_event_data(data, start, timestamp_ms)?);
+                let messages = self.decode_event_data(data, start, timestamp_ms)?;
+                rows += messages.iter().filter(|message| message.is_row()).count();
+                out.extend(messages);
             }
         }
 
@@ -1753,7 +1753,8 @@ impl StreamHandle for MysqlStreamHandle {
                 .provider
                 .poll_events(self.max_events_per_poll, deadline)
                 .await?;
-            if !messages.is_empty() {
+            let idle = messages.is_empty();
+            if !idle {
                 let events = self.process_messages(messages).await?;
                 if !events.is_empty() {
                     tracing::debug!(
@@ -1771,12 +1772,11 @@ impl StreamHandle for MysqlStreamHandle {
                 return Ok(Vec::new());
             }
 
-            let remaining = timeout.saturating_sub(started.elapsed());
-            tokio::time::sleep(Duration::from_millis(
-                self.stream_poll_interval_ms
-                    .min(remaining.as_millis() as u64),
-            ))
-            .await;
+            // The provider has waited already. This only keeps one that answers at once from
+            // spinning; messages of excluded tables are no reason to wait at all.
+            if idle {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
     }
 
@@ -4120,43 +4120,41 @@ mod tests {
 
     // ─── Binlog batch-assembly deadline ──────────────────────────────────────
 
-    use super::binlog_read_timeout;
+    use super::{BATCH_COLLECT_FOR, BATCH_GAP, binlog_read_timeout};
     use std::time::Duration;
 
     #[test]
     fn an_empty_batch_always_waits_a_full_poll_interval() {
-        // Returning nothing early because the caller's budget is thin helps no one, and
-        // a zero timeout on an idle stream is a busy loop.
-        assert_eq!(
-            binlog_read_timeout(0, Duration::ZERO, 50),
-            Some(Duration::from_millis(50))
-        );
-        assert_eq!(
-            binlog_read_timeout(0, Duration::from_millis(5), 50),
-            Some(Duration::from_millis(50))
-        );
+        for remaining in [Duration::ZERO, Duration::from_millis(5)] {
+            assert_eq!(
+                binlog_read_timeout(None, remaining, 50),
+                Some(Duration::from_millis(50))
+            );
+        }
     }
 
+    /// A lone change is handed over at once, and under a continuous writer the first change of a
+    /// batch does not wait for the thousandth.
     #[test]
-    fn a_non_empty_batch_stops_once_the_caller_budget_is_spent() {
-        // Bounded only by max_events_per_poll, under a continuous writer the first event
-        // of a 1,000-event batch would wait for the other 999 — hundreds of milliseconds
-        // the caller's max_poll_wait_ms is supposed to bound.
-        assert_eq!(binlog_read_timeout(1, Duration::ZERO, 50), None);
-        assert_eq!(binlog_read_timeout(999, Duration::ZERO, 50), None);
-    }
-
-    #[test]
-    fn a_non_empty_batch_never_waits_past_the_deadline() {
+    fn a_batch_with_a_change_never_waits_long() {
+        let plenty = Duration::from_millis(500);
         assert_eq!(
-            binlog_read_timeout(1, Duration::from_millis(12), 50),
-            Some(Duration::from_millis(12)),
-            "the remaining budget is shorter than the poll interval and must win"
+            binlog_read_timeout(Some(Duration::ZERO), plenty, 50),
+            Some(BATCH_GAP)
         );
         assert_eq!(
-            binlog_read_timeout(1, Duration::from_millis(500), 50),
-            Some(Duration::from_millis(50)),
-            "with budget to spare, one poll interval is the read granularity"
+            binlog_read_timeout(Some(BATCH_COLLECT_FOR), plenty, 50),
+            None
+        );
+        assert_eq!(
+            binlog_read_timeout(Some(Duration::ZERO), Duration::ZERO, 50),
+            None,
+            "the caller's budget is spent"
+        );
+        let left = Duration::from_micros(200);
+        assert_eq!(
+            binlog_read_timeout(Some(Duration::ZERO), left, 50),
+            Some(left)
         );
     }
 }

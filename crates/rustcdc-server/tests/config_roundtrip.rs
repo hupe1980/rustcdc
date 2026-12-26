@@ -244,46 +244,6 @@ dir = "/tmp/cdc-test"
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Config migration: v1alpha1 → v1
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn v1alpha1_config_is_migrated_to_v1() {
-    let cfg = load_from_str(
-        r#"
-api_version = "v1alpha1"
-
-[source.postgres]
-host = "localhost"
-port = 5432
-user = "cdc"
-password = { env = "CDC_TEST_SOURCE_PASSWORD" }
-database = "mydb"
-replication_slot_name = "cdc_slot"
-publication_name = "cdc_pub"
-conn_timeout_secs = 10
-stream_poll_interval_ms = 200
-max_events_per_poll = 1000
-table_include_list = []
-table_exclude_list = []
-
-[source.postgres.transport]
-mode = "plaintext"
-
-[sink]
-type = "stdout"
-
-[state]
-dir = "/tmp/cdc-test"
-"#,
-    )
-    .expect("v1alpha1 config must be accepted via migration");
-
-    // After migration, the loaded config should behave as v1.
-    assert!(matches!(cfg.sink, SinkConfig::Stdout(_)));
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Validation — unsupported API version is rejected
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -958,10 +918,9 @@ dir = "/tmp/cdc-test""#;
 // Removed / rejected configuration
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `at_most_once` is refused, naming the replacement: nothing implements it, and accepting it
-/// would silently deliver at_least_once.
+/// Nothing implements `at_most_once`; accepting it would silently deliver at_least_once.
 #[test]
-fn removed_at_most_once_contract_is_rejected_with_the_replacement() {
+fn at_most_once_is_refused_with_the_contracts_that_exist() {
     let err = load_from_str(&format!(
         r#"delivery_contract = "at_most_once"
 {SOURCE_AND_STATE}
@@ -972,7 +931,6 @@ type = "stdout"
     ))
     .expect_err("at_most_once must be rejected");
     let msg = err.to_string();
-    assert!(msg.contains("was removed"), "unexpected: {msg}");
     assert!(
         msg.contains("at_least_once"),
         "the error must name the replacement: {msg}"
@@ -1149,35 +1107,6 @@ topic   = "cdc.dlq"
         }
         other => panic!("expected the kafka target, got {other:?}"),
     }
-}
-
-/// The removed per-sink DLQ keys must be rejected, not ignored.
-///
-/// Silently dropping them would be the worst outcome: an operator who configured a
-/// dead-letter queue would get none, and would only discover it when the first poison
-/// event took the pipeline down.
-#[test]
-fn the_relocated_http_dlq_keys_are_rejected_with_the_replacement() {
-    let err = load_from_str(&format!(
-        r#"{SOURCE_AND_STATE}
-
-[sink]
-type = "http"
-url  = "https://api.example.com/events"
-dlq_path = "/var/log/cdc/dlq.jsonl"
-"#
-    ))
-    .expect_err("the removed key must be rejected");
-
-    let message = err.to_string();
-    assert!(
-        message.contains("[dlq]"),
-        "must name the new section: {message}"
-    );
-    assert!(
-        message.contains("opt-in") || message.contains("halts"),
-        "must say the behaviour changed, not just the key name: {message}"
-    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

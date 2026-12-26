@@ -75,8 +75,8 @@ RDS, Azure and Cloud SQL need [their own settings](@/docs/connectors/postgres.md
 
 ## Create your configuration file
 
-`rustcdc init --output cdc.toml --profile dev --state-dir ./state` writes a starter file. This is
-enough for a first run:
+`rustcdc init` writes a starter `cdc.toml` and creates the state directory `./state`. This is enough
+for a first run:
 
 ```toml
 api_version = "v1"
@@ -116,16 +116,21 @@ Check it without connecting to anything:
 
 ```bash
 export POSTGRES_PASSWORD="changeme"
-rustcdc validate-config --config-file cdc.toml
+rustcdc validate-config
 ```
+
+Commands read `./cdc.toml` unless `--config-file` names another file. `rustcdc doctor pipeline`
+also checks the database: the user's rights, the publication and the slot.
 
 Your editor can complete and check the file: [connect the schema](@/docs/configuration.md#editor-schema).
 
 ## Start streaming
 
 ```bash
-rustcdc run --config-file cdc.toml
+rustcdc run
 ```
+
+Events go to stdout and logs to stderr, so `rustcdc run > events.jsonl` keeps them apart.
 
 Or with Docker on Linux:
 
@@ -165,7 +170,8 @@ curl http://localhost:8080/readyz
 ```
 
 `/status` and `/metrics` need a read token: add
-`read_token = { env = "RUSTCDC_ADMIN_READ_TOKEN" }` to `[admin]` and send it as a bearer token.
+`read_token = { env = "RUSTCDC_ADMIN_READ_TOKEN" }` to `[admin]`, export that variable and restart.
+`rustcdc status` sends the same variable; with `curl`, send it as a bearer token.
 The [console](@/docs/console.md) is at `http://localhost:8080/ui`. A build from source has it only
 after `cargo xtask console`.
 

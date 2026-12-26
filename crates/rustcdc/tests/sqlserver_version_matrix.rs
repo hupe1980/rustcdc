@@ -32,11 +32,7 @@ async fn sqlserver_base_config(
 
 async fn run_sqlserver_connection_lifecycle(image_tag: &str) -> rustcdc::Result<()> {
     let database = "rustcdc_connection";
-    let (config, _container) = match sqlserver_base_config(image_tag, database).await {
-        Ok(r) => r,
-        Err(ref e) if sqlserver_testkit::is_skip_error(e) => return Ok(()),
-        Err(e) => return Err(e),
-    };
+    let (config, _container) = sqlserver_base_config(image_tag, database).await?;
     let observed = config
         .prerequisites_observing_tables(Duration::from_secs(10), |_, _| {
             panic!("fresh database has no captured tables")
@@ -83,11 +79,7 @@ async fn sqlserver_cdc_capabilities_are_consistent() -> rustcdc::Result<()> {
 
     let database = "rustcdc_connection";
     let (config, _container) =
-        match sqlserver_base_config(sqlserver_testkit::full_tag(), database).await {
-            Ok(r) => r,
-            Err(ref e) if sqlserver_testkit::is_skip_error(e) => return Ok(()),
-            Err(e) => return Err(e),
-        };
+        sqlserver_base_config(sqlserver_testkit::full_tag(), database).await?;
 
     let connection = SqlServerConnection::new(config);
     connect_with_retry(&connection).await?;

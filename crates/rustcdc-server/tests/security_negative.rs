@@ -16,13 +16,8 @@ use std::net::SocketAddr;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use ed25519_dalek::{Signer, SigningKey};
 use rustcdc_server::admin::AdminState;
 use rustcdc_server::config::AppConfig;
-use rustcdc_server::token_manifest_policy::{
-    TokenManifestFile, TokenManifestSignature, TokenManifestToken, TokenManifestUnsigned,
-    canonical_signing_payload,
-};
 use tower::ServiceExt;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -32,50 +27,10 @@ use tower::ServiceExt;
 const READ_TOKEN: &str = "read-token-value-not-a-real-secret";
 const WRITE_TOKEN: &str = "write-token-value-not-a-real-secret";
 
-fn sha256_hex(value: &str) -> String {
-    use sha2::Digest;
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(value.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-fn manifest_token(id: &str, token: &str, scopes: &[&str]) -> TokenManifestToken {
-    TokenManifestToken {
-        id: id.to_string(),
-        token_sha256_hex: sha256_hex(token),
-        scopes: scopes.iter().map(|s| s.to_string()).collect(),
-        not_before: None,
-        expires_at: None,
-        revoked: false,
-    }
-}
-
-fn write_manifest(path: &std::path::Path, key: &SigningKey, tokens: Vec<TokenManifestToken>) {
-    let unsigned = TokenManifestUnsigned {
-        tokens: tokens.clone(),
-    };
-    let payload = canonical_signing_payload(&unsigned).expect("canonical payload");
-    let signature = key.sign(&payload);
-    let manifest = TokenManifestFile {
-        tokens,
-        signature: TokenManifestSignature {
-            algorithm: "ed25519".to_string(),
-            public_key_hex: hex::encode(key.verifying_key().to_bytes()),
-            signature_hex: hex::encode(signature.to_bytes()),
-        },
-    };
-    std::fs::write(
-        path,
-        serde_json::to_vec_pretty(&manifest).expect("serialize"),
-    )
-    .expect("write manifest");
-}
-
-/// A config whose admin API authenticates from a signed manifest.
-fn config_with_manifest(dir: &std::path::Path, tokens: Vec<TokenManifestToken>) -> AppConfig {
-    let key = SigningKey::from_bytes(&[0x42; 32]);
-    let manifest_path = dir.join("tokens.json");
-    write_manifest(&manifest_path, &key, tokens);
+/// A config whose admin API reads its two tokens from files.
+fn config_with_tokens(dir: &std::path::Path) -> AppConfig {
+    std::fs::write(dir.join("read.token"), format!("{READ_TOKEN}\n")).expect("read token");
+    std::fs::write(dir.join("write.token"), format!("{WRITE_TOKEN}\n")).expect("write token");
 
     let config_toml = format!(
         r#"api_version = "v1"
@@ -104,17 +59,10 @@ type = "stdout"
 dir = "{state}"
 
 [admin]
-token_manifest_file = "{manifest}"
-token_manifest_trusted_public_keys_hex = ["{pubkey}"]
-# Auth fails closed if the manifest has not reloaded within this window.
-token_manifest_max_staleness_ms = 300000
-# Write-capable signalling requires an audit destination for the actions it accepts.
-notification_log_file = "{notifications}"
+read_token = {{ file = "read.token" }}
+write_token = {{ file = "write.token" }}
 "#,
         state = dir.join("state").display(),
-        notifications = dir.join("notifications.jsonl").display(),
-        manifest = manifest_path.display(),
-        pubkey = hex::encode(key.verifying_key().to_bytes()),
     );
 
     let config_path = dir.join("cdc.toml");
@@ -161,13 +109,7 @@ fn get(path: &str, authorization: Option<&str>) -> Request<Body> {
 #[tokio::test]
 async fn a_valid_read_token_is_accepted() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config = config_with_manifest(
-        dir.path(),
-        vec![
-            manifest_token("reader", READ_TOKEN, &["read"]),
-            manifest_token("writer", WRITE_TOKEN, &["write"]),
-        ],
-    );
+    let config = config_with_tokens(dir.path());
     let state = AdminState::new(&config).await.expect("admin state");
 
     let (status, _) = probe(state, get("/status", Some(&format!("Bearer {READ_TOKEN}")))).await;
@@ -181,13 +123,7 @@ async fn a_delivered_id_resolves_and_an_unknown_one_is_404() {
     use rustcdc_server::runtime::row_shapes::RowShapeDeliveryPlan;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let config = config_with_manifest(
-        dir.path(),
-        vec![
-            manifest_token("reader", READ_TOKEN, &["read"]),
-            manifest_token("writer", WRITE_TOKEN, &["write"]),
-        ],
-    );
+    let config = config_with_tokens(dir.path());
     let state = AdminState::new(&config).await.expect("admin state");
     let shape = std::sync::Arc::new(
         rustcdc::RowShape::new(
@@ -236,13 +172,7 @@ async fn a_delivered_id_resolves_and_an_unknown_one_is_404() {
 async fn lineage_requires_the_read_token_and_serves_a_valid_event() {
     let bearer = format!("Bearer {READ_TOKEN}");
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut config = config_with_manifest(
-        dir.path(),
-        vec![
-            manifest_token("reader", READ_TOKEN, &["read"]),
-            manifest_token("writer", WRITE_TOKEN, &["write"]),
-        ],
-    );
+    let mut config = config_with_tokens(dir.path());
 
     let off = AdminState::new(&config).await.expect("admin state");
     let (status, _) = probe(off.clone(), get("/lineage", None)).await;
@@ -272,8 +202,8 @@ async fn lineage_requires_the_read_token_and_serves_a_valid_event() {
         .expect("valid against the OpenLineage schema");
     assert_eq!(body["event"]["eventType"], "START");
 
-    config.admin.status_rate_limit_rps = 1;
-    config.admin.status_rate_limit_burst = 1;
+    config.admin.rate_limit_rps = 1;
+    config.admin.rate_limit_burst = 1;
     let limited = AdminState::new(&config).await.expect("admin state");
     let mut statuses = Vec::new();
     for _ in 0..4 {
@@ -292,13 +222,7 @@ async fn lineage_requires_the_read_token_and_serves_a_valid_event() {
 #[tokio::test]
 async fn an_unauthenticated_request_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config = config_with_manifest(
-        dir.path(),
-        vec![
-            manifest_token("reader", READ_TOKEN, &["read"]),
-            manifest_token("writer", WRITE_TOKEN, &["write"]),
-        ],
-    );
+    let config = config_with_tokens(dir.path());
     let state = AdminState::new(&config).await.expect("admin state");
     // A sampled slot, so a leak of `/status`'s body would show its counters.
     state.data.write().await.replication_slot = Some(rustcdc_server::admin::SlotStatus {
@@ -332,13 +256,7 @@ async fn an_unauthenticated_request_is_rejected() {
 #[tokio::test]
 async fn a_wrong_token_is_rejected_without_revealing_anything() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config = config_with_manifest(
-        dir.path(),
-        vec![
-            manifest_token("reader", READ_TOKEN, &["read"]),
-            manifest_token("writer", WRITE_TOKEN, &["write"]),
-        ],
-    );
+    let config = config_with_tokens(dir.path());
     let state = AdminState::new(&config).await.expect("admin state");
 
     for candidate in [
@@ -366,17 +284,26 @@ async fn a_wrong_token_is_rejected_without_revealing_anything() {
     }
 }
 
+/// The write token opens the write endpoint only: each token has one scope.
+#[tokio::test]
+async fn a_write_token_does_not_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = AdminState::new(&config_with_tokens(dir.path()))
+        .await
+        .expect("admin state");
+    let (status, _) = probe(
+        state,
+        get("/status", Some(&format!("Bearer {WRITE_TOKEN}"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
 /// **Privilege escalation.** A read-scoped token must not reach a write endpoint.
 #[tokio::test]
 async fn a_read_scoped_token_cannot_reach_a_write_endpoint() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config = config_with_manifest(
-        dir.path(),
-        vec![
-            manifest_token("reader", READ_TOKEN, &["read"]),
-            manifest_token("writer", WRITE_TOKEN, &["write"]),
-        ],
-    );
+    let config = config_with_tokens(dir.path());
     let state = AdminState::new(&config).await.expect("admin state");
 
     let request = Request::builder()
@@ -384,177 +311,15 @@ async fn a_read_scoped_token_cannot_reach_a_write_endpoint() {
         .method("POST")
         .header("Authorization", format!("Bearer {READ_TOKEN}"))
         .header("Content-Type", "application/json")
-        .body(Body::from(r#"{"action":"pause"}"#))
+        .body(Body::from(r#"{"action_type":"pause_snapshot"}"#))
         .expect("request builds");
 
     let (status, _) = probe(state, request).await;
-    assert_ne!(
+    assert_eq!(
         status,
-        StatusCode::OK,
+        StatusCode::UNAUTHORIZED,
         "a read token must not be able to control the pipeline"
     );
-}
-
-/// Write implies read — deliberate, and worth pinning so it is not lost by accident.
-#[tokio::test]
-async fn a_write_scoped_token_may_read() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let config = config_with_manifest(
-        dir.path(),
-        vec![
-            manifest_token("reader", READ_TOKEN, &["read"]),
-            manifest_token("writer", WRITE_TOKEN, &["write"]),
-        ],
-    );
-    let state = AdminState::new(&config).await.expect("admin state");
-
-    let (status, _) = probe(
-        state,
-        get("/status", Some(&format!("Bearer {WRITE_TOKEN}"))),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-}
-
-#[tokio::test]
-async fn a_revoked_token_is_rejected() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut revoked = manifest_token("reader", READ_TOKEN, &["read"]);
-    revoked.revoked = true;
-    let config = config_with_manifest(
-        dir.path(),
-        vec![revoked, manifest_token("writer", WRITE_TOKEN, &["write"])],
-    );
-    let state = AdminState::new(&config).await.expect("admin state");
-
-    let (status, _) = probe(state, get("/status", Some(&format!("Bearer {READ_TOKEN}")))).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn an_expired_token_is_rejected() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut expired = manifest_token("reader", READ_TOKEN, &["read"]);
-    expired.expires_at = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1));
-    let config = config_with_manifest(
-        dir.path(),
-        vec![expired, manifest_token("writer", WRITE_TOKEN, &["write"])],
-    );
-    let state = AdminState::new(&config).await.expect("admin state");
-
-    let (status, _) = probe(state, get("/status", Some(&format!("Bearer {READ_TOKEN}")))).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn a_token_that_is_not_yet_valid_is_rejected() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut future = manifest_token("reader", READ_TOKEN, &["read"]);
-    future.not_before = Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1));
-    let config = config_with_manifest(
-        dir.path(),
-        vec![future, manifest_token("writer", WRITE_TOKEN, &["write"])],
-    );
-    let state = AdminState::new(&config).await.expect("admin state");
-
-    let (status, _) = probe(state, get("/status", Some(&format!("Bearer {READ_TOKEN}")))).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Manifest trust
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A manifest signed by a key that is not trusted must not load.
-///
-/// This is the whole point of the signature: without it, anyone who can write the
-/// manifest file can mint themselves a write-scoped token.
-#[tokio::test]
-async fn a_manifest_signed_by_an_untrusted_key_is_refused() {
-    let dir = tempfile::tempdir().expect("tempdir");
-
-    let trusted = SigningKey::from_bytes(&[0x42; 32]);
-    let attacker = SigningKey::from_bytes(&[0x99; 32]);
-    let manifest_path = dir.path().join("tokens.json");
-    write_manifest(
-        &manifest_path,
-        &attacker,
-        vec![manifest_token("attacker", WRITE_TOKEN, &["write"])],
-    );
-
-    let trusted_keys =
-        rustcdc_server::token_manifest_policy::parse_trusted_manifest_keys(&[hex::encode(
-            trusted.verifying_key().to_bytes(),
-        )])
-        .expect("trusted key parses");
-
-    let err = rustcdc_server::token_manifest_policy::load_signed_token_manifest(
-        &manifest_path,
-        &trusted_keys,
-    )
-    .expect_err("a manifest signed by an untrusted key must be refused");
-    assert!(err.contains("untrusted"), "{err}");
-}
-
-/// Tampering with the token list after signing must invalidate the signature.
-#[tokio::test]
-async fn a_tampered_manifest_is_refused() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let key = SigningKey::from_bytes(&[0x42; 32]);
-    let manifest_path = dir.path().join("tokens.json");
-    write_manifest(
-        &manifest_path,
-        &key,
-        vec![manifest_token("reader", READ_TOKEN, &["read"])],
-    );
-
-    // Escalate the scope in place, leaving the signature untouched.
-    let raw = std::fs::read_to_string(&manifest_path).expect("read");
-    let tampered = raw.replace(r#""read""#, r#""write""#);
-    assert_ne!(raw, tampered, "the tamper must actually change the file");
-    std::fs::write(&manifest_path, tampered).expect("write");
-
-    let trusted_keys =
-        rustcdc_server::token_manifest_policy::parse_trusted_manifest_keys(&[hex::encode(
-            key.verifying_key().to_bytes(),
-        )])
-        .expect("trusted key parses");
-
-    rustcdc_server::token_manifest_policy::load_signed_token_manifest(
-        &manifest_path,
-        &trusted_keys,
-    )
-    .expect_err("a tampered manifest must fail signature verification");
-}
-
-/// An unsigned or wrong-algorithm manifest must not be accepted.
-#[tokio::test]
-async fn a_manifest_with_a_substituted_algorithm_is_refused() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let key = SigningKey::from_bytes(&[0x42; 32]);
-    let manifest_path = dir.path().join("tokens.json");
-    write_manifest(
-        &manifest_path,
-        &key,
-        vec![manifest_token("reader", READ_TOKEN, &["read"])],
-    );
-
-    let raw = std::fs::read_to_string(&manifest_path).expect("read");
-    // "none" is the classic JWT-family downgrade; the manifest must not honour it.
-    std::fs::write(&manifest_path, raw.replace("ed25519", "none")).expect("write");
-
-    let trusted_keys =
-        rustcdc_server::token_manifest_policy::parse_trusted_manifest_keys(&[hex::encode(
-            key.verifying_key().to_bytes(),
-        )])
-        .expect("trusted key parses");
-
-    let err = rustcdc_server::token_manifest_policy::load_signed_token_manifest(
-        &manifest_path,
-        &trusted_keys,
-    )
-    .expect_err("an algorithm downgrade must be refused");
-    assert!(err.contains("unsupported signature algorithm"), "{err}");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -820,7 +585,7 @@ read_token = {{ env = "CDC_TEST_STATUS_READ_TOKEN" }}
 /// The configured burst must actually be available to a client that has not been seen
 /// before.
 ///
-/// A new client starts with the full `admin.status_rate_limit_burst`, not one token, so a
+/// A new client starts with the full `admin.rate_limit_burst`, not one token, so a
 /// handful of legitimate back-to-back requests are not refused with `429`. The one-token
 /// anti-amplification start applies only when the client-key table is under the pressure that
 /// makes IP-rotation amplification possible.
@@ -831,13 +596,7 @@ read_token = {{ env = "CDC_TEST_STATUS_READ_TOKEN" }}
 #[tokio::test]
 async fn a_new_client_receives_the_configured_burst_not_a_single_token() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config = config_with_manifest(
-        dir.path(),
-        vec![
-            manifest_token("reader", READ_TOKEN, &["read"]),
-            manifest_token("writer", WRITE_TOKEN, &["write"]),
-        ],
-    );
+    let config = config_with_tokens(dir.path());
     let state = AdminState::new(&config).await.expect("admin state");
 
     // Well within the default status burst (40) and far more than one.
@@ -863,13 +622,7 @@ async fn a_new_client_receives_the_configured_burst_not_a_single_token() {
 #[tokio::test]
 async fn one_peer_exhausting_its_budget_does_not_affect_another() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config = config_with_manifest(
-        dir.path(),
-        vec![
-            manifest_token("reader", READ_TOKEN, &["read"]),
-            manifest_token("writer", WRITE_TOKEN, &["write"]),
-        ],
-    );
+    let config = config_with_tokens(dir.path());
     let state = AdminState::new(&config).await.expect("admin state");
 
     let noisy: SocketAddr = "198.51.100.9:1234".parse().expect("addr");

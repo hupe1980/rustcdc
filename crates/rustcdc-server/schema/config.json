@@ -46,18 +46,6 @@
           "description": "Whether the admin HTTP server is enabled (default: true).",
           "type": "boolean"
         },
-        "metrics_rate_limit_burst": {
-          "description": "Per-client burst capacity for `/metrics`.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "metrics_rate_limit_rps": {
-          "description": "Sustained per-client request rate allowed for `/metrics`.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
         "notification_kafka": {
           "anyOf": [
             {
@@ -84,6 +72,18 @@
           ],
           "description": "Readiness probe auth policy."
         },
+        "rate_limit_burst": {
+          "description": "Requests one client may make at once before `rate_limit_rps` applies.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rate_limit_rps": {
+          "description": "Requests per second one client may make, for the probes, for `/metrics` and for the\nrest of the read API separately.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "read_token": {
           "anyOf": [
             {
@@ -95,25 +95,6 @@
           ],
           "description": "Bearer token for the read-only admin endpoints, as `{ env = \"VAR\" }` or\n`{ file = \"path\" }`."
         },
-        "readyz_rate_limit_burst": {
-          "description": "Per-client burst capacity for `/readyz`.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "readyz_rate_limit_rps": {
-          "description": "Sustained per-client request rate allowed for `/readyz`.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "signal_ingress_file": {
-          "description": "Optional append-only JSONL file providing external control-plane signal ingress.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "signal_ingress_kafka": {
           "anyOf": [
             {
@@ -124,18 +105,6 @@
             }
           ],
           "description": "Optional Kafka topic providing external control-plane signal ingress."
-        },
-        "status_rate_limit_burst": {
-          "description": "Per-client burst capacity for `/status`.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "status_rate_limit_rps": {
-          "description": "Sustained per-client request rate allowed for `/status`.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
         },
         "timeout_ms": {
           "description": "Request timeout in milliseconds (default: 5 000).",
@@ -153,35 +122,6 @@
             }
           ],
           "description": "Optional TLS/mTLS server configuration for admin endpoints."
-        },
-        "token_manifest_file": {
-          "description": "Optional JSON token manifest with rotation/expiry/revocation metadata.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "token_manifest_max_staleness_ms": {
-          "description": "Optional maximum age in milliseconds of the last successful manifest reload\nbefore admin auth fails closed.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "token_manifest_refresh_ms": {
-          "description": "Refresh interval in milliseconds for reloading `token_manifest_file` at runtime.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "token_manifest_trusted_public_keys_hex": {
-          "description": "Trusted Ed25519 public keys (hex-encoded, 32 bytes) accepted for token-manifest signatures.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         },
         "trusted_proxy_ips": {
           "description": "Proxy IPs trusted to provide client IP forwarding headers.",
@@ -324,7 +264,7 @@
           "type": "string"
         },
         "client_ca_file": {
-          "description": "Optional PEM-encoded client CA bundle used for mTLS verification.",
+          "description": "PEM-encoded client CA bundle. Set, every client must present a certificate it signed\n(mTLS).",
           "type": [
             "string",
             "null"
@@ -333,10 +273,6 @@
         "key_file": {
           "description": "PEM-encoded server private key file (PKCS#8 or PKCS#1/RSA).",
           "type": "string"
-        },
-        "require_client_cert": {
-          "description": "Require a valid client certificate for admin requests.",
-          "type": "boolean"
         }
       },
       "required": [
@@ -2822,14 +2758,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "server_flavor": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ServerFlavor"
-            }
-          ],
-          "description": "Identifies the server dialect (MySQL or MariaDB).\n\nDefaults to `ServerFlavor::Mysql`. Set to `ServerFlavor::MariaDb` when\nconnecting to a MariaDB server so that `source_type()` returns `\"mariadb\"`\nand checkpoints use a separate `checkpoint_mariadb.json` file."
-        },
         "server_id": {
           "description": "Replication server id, unique across every replica of this server.\n\nDefaults to `0`, which the server rejects — deliberately, as a tripwire. Two\nconnectors sharing an id silently steal each other's binlog stream.",
           "format": "uint32",
@@ -3076,14 +3004,6 @@
           "maximum": 65535,
           "minimum": 0,
           "type": "integer"
-        },
-        "server_flavor": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ServerFlavor"
-            }
-          ],
-          "description": "Identifies the server dialect (MySQL or MariaDB).\n\nDefaults to `ServerFlavor::Mysql`. Set to `ServerFlavor::MariaDb` when\nconnecting to a MariaDB server so that `source_type()` returns `\"mariadb\"`\nand checkpoints use a separate `checkpoint_mariadb.json` file."
         },
         "server_id": {
           "description": "Replication server id, unique across every replica of this server.\n\nDefaults to `0`, which the server rejects — deliberately, as a tripwire. Two\nconnectors sharing an id silently steal each other's binlog stream.",
@@ -4041,11 +3961,11 @@
           "type": "string"
         },
         "reselect_unavailable_columns": {
-          "description": "Re-read unchanged TOASTed values from the source instead of reporting them absent.\n\nPostgreSQL omits an unchanged out-of-line value from the WAL, so an `UPDATE` that does\nnot touch such a column emits an event without it and names it in\n[`Event::unavailable_columns`](crate::Event::unavailable_columns). With this set, the\nconnector reads the missing values back by row key and fills them in, removing them\nfrom that list. Recovered values use the same projection as the snapshot path, so they\nmatch what the WAL would have carried.\n\n**Cost:** one extra `SELECT` per event that has holes, on the ordinary SQL connection.\n\n**Limits:** the value is read *now*, not at the event's LSN. The window is narrow —\nPostgreSQL omits the value precisely because the statement did not modify it — but a\nlater `UPDATE` to that column can attach a newer value to this event, and a later\n`DELETE` leaves the columns absent. Holes in the `before` image are never filled.\n\nDefault: `false`.",
+          "description": "Re-read unchanged TOASTed values from the source instead of reporting them absent.\n\nPostgreSQL omits an unchanged out-of-line value from the WAL, so an `UPDATE` that does\nnot touch such a column emits an event without it and names it in\n[`Event::unavailable_columns`](crate::Event::unavailable_columns). With this set, the\nconnector reads the missing values back by row key and fills them in, removing them\nfrom that list. Recovered values use the same projection as the snapshot path, so they\nmatch what the WAL would have carried.\n\n**Cost:** one extra `SELECT` per event that has holes, on the ordinary SQL connection.\n\n**Limits:** the value is read *now*, not at the event's LSN. The window is narrow —\nPostgreSQL omits the value precisely because the statement did not modify it — but a\nlater `UPDATE` to that column can attach a newer value to this event, and a later\n`DELETE` leaves the columns absent. They also stay absent when the server does not show\nthe event's own transaction to a new read yet, as while its commit waits for a\nsynchronous standby; an older value is never attached. Holes in the `before` image are\nnever filled.\n\nDefault: `false`.",
           "type": "boolean"
         },
         "slot_idle_advance_interval_ms": {
-          "description": "Interval in milliseconds between WAL slot idle-advance calls.\n\nWhen no committed events are delivered (e.g., during bursts of rolled-back\ntransactions or when the upstream database is idle), the replication slot's\n`confirmed_flush_lsn` stays pinned and PostgreSQL cannot recycle WAL segments.\nSetting this interval causes the connector to periodically call\n`pg_replication_slot_advance(pg_current_wal_lsn())` when no events have\nbeen observed for the configured duration.\n\n- Set to `0` to disable idle advances (not recommended for long-lived streams).\n- Default: 30 000 ms.",
+          "description": "Interval in milliseconds between WAL slot idle-advance calls.\n\nWhen no committed events are delivered (e.g., during bursts of rolled-back\ntransactions or when the upstream database is idle), the replication slot's\n`confirmed_flush_lsn` stays pinned and PostgreSQL cannot recycle WAL segments.\nAfter this long without one the connector confirms how far the server has read, and\nnever past a change that has not been delivered.\n\n- Set to `0` to disable idle advances (not recommended for long-lived streams).\n- Default: 30 000 ms.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -4632,21 +4552,6 @@
             "file"
           ],
           "type": "object"
-        }
-      ]
-    },
-    "ServerFlavor": {
-      "description": "Identifies the server dialect for a MySQL-protocol connection.\n\nBoth MySQL and MariaDB use the same binlog wire protocol and `mysql_async`\ndriver. The flavor affects `source_type()` (and therefore checkpoint file\nnames), log labels, positioning and binary log status queries.",
-      "oneOf": [
-        {
-          "const": "mysql",
-          "description": "Oracle MySQL. GTIDs are `uuid:interval`.",
-          "type": "string"
-        },
-        {
-          "const": "maria_db",
-          "description": "MariaDB. GTIDs are `domain-server-sequence` and are **not** interchangeable with\nMySQL's format; the flavor also selects the checkpoint file namespace.",
-          "type": "string"
         }
       ]
     },
@@ -5456,11 +5361,11 @@
               "type": "boolean"
             },
             "reselect_unavailable_columns": {
-              "description": "Re-read unchanged TOASTed values from the source instead of reporting them absent.\n\nPostgreSQL omits an unchanged out-of-line value from the WAL, so an `UPDATE` that does\nnot touch such a column emits an event without it and names it in\n[`Event::unavailable_columns`](crate::Event::unavailable_columns). With this set, the\nconnector reads the missing values back by row key and fills them in, removing them\nfrom that list. Recovered values use the same projection as the snapshot path, so they\nmatch what the WAL would have carried.\n\n**Cost:** one extra `SELECT` per event that has holes, on the ordinary SQL connection.\n\n**Limits:** the value is read *now*, not at the event's LSN. The window is narrow —\nPostgreSQL omits the value precisely because the statement did not modify it — but a\nlater `UPDATE` to that column can attach a newer value to this event, and a later\n`DELETE` leaves the columns absent. Holes in the `before` image are never filled.\n\nDefault: `false`.",
+              "description": "Re-read unchanged TOASTed values from the source instead of reporting them absent.\n\nPostgreSQL omits an unchanged out-of-line value from the WAL, so an `UPDATE` that does\nnot touch such a column emits an event without it and names it in\n[`Event::unavailable_columns`](crate::Event::unavailable_columns). With this set, the\nconnector reads the missing values back by row key and fills them in, removing them\nfrom that list. Recovered values use the same projection as the snapshot path, so they\nmatch what the WAL would have carried.\n\n**Cost:** one extra `SELECT` per event that has holes, on the ordinary SQL connection.\n\n**Limits:** the value is read *now*, not at the event's LSN. The window is narrow —\nPostgreSQL omits the value precisely because the statement did not modify it — but a\nlater `UPDATE` to that column can attach a newer value to this event, and a later\n`DELETE` leaves the columns absent. They also stay absent when the server does not show\nthe event's own transaction to a new read yet, as while its commit waits for a\nsynchronous standby; an older value is never attached. Holes in the `before` image are\nnever filled.\n\nDefault: `false`.",
               "type": "boolean"
             },
             "slot_idle_advance_interval_ms": {
-              "description": "Interval in milliseconds between WAL slot idle-advance calls.\n\nWhen no committed events are delivered (e.g., during bursts of rolled-back\ntransactions or when the upstream database is idle), the replication slot's\n`confirmed_flush_lsn` stays pinned and PostgreSQL cannot recycle WAL segments.\nSetting this interval causes the connector to periodically call\n`pg_replication_slot_advance(pg_current_wal_lsn())` when no events have\nbeen observed for the configured duration.\n\n- Set to `0` to disable idle advances (not recommended for long-lived streams).\n- Default: 30 000 ms.",
+              "description": "Interval in milliseconds between WAL slot idle-advance calls.\n\nWhen no committed events are delivered (e.g., during bursts of rolled-back\ntransactions or when the upstream database is idle), the replication slot's\n`confirmed_flush_lsn` stays pinned and PostgreSQL cannot recycle WAL segments.\nAfter this long without one the connector confirms how far the server has read, and\nnever past a change that has not been delivered.\n\n- Set to `0` to disable idle advances (not recommended for long-lived streams).\n- Default: 30 000 ms.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -5612,14 +5517,6 @@
               "description": "When `true` (default), cdc-server validates at startup that the\nconfigured source database is a primary/writable node.\n\nSet to `false` only when you have explicitly validated replica-safety\nfor your deployment topology.",
               "type": "boolean"
             },
-            "server_flavor": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/ServerFlavor"
-                }
-              ],
-              "description": "Identifies the server dialect (MySQL or MariaDB).\n\nDefaults to `ServerFlavor::Mysql`. Set to `ServerFlavor::MariaDb` when\nconnecting to a MariaDB server so that `source_type()` returns `\"mariadb\"`\nand checkpoints use a separate `checkpoint_mariadb.json` file."
-            },
             "server_id": {
               "description": "Replication server id, unique across every replica of this server.\n\nDefaults to `0`, which the server rejects — deliberately, as a tripwire. Two\nconnectors sharing an id silently steal each other's binlog stream.",
               "format": "uint32",
@@ -5737,14 +5634,6 @@
             "require_primary": {
               "description": "When `true` (default), cdc-server validates at startup that the\nconfigured source database is a primary/writable node.\n\nSet to `false` only when you have explicitly validated replica-safety\nfor your deployment topology.",
               "type": "boolean"
-            },
-            "server_flavor": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/ServerFlavor"
-                }
-              ],
-              "description": "Identifies the server dialect (MySQL or MariaDB).\n\nDefaults to `ServerFlavor::Mysql`. Set to `ServerFlavor::MariaDb` when\nconnecting to a MariaDB server so that `source_type()` returns `\"mariadb\"`\nand checkpoints use a separate `checkpoint_mariadb.json` file."
             },
             "server_id": {
               "description": "Replication server id, unique across every replica of this server.\n\nDefaults to `0`, which the server rejects — deliberately, as a tripwire. Two\nconnectors sharing an id silently steal each other's binlog stream.",
@@ -5988,11 +5877,11 @@
                   "type": "boolean"
                 },
                 "reselect_unavailable_columns": {
-                  "description": "Re-read unchanged TOASTed values from the source instead of reporting them absent.\n\nPostgreSQL omits an unchanged out-of-line value from the WAL, so an `UPDATE` that does\nnot touch such a column emits an event without it and names it in\n[`Event::unavailable_columns`](crate::Event::unavailable_columns). With this set, the\nconnector reads the missing values back by row key and fills them in, removing them\nfrom that list. Recovered values use the same projection as the snapshot path, so they\nmatch what the WAL would have carried.\n\n**Cost:** one extra `SELECT` per event that has holes, on the ordinary SQL connection.\n\n**Limits:** the value is read *now*, not at the event's LSN. The window is narrow —\nPostgreSQL omits the value precisely because the statement did not modify it — but a\nlater `UPDATE` to that column can attach a newer value to this event, and a later\n`DELETE` leaves the columns absent. Holes in the `before` image are never filled.\n\nDefault: `false`.",
+                  "description": "Re-read unchanged TOASTed values from the source instead of reporting them absent.\n\nPostgreSQL omits an unchanged out-of-line value from the WAL, so an `UPDATE` that does\nnot touch such a column emits an event without it and names it in\n[`Event::unavailable_columns`](crate::Event::unavailable_columns). With this set, the\nconnector reads the missing values back by row key and fills them in, removing them\nfrom that list. Recovered values use the same projection as the snapshot path, so they\nmatch what the WAL would have carried.\n\n**Cost:** one extra `SELECT` per event that has holes, on the ordinary SQL connection.\n\n**Limits:** the value is read *now*, not at the event's LSN. The window is narrow —\nPostgreSQL omits the value precisely because the statement did not modify it — but a\nlater `UPDATE` to that column can attach a newer value to this event, and a later\n`DELETE` leaves the columns absent. They also stay absent when the server does not show\nthe event's own transaction to a new read yet, as while its commit waits for a\nsynchronous standby; an older value is never attached. Holes in the `before` image are\nnever filled.\n\nDefault: `false`.",
                   "type": "boolean"
                 },
                 "slot_idle_advance_interval_ms": {
-                  "description": "Interval in milliseconds between WAL slot idle-advance calls.\n\nWhen no committed events are delivered (e.g., during bursts of rolled-back\ntransactions or when the upstream database is idle), the replication slot's\n`confirmed_flush_lsn` stays pinned and PostgreSQL cannot recycle WAL segments.\nSetting this interval causes the connector to periodically call\n`pg_replication_slot_advance(pg_current_wal_lsn())` when no events have\nbeen observed for the configured duration.\n\n- Set to `0` to disable idle advances (not recommended for long-lived streams).\n- Default: 30 000 ms.",
+                  "description": "Interval in milliseconds between WAL slot idle-advance calls.\n\nWhen no committed events are delivered (e.g., during bursts of rolled-back\ntransactions or when the upstream database is idle), the replication slot's\n`confirmed_flush_lsn` stays pinned and PostgreSQL cannot recycle WAL segments.\nAfter this long without one the connector confirms how far the server has read, and\nnever past a change that has not been delivered.\n\n- Set to `0` to disable idle advances (not recommended for long-lived streams).\n- Default: 30 000 ms.",
                   "format": "uint64",
                   "minimum": 0,
                   "type": "integer"
@@ -6164,14 +6053,6 @@
                   "description": "When `true` (default), cdc-server validates at startup that the\nconfigured source database is a primary/writable node.\n\nSet to `false` only when you have explicitly validated replica-safety\nfor your deployment topology.",
                   "type": "boolean"
                 },
-                "server_flavor": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/definitions/ServerFlavor"
-                    }
-                  ],
-                  "description": "Identifies the server dialect (MySQL or MariaDB).\n\nDefaults to `ServerFlavor::Mysql`. Set to `ServerFlavor::MariaDb` when\nconnecting to a MariaDB server so that `source_type()` returns `\"mariadb\"`\nand checkpoints use a separate `checkpoint_mariadb.json` file."
-                },
                 "server_id": {
                   "description": "Replication server id, unique across every replica of this server.\n\nDefaults to `0`, which the server rejects — deliberately, as a tripwire. Two\nconnectors sharing an id silently steal each other's binlog stream.",
                   "format": "uint32",
@@ -6309,14 +6190,6 @@
                 "require_primary": {
                   "description": "When `true` (default), cdc-server validates at startup that the\nconfigured source database is a primary/writable node.\n\nSet to `false` only when you have explicitly validated replica-safety\nfor your deployment topology.",
                   "type": "boolean"
-                },
-                "server_flavor": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/definitions/ServerFlavor"
-                    }
-                  ],
-                  "description": "Identifies the server dialect (MySQL or MariaDB).\n\nDefaults to `ServerFlavor::Mysql`. Set to `ServerFlavor::MariaDb` when\nconnecting to a MariaDB server so that `source_type()` returns `\"mariadb\"`\nand checkpoints use a separate `checkpoint_mariadb.json` file."
                 },
                 "server_id": {
                   "description": "Replication server id, unique across every replica of this server.\n\nDefaults to `0`, which the server rejects — deliberately, as a tripwire. Two\nconnectors sharing an id silently steal each other's binlog stream.",
@@ -7290,7 +7163,7 @@
     },
     "api_version": {
       "const": "v1",
-      "description": "Must be `\"v1\"`.  Legacy configs with `api_version = \"v1alpha1\"` are\nautomatically accepted by the migration layer in `config/migrations.rs`.",
+      "description": "Must be `\"v1\"`.",
       "type": "string"
     },
     "delivery_contract": {

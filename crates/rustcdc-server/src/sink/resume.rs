@@ -390,8 +390,9 @@ mod tests {
     fn a_position_from_a_newer_checkpoint_is_refused() {
         let mut resume = Resume::default();
         let mut sender = sender(4, 0);
-        resume.arm(&sender, Some(at_two()));
-        assert_eq!(resume.admit(&mut sender, &change(3)), Err(at_two()));
+        let ahead = at_two();
+        resume.arm(&sender, Some(ahead.clone()));
+        assert_eq!(resume.admit(&mut sender, &change(3)), Err(ahead));
     }
 
     /// A row sent after a snapshot row keeps the last change's order, so a restart still knows

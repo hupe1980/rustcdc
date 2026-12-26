@@ -1725,10 +1725,9 @@ audit_log_file        = "/var/log/rustcdc/audit.jsonl"
 audit_signing_key     = { file = "/run/secrets/rustcdc-audit-signing-key" }
 
 [admin.tls]
-cert_file           = "/etc/rustcdc/tls/server.pem"
-key_file            = "/etc/rustcdc/tls/server-key.pem"
-require_client_cert = true                       # mTLS
-client_ca_file      = "/etc/rustcdc/tls/ca.pem"
+cert_file      = "/etc/rustcdc/tls/server.pem"
+key_file       = "/etc/rustcdc/tls/server-key.pem"
+client_ca_file = "/etc/rustcdc/tls/ca.pem"   # only for mTLS: every client needs a certificate
 ```
 
 | Field | Default | Description |
@@ -1736,33 +1735,19 @@ client_ca_file      = "/etc/rustcdc/tls/ca.pem"
 | `enabled` | `true` | Serve the admin API |
 | `bind` | `"127.0.0.1:8080"` | Listen address |
 | `timeout_ms` | `5000` | Admin request timeout |
-| `read_token` / `write_token` | none | Bearer tokens, secret references |
+| `read_token` / `write_token` | none | Bearer tokens, secret references. Each opens its own scope only, and a scope without a token is closed. Read once at startup: [change one with a restart](@/docs/operations.md#token-rotation) |
 | `probe_auth_mode` | `"require_read_token"` | `allow_unauthenticated_loopback` opens `/readyz` on a loopback bind |
-| `token_manifest_file` | none | Signed token manifest that replaces both tokens, for rotation and expiry per token. It needs at least one write-scope token |
-| `token_manifest_trusted_public_keys_hex` | `[]` | Ed25519 keys that may sign the manifest |
-| `token_manifest_refresh_ms` | `5000` | Interval between manifest reloads |
-| `token_manifest_max_staleness_ms` | required with a manifest | Oldest accepted manifest |
-| `notification_log_file` | none | Durable notification log. Signalling with a write token needs this or `[admin.notification_kafka]` |
+| `tls.client_ca_file` | none | Turns on mTLS: a client without a certificate from this CA is refused, on every endpoint including the probes |
+| `notification_log_file` | none | Signal notifications as JSONL |
 | `audit_log_file` | none | Audit trail as JSONL |
 | `audit_signing_key` | none | 64 hex characters. Without it, audit exports are unsigned |
 | `audit_ip_pseudonymise` | `true` | Pseudonymise client addresses in the audit trail |
 | `audit_ip_salt` | random per start | 32 hex characters. Set it to correlate addresses across restarts |
-| `metrics_rate_limit_rps` / `metrics_rate_limit_burst` | `20` / `40` | Limit for `/metrics` |
-| `readyz_rate_limit_rps` / `readyz_rate_limit_burst` | `20` / `40` | Limit for `/readyz` |
-| `status_rate_limit_rps` / `status_rate_limit_burst` | `20` / `40` | Shared limit for the other read endpoints |
+| `rate_limit_rps` / `rate_limit_burst` | `20` / `40` | Requests per second and burst. Counted separately for `/metrics`, for `/readyz` and for the other read endpoints together |
 | `trusted_proxy_ips` | `[]` | Proxies whose `X-Forwarded-For` is believed |
 | `ui.enabled` | `true` | Serve the [operator console](@/docs/console.md) at `/ui`. Its requests need the tokens |
 
-The parent directories of the log and signal files must exist.
-
-A token manifest replaces the two tokens:
-
-```toml
-[admin]
-token_manifest_file                    = "/etc/rustcdc/tokens.json"
-token_manifest_trusted_public_keys_hex = ["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"]
-token_manifest_max_staleness_ms        = 120000
-```
+The parent directories of the log files must exist.
 
 Notifications can go to a Kafka topic:
 
@@ -1775,8 +1760,8 @@ topic   = "cdc.notifications"
 Its other keys are `client_id` (`"rustcdc-server-admin-notifications"`), `ack_timeout_ms` (`1000`),
 `retry_backoff_ms` (`100`), `retry_max_attempts` (`5`), `compression` and `security`.
 
-> **A non-loopback `bind` requires** both tokens or a token manifest, `[admin.tls]`, a notification
-> channel, and `probe_auth_mode = "require_read_token"`. Anything less fails the load.
+> **A non-loopback `bind` requires** both tokens, `[admin.tls]` and
+> `probe_auth_mode = "require_read_token"`. Anything less fails the load.
 
 **Rate limits** are per client address and checked before authentication, so a `429` says nothing
 about the credentials. `burst` must be at least `rps`. `/healthz`, `/livez` and `/signals` are not
@@ -1800,8 +1785,7 @@ ignored.
 | `GET` | `/config` | read | The effective configuration, credentials redacted |
 | `POST` | `/signals` | write | Send a [control-plane signal](#control-plane-signals) |
 | `GET` | `/notifications` | read | Recent signal notifications |
-| `GET` | `/notifications/cloudevents` | read | The same as CloudEvents 1.0 |
-| `GET` | `/notifications/stream` | read | The same as a server-sent event stream |
+| `GET` | `/notifications/stream` | read | The same as CloudEvents 1.0, on a server-sent event stream |
 | `GET` | `/schemas/{id}` | read | A row shape delivered since this process started; 404 when unknown |
 | `GET` | `/lineage` | read | The last OpenLineage event and every flow; `{"enabled": false}` without [`[lineage]`](#8b-lineage-lineage) |
 | `GET` | `/openapi.json` | none | OpenAPI 3.1 description |
@@ -1860,7 +1844,17 @@ Unknown fields are rejected. A payload is limited to 1 MiB, and `signal_id` and 
 256 bytes. Notifications shorten detail beyond 4 KiB and mark it `truncated`.
 
 The `POST` answers `STARTED`; the outcome arrives on the audit trail and the notification stream,
-after up to `runtime.max_poll_wait_ms`.
+after up to `runtime.max_poll_wait_ms`. The states are:
+
+| State | Meaning |
+|---|---|
+| `STARTED`, `IN_PROGRESS` | Accepted, not finished |
+| `COMPLETED`, `PAUSED`, `RESUMED`, `STOPPED` | Done. Sending the same `signal_id` again does nothing |
+| `ABORTED` | Not done; the detail says why. The same `signal_id` can try again |
+
+A pipeline that is blocked and does not apply the signal within 25 seconds ends it as `ABORTED`;
+it is not applied later. With 128 signals waiting, the `POST` answers `503` with `Retry-After` and
+records nothing.
 
 #### On-demand snapshots (`execute_snapshot`)
 
@@ -1874,13 +1868,19 @@ and on a replica.
 | Table in progress | Nothing changes, so a retry is safe |
 | Table complete | Read again from the start |
 
-One unknown table fails the whole request before anything changes. An accepted request is durable
-from the next checkpoint. To check beforehand whether requests are possible:
+One unknown table fails the whole request before anything changes.
+
+*Limit:* `COMPLETED` means that the running pipeline took the tables. They are stored with the next
+checkpoint, so a process that crashes before it loses the request, whether it came over HTTP or from
+Kafka. After a crash, look for the tables in `/status` and send the signal again under a new
+`signal_id` if they are missing.
+
+To check beforehand whether requests are possible:
 
 ```bash
 curl -s -H "Authorization: Bearer $RUSTCDC_ADMIN_READ_TOKEN" \
   http://localhost:8080/status | jq .slo.snapshot_requests
-# { "available": true, "accepted_total": 3, "refused_total": 0, "tables_enqueued_total": 7 }
+# { "available": true, "refused_total": 0, "tables_enqueued_total": 7 }
 ```
 
 `rustcdc_snapshot_requests_available` is the same as a gauge. `RUSTCDCSnapshotRequestsRefused`
@@ -1910,15 +1910,11 @@ no snapshot is in flight:
 | `rustcdc_incremental_snapshot_tables_remaining` / `…_rows_emitted` | Progress |
 | `rustcdc_incremental_snapshot_table_rows_emitted{table}` / `…_table_complete{table}` / `…_table_filtered{table}` | Per table |
 
-### Signal ingress channels
+### Signals from a Kafka topic
 
-Signals can also come from a file or a Kafka topic, with the same payload and validation as
-`POST /signals`:
+One signal per record, with the same payload and validation as `POST /signals`:
 
 ```toml
-[admin]
-signal_ingress_file = "/var/lib/rustcdc/signals.jsonl"   # one signal per line
-
 [admin.signal_ingress_kafka]
 brokers  = "kafka:9092"
 topic    = "cdc.signals"
@@ -1933,17 +1929,23 @@ username  = "rustcdc-signals"
 password  = { env = "SIGNALS_KAFKA_PASSWORD" }
 ```
 
-| Channel | On startup | A signal sent while the server is down |
-|---|---|---|
-| `signal_ingress_file` | Starts at the **end of the file** | Not processed |
-| `signal_ingress_kafka` | Continues at the committed group offset; a new group starts at the end | Processed, unless the group's offsets have expired |
+Anyone who can write to the topic can control the pipeline, so restrict it with an ACL.
 
-The Kafka channel commits an offset after its action ends and records the last 10,000 processed
-records in the state directory, so a redelivered record does not run twice. Its `client_id`
-defaults to `"rustcdc-server-admin-signal-ingress"` and `poll_timeout_ms` to `500`.
+- A new consumer group starts at the end of the topic. From then on, signals sent while the server
+  is down run after the restart, unless the group's offsets have expired.
+- An offset is committed after its signal has an outcome. A shutdown that interrupts a signal leaves
+  it on the topic for the next start. The outcome can be `ABORTED`, and such a record is not
+  retried: send it again.
+- When the signal queue is full, reading pauses until there is room.
+- A record that is not a usable signal is skipped, logged and counted under
+  `.slo.signal_ingress.rejections_total` in `/status`.
+- The last 10,000 settled records are listed in the state directory, so a redelivered record does
+  not run twice.
 
-*Limit:* a repeated `signal_id` is recognised only among the last 512 signals of the running
-process.
+`client_id` defaults to `"rustcdc-server-admin-signal-ingress"` and `poll_timeout_ms` to `500`.
+
+*Limit:* a repeated `signal_id` is recognised only while its outcome is among the last 512 audit
+entries of the running process.
 
 ## 8. Observability (`[observability]`)
 
@@ -2003,10 +2005,12 @@ api_key = { env = "OPENLINEAGE_API_KEY" }
 
 | Variable | Flag | Description |
 |---|---|---|
-| `RUSTCDC_LOG_LEVEL` | `--log-level` | `trace` \| `debug` \| `info` \| `warn` \| `error` |
+| `RUSTCDC_LOG_LEVEL` | `--log-level` | `trace` \| `debug` \| `info` \| `warn` \| `error` \| `off`, or per module: `info,rustcdc::source=debug` |
 | `RUSTCDC_LOG_FORMAT` | `--log-format` | `text` \| `json` |
 | `RUSTCDC_STATE_DIR` | `--state-dir` | State directory override (`run`, `inspect-checkpoint`) |
 | `RUSTCDC_ADMIN_URL` | `--admin-url` | Admin API URL for `rustcdc status` and `rustcdc snapshot` |
+| `RUSTCDC_ADMIN_READ_TOKEN` | `--admin-read-token-file` | The token `rustcdc status` sends |
+| `RUSTCDC_ADMIN_WRITE_TOKEN` | `--admin-write-token-file` | The token `rustcdc snapshot` sends |
 
 ### Secrets are references
 
@@ -2033,5 +2037,7 @@ Text settings take the variable's text exactly, so `RUSTCDC_SOURCE__PASSWORD=012
 Other settings are parsed: `6543`, `true`, `[public.orders, public.items]`. An array of tables such
 as `[[sinks]]` has no overlay form.
 
-*Limit:* a misspelled overlay variable is ignored without an error. Prefer the config file for
-anything you want validated.
+A `RUSTCDC_` variable that names no setting is an error, because `RUSTCDC_SINK_TYPE`, with one
+underscore too few, would otherwise change nothing. Three kinds are exempt: the variables in the table
+above and the two admin tokens, any variable the file itself reads with `{ env = "…" }`, and those
+Kubernetes adds for a Service named `rustcdc`, such as `RUSTCDC_SERVICE_HOST`.

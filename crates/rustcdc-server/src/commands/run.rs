@@ -861,7 +861,6 @@ dir = "{}"
             0,
             0,
             0,
-            0,
         );
 
         assert!(metrics.contains(

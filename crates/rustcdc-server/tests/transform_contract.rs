@@ -1,7 +1,7 @@
 //! What a configured transform rule does to real events, driven from TOML through
 //! `TransformPipeline` as `rustcdc run` drives it.
 
-use rustcdc::core::{BeforeImage, Event, Operation, RowWrite, SourceMetadata};
+use rustcdc::core::{BeforeImage, Event, Operation, SourceMetadata};
 use rustcdc_server::config::schema::{PipelineConfig, TransformRuntimeConfig};
 use rustcdc_server::pipeline::transform::TransformPipeline;
 use serde_json::{Value, json};

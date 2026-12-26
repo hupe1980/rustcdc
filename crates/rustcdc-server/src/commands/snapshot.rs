@@ -1,8 +1,6 @@
 //! `rustcdc snapshot` — backfill tables on a running instance.
 //!
-//! The runtime capability is otherwise reachable only by hand-writing a `POST /signals`
-//! body, and this is the only command that presents the write token — `status` is the
-//! only other one that talks to the admin API, and it only reads.
+//! Sends the `execute_snapshot` signal to `POST /signals`, with the write token.
 //!
 //! It deliberately does **not** wait for the snapshot to finish. The signal is
 //! asynchronous by design — the pipeline answers `STARTED`, services the request between

@@ -970,10 +970,14 @@ fn apply_action(mut event: Event, action: &TransformActionConfig) -> Result<Even
             reshape(&mut event, field, |mut row, document, withheld| {
                 for (key, value) in document {
                     let column = format!("{prefix}{key}");
+                    // The document repeats the column: nothing is lost.
+                    if row.get(&column) == Some(&value) {
+                        continue;
+                    }
                     if row.contains_key(&column) || withheld.contains(&column) {
                         return Err(Error::TransformError(format!(
                             "flatten: '{field}' holds a field that becomes column '{column}', \
-                             which the row already has. Set another prefix on the flatten action \
+                             which the row already has with another value. Set another prefix on the flatten action \
                              so that the two differ"
                         )));
                     }
@@ -1657,6 +1661,7 @@ mod tests {
             .build();
         let error = apply_rules(event, &rules)
             .expect_err("the key must not be replaced")
+            .root_cause()
             .to_string();
         assert!(
             error.contains("'id'") && error.contains("prefix"),
@@ -1897,12 +1902,15 @@ mod tests {
         let event = apply_one_action(
             TransformActionConfig::Flatten {
                 field: "inner".to_string(),
-                prefix: None,
+                prefix: Some("inner_".to_string()),
             },
             shaped_nested_event(),
         )
         .await;
-        assert_eq!(event.after, Some(json!({"id": 7, "inner": 5})));
+        assert_eq!(
+            event.after,
+            Some(json!({"id": 1, "inner_id": 7, "inner_inner": 5}))
+        );
         assert!(event.shape.is_none());
     }
 

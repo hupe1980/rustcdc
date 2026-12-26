@@ -475,10 +475,6 @@ mod tests {
             include_str!("config/registry.rs"),
             include_str!("config/dlq.rs"),
             include_str!("config/pipeline.rs"),
-            // The signed token manifest is serialised JSON too, and `public_key_hex` /
-            // `signature_hex` live only here — the first version of this guard looked at
-            // `src/config/**` alone and reported them as stale.
-            include_str!("token_manifest_policy.rs"),
         ];
 
         for exception in NON_SECRET_KEY_NAME_EXCEPTIONS {

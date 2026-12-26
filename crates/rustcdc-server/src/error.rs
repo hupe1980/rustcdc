@@ -180,8 +180,14 @@ impl From<AppError> for rustcdc::core::Error {
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("no configuration file found; provide one via --config-file")]
+    #[error(
+        "no configuration file: there is no cdc.toml in this directory. Name one with \
+         --config-file, or write one with `rustcdc init`"
+    )]
     NoConfigFile,
+
+    #[error("configuration file {} does not exist", .0.display())]
+    FileNotFound(std::path::PathBuf),
 
     #[error("failed to load configuration: {0}")]
     Load(Box<figment::Error>),

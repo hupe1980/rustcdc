@@ -219,8 +219,9 @@ A `[[pipeline.transforms]]` rule has an optional `when` condition and one or mor
 `unwrap` and `flatten` read a JSON object or the text of one, which is how connectors deliver a
 `json`/`jsonb` column. They rewrite `after`, and a full `before` image that has the field. On an
 insert, update or snapshot row, a missing field or one that is not an object is a transform error.
-So is a `flatten` whose document has a key that is already a column of the row: set another `prefix`.
-Numbers in a document keep every digit.
+So is a `flatten` whose document has a key that is already a column of the row with another value:
+set another `prefix`. A number that 64 bits or a double cannot hold becomes a column of text, as a
+`NUMERIC` column is.
 
 **Events without a row.** A delete or truncate has no `after`, so `metadata_projection` and
 `key_shaping` leave it unchanged, and so do `unwrap` and `flatten` when the field is not there: a

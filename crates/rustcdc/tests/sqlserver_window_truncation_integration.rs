@@ -83,11 +83,7 @@ async fn run() -> rustcdc::Result<()> {
     }
 
     let container =
-        match sqlserver_testkit::start_sqlserver_container(sqlserver_testkit::full_tag()).await {
-            Ok(container) => container,
-            Err(ref error) if sqlserver_testkit::is_skip_error(error) => return Ok(()),
-            Err(error) => return Err(error),
-        };
+        sqlserver_testkit::start_sqlserver_container(sqlserver_testkit::full_tag()).await?;
     let (host, port) = sqlserver_testkit::host_and_port(&container).await?;
 
     let mut admin = sqlserver_testkit::connect_admin_with_retry(

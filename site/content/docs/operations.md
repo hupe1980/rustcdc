@@ -15,10 +15,12 @@ with `strategy: Recreate`. For incidents, use the [runbook](@/docs/runbook.md).
 rustcdc [OPTIONS] <COMMAND>
 
   -V, --version                  Print the version and exit
-  -c, --config-file <FILE>       Path to the TOML config file
-      --log-level <LEVEL>        trace | debug | info | warn | error [env: RUSTCDC_LOG_LEVEL]
+  -c, --config-file <FILE>       Path to the TOML config file (default: ./cdc.toml)
+      --log-level <LEVEL>        trace | debug | info | warn | error | off [env: RUSTCDC_LOG_LEVEL]
       --log-format <FORMAT>      text | json (default: text) [env: RUSTCDC_LOG_FORMAT]
 ```
+
+Logs go to stderr. An unknown log level or format is an error.
 
 | Command | What it does |
 |---|---|
@@ -48,7 +50,7 @@ WebAssembly module.
 |---|---|---|
 | `--output <FILE>` | `cdc.toml` | Config path |
 | `--profile <PROFILE>` | `dev` | `dev` or `prod` |
-| `--state-dir <DIR>` | `/var/lib/cdc/state` | State directory in the generated config |
+| `--state-dir <DIR>` | `./state` | State directory in the generated config |
 | `--admin-bind <ADDR>` | `127.0.0.1:8080` | Admin address in the generated config |
 | `--offline` | | Also writes `rustcdc.schema.json` beside the config, for editors without network access |
 | `--force` | | Overwrites an existing config |
@@ -654,14 +656,13 @@ each restart. A key or salt that is missing or malformed fails the start.
 ```toml
 [admin]
 bind = "127.0.0.1:8080"          # any other address requires tokens and TLS
-metrics_rate_limit_rps   = 10    # default 20
-metrics_rate_limit_burst = 20    # default 40
+rate_limit_rps   = 10            # default 20
+rate_limit_burst = 20            # default 40
 
 [admin.tls]
-cert_file = "/etc/rustcdc/tls/server.pem"
-key_file  = "/etc/rustcdc/tls/server-key.pem"
-client_ca_file      = "/etc/rustcdc/tls/ca.pem"   # mTLS
-require_client_cert = true
+cert_file      = "/etc/rustcdc/tls/server.pem"
+key_file       = "/etc/rustcdc/tls/server-key.pem"
+client_ca_file = "/etc/rustcdc/tls/ca.pem"   # mTLS: every client needs a certificate
 ```
 
 Set `trusted_proxy_ips` only when the listener is behind those proxies: it makes the server read
@@ -670,15 +671,14 @@ the client address from `X-Forwarded-For`. See
 
 ### Token rotation
 
-A signed token manifest rotates admin tokens without a restart:
+The admin tokens are read once, at startup, so a new token takes a restart:
 
-```toml
-[admin]
-token_manifest_file                    = "/etc/rustcdc/tokens.json"
-token_manifest_trusted_public_keys_hex = ["<ed25519-pubkey-hex>"]
-token_manifest_refresh_ms              = 30000    # default 5000
-token_manifest_max_staleness_ms        = 120000   # required; older manifests are refused
-```
+1. Store the new token where `admin.read_token` or `admin.write_token` points.
+2. Restart rustcdc. Capture resumes from the checkpoint, and the old token stops working.
+3. Give the new token to the clients: Prometheus, the readiness probe, scripts.
+
+Clients get `401` between steps 2 and 3. A `401` at `/readyz` makes Kubernetes mark the pod as not
+ready but does not restart it, because `/livez` needs no token.
 
 
 ## 11. Kubernetes deployment
@@ -866,7 +866,6 @@ data:
     bind            = "0.0.0.0:8080"
     read_token  = { env = "RUSTCDC_ADMIN_READ_TOKEN" }
     write_token = { env = "RUSTCDC_ADMIN_WRITE_TOKEN" }
-    notification_log_file = "/var/lib/rustcdc/state/admin-notifications.jsonl"
 
     [admin.tls]
     cert_file = "/etc/rustcdc/tls/tls.crt"

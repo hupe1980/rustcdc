@@ -336,7 +336,7 @@ fn event(id: u64) -> Event {
         .primary_key(["id"])
         .build();
     let mut transaction = TransactionMetadata::new(1, 0, None);
-    transaction.log_order = Some(LogOrder::new(SCOPE, [id, 0, 0]));
+    transaction.log_order = Some(LogOrder::new(SCOPE, [id, 0, 0, 0]));
     event.transaction = Some(transaction);
     event
 }
@@ -366,7 +366,7 @@ async fn build_router_at(
 /// `checkpoint`.
 fn token(checkpoint: u64, id: u64) -> String {
     let scope = SCOPE.wrapping_mul(0x0000_0100_0000_01b3);
-    format!("{checkpoint}:{:016x}:3:{scope:016x}.{id:x}.0.0", 1)
+    format!("{checkpoint}:{:016x}:3:{scope:016x}.{id:x}.0.0.0", 1)
 }
 
 /// The checkpoint and the last change `token` names.

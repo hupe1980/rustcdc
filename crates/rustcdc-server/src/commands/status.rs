@@ -59,7 +59,38 @@ pub(super) enum AdminClientError {
         status: reqwest::StatusCode,
         body: String,
     },
+
+    #[error(
+        "{url} answered 401 Unauthorized: {}. Set {} or pass {}, with the value of {} on the server",
+        if *.sent { "it does not accept the token that was sent" } else { "no token was sent" },
+        .token.variable, .token.flag, .token.setting
+    )]
+    Unauthorized {
+        url: String,
+        sent: bool,
+        token: &'static TokenKind,
+    },
 }
+
+/// Where the client reads a token, and which server setting it must match.
+#[derive(Debug)]
+pub(super) struct TokenKind {
+    variable: &'static str,
+    flag: &'static str,
+    setting: &'static str,
+}
+
+const READ_TOKEN: TokenKind = TokenKind {
+    variable: "RUSTCDC_ADMIN_READ_TOKEN",
+    flag: "--admin-read-token-file",
+    setting: "admin.read_token",
+};
+
+const WRITE_TOKEN: TokenKind = TokenKind {
+    variable: "RUSTCDC_ADMIN_WRITE_TOKEN",
+    flag: "--admin-write-token-file",
+    setting: "admin.write_token",
+};
 
 impl From<AdminClientError> for AppError {
     fn from(value: AdminClientError) -> Self {
@@ -94,13 +125,10 @@ impl From<&crate::cli::AdminTlsClientArgs> for AdminTlsClientConfig {
 impl AdminAuthClientConfig {
     pub(super) fn resolve(args: &crate::cli::AdminAuthClientArgs) -> Result<Self, AppError> {
         Ok(Self {
-            read_token: resolve_token(
-                args.admin_read_token_file.as_deref(),
-                "RUSTCDC_ADMIN_READ_TOKEN",
-            )?,
+            read_token: resolve_token(args.admin_read_token_file.as_deref(), READ_TOKEN.variable)?,
             write_token: resolve_token(
                 args.admin_write_token_file.as_deref(),
-                "RUSTCDC_ADMIN_WRITE_TOKEN",
+                WRITE_TOKEN.variable,
             )?,
         })
     }
@@ -118,12 +146,8 @@ pub(super) async fn http_post_json(
 ) -> Result<String, AdminClientError> {
     let client = admin_http_client(std::time::Duration::from_secs(30), tls)?;
 
-    let mut request = client.post(url).json(body);
-    if let Some(token) = &auth.write_token {
-        request = request.bearer_auth(token.expose_secret().map_err(AppError::from)?);
-    }
-
-    send_and_read(request, url).await
+    let request = client.post(url).json(body);
+    send_and_read(request, url, auth.write_token.as_ref(), &WRITE_TOKEN).await
 }
 
 async fn http_get(
@@ -133,18 +157,19 @@ async fn http_get(
 ) -> Result<String, AdminClientError> {
     let client = admin_http_client(std::time::Duration::from_secs(5), tls)?;
 
-    let mut request = client.get(url);
-    if let Some(token) = &auth.read_token {
-        request = request.bearer_auth(token.expose_secret().map_err(AppError::from)?);
-    }
-
-    send_and_read(request, url).await
+    let request = client.get(url);
+    send_and_read(request, url, auth.read_token.as_ref(), &READ_TOKEN).await
 }
 
 async fn send_and_read(
-    request: reqwest::RequestBuilder,
+    mut request: reqwest::RequestBuilder,
     url: &str,
+    token: Option<&SecretString>,
+    kind: &'static TokenKind,
 ) -> Result<String, AdminClientError> {
+    if let Some(token) = token {
+        request = request.bearer_auth(token.expose_secret().map_err(AppError::from)?);
+    }
     let response = request
         .send()
         .await
@@ -162,6 +187,13 @@ async fn send_and_read(
             source: e,
         })?;
 
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(AdminClientError::Unauthorized {
+            url: url.to_string(),
+            sent: token.is_some(),
+            token: kind,
+        });
+    }
     if !status.is_success() {
         return Err(AdminClientError::Status {
             url: url.to_string(),

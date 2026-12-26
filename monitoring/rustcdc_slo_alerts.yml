@@ -46,14 +46,6 @@ groups:
         annotations:
           summary: CDC restart recovery took too long
 
-      - alert: RUSTCDCAdminManifestReloadFailed
-        expr: rustcdc_admin_auth_manifest_reload_ok == 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: CDC admin manifest reload failed
-
       # The process cannot report its own absence: `up` is Prometheus' own view of the
       # scrape. The join limits it to targets that were rustcdc, whatever the job is called.
       - alert: RUSTCDCAdminControlPlaneDown
@@ -65,22 +57,6 @@ groups:
           severity: critical
         annotations:
           summary: "rustcdc at {{ $labels.instance }} no longer answers scrapes"
-
-      - alert: RUSTCDCAdminManifestStaleBlocked
-        expr: rustcdc_admin_auth_manifest_stale_blocked == 1
-        for: 5m
-        labels:
-          severity: critical
-        annotations:
-          summary: CDC admin manifest is stale and blocked
-
-      - alert: RUSTCDCAdminRevokedTokenUseDetected
-        expr: increase(rustcdc_admin_auth_revoked_token_hits_total[5m]) > 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: Revoked token use detected on CDC admin API
 
       - alert: RUSTCDCAdminRateLimited
         expr: increase(rustcdc_admin_rate_limited_metrics_total[5m])

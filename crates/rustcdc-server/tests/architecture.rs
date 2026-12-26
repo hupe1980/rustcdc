@@ -169,7 +169,6 @@ fn supported_api_version_is_v1() {
 }
 
 /// `config/migrations.rs` must not contain cascading multi-hop version chains.
-/// Only v1alpha1 → v1 legacy alias is permitted.
 #[test]
 fn migrations_has_no_v2_or_v3_hop() {
     let src = read_src("src/config/migrations.rs");

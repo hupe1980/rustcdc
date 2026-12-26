@@ -180,6 +180,15 @@ pub(super) enum MysqlBinlogMessage {
     },
 }
 
+impl MysqlBinlogMessage {
+    pub(super) fn is_row(&self) -> bool {
+        matches!(
+            self,
+            Self::WriteRows(_) | Self::UpdateRows(_) | Self::DeleteRows(_)
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

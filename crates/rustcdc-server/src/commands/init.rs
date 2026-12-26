@@ -38,16 +38,10 @@ pub async fn execute(args: InitArgs) -> Result<(), AppError> {
     if let Some(parent) = args.output.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        create_dir(parent)?;
     }
-
-    // The state directory is created here, not left to the first `run`.
-    //
-    // The loader validates that the parent of `admin.notification_log_file` exists, and
-    // the prod template puts that file inside the state directory — so without this the
-    // emitted config fails `validate-config`, which is the very next step this command
-    // tells the operator to run.
-    std::fs::create_dir_all(&args.state_dir)?;
+    // The generated configuration names files inside it, which `validate-config` checks.
+    create_dir(&args.state_dir)?;
 
     let template = render_template(&args);
     if args.offline {
@@ -61,33 +55,55 @@ pub async fn execute(args: InitArgs) -> Result<(), AppError> {
         })?;
         schema.write_all(super::CONFIG_SCHEMA)?;
     }
-    let mut output = if replace {
-        File::create(&args.output)?
+    let output = if replace {
+        File::create(&args.output)
     } else {
-        File::create_new(&args.output)?
+        File::create_new(&args.output)
     };
-    output.write_all(template.as_bytes())?;
+    output
+        .and_then(|mut file| file.write_all(template.as_bytes()))
+        .map_err(|e| AppError::Other(format!("cannot write {}: {e}", args.output.display())))?;
 
-    let (_profile, next_steps) = match &args.profile {
+    let config = args.output.display();
+    let (kind, steps) = match &args.profile {
         InitProfile::Dev => (
-            "dev",
-            "1. set source credentials and local sink choice\n2. switch to --profile prod before deploying outside loopback",
+            "development configuration (plaintext, admin API on loopback without tokens)",
+            "1. In [source.postgres], set the host, user and database; export POSTGRES_PASSWORD.\n\
+             2. Create the publication: CREATE PUBLICATION cdc_pub FOR ALL TABLES;",
         ),
         InitProfile::Prod => (
-            "prod",
-            "1. set source/sink credentials and trusted endpoints\n2. provision admin TLS cert/key + tokens",
+            "production configuration (TLS to the source, mTLS and tokens on the admin API)",
+            "1. In [source.postgres], set the host, user and database; export POSTGRES_PASSWORD.\n   \
+             Create the publication cdc_pub and the replication slot cdc_slot.\n\
+             2. Put the admin certificate, key and client CA where [admin.tls] names them; export\n   \
+             RUSTCDC_ADMIN_READ_TOKEN and RUSTCDC_ADMIN_WRITE_TOKEN. Set [sink].",
         ),
     };
-
+    // `cdc.toml` in the current directory needs no naming.
+    let named = if args.output == std::path::Path::new("cdc.toml") {
+        String::new()
+    } else {
+        format!(" --config-file {config}")
+    };
     println!(
-        "Created secure starter config at {}\n\nNext steps:\n{}\n3. run: rustcdc --config-file {} validate-config\n4. run: rustcdc --config-file {} run",
-        args.output.display(),
-        next_steps,
-        args.output.display(),
-        args.output.display()
+        "Wrote {config}: a {kind}.\n\n\
+         {steps}\n\
+         3. Check it: rustcdc{named} validate-config\n\
+         4. Check the database: rustcdc{named} doctor pipeline\n\
+         5. Start it: rustcdc{named} run"
     );
 
     Ok(())
+}
+
+fn create_dir(path: &std::path::Path) -> Result<(), AppError> {
+    std::fs::create_dir_all(path).map_err(|e| {
+        AppError::Other(format!(
+            "cannot create the directory {}: {e}. Create it with write permission for this user, \
+             or choose another with --state-dir or --output",
+            path.display()
+        ))
+    })
 }
 
 fn render_template(args: &InitArgs) -> String {
@@ -228,17 +244,14 @@ max_delay_ms = 10000
 bind = {admin_bind}
 read_token = {{ env = "RUSTCDC_ADMIN_READ_TOKEN" }}
 write_token = {{ env = "RUSTCDC_ADMIN_WRITE_TOKEN" }}
-# Required whenever write-capable signalling is enabled, and the template used to
-# omit it — so `init --profile prod` produced a config that failed the
-# `validate-config` step this command prints as its own next step. A write signal
-# whose outcome is only visible in the admin process's memory is not an audit trail;
-# swap in `[admin.notification_kafka]` if the durable channel should be a topic.
+# Every step of every signal, as JSON lines. [admin.notification_kafka] writes the same
+# to a topic.
 notification_log_file = {notification_log_file}
 
 [admin.tls]
 cert_file = "/etc/cdc/admin/tls.crt"
 key_file = "/etc/cdc/admin/tls.key"
-require_client_cert = true
+# Clients must present a certificate signed by this CA.
 client_ca_file = "/etc/cdc/admin/clients-ca.crt"
 
 [observability]
@@ -267,7 +280,7 @@ mod tests {
             force: false,
             offline: false,
             profile,
-            state_dir: PathBuf::from("/var/lib/cdc/state"),
+            state_dir: PathBuf::from("/var/lib/rustcdc/state"),
             admin_bind: "127.0.0.1:8080".to_string(),
         }
     }
@@ -289,25 +302,14 @@ mod tests {
         assert!(rendered.contains("[admin.tls]"));
     }
 
-    /// Both starter configs must survive the real loader.
-    ///
-    /// These are the first configuration an operator ever runs, and the printed next step
-    /// is `validate-config` — so a template that does not load turns the very first
-    /// command into an error message. Nothing checked it: the assertions above are all
-    /// substring matches, which pass equally well against a file the loader rejects. It
-    /// found one: the prod template enabled write-capable admin signalling without the
-    /// notification channel the loader requires alongside it.
-    ///
-    /// The prod template's admin TLS paths are rewritten to files that exist, because
-    /// provisioning that certificate is step 2 of the printed next steps — it is the
-    /// operator's to supply, and everything *else* in the template has to be right.
+    /// `validate-config` is the first step `init` prints. The admin TLS files are the operator's
+    /// to supply; the test puts empty ones there.
     #[test]
     fn both_templates_load_through_the_real_loader() {
         for profile in [InitProfile::Dev, InitProfile::Prod] {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut args = args_for(profile);
             args.state_dir = dir.path().join("state");
-            // `execute` creates this; the render-only path here has to as well.
             std::fs::create_dir_all(&args.state_dir).expect("state dir");
 
             let path = dir.path().join("cdc.toml");

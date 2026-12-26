@@ -361,6 +361,6 @@ of the target environment. For transforms and routes, run
 | Credential | How to rotate |
 |---|---|
 | Source password | Update the variable or file, then restart. Capture resumes from the checkpoint |
-| Admin tokens | Restart with the new value, or use a signed [token manifest](@/docs/operations.md#token-rotation), which is reloaded without a restart |
+| Admin tokens | [Restart with the new value](@/docs/operations.md#token-rotation) |
 | `admin.audit_signing_key` | Verify and archive exported audit trails first: the new key does not verify old signatures |
 | `mask_hash` key | Every pseudonym changes, so new values no longer join to old ones. Treat it as a data-model change |

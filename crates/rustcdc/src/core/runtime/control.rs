@@ -53,6 +53,16 @@ enum ControlCommand {
     },
 }
 
+impl ControlCommand {
+    /// Whether the caller dropped its future before the command was applied.
+    fn is_abandoned(&self) -> bool {
+        match self {
+            Self::RequestSnapshot { reply, .. } | Self::StopSnapshot { reply } => reply.is_closed(),
+            Self::SetSnapshotPaused { reply, .. } => reply.is_closed(),
+        }
+    }
+}
+
 /// Live state the runtime publishes for `&self` readers.
 #[derive(Debug, Default)]
 pub(super) struct ControlShared {
@@ -138,7 +148,8 @@ impl ControlEndpoint {
 ///   large `max_poll_wait_ms` on a quiet source makes control operations feel slow.
 /// * If the loop **stops turning**, a command waits indefinitely. Wrap calls in
 ///   [`tokio::time::timeout`] if the caller has an SLO; a timeout firing here is a genuine
-///   signal that the pipeline is stalled, and `admin_snapshot().health` will say why.
+///   signal that the pipeline is stalled, and `admin_snapshot().health` will say why. A
+///   command whose caller stopped waiting is not applied.
 ///
 /// Dropping the runtime resolves outstanding commands with an error rather than hanging.
 #[derive(Clone)]
@@ -266,20 +277,15 @@ impl CdcRuntime {
     /// bounded by the poll interval.
     pub(super) async fn service_control_commands(&mut self) -> Result<()> {
         while let Ok(command) = self.control.receiver.try_recv() {
+            // The caller stopped waiting and has reported a failure; applying the command
+            // now would make that report false.
+            if command.is_abandoned() {
+                continue;
+            }
             match command {
                 ControlCommand::RequestSnapshot { request, reply } => {
                     let result = self.request_incremental_snapshot_filtered(request).await;
-                    // A dropped receiver means the caller gave up (its timeout fired).
-                    // The operation still happened, so this is not an error — but it is
-                    // worth a log, because the caller now has no idea it took effect.
-                    if reply.send(result).is_err() {
-                        tracing::warn!(
-                            target: "rustcdc::core::runtime",
-                            "an incremental-snapshot request was applied after its caller \
-                             stopped waiting; the snapshot is running but the caller was \
-                             not told",
-                        );
-                    }
+                    let _ = reply.send(result);
                 }
                 ControlCommand::SetSnapshotPaused { paused, reply } => {
                     let result = self.set_incremental_snapshot_paused(paused).await;

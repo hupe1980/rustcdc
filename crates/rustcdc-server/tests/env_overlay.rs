@@ -80,3 +80,43 @@ fn an_overlay_value_of_the_wrong_type_is_refused() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("port"));
 }
+
+/// A variable that names no setting is an error, not a setting that silently kept its default.
+#[test]
+fn a_variable_that_names_no_setting_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in [
+        "RUSTCDC_SINK_TYPE",
+        "RUSTCDC_SINK__BROKER",
+        "RUSTCDC_NO_SUCH_THING",
+    ] {
+        let out = validate(dir.path(), &[(name, "x")]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name} was ignored");
+        assert!(stderr.contains(name), "{name}: {stderr}");
+    }
+}
+
+/// Kubernetes adds these to every pod beside a Service named `rustcdc`, and the command line
+/// has variables of its own.
+#[test]
+fn a_variable_made_by_kubernetes_or_read_by_name_is_not_a_setting() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = validate(
+        dir.path(),
+        &[
+            ("RUSTCDC_SERVICE_HOST", "10.0.0.1"),
+            ("RUSTCDC_SERVICE_PORT", "8080"),
+            ("RUSTCDC_SERVICE_PORT_ADMIN", "8080"),
+            ("RUSTCDC_PORT", "tcp://10.0.0.1:8080"),
+            ("RUSTCDC_PORT_8080_TCP", "tcp://10.0.0.1:8080"),
+            ("RUSTCDC_PORT_8080_TCP_ADDR", "10.0.0.1"),
+            ("RUSTCDC_ADMIN_READ_TOKEN", "x"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

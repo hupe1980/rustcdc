@@ -1114,3 +1114,49 @@ async fn a_server_that_falls_silent_ends_the_stream() -> rustcdc::Result<()> {
     }
     Ok(())
 }
+
+/// Each batch costs the pipeline a round trip, so a backlog of small transactions has to fill
+/// it; and a change on its own must not wait for company.
+#[tokio::test]
+async fn a_backlog_arrives_in_large_batches() -> rustcdc::Result<()> {
+    let fast = [
+        "--sync-binlog=0",
+        "--innodb-flush-log-at-trx-commit=0",
+        GTID[0],
+        GTID[1],
+    ];
+    let Some(server) = Server::start(Engine::Mysql, &fast).await? else {
+        return Ok(());
+    };
+    server
+        .run(&[
+            "CREATE TABLE cdc.t (id INT PRIMARY KEY)",
+            "CREATE PROCEDURE fill() BEGIN DECLARE i INT DEFAULT 1; \
+             WHILE i <= 5000 DO INSERT INTO t VALUES (i); SET i = i + 1; END WHILE; END",
+        ])
+        .await?;
+    let mut stream = server.mysql().await?.start_stream(None).await?;
+    server.run(&["CALL fill()"]).await?;
+
+    let started = Instant::now();
+    let mut sizes = Vec::new();
+    while sizes.iter().sum::<usize>() < 5000 {
+        sizes.push(stream.next_events(1_000).await?.len());
+    }
+    eprintln!("rows per poll: {sizes:?} in {:?}", started.elapsed());
+    assert!(sizes.iter().max() > Some(&300), "rows per poll: {sizes:?}");
+
+    let mut waits = Vec::new();
+    for id in 5001..=5020 {
+        server
+            .run(&[&format!("INSERT INTO t VALUES ({id})")])
+            .await?;
+        let committed = Instant::now();
+        assert_eq!(stream.next_events(1_000).await?.len(), 1);
+        waits.push(committed.elapsed());
+    }
+    waits.sort_unstable();
+    eprintln!("a lone change took {waits:?}");
+    assert!(waits[10] < Duration::from_millis(25), "{waits:?}");
+    Ok(())
+}

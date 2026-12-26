@@ -29,7 +29,6 @@ pub(crate) const DOCUMENTED_PATHS: &[&str] = &[
     "/metrics",
     "/signals",
     "/notifications",
-    "/notifications/cloudevents",
     "/notifications/stream",
     "/schemas/{id}",
     "/lineage",
@@ -104,14 +103,13 @@ pub(crate) fn document(version: &str) -> Value {
             },
             "responses": {
                 "Unauthorized": {
-                    "description": "Missing, malformed, expired, revoked or wrong-scope token.",
+                    "description": "No token, or not the one configured for this scope.",
                     "content": { "text/plain": { "schema": { "type": "string" } } }
                 },
                 "RateLimited": {
                     "description": concat!(
-                        "Per-client rate limit exceeded. Applies to `/readyz`, `/status` and ",
-                        "`/metrics`, which are the endpoints an unauthenticated or ",
-                        "read-scoped client can reach most cheaply."
+                        "This client exceeded `admin.rate_limit_rps`. `/readyz` and `/metrics` ",
+                        "each have their own budget; the other read endpoints share one."
                     ),
                     "content": { "text/plain": { "schema": { "type": "string" } } }
                 }
@@ -165,9 +163,10 @@ pub(crate) fn document(version: &str) -> Value {
                         "signal_id": {
                             "type": "string",
                             "description": concat!(
-                                "Idempotency key. Omitted, one is generated — which means a ",
-                                "redelivered payload without an id is a *new* signal, so ",
-                                "supply one if the sender may retry."
+                                "Idempotency key: an id that was used starts nothing new, unless ",
+                                "that signal ended `ABORTED`. Omitted, one is generated, and a ",
+                                "repeated HTTP request is a new signal; a Kafka record is named ",
+                                "by its topic, partition and offset."
                             )
                         },
                         "correlation_id": { "type": "string" },
@@ -200,6 +199,10 @@ pub(crate) fn document(version: &str) -> Value {
                         },
                         "additional_data": {
                             "description": "Opaque JSON echoed into the audit trail and notifications."
+                        },
+                        "traceparent": {
+                            "type": "string",
+                            "description": "W3C trace context, echoed into the notifications. Over HTTP the `traceparent` header does the same."
                         }
                     }
                 },
@@ -221,12 +224,13 @@ pub(crate) fn document(version: &str) -> Value {
                 },
                 "SignalAccepted": {
                     "type": "object",
-                    "required": ["signal_id", "action_type", "state"],
+                    "required": ["signal_id", "correlation_id", "action_type", "current_state", "expected_terminal_state", "idempotent_replay"],
                     "properties": {
+                        "api_version": { "type": "string" },
                         "signal_id": { "type": "string" },
                         "correlation_id": { "type": "string" },
                         "action_type": { "$ref": "#/components/schemas/SignalActionType" },
-                        "state": {
+                        "current_state": {
                             "type": "string",
                             "description": concat!(
                                 "`STARTED` for an asynchronous action. The outcome arrives on ",
@@ -235,7 +239,15 @@ pub(crate) fn document(version: &str) -> Value {
                                 "`/notifications/stream`."
                             )
                         },
-                        "expected_terminal_state": { "type": "string" }
+                        "expected_terminal_state": {
+                            "type": "string",
+                            "enum": ["COMPLETED", "PAUSED", "RESUMED", "STOPPED"],
+                            "description": "The state that reports success; `ABORTED` reports failure."
+                        },
+                        "idempotent_replay": {
+                            "type": "boolean",
+                            "description": "The id was used before; nothing new was started."
+                        }
                     }
                 },
                 "ReplicationSlot": {
@@ -389,8 +401,8 @@ pub(crate) fn document(version: &str) -> Value {
                     "tags": ["health"],
                     "summary": "Readiness — connected to the source and able to deliver.",
                     "description": concat!(
-                        "Authentication depends on `admin.probe_auth_mode`: `open`, ",
-                        "`loopback` (unauthenticated from loopback only) or `token`.\n\n",
+                        "`admin.probe_auth_mode` is `require_read_token` (the default) or ",
+                        "`allow_unauthenticated_loopback`, which needs a loopback `admin.bind`.\n\n",
                         "503 while any stall is in progress, with the body `stalled:<cause>` ",
                         "naming which of `unconfirmed_source_position`, ",
                         "`poll_loop_not_turning` or `consumer_not_acknowledging` fired. ",
@@ -492,7 +504,8 @@ pub(crate) fn document(version: &str) -> Value {
                             "description": "Redacted configuration.",
                             "content": { "application/json": { "schema": { "type": "object" } } }
                         },
-                        "401": { "$ref": "#/components/responses/Unauthorized" }
+                        "401": { "$ref": "#/components/responses/Unauthorized" },
+                        "429": { "$ref": "#/components/responses/RateLimited" }
                     }
                 }
             },
@@ -519,9 +532,7 @@ pub(crate) fn document(version: &str) -> Value {
                         "Asynchronous: the response says the signal was accepted, not that ",
                         "the action completed. Watch `/notifications/stream` for the terminal ",
                         "state.\n\n",
-                        "Unknown fields are rejected with 400 over HTTP and through the file ",
-                        "and Kafka ingress channels alike, so a mistyped key fails rather than ",
-                        "being silently dropped."
+                        "The Kafka signal channel takes the same document."
                     ),
                     "security": [{ "writeToken": [] }],
                     "requestBody": {
@@ -541,11 +552,11 @@ pub(crate) fn document(version: &str) -> Value {
                                 }
                             }
                         },
-                        "400": { "description": "Malformed payload, unknown field, or a filter that could never apply." },
+                        "400": { "description": "Not JSON, or a signal that could do nothing: no tables, an empty message, or a filter that would never apply." },
                         "401": { "$ref": "#/components/responses/Unauthorized" },
-                        "409": { "description": "This signal id and action are already in flight or terminal." },
-                        "413": { "description": "The body exceeds 1 MiB, the limit of every signal channel." },
-                        "503": { "description": "The pipeline cannot service this action — e.g. no incremental snapshot configured." }
+                        "413": { "description": "The body exceeds 1 MiB." },
+                        "422": { "description": "An unknown field or action, or a field of the wrong type." },
+                        "503": { "description": "Too many signals are waiting, or the pipeline is stopping. Nothing was started; `Retry-After` says when to send it again." }
                     }
                 }
             },
@@ -574,21 +585,8 @@ pub(crate) fn document(version: &str) -> Value {
                                 }
                             }
                         },
-                        "401": { "$ref": "#/components/responses/Unauthorized" }
-                    }
-                }
-            },
-            "/notifications/cloudevents": {
-                "get": {
-                    "tags": ["notifications"],
-                    "summary": "The same notifications, as CloudEvents.",
-                    "security": [{ "readToken": [] }],
-                    "responses": {
-                        "200": {
-                            "description": "CloudEvents 1.0 structured-mode envelopes.",
-                            "content": { "application/json": { "schema": { "type": "array", "items": { "type": "object" } } } }
-                        },
-                        "401": { "$ref": "#/components/responses/Unauthorized" }
+                        "401": { "$ref": "#/components/responses/Unauthorized" },
+                        "429": { "$ref": "#/components/responses/RateLimited" }
                     }
                 }
             },
@@ -607,7 +605,8 @@ pub(crate) fn document(version: &str) -> Value {
                             "description": "An SSE stream.",
                             "content": { "text/event-stream": { "schema": { "type": "string" } } }
                         },
-                        "401": { "$ref": "#/components/responses/Unauthorized" }
+                        "401": { "$ref": "#/components/responses/Unauthorized" },
+                        "429": { "$ref": "#/components/responses/RateLimited" }
                     }
                 }
             },
@@ -745,7 +744,8 @@ pub(crate) fn document(version: &str) -> Value {
                         "200": {
                             "description": "OpenAPI 3.1 document.",
                             "content": { "application/json": { "schema": { "type": "object" } } }
-                        }
+                        },
+                        "429": { "$ref": "#/components/responses/RateLimited" }
                     }
                 }
             }

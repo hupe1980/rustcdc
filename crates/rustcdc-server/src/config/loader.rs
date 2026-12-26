@@ -10,7 +10,6 @@ use super::schema::{
 use super::shape::Shape;
 use super::source_profile::validate_source_config;
 use crate::error::ConfigError;
-use crate::token_manifest_policy;
 
 /// Load the configuration from (in ascending priority):
 ///
@@ -21,16 +20,18 @@ use crate::token_manifest_policy;
 ///
 /// The caller applies any CLI overrides on top of the returned `AppConfig`.
 pub fn load(config_path: &Path) -> Result<AppConfig, ConfigError> {
-    load_and_migrate(config_path)
-}
-
-pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
-    let file_only: serde_json::Value = Figment::new()
-        .merge(Toml::file(config_path))
+    // `Toml::file` would search the parent directories, and read nothing at all as an empty
+    // document.
+    if !config_path.is_file() {
+        return Err(ConfigError::FileNotFound(config_path.to_path_buf()));
+    }
+    let file = Figment::new().merge(Toml::file_exact(config_path));
+    let file_only: serde_json::Value = file
+        .clone()
         .extract()
         .map_err(|e| ConfigError::Load(Box::new(e)))?;
 
-    let raw: serde_json::Value = overlay_environment(Figment::new().merge(Toml::file(config_path)))
+    let raw: serde_json::Value = overlay_environment(file, &file_only)?
         .extract()
         .map_err(|e| ConfigError::Load(Box::new(e)))?;
 
@@ -44,8 +45,6 @@ pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
     resolve_secret_references(&mut migrated_raw, &Shape::root(), "", base_dir)?;
 
     reject_uncompiled_source_driver(&migrated_raw)?;
-    reject_removed_delivery_contracts(&migrated_raw)?;
-    reject_relocated_http_dlq(&migrated_raw)?;
 
     // The path names the key; serde's own message names only the value it disliked.
     let source_path = source_key_path(&migrated_raw);
@@ -75,12 +74,7 @@ pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
         reject_literal_secrets(file_migrated, &round_tripped, state_shorthand)?;
     }
 
-    // Typo detection runs against the *file*, never the env-merged document. The
-    // `RUSTCDC_` prefix is a shared namespace: `RUSTCDC_ADMIN_READ_TOKEN` and
-    // `RUSTCDC_LOG_LEVEL` are read by name elsewhere and are not config keys at all,
-    // so diffing the merged document would reject the project's own documented
-    // environment variables. A key an operator exports deliberately is also a much
-    // weaker typo signal than one they wrote into a config file.
+    // The variables were checked one by one, by name, when they were laid over the file.
     if let Some(mut file_raw) = file_migrated {
         // Errors here were already reported by the merged pass above; a file that only
         // parses with the env overlay applied simply skips the check.
@@ -95,23 +89,89 @@ pub fn load_and_migrate(config_path: &Path) -> Result<AppConfig, ConfigError> {
     Ok(config)
 }
 
-fn overlay_environment(file: Figment) -> Figment {
-    Env::prefixed("RUSTCDC_")
-        .iter()
-        .fold(file, |figment, (key, text)| {
-            // RUSTCDC_SOURCE__POSTGRES__HOST  →  source.postgres.host
-            let path = key.as_str().to_lowercase().replace("__", ".");
-            // Parsed, an all-digit password is a number and `[a]` a list.
-            let value = if Shape::at(&path).takes_text() {
-                figment::value::Value::from(text)
-            } else {
-                match text.parse() {
-                    Ok(value) => value,
-                    Err(infallible) => match infallible {},
-                }
-            };
-            figment.merge(Serialized::default(&path, value))
+/// Variables with this prefix that are read by name and are no configuration settings: the
+/// command line's own, and the switches of this repository's test suites.
+const NAMED_VARIABLES: [&str; 9] = [
+    "LOG_LEVEL",
+    "LOG_FORMAT",
+    "ADMIN_URL",
+    "ADMIN_READ_TOKEN",
+    "ADMIN_WRITE_TOKEN",
+    "STATE_DIR",
+    "INTEGRATION",
+    "REQUIRE_CONSOLE",
+    "TEST_BROKER",
+];
+
+/// Lay the `RUSTCDC_` variables over the file.
+///
+/// One that names no setting is an error: `RUSTCDC_SINK_TYPE`, with one underscore too few,
+/// would otherwise change nothing and say nothing.
+fn overlay_environment(
+    file: Figment,
+    document: &serde_json::Value,
+) -> Result<Figment, ConfigError> {
+    let mut figment = file;
+    for (key, text) in Env::prefixed("RUSTCDC_").iter() {
+        let name = key.as_str().to_uppercase();
+        // RUSTCDC_SOURCE__POSTGRES__HOST  →  source.postgres.host
+        let path = name.to_lowercase().replace("__", ".");
+        let shape = Shape::at(&path);
+        if !shape.is_known() {
+            let full_name = format!("RUSTCDC_{name}");
+            if NAMED_VARIABLES.contains(&name.as_str())
+                || is_kubernetes_service_link(&name)
+                || refers_to_variable(document, &full_name)
+            {
+                continue;
+            }
+            return Err(ConfigError::Invalid(format!(
+                "the environment variable {full_name} names no setting ({path}). Tables are \
+                 separated by two underscores, as in RUSTCDC_SINK__TYPE. Correct the name or \
+                 unset the variable"
+            )));
+        }
+        // Parsed, an all-digit password is a number and `[a]` a list.
+        let value = if shape.takes_text() {
+            figment::value::Value::from(text)
+        } else {
+            match text.parse() {
+                Ok(value) => value,
+                Err(infallible) => match infallible {},
+            }
+        };
+        figment = figment.merge(Serialized::default(&path, value));
+    }
+    Ok(figment)
+}
+
+/// Whether Kubernetes made this variable. It adds `RUSTCDC_SERVICE_HOST`, `RUSTCDC_PORT` and
+/// their like to every pod beside a Service named `rustcdc`.
+fn is_kubernetes_service_link(name: &str) -> bool {
+    let name = format!("_{name}");
+    let after = |marker: &str| name.split_once(marker).map(|(_, rest)| rest);
+    name.ends_with("_SERVICE_HOST")
+        || after("_SERVICE_PORT").is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+        || after("_PORT").is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix('_')
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
         })
+}
+
+/// Whether the file reads this variable itself, as `{ env = "NAME" }`.
+fn refers_to_variable(value: &serde_json::Value, name: &str) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.get("env").and_then(serde_json::Value::as_str) == Some(name)
+                || map.values().any(|value| refers_to_variable(value, name))
+        }
+        serde_json::Value::Array(items) => {
+            items.iter().any(|value| refers_to_variable(value, name))
+        }
+        _ => false,
+    }
 }
 
 /// Reject configuration keys the schema does not recognise.
@@ -133,50 +193,12 @@ pub(super) fn reject_unknown_config_keys(
         return Ok(());
     }
     unknown.sort();
-    let removed: Vec<String> = unknown
-        .iter()
-        .filter_map(|path| removed_key(path))
-        .collect();
-    if !removed.is_empty() {
-        return Err(ConfigError::Invalid(removed.join("; ")));
-    }
     Err(ConfigError::Invalid(format!(
-        "unrecognised configuration key(s): {}. A key the schema does not know is \
-         silently ignored, so a typo does not disable a setting — it leaves the default \
-         in place. Check the spelling and the table it sits under against \
-         https://hupe1980.github.io/rustcdc/docs/configuration/.",
+        "unrecognised configuration key(s): {}. Check the spelling and the table each sits \
+         under against https://hupe1980.github.io/rustcdc/docs/configuration/. An unknown key \
+         is refused because the setting it means would silently keep its default.",
         unknown.join(", ")
     )))
-}
-
-/// Keys that named an environment variable, and what replaced them.
-const REMOVED_ENV_NAME_KEYS: [(&str, &str); 7] = [
-    ("username_env", "username"),
-    ("password_env", "password"),
-    ("token_env", "token"),
-    ("read_token_env", "read_token"),
-    ("write_token_env", "write_token"),
-    ("audit_signing_key_env", "audit_signing_key"),
-    ("audit_ip_salt_env", "audit_ip_salt"),
-];
-
-/// What to write instead of a removed key, if `path` ends in one.
-fn removed_key(path: &str) -> Option<String> {
-    let (parent, key) = path.rsplit_once('.').unwrap_or(("", path));
-    let (_, replacement) = REMOVED_ENV_NAME_KEYS.iter().find(|(old, _)| *old == key)?;
-    let new_path = if parent.is_empty() {
-        (*replacement).to_string()
-    } else {
-        format!("{parent}.{replacement}")
-    };
-    Some(if *replacement == "username" {
-        format!("{path} was removed: write {new_path} = \"name\", the user name itself")
-    } else {
-        format!(
-            "{path} was removed: write {new_path} = {{ env = \"VAR\" }} or {{ file = \"path\" }}, \
-             naming the variable or file the value is in"
-        )
-    })
 }
 
 /// Walk `raw` against the round-tripped document, recording paths that only exist in
@@ -218,50 +240,6 @@ fn collect_unknown_keys(
         }
         _ => {}
     }
-}
-
-/// The HTTP sink's private dead-letter queue moved to the top-level `[dlq]` section.
-///
-/// Quarantining is a pipeline concern: every sink needs it, and whether an event is
-/// permanently undeliverable is decided by the error classification rather than by the
-/// transport. Ignoring the old key silently would leave an operator who configured a DLQ
-/// with none, and they would not find out until the first poison event took the pipeline
-/// down.
-fn reject_relocated_http_dlq(raw: &serde_json::Value) -> Result<(), ConfigError> {
-    let uses_old_key = |sink: &serde_json::Value| -> bool {
-        sink.get("dlq_path").is_some() || sink.get("dlq_max_bytes").is_some()
-    };
-
-    let mut offenders = Vec::new();
-    if raw.get("sink").is_some_and(uses_old_key) {
-        offenders.push("sink".to_string());
-    }
-    if let Some(sinks) = raw.get("sinks").and_then(serde_json::Value::as_array) {
-        for (index, named) in sinks.iter().enumerate() {
-            if named.get("sink").is_some_and(uses_old_key) {
-                offenders.push(format!("sinks[{index}].sink"));
-            }
-        }
-    }
-
-    if offenders.is_empty() {
-        return Ok(());
-    }
-
-    Err(ConfigError::Invalid(format!(
-        "`dlq_path` / `dlq_max_bytes` under {} were removed. The dead-letter queue is \
-         now a top-level `[dlq]` section that applies to every sink and can target a \
-         file or a Kafka topic:\n\n\
-         \x20 [dlq]\n\
-         \x20 enabled   = true\n\
-         \x20 type      = \"file\"            # or \"kafka\"\n\
-         \x20 path      = \"/var/lib/rustcdc/dlq.jsonl\"\n\
-         \x20 max_bytes = 134217728\n\n\
-         Note that it is now opt-in: quarantining advances the checkpoint past an event \
-         that was never delivered, which is data loss — recorded rather than silent, but \
-         loss. Without `[dlq]` the pipeline halts on a permanently undeliverable event.",
-        offenders.join(", ")
-    )))
 }
 
 /// The key under `[source]` that fails to deserialize, as `source.<key>`.
@@ -342,31 +320,6 @@ fn reject_uncompiled_source_driver(raw: &serde_json::Value) -> Result<(), Config
          every connector. Compiled in this binary: {available}.",
         feature = entry.feature,
     )))
-}
-
-/// Reject `delivery_contract` values that were removed, naming the replacement.
-///
-/// Serde would otherwise report `unknown variant "at_most_once"` and list the valid
-/// ones, which tells an operator *what* is wrong but not *why* it went away or what to
-/// do — and a configuration naming `at_most_once` has been receiving at-least-once.
-fn reject_removed_delivery_contracts(raw: &serde_json::Value) -> Result<(), ConfigError> {
-    if raw
-        .get("delivery_contract")
-        .and_then(serde_json::Value::as_str)
-        == Some("at_most_once")
-    {
-        return Err(ConfigError::Invalid(
-            "delivery_contract = \"at_most_once\" was removed. It was accepted but never \
-             implemented — the checkpoint still advanced after delivery, so deployments \
-             that selected it silently received at_least_once. It is not being fixed \
-             because delivery is batched: advancing the checkpoint before a batch skips \
-             an arbitrary suffix of that batch on failure, not a single event, so the \
-             loss boundary is unpredictable. Use delivery_contract = \"at_least_once\" \
-             and deduplicate in the sink on a key you control."
-                .to_string(),
-        ));
-    }
-    Ok(())
 }
 
 /// Every `debezium_json` codec in the configuration, with the sink path an error names.
@@ -819,6 +772,29 @@ pub fn apply_run_overrides(
     Ok(())
 }
 
+/// A file the server creates and appends to: not a directory, in a directory that exists.
+fn require_appendable(key: &str, file: &Path) -> Result<(), ConfigError> {
+    if file.as_os_str().is_empty() {
+        return Err(ConfigError::Invalid(format!("{key} must not be empty")));
+    }
+    if file.exists() && !file.is_file() {
+        return Err(ConfigError::Invalid(format!(
+            "{key} exists but is not a file: {}",
+            file.display()
+        )));
+    }
+    if let Some(parent) = file.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{key}: the directory {} does not exist; create it first",
+            parent.display()
+        )));
+    }
+    Ok(())
+}
+
 fn validate(config: &AppConfig) -> Result<(), ConfigError> {
     if config.api_version != AppConfig::SUPPORTED_API_VERSION {
         return Err(ConfigError::InvalidApiVersion(config.api_version.clone()));
@@ -855,57 +831,14 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
         ));
     }
 
-    if config.admin.metrics_rate_limit_rps == 0 {
+    if config.admin.rate_limit_rps == 0 {
         return Err(ConfigError::Invalid(
-            "admin.metrics_rate_limit_rps must be > 0".to_string(),
+            "admin.rate_limit_rps must be > 0".to_string(),
         ));
     }
-
-    if config.admin.metrics_rate_limit_burst == 0 {
+    if config.admin.rate_limit_burst < config.admin.rate_limit_rps {
         return Err(ConfigError::Invalid(
-            "admin.metrics_rate_limit_burst must be > 0".to_string(),
-        ));
-    }
-
-    if config.admin.metrics_rate_limit_burst < config.admin.metrics_rate_limit_rps {
-        return Err(ConfigError::Invalid(
-            "admin.metrics_rate_limit_burst must be >= admin.metrics_rate_limit_rps".to_string(),
-        ));
-    }
-
-    if config.admin.readyz_rate_limit_rps == 0 {
-        return Err(ConfigError::Invalid(
-            "admin.readyz_rate_limit_rps must be > 0".to_string(),
-        ));
-    }
-
-    if config.admin.readyz_rate_limit_burst == 0 {
-        return Err(ConfigError::Invalid(
-            "admin.readyz_rate_limit_burst must be > 0".to_string(),
-        ));
-    }
-
-    if config.admin.readyz_rate_limit_burst < config.admin.readyz_rate_limit_rps {
-        return Err(ConfigError::Invalid(
-            "admin.readyz_rate_limit_burst must be >= admin.readyz_rate_limit_rps".to_string(),
-        ));
-    }
-
-    if config.admin.status_rate_limit_rps == 0 {
-        return Err(ConfigError::Invalid(
-            "admin.status_rate_limit_rps must be > 0".to_string(),
-        ));
-    }
-
-    if config.admin.status_rate_limit_burst == 0 {
-        return Err(ConfigError::Invalid(
-            "admin.status_rate_limit_burst must be > 0".to_string(),
-        ));
-    }
-
-    if config.admin.status_rate_limit_burst < config.admin.status_rate_limit_rps {
-        return Err(ConfigError::Invalid(
-            "admin.status_rate_limit_burst must be >= admin.status_rate_limit_rps".to_string(),
+            "admin.rate_limit_burst must be >= admin.rate_limit_rps".to_string(),
         ));
     }
 
@@ -913,8 +846,6 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
         let admin_addr: std::net::SocketAddr = config.admin.bind.parse().map_err(|e| {
             ConfigError::Invalid(format!("admin.bind must be a valid socket address: {e}"))
         })?;
-
-        let has_manifest_auth = config.admin.token_manifest_file.is_some();
 
         if matches!(
             config.admin.probe_auth_mode,
@@ -953,78 +884,15 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
             .audit_ip_salt_bytes()
             .map_err(ConfigError::Invalid)?;
 
-        if let Some(audit_log_file) = &config.admin.audit_log_file {
-            if audit_log_file.as_os_str().is_empty() {
-                return Err(ConfigError::Invalid(
-                    "admin.audit_log_file must not be empty when configured".to_string(),
-                ));
-            }
-
-            if audit_log_file.exists() && !audit_log_file.is_file() {
-                return Err(ConfigError::Invalid(format!(
-                    "admin.audit_log_file exists but is not a file: {}",
-                    audit_log_file.display()
-                )));
-            }
-
-            if let Some(parent) = audit_log_file.parent()
-                && !parent.as_os_str().is_empty()
-                && !parent.is_dir()
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "admin.audit_log_file parent directory does not exist: {}",
-                    parent.display()
-                )));
-            }
-        }
-
-        if let Some(notification_log_file) = &config.admin.notification_log_file {
-            if notification_log_file.as_os_str().is_empty() {
-                return Err(ConfigError::Invalid(
-                    "admin.notification_log_file must not be empty when configured".to_string(),
-                ));
-            }
-
-            if notification_log_file.exists() && !notification_log_file.is_file() {
-                return Err(ConfigError::Invalid(format!(
-                    "admin.notification_log_file exists but is not a file: {}",
-                    notification_log_file.display()
-                )));
-            }
-
-            if let Some(parent) = notification_log_file.parent()
-                && !parent.as_os_str().is_empty()
-                && !parent.is_dir()
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "admin.notification_log_file parent directory does not exist: {}",
-                    parent.display()
-                )));
-            }
-        }
-
-        if let Some(signal_ingress_file) = &config.admin.signal_ingress_file {
-            if signal_ingress_file.as_os_str().is_empty() {
-                return Err(ConfigError::Invalid(
-                    "admin.signal_ingress_file must not be empty when configured".to_string(),
-                ));
-            }
-
-            if signal_ingress_file.exists() && !signal_ingress_file.is_file() {
-                return Err(ConfigError::Invalid(format!(
-                    "admin.signal_ingress_file exists but is not a file: {}",
-                    signal_ingress_file.display()
-                )));
-            }
-
-            if let Some(parent) = signal_ingress_file.parent()
-                && !parent.as_os_str().is_empty()
-                && !parent.is_dir()
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "admin.signal_ingress_file parent directory does not exist: {}",
-                    parent.display()
-                )));
+        for (key, file) in [
+            ("admin.audit_log_file", &config.admin.audit_log_file),
+            (
+                "admin.notification_log_file",
+                &config.admin.notification_log_file,
+            ),
+        ] {
+            if let Some(file) = file {
+                require_appendable(key, file)?;
             }
         }
 
@@ -1038,67 +906,6 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
             signal_ingress_kafka
                 .validate()
                 .map_err(ConfigError::Invalid)?;
-        }
-
-        if (config.admin.write_token.is_some() || has_manifest_auth)
-            && config.admin.notification_log_file.is_none()
-            && config.admin.notification_kafka.is_none()
-        {
-            return Err(ConfigError::Invalid(
-                "admin.notification_log_file or admin.notification_kafka is required when write-capable admin signaling is enabled"
-                    .to_string(),
-            ));
-        }
-
-        if let Some(manifest_file) = &config.admin.token_manifest_file {
-            if config.admin.token_manifest_max_staleness_ms.is_none() {
-                return Err(ConfigError::Invalid(
-                        "admin.token_manifest_max_staleness_ms is required when admin.token_manifest_file is configured"
-                            .to_string(),
-                    ));
-            }
-            if manifest_file.as_os_str().is_empty() {
-                return Err(ConfigError::Invalid(
-                    "admin.token_manifest_file must not be empty when configured".to_string(),
-                ));
-            }
-            if !manifest_file.is_file() {
-                return Err(ConfigError::Invalid(format!(
-                    "admin.token_manifest_file does not exist or is not a file: {}",
-                    manifest_file.display()
-                )));
-            }
-            let trusted_keys = token_manifest_policy::parse_trusted_manifest_keys(
-                &config.admin.token_manifest_trusted_public_keys_hex,
-            )
-            .map_err(ConfigError::Invalid)?;
-            let manifest =
-                token_manifest_policy::load_signed_token_manifest(manifest_file, &trusted_keys)
-                    .map_err(ConfigError::Invalid)?;
-            if !token_manifest_policy::has_write_scope(&manifest.tokens) {
-                return Err(ConfigError::Invalid(
-                    "admin.token_manifest_file must contain at least one token with write scope"
-                        .to_string(),
-                ));
-            }
-        }
-
-        if !config
-            .admin
-            .token_manifest_trusted_public_keys_hex
-            .is_empty()
-            && config.admin.token_manifest_file.is_none()
-        {
-            return Err(ConfigError::Invalid(
-                "admin.token_manifest_trusted_public_keys_hex requires admin.token_manifest_file"
-                    .to_string(),
-            ));
-        }
-
-        if config.admin.token_manifest_refresh_ms == 0 {
-            return Err(ConfigError::Invalid(
-                "admin.token_manifest_refresh_ms must be > 0".to_string(),
-            ));
         }
 
         for proxy_ip in &config.admin.trusted_proxy_ips {
@@ -1115,33 +922,16 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
             }
         }
 
-        if let Some(max_staleness_ms) = config.admin.token_manifest_max_staleness_ms {
-            if max_staleness_ms == 0 {
-                return Err(ConfigError::Invalid(
-                    "admin.token_manifest_max_staleness_ms must be > 0 when configured".to_string(),
-                ));
-            }
-
-            if config.admin.token_manifest_file.is_none() {
-                return Err(ConfigError::Invalid(
-                    "admin.token_manifest_max_staleness_ms requires admin.token_manifest_file"
-                        .to_string(),
-                ));
-            }
-        }
-
         if !admin_addr.ip().is_loopback() {
-            if config.admin.read_token.is_none() && !has_manifest_auth {
-                return Err(ConfigError::Invalid(
-                    "admin.read_token or admin.token_manifest_file is required when admin.bind is non-loopback"
-                        .to_string(),
-                ));
-            }
-            if config.admin.write_token.is_none() && !has_manifest_auth {
-                return Err(ConfigError::Invalid(
-                    "admin.write_token or admin.token_manifest_file is required when admin.bind is non-loopback"
-                        .to_string(),
-                ));
+            for (key, token) in [
+                ("admin.read_token", &config.admin.read_token),
+                ("admin.write_token", &config.admin.write_token),
+            ] {
+                if token.is_none() {
+                    return Err(ConfigError::Invalid(format!(
+                        "{key} is required when admin.bind is non-loopback"
+                    )));
+                }
             }
             if config.admin.tls.is_none() {
                 return Err(ConfigError::Invalid(
@@ -1151,46 +941,17 @@ fn validate(config: &AppConfig) -> Result<(), ConfigError> {
         }
 
         if let Some(tls) = &config.admin.tls {
-            if tls.cert_file.as_os_str().is_empty() {
-                return Err(ConfigError::Invalid(
-                    "admin.tls.cert_file must not be empty".to_string(),
-                ));
-            }
-            if tls.key_file.as_os_str().is_empty() {
-                return Err(ConfigError::Invalid(
-                    "admin.tls.key_file must not be empty".to_string(),
-                ));
-            }
-            if !tls.cert_file.is_file() {
-                return Err(ConfigError::Invalid(format!(
-                    "admin.tls.cert_file does not exist or is not a file: {}",
-                    tls.cert_file.display()
-                )));
-            }
-            if !tls.key_file.is_file() {
-                return Err(ConfigError::Invalid(format!(
-                    "admin.tls.key_file does not exist or is not a file: {}",
-                    tls.key_file.display()
-                )));
-            }
-
-            if tls.require_client_cert && tls.client_ca_file.is_none() {
-                return Err(ConfigError::Invalid(
-                    "admin.tls.client_ca_file is required when admin.tls.require_client_cert=true"
-                        .to_string(),
-                ));
-            }
-
-            if let Some(ca_file) = &tls.client_ca_file {
-                if ca_file.as_os_str().is_empty() {
-                    return Err(ConfigError::Invalid(
-                        "admin.tls.client_ca_file must not be empty when configured".to_string(),
-                    ));
-                }
-                if !ca_file.is_file() {
+            for (key, file) in [
+                ("admin.tls.cert_file", Some(&tls.cert_file)),
+                ("admin.tls.key_file", Some(&tls.key_file)),
+                ("admin.tls.client_ca_file", tls.client_ca_file.as_ref()),
+            ] {
+                if let Some(file) = file
+                    && !file.is_file()
+                {
                     return Err(ConfigError::Invalid(format!(
-                        "admin.tls.client_ca_file does not exist or is not a file: {}",
-                        ca_file.display()
+                        "{key} does not exist or is not a file: {}",
+                        file.display()
                     )));
                 }
             }

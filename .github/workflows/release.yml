@@ -15,6 +15,9 @@ name: release
 # built first. `container-build` pushes each architecture by digest, untagged, which releases
 # nothing; `container-publish` puts the tags on.
 #
+# Every action is pinned by commit: each job here either publishes or produces what is
+# published, and a tag of somebody else's repository can be moved. The policy gate checks it.
+#
 # The library goes out before the image that contains it. If `container-publish` fails, re-run
 # it: the digests are in the registry and no version is spent.
 
@@ -65,8 +68,7 @@ jobs:
       # permission so the answer it gets is the one `container-build` will get.
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: install verification dependencies
         run: |
           sudo apt-get update
@@ -171,7 +173,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # linux/amd64 → linux-amd64 (used for cache scope + artefact names)
       - name: Derive platform slug
@@ -179,10 +181,10 @@ jobs:
         run: echo "slug=$(echo '${{ matrix.platform }}' | tr '/' '-')" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -191,7 +193,7 @@ jobs:
       # Generates OCI labels and semver tags (e.g. :1.2.3, :1.2, :1, :latest)
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -205,7 +207,7 @@ jobs:
       # assembles the manifest.
       - name: Build and push platform image
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -232,7 +234,7 @@ jobs:
           echo "Pushed ${{ matrix.platform }} digest: $digest"
 
       - name: Upload digest artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digest-${{ steps.slug.outputs.slug }}
           path: /tmp/digests/*
@@ -261,22 +263,22 @@ jobs:
             target: aarch64-apple-darwin
             artifact: rustcdc-darwin-aarch64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install the toolchain
         run: |
           rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
           rustup default stable
       - name: Install Zig
         if: runner.os == 'Linux'
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@53fc45b17fe98b52f92ee5ea08ff48a85a3e7eb7 # v1.2.2
         with:
           version: 0.13.0
       - name: Install cargo-zigbuild
         if: runner.os == 'Linux'
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-zigbuild
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - name: Build the console
@@ -299,7 +301,7 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/rustcdc" "dist/${{ matrix.artifact }}"
           tar -C dist -czf "dist/${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}.tar.gz
@@ -324,17 +326,13 @@ jobs:
       # **release.yml** and the `crates-io` environment.
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: false
-      - uses: ./.github/actions/build-deps
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Mint a short-lived crates.io token
         id: auth
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       # `--locked` asserts the resolution CI tested. `--no-verify` because ci.yml's `package`
-      # job built from the collected copy on this same commit.
+      # job built from the collected copy on this same commit. Nothing is compiled here, so the
+      # job restores no build cache another workflow could have written.
       - name: cargo publish -p rustcdc
         run: cargo publish -p rustcdc --locked --no-verify
         env:
@@ -354,22 +352,22 @@ jobs:
 
     steps:
       - name: Download amd64 digest
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: digest-linux-amd64
           path: /tmp/digests
 
       - name: Download arm64 digest
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: digest-linux-arm64
           path: /tmp/digests
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -377,7 +375,7 @@ jobs:
 
       - name: Extract metadata (final tags)
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -413,7 +411,7 @@ jobs:
     permissions:
       contents: write   # create the release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Extract this version's changelog section
         run: |
           set -euo pipefail
@@ -431,7 +429,7 @@ jobs:
           echo "release notes: $(wc -l < release-notes.md) lines"
       # `--notes-file`, never `--notes "$(...)"`: interpolated Markdown is a script-injection
       # surface.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: rustcdc-*
           path: artifacts
@@ -453,7 +451,7 @@ jobs:
             --notes-file release-notes.md \
             --verify-tag \
             artifacts/rustcdc-*.tar.gz artifacts/checksums.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: checksums
           path: artifacts/checksums.txt
@@ -463,7 +461,7 @@ jobs:
   # Full releases only — a pre-release tag (`v1.2.3-rc.1`) is not offered to `brew`.
   # Runs in the `homebrew` environment, which holds HOMEBREW_APP_ID and
   # HOMEBREW_APP_PRIVATE_KEY: a GitHub App installed on the tap alone, with contents:
-  # write. Actions are pinned by commit because this job holds that token.
+  # write.
   homebrew-tap:
     name: "release: Homebrew tap"
     needs: github-release

@@ -4,7 +4,7 @@ import type { AuditEntry } from "./api";
 
 type Detail = { signal_id?: string; state?: string; message?: string; additional_data?: { error?: string } | null };
 
-const TERMINAL = new Set(["COMPLETED", "ABORTED", "PAUSED", "RESUMED", "SKIPPED"]);
+const TERMINAL = new Set(["COMPLETED", "ABORTED", "PAUSED", "RESUMED", "STOPPED"]);
 
 function parse(detail: string): Detail | null {
   try {
@@ -28,7 +28,7 @@ export function outcome(entries: AuditEntry[], signalId: string): Outcome | null
   const state = latest.detail.state ?? "";
   const error = mine.map(({ detail }) => detail?.additional_data?.error).find(Boolean);
   if (error) return { done: true, ok: false, state, error };
-  return { done: TERMINAL.has(state), ok: state !== "ABORTED" && state !== "SKIPPED", state };
+  return { done: TERMINAL.has(state), ok: state !== "ABORTED", state };
 }
 
 /** An audit detail as one line: the error, else the message, else the state, else the text. */

@@ -9,6 +9,9 @@
 //! `super::` still resolves to `admin`, so `AdminState`'s own signal methods stay where
 //! their sibling state lives and reach these types unchanged.
 
+use axum::extract::rejection::JsonRejection;
+use axum::http::header::RETRY_AFTER;
+
 use super::*;
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,70 +68,19 @@ impl SignalActionType {
         }
     }
 
-    pub(super) fn started_audit_action(self) -> &'static str {
-        match self {
-            Self::LogMarker => "signal_log_marker_started",
-            Self::ExecuteSnapshot => "signal_execute_snapshot_started",
-            Self::PauseSnapshot => "signal_pause_snapshot_started",
-            Self::ResumeSnapshot => "signal_resume_snapshot_started",
-            Self::StopSnapshot => "signal_stop_snapshot_started",
-        }
-    }
-
-    pub(super) fn in_progress_audit_action(self) -> Option<&'static str> {
-        match self {
-            Self::ExecuteSnapshot => Some("signal_execute_snapshot_in_progress"),
-            _ => None,
-        }
-    }
-
-    pub(super) fn queue_rejected_audit_action(self) -> &'static str {
-        match self {
-            Self::LogMarker => "signal_log_marker_aborted",
-            Self::ExecuteSnapshot => "signal_execute_snapshot_aborted",
-            Self::PauseSnapshot => "signal_pause_snapshot_aborted",
-            Self::ResumeSnapshot => "signal_resume_snapshot_aborted",
-            Self::StopSnapshot => "signal_stop_snapshot_aborted",
-        }
-    }
-
-    pub(super) fn terminal_audit_action(self) -> &'static str {
-        match self {
-            Self::LogMarker => "signal_log_marker_completed",
-            Self::ExecuteSnapshot => "signal_execute_snapshot_completed",
-            Self::PauseSnapshot => "signal_pause_snapshot_paused",
-            Self::ResumeSnapshot => "signal_resume_snapshot_resumed",
-            Self::StopSnapshot => "signal_stop_snapshot_aborted",
-        }
-    }
-
     pub(super) fn terminal_state(self) -> &'static str {
         match self {
-            Self::LogMarker => "COMPLETED",
-            Self::ExecuteSnapshot => "COMPLETED",
+            Self::LogMarker | Self::ExecuteSnapshot => "COMPLETED",
             Self::PauseSnapshot => "PAUSED",
             Self::ResumeSnapshot => "RESUMED",
-            Self::StopSnapshot => "ABORTED",
-        }
-    }
-
-    pub(super) fn terminal_result(self) -> &'static str {
-        match self {
-            Self::LogMarker | Self::ExecuteSnapshot => "completed",
-            Self::PauseSnapshot => "paused",
-            Self::ResumeSnapshot => "resumed",
-            Self::StopSnapshot => "aborted",
+            Self::StopSnapshot => "STOPPED",
         }
     }
 }
 
-/// `deny_unknown_fields` matches [`SignalIngressRecord`], deliberately.
+/// A signal as it is sent, over HTTP and on the Kafka topic.
 ///
-/// Without it the documented `{"action_type":"execute_snapshot","tables":[...]}` payload
-/// was **accepted over HTTP with `tables` silently dropped** and **rejected** by the file
-/// and Kafka ingress paths, which do deny unknown fields — the same request understood
-/// two different ways depending on how it arrived. A typo in a table name is exactly the
-/// mistake this catches.
+/// An unknown field is refused: a misspelled `conditions` would otherwise read a whole table.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SignalActionRequest {
@@ -153,24 +105,77 @@ pub(super) struct SignalActionRequest {
     /// `stop_snapshot`; treat it accordingly and do not proxy an end user's input into it.
     #[serde(default)]
     pub(super) conditions: Option<BTreeMap<String, String>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct SignalIngressRecord {
-    pub(super) signal_id: Option<String>,
-    pub(super) correlation_id: Option<String>,
-    pub(super) action_type: SignalActionType,
-    pub(super) message: Option<String>,
-    #[serde(default)]
-    pub(super) additional_data: Option<serde_json::Value>,
-    #[serde(default)]
-    pub(super) tables: Option<Vec<String>>,
-    /// See [`SignalActionRequest::conditions`].
-    #[serde(default)]
-    pub(super) conditions: Option<BTreeMap<String, String>>,
+    /// Over HTTP, the `traceparent` header does the same.
     #[serde(default)]
     pub(super) traceparent: Option<String>,
+}
+
+/// A signal that passed every check.
+#[derive(Debug, Clone)]
+pub(super) struct SignalActionEnvelope {
+    pub(super) signal_id: String,
+    pub(super) correlation_id: String,
+    pub(super) action_type: SignalActionType,
+    pub(super) message: String,
+    pub(super) traceparent: Option<String>,
+    pub(super) additional_data: serde_json::Value,
+    pub(super) tables: Vec<String>,
+    pub(super) conditions: BTreeMap<String, String>,
+    pub(super) actor_source_ip: String,
+    pub(super) actor_token_id: &'static str,
+}
+
+impl SignalActionEnvelope {
+    /// Check a request; `default_id` names one sent without a `signal_id`.
+    pub(super) fn new(
+        request: SignalActionRequest,
+        default_id: impl FnOnce() -> String,
+        actor_source_ip: String,
+        actor_token_id: &'static str,
+    ) -> Result<Self, String> {
+        let message = request.message.unwrap_or_default().trim().to_string();
+        if matches!(request.action_type, SignalActionType::LogMarker) && message.is_empty() {
+            return Err("action_type=log_marker requires a non-empty \"message\"".to_string());
+        }
+        let tables = validate_signal_tables(request.action_type, request.tables)?;
+        let conditions =
+            validate_signal_conditions(request.action_type, &tables, request.conditions)?;
+        let signal_id = checked_signal_id("signal_id", request.signal_id.as_deref())?
+            .unwrap_or_else(default_id);
+        let correlation_id =
+            checked_signal_id("correlation_id", request.correlation_id.as_deref())?
+                .unwrap_or_else(|| signal_id.clone());
+        Ok(Self {
+            signal_id,
+            correlation_id,
+            action_type: request.action_type,
+            message,
+            traceparent: normalize_traceparent(request.traceparent.as_deref()),
+            additional_data: request.additional_data.unwrap_or(serde_json::Value::Null),
+            tables,
+            conditions,
+            actor_source_ip,
+            actor_token_id,
+        })
+    }
+
+    /// Identifies the signal: one id may be used for several actions.
+    pub(super) fn key(&self) -> (String, String) {
+        (
+            self.signal_id.clone(),
+            self.action_type.as_str().to_string(),
+        )
+    }
+}
+
+/// What became of a signal that was sent.
+#[derive(Debug)]
+pub(super) enum SignalOutcome {
+    /// Started, or done already for an action that needs no waiting. `replay` when the id had
+    /// been used before and nothing new was started.
+    Accepted { state: String, replay: bool },
+    /// Not started, and nothing was recorded: the same id can be sent again.
+    Refused { error: &'static str },
 }
 
 /// Normalise and check the table list a signal carries.
@@ -262,27 +267,17 @@ fn normalize_optional_id(value: Option<&str>) -> Option<String> {
 /// entry and notification of the signal, which must stay within the audit detail budget.
 const SIGNAL_ID_MAX_BYTES: usize = 256;
 
-/// The signal and correlation ids of a request, generated where it names none.
-pub(super) fn validate_signal_ids(
-    signal_id: Option<&str>,
-    correlation_id: Option<&str>,
-) -> Result<(String, String), String> {
-    let check = |name: &str, value: Option<&str>| {
-        let id = normalize_optional_id(value);
-        match &id {
-            Some(id) if id.len() > SIGNAL_ID_MAX_BYTES || id.contains(char::is_control) => {
-                Err(format!(
-                    "\"{name}\" must be at most {SIGNAL_ID_MAX_BYTES} bytes without control \
-                     characters"
-                ))
-            }
-            _ => Ok(id),
+fn checked_signal_id(name: &str, value: Option<&str>) -> Result<Option<String>, String> {
+    let id = normalize_optional_id(value);
+    match &id {
+        Some(id) if id.len() > SIGNAL_ID_MAX_BYTES || id.contains(char::is_control) => {
+            Err(format!(
+                "\"{name}\" must be at most {SIGNAL_ID_MAX_BYTES} bytes without control \
+                 characters"
+            ))
         }
-    };
-    let signal_id = check("signal_id", signal_id)?.unwrap_or_else(generated_signal_id);
-    let correlation_id =
-        check("correlation_id", correlation_id)?.unwrap_or_else(|| signal_id.clone());
-    Ok((signal_id, correlation_id))
+        _ => Ok(id),
+    }
 }
 
 /// A trace header never fails the request it decorates; an unusable one is dropped.
@@ -324,21 +319,10 @@ pub(super) fn bounded_lifecycle_detail(mut detail: serde_json::Value) -> String 
     }
 }
 
-fn generated_signal_id() -> String {
-    format!("signal-{}", Timestamp::now().as_microsecond())
-}
-
 pub(super) fn is_control_lifecycle_state(state: &str) -> bool {
     matches!(
         state,
-        "STARTED"
-            | "IN_PROGRESS"
-            | "TABLE_SCAN_COMPLETED"
-            | "PAUSED"
-            | "RESUMED"
-            | "COMPLETED"
-            | "ABORTED"
-            | "SKIPPED"
+        "STARTED" | "IN_PROGRESS" | "PAUSED" | "RESUMED" | "COMPLETED" | "ABORTED" | "STOPPED"
     )
 }
 
@@ -472,104 +456,11 @@ pub(super) fn notification_to_cloudevent_with_source(
     serde_json::Value::Object(event)
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct SignalNotificationHealth {
-    pub(super) without_terminal_total: u64,
-    pub(super) duplicate_terminal_total: u64,
-    pub(super) lag_seconds: f64,
-}
-
-pub(super) fn signal_terminal_state(state: &str) -> bool {
+pub(super) fn is_terminal_state(state: &str) -> bool {
     matches!(
         state,
-        "COMPLETED" | "ABORTED" | "SKIPPED" | "PAUSED" | "RESUMED"
+        "COMPLETED" | "ABORTED" | "PAUSED" | "RESUMED" | "STOPPED"
     )
-}
-
-pub(super) fn parse_signal_lifecycle_detail(detail: &str) -> Option<(String, String, String)> {
-    let parsed = serde_json::from_str::<serde_json::Value>(detail).ok()?;
-    let signal_id = parsed
-        .get("signal_id")
-        .and_then(serde_json::Value::as_str)?
-        .to_string();
-    let action_type = parsed
-        .get("action_type")
-        .and_then(serde_json::Value::as_str)?
-        .to_string();
-    if !is_control_action_type(&action_type) {
-        return None;
-    }
-    let state = parsed
-        .get("state")
-        .and_then(serde_json::Value::as_str)?
-        .to_string();
-    Some((signal_id, action_type, state))
-}
-
-/// Lifecycle aggregate per `(signal_id, action_type)`: earliest STARTED
-/// timestamp (if any) and count of terminal-state entries.
-type SignalLifecycleAggregate = (Option<Timestamp>, u64);
-
-pub(super) fn signal_notification_health(
-    data: &AdminStateData,
-    now: Timestamp,
-) -> SignalNotificationHealth {
-    let mut lifecycle_by_signal: HashMap<(String, String), SignalLifecycleAggregate> =
-        HashMap::new();
-    let mut lag_samples = Vec::new();
-
-    for entry in &data.audit_recent_entries {
-        if !entry.action.starts_with("signal_") {
-            continue;
-        }
-
-        let Some((signal_id, action_type, state)) = parse_signal_lifecycle_detail(&entry.detail)
-        else {
-            continue;
-        };
-        if !is_control_lifecycle_state(&state) {
-            continue;
-        }
-
-        let key = (signal_id, action_type);
-        let lifecycle = lifecycle_by_signal.entry(key).or_insert((None, 0));
-        if state == "STARTED" {
-            lifecycle.0 = Some(match lifecycle.0 {
-                Some(started_at) => started_at.min(entry.at),
-                None => entry.at,
-            });
-        }
-        if signal_terminal_state(&state) {
-            lifecycle.1 = lifecycle.1.saturating_add(1);
-            if let Some(started_at) = lifecycle.0 {
-                let lag = entry.at.duration_since(started_at).as_millis().max(0) as f64 / 1000.0;
-                lag_samples.push(lag);
-            }
-        }
-    }
-
-    let without_terminal_total = lifecycle_by_signal
-        .values()
-        .filter(|(started_at, terminal_count)| {
-            started_at
-                .map(|ts| now.duration_since(ts).as_secs() > SIGNAL_TERMINAL_TIMEOUT_SECONDS)
-                .unwrap_or(false)
-                && *terminal_count == 0
-        })
-        .count() as u64;
-
-    let duplicate_terminal_total = lifecycle_by_signal
-        .values()
-        .filter(|(_, terminal_count)| *terminal_count > 1)
-        .count() as u64;
-
-    let lag_seconds = lag_samples.into_iter().fold(0.0_f64, f64::max);
-
-    SignalNotificationHealth {
-        without_terminal_total,
-        duplicate_terminal_total,
-        lag_seconds,
-    }
 }
 
 pub(super) fn latest_signal_action_state(
@@ -602,167 +493,56 @@ pub(super) fn latest_signal_action_state(
     })
 }
 
-pub(super) fn signal_action_requires_async_worker(action_type: SignalActionType) -> bool {
-    !matches!(action_type, SignalActionType::LogMarker)
-}
-
 pub(super) async fn signal_action(
     State(admin): State<AdminState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(request): Json<SignalActionRequest>,
+    // A `Result`, so that a caller without the token learns nothing about its body.
+    request: Result<Json<SignalActionRequest>, JsonRejection>,
 ) -> Response {
-    let Some(actor_token_id) = admin.authorize_write_token_id(&headers) else {
+    let Some(actor_token_id) = admin.auth_state.authorize(&headers, AdminScope::Write) else {
         return unauthorized_response();
     };
-
-    let message = request.message.unwrap_or_default().trim().to_string();
-    if matches!(request.action_type, SignalActionType::LogMarker) && message.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            "message must not be empty for action_type=log_marker",
-        )
-            .into_response();
-    }
-
-    let tables = match validate_signal_tables(request.action_type, request.tables) {
-        Ok(tables) => tables,
-        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+    let Json(mut request) = match request {
+        Ok(request) => request,
+        Err(rejection) => return rejection.into_response(),
     };
-
-    let (signal_id, correlation_id) = match validate_signal_ids(
-        request.signal_id.as_deref(),
-        request.correlation_id.as_deref(),
-    ) {
-        Ok(ids) => ids,
-        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-    };
-    let traceparent = normalize_traceparent(
-        headers
+    if request.traceparent.is_none() {
+        request.traceparent = headers
             .get("traceparent")
-            .and_then(|value| value.to_str().ok()),
-    );
-    let conditions =
-        match validate_signal_conditions(request.action_type, &tables, request.conditions) {
-            Ok(conditions) => conditions,
-            Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-        };
-
-    let envelope = SignalActionEnvelope {
-        signal_id,
-        correlation_id,
-        action_type: request.action_type,
-        message,
-        traceparent,
-        additional_data: request.additional_data.unwrap_or(serde_json::Value::Null),
-        tables,
-        conditions,
-        actor_source_ip: Some(peer_addr.ip().to_string()),
-        actor_token_id: actor_token_id.clone(),
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+    }
+    let envelope = match SignalActionEnvelope::new(
+        request,
+        || format!("signal-{}", uuid::Uuid::new_v4()),
+        peer_addr.ip().to_string(),
+        actor_token_id,
+    ) {
+        Ok(envelope) => envelope,
+        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
 
+    let mut body = serde_json::json!({
+        "api_version": "v1",
+        "signal_id": envelope.signal_id,
+        "correlation_id": envelope.correlation_id,
+        "action_type": envelope.action_type.as_str(),
+    });
+    let expected = envelope.action_type.terminal_state();
     match admin.execute_signal_action_envelope(envelope).await {
-        SignalActionExecutionResult::ExistingState {
-            signal_id,
-            correlation_id,
-            action_type,
-            current_state,
-            expected_terminal_state,
-        } => Json(serde_json::json!({
-            "api_version": "v1",
-            "signal_id": signal_id,
-            "correlation_id": correlation_id,
-            "action_type": action_type,
-            "current_state": current_state,
-            "expected_terminal_state": expected_terminal_state,
-            "idempotent_replay": true,
-        }))
-        .into_response(),
-        SignalActionExecutionResult::Started {
-            signal_id,
-            correlation_id,
-            action_type,
-            expected_terminal_state,
-        } => {
-            tracing::info!(
-                target: "rustcdc_audit",
-                action = "signal_action",
-                signal_id = %signal_id,
-                correlation_id = %correlation_id,
-                action_type = %action_type,
-                token_id = %actor_token_id,
-                result = "accepted_async",
-                "typed signal queued for async completion"
-            );
-
-            Json(serde_json::json!({
-                "api_version": "v1",
-                "signal_id": signal_id,
-                "correlation_id": correlation_id,
-                "action_type": action_type,
-                "current_state": "STARTED",
-                "expected_terminal_state": expected_terminal_state,
-                "idempotent_replay": false,
-            }))
-            .into_response()
+        SignalOutcome::Accepted { state, replay } => {
+            body["current_state"] = state.into();
+            body["expected_terminal_state"] = expected.into();
+            body["idempotent_replay"] = replay.into();
+            Json(body).into_response()
         }
-        SignalActionExecutionResult::Terminal {
-            signal_id,
-            correlation_id,
-            action_type,
-            current_state,
-            expected_terminal_state,
-        } => {
-            tracing::info!(
-                target: "rustcdc_audit",
-                action = "signal_action",
-                signal_id = %signal_id,
-                correlation_id = %correlation_id,
-                action_type = %action_type,
-                token_id = %actor_token_id,
-                result = "accepted",
-                "typed signal processed"
-            );
-
-            Json(serde_json::json!({
-                "api_version": "v1",
-                "signal_id": signal_id,
-                "correlation_id": correlation_id,
-                "action_type": action_type,
-                "current_state": current_state,
-                "expected_terminal_state": expected_terminal_state,
-                "idempotent_replay": false,
-            }))
-            .into_response()
-        }
-        SignalActionExecutionResult::Aborted {
-            signal_id,
-            correlation_id,
-            action_type,
-            expected_terminal_state,
-            error,
-            retry_after_seconds,
-        } => {
-            let mut headers = HeaderMap::new();
-            if let Some(retry_after) = retry_after_seconds
-                && let Ok(value) = HeaderValue::from_str(&retry_after.to_string())
-            {
-                headers.insert(RETRY_AFTER, value);
-            }
-
+        SignalOutcome::Refused { error } => {
+            body["error"] = error.into();
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                headers,
-                Json(serde_json::json!({
-                    "api_version": "v1",
-                    "signal_id": signal_id,
-                    "correlation_id": correlation_id,
-                    "action_type": action_type,
-                    "current_state": "ABORTED",
-                    "expected_terminal_state": expected_terminal_state,
-                    "idempotent_replay": false,
-                    "error": error,
-                })),
+                [(RETRY_AFTER, "1")],
+                Json(body),
             )
                 .into_response()
         }
@@ -774,20 +554,16 @@ pub(super) async fn notifications_authed(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let (allowed, decision_latency) =
-        admin.allow_abuse_scope(AbuseLimitScope::Status, &headers, Some(peer_addr));
-    admin
-        .record_rate_limiter_decision(AbuseLimitScope::Status, decision_latency)
-        .await;
-    if !allowed {
-        admin
-            .record_rate_limited_request(AbuseLimitScope::Status)
-            .await;
-        return rate_limited_response("notifications");
-    }
-
-    if !admin.authorize_read(&headers) {
-        return unauthorized_response();
+    if let Some(refusal) = admin
+        .refuse_read(
+            AbuseLimitScope::Status,
+            "notifications",
+            &headers,
+            peer_addr,
+        )
+        .await
+    {
+        return refusal;
     }
 
     let data = admin.data.read().await;
@@ -800,62 +576,21 @@ pub(super) async fn notifications_authed(
     .into_response()
 }
 
-pub(super) async fn notifications_cloudevents_authed(
-    State(admin): State<AdminState>,
-    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Response {
-    let (allowed, decision_latency) =
-        admin.allow_abuse_scope(AbuseLimitScope::Status, &headers, Some(peer_addr));
-    admin
-        .record_rate_limiter_decision(AbuseLimitScope::Status, decision_latency)
-        .await;
-    if !allowed {
-        admin
-            .record_rate_limited_request(AbuseLimitScope::Status)
-            .await;
-        return rate_limited_response("notifications_cloudevents");
-    }
-
-    if !admin.authorize_read(&headers) {
-        return unauthorized_response();
-    }
-
-    let data = admin.data.read().await;
-    let notifications = collect_control_notifications(&data);
-    let events = notifications
-        .iter()
-        .map(notification_to_cloudevent)
-        .collect::<Vec<_>>();
-
-    Json(serde_json::json!({
-        "api_version": "v1",
-        "format": "cloudevents",
-        "events_total": events.len(),
-        "events": events,
-    }))
-    .into_response()
-}
-
 pub(super) async fn notifications_stream_authed(
     State(admin): State<AdminState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let (allowed, decision_latency) =
-        admin.allow_abuse_scope(AbuseLimitScope::Status, &headers, Some(peer_addr));
-    admin
-        .record_rate_limiter_decision(AbuseLimitScope::Status, decision_latency)
-        .await;
-    if !allowed {
-        admin
-            .record_rate_limited_request(AbuseLimitScope::Status)
-            .await;
-        return rate_limited_response("notifications_stream");
-    }
-
-    if !admin.authorize_read(&headers) {
-        return unauthorized_response();
+    if let Some(refusal) = admin
+        .refuse_read(
+            AbuseLimitScope::Status,
+            "notifications_stream",
+            &headers,
+            peer_addr,
+        )
+        .await
+    {
+        return refusal;
     }
 
     // Subscribe *before* reading the backlog. The other order has a hole: a notification
